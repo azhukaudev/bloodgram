@@ -1,0 +1,434 @@
+/// The photos, videos, files, links, songs and voice messages of a room, its pinned messages, or all of them if it is a part of a chat. Only their ids, as far as we know
+/// them: `SharedMedia`, `SparseIdsList`, `Data::RepliesList`. Nobody asks for photos before somebody looks at one. Of pinned messages
+/// we keep each that we hear of: `pinned.blood`.
+namespace data
+
+/// `kSharedMediaLimit`
+const SHARED_PAGE: i32 = 100
+/// `SharedMediaType`
+@derive(Copy, Eq, Hash, Show) pub enum SharedKind {
+    /// Photos and videos together, for the viewer.
+    Media
+    Photo, Video, File, Link, Song
+    /// Voice messages and round videos.
+    Voice
+    Pinned, All
+    /// The photos of a group or a channel itself: `faces.blood`.
+    Face
+    /// What was found by words: the place in `Galleries.wishes`.
+    Found(u64)
+}
+/// Whatever is kept while messages come and go.
+const KEPT: [SharedKind; 9] = [.Media, .Photo, .Video, .File, .Link, .Song, .Voice, .Pinned, .Face]
+/// `RepliesList::kMessagesPerPage`
+const ROOM_PAGE: i32 = 50
+/// `kIdsLimit` of the viewer and of the player, `kLoadedLimit`: so many are wanted on each side of the one that somebody looks at.
+fn SharedKind.near(k: SharedKind) -> u64 { match k { .Media | .Face => 48, .Voice | .Song => 32, .Pinned => 5, .All => 25, _ => SHARED_NEAR } }
+/// `kMinimalIdsLimit` of the lists on the page of a chat.
+const SHARED_NEAR: u64 = 16
+/// `kIdsPreloadAfter`: so far from there it begins anew.
+const FAR: u64 = 28
+
+/// All that lie in the range are in `ids`, from old to new.
+struct Stretch { ids: Vec<i64>, range: Range }
+
+@derive(Copy, Eq, Show) pub enum Side { Before, Around, After }
+/// A request, or with 0 one that the server refused.
+@derive(Copy) struct Search { id: i64, side: Side, ticket: u64 }
+
+pub struct Gallery {
+    /// From old to new, with a gap between each two.
+    parts: Vec<Stretch> = []
+    /// How many the chat has, by the word of the server.
+    count: Option<i64> = .None
+    searches: Vec<Search> = []
+    /// `Chat.cuts` when this was right.
+    cuts: u64 = 0
+    /// The last one that came with its chat to a place where nobody has counted. If it is a new one, the next word says so.
+    fed: i64 = 0
+}
+/// By the room and the kind. `parts`: the rooms of a chat that somebody has opened, besides the whole.
+struct Galleries { wishes: Vec<(SharedKind, str)> = [], places: Map<(Room, SharedKind), u64> = Map.new<(Room, SharedKind), u64>(), items: Vec<Gallery> = [], parts: Map<PeerId, Vec<RoomPart>> = Map.new<PeerId, Vec<RoomPart>>() }
+fn Galleries.find(g: Galleries, room: Room, kind: SharedKind) -> Option<u64> { g.places.lookup((room, kind)) }
+fn Galleries.get(g: Galleries, room: Room, kind: SharedKind) -> Option<view Gallery> { match g.places.lookup((room, kind)) { .Some(i) => g.items.get_view(i), .None => .None } }
+fn Galleries.put(mut g: Galleries, room: Room, kind: SharedKind, move x: Gallery) -> u64 {
+    if room.part != .Whole {
+        let all = g.parts.lookup(room.peer) ?? []
+        if !all.contains(room.part) { all.push(room.part) }
+        g.parts.insert(room.peer, move all)
+    }
+    g.places.insert((room, kind), g.items.len())
+    g.items.push(move x)
+    g.items.len() - 1
+}
+
+/// What is looked for, and the words.
+fn Galleries.wish(g: Galleries, kind: SharedKind) -> (SharedKind, str) { match kind { .Found(k) => (g.wishes[k].0, g.wishes[k].1.clone()), _ => (kind, "") } }
+
+/// `MediaPhoto::sharedMediaTypes`, `MediaFile::sharedMediaTypes`, `HistoryItem::sharedMediaTypes`
+fn Message.is_shared(m: Message, kind: SharedKind = .Media) -> bool {
+    if kind == .All { return m.is_regular() }
+    if kind == .Pinned { return m.is_regular() && m.is_pinned() }
+    if kind == .Face { return m.is_regular() && m.face().is_some() }
+    // `RoundVoiceFile`
+    if kind == .Voice { return m.is_regular() && m.media() is .Some(.MessageMediaDocument(x)) && x.ttl_seconds.is_none() && x.document.get() is .Some(_) && (x.is_voice() || x.is_round()) }
+    if kind == .Link { return m.is_regular() && m.has_links() }
+    if kind == .File || kind == .Song {
+        let .Some(.MessageMediaDocument(x)) = m.media() else { return false }
+        let .Some(.Document(f)) = x.document.get() else { return false }
+        if !m.is_regular() || x.ttl_seconds.is_some() { return false }
+        let sort = sort_of(f)
+        // `isGifv`: what moves without sound and is no film is a file.
+        return if kind == .Song { sort == .Music } else { sort == .File && transfer.sticker_in(m).is_none() || sort == .Gif && f.mime_type.text != "video/mp4" }
+    }
+    match m.media() {
+        .Some(.MessageMediaPhoto(x)) => kind != .Video && x.ttl_seconds.is_none() && (match x.photo() { .Some(.Photo(_)) => true, _ => false }),
+        .Some(.MessageMediaDocument(x)) => {
+            if kind == .Photo || x.ttl_seconds.is_some() { return false }
+            let .Some(.Document(d)) = x.document.get() else { return false }
+            let is_video = false
+            for a in d.attributes { match a {
+                .DocumentAttributeVideo(v) => { if v.is_round_message() { return false } else { is_video = true } },
+                .DocumentAttributeAnimated | .DocumentAttributeSticker(_) | .DocumentAttributeCustomEmoji(_) => return false,
+                _ => {},
+            } }
+            is_video
+        },
+        _ => false,
+    }
+}
+
+/// `detectTextLinks`, `MediaWebPage::sharedMediaTypes`
+fn Message.has_links(m: Message) -> bool {
+    if m.media() is .Some(.MessageMediaWebPage(x)) { if x.webpage is .WebPage(_) | .WebPagePending(_) { return true } }
+    m.text.marks.any({ x => x.kind is .Url | .Link | .Phone | .Card | .Email | .Ton })
+}
+
+/// The place of the first one from `id` on.
+fn seek_id(ids: Vec<i64>, id: i64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, ids.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ids[mid] < id { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// `addRange`. `is_new`: nobody has counted them yet. Nor has anybody counted one that was not where all were known.
+fn Gallery.add(mut s: Gallery, ids: Vec<i64>, r: Range, count: Option<i64> = .None, is_new: bool = false) {
+    if count.is_some() { s.count = count }
+    let whole = Stretch { ids: [], range: r }
+    if !ids.is_empty() || r.from != r.till {
+        let more: i64 = 0
+        for id in ids { match s.part(id) {
+            .Some(i) => {
+                let k = seek_id(s.parts[i].ids, id)
+                if k == s.parts[i].ids.len() || s.parts[i].ids[k] != id || is_new && s.fed == id { more += 1 }
+            },
+            .None => if is_new { more += 1 } else { s.fed = id },
+        } }
+        if is_new || count.is_some() { s.fed = 0 }
+        let others = Vec.new<Stretch>()
+        for p in move std.mem.replace(mut s.parts, []) {
+            if p.range.till < r.from || p.range.from > r.till { others.push(move p) } else {
+                whole.range = Range { from: std.num.min(whole.range.from, p.range.from), till: std.num.max(whole.range.till, p.range.till) }
+                whole.ids.append_move(move p.ids)
+            }
+        }
+        for id in ids {
+            let i = seek_id(whole.ids, id)
+            if i == whole.ids.len() || whole.ids[i] != id { let _ = try whole.ids.insert(i, id) }
+        }
+        let n = whole.ids.len()
+        if count is .None { if s.count is .Some(c) { s.count = .Some(c + more) } }
+        others.push(move whole)
+        others.sort_by { a, b => a.range.from.cmp(b.range.from) }
+        s.parts = move others
+        if s.count is .Some(c) { s.count = .Some(std.num.max(c, n.to_i64())) }
+    }
+    if s.parts.len() != 1 { return }
+    if s.count is .Some(c) { if s.parts[0].ids.len().to_i64() >= c { s.parts[0].range = Range { from: 0, till: END } } }
+    if s.parts[0].range == (Range { from: 0, till: END }) { s.count = .Some(s.parts[0].ids.len().to_i64()) }
+}
+/// `removeOne`
+fn Gallery.remove(mut s: Gallery, id: i64) {
+    let .Some(i) = s.part(id) else { return }
+    let k = seek_id(s.parts[i].ids, id)
+    if k == s.parts[i].ids.len() || s.parts[i].ids[k] != id { return }
+    let _ = s.parts[i].ids.try_remove(k)
+    if s.count is .Some(c) { s.count = .Some(std.num.max(c - 1, 0)) }
+}
+/// `invalidateBottom`: there may be newer ones.
+fn Gallery.cut(mut s: Gallery) {
+    s.count = .None
+    if s.parts.is_empty() { return }
+    let last = s.parts.len() - 1
+    if s.parts[last].range.till == END { s.parts[last].range.till = if s.parts[last].ids.is_empty() { s.parts[last].range.from } else { s.parts[last].ids[s.parts[last].ids.len() - 1] } }
+}
+
+fn Gallery.part(s: Gallery, id: i64) -> Option<u64> { s.parts.find_index({ p => p.range.from <= id && id <= p.range.till }) }
+/// How many lie before and behind a stretch, if that can be known: `fillSkippedAndSliceToLimits`.
+fn Gallery.skipped(s: Gallery, i: u64) -> (Option<i64>, Option<i64>) {
+    let r = s.parts[i].range
+    let rest: Option<i64> = match s.count { .Some(c) => .Some(std.num.max(c - s.parts[i].ids.len().to_i64(), 0)), .None => .None }
+    (if r.from == 0 { .Some(0) } else if r.till == END { rest } else { .None }, if r.till == END { .Some(0) } else if r.from == 0 { rest } else { .None })
+}
+/// What to ask the server for when somebody looks at `id`: `sliceToLimits`.
+fn Gallery.missing(s: Gallery, id: i64, near: u64) -> Vec<(i64, Side)> {
+    let .Some(i) = s.part(id) else { return [(id, .Around)] }
+    let (before, after) = s.skipped(i)
+    let (at, n) = (seek_id(s.parts[i].ids, id), s.parts[i].ids.len())
+    let all = Vec.new<(i64, Side)>()
+    if at < near && before != .Some(0) { all.push(if n == 0 { (id, .Around) } else { (s.parts[i].ids[0], .Before) }) }
+    if n < at + near + 1 && after != .Some(0) { if n > 0 { all.push((s.parts[i].ids[n - 1], .After)) } else if all.is_empty() { all.push((id, .Around)) } }
+    if all.is_empty() && s.count.is_none() { all.push((0, .Around)) }
+    all
+}
+
+// -- For sections
+
+/// Sees to it that the photos and videos around `id` are known. It may be called on every turn. What the server refused is asked for
+/// again after something changed, or with `again`.
+pub fn Store.look_shared(mut d: Store, peer: PeerId, id: i64, mut out: app.Out, again: bool = false, kind: SharedKind = .Media) { d.look_in(Room.whole(peer), id, mut out, again, kind) }
+/// `near`: a list says itself how many it wants on each side.
+fn Store.look_in(mut d: Store, room: Room, id: i64, mut out: app.Out, again: bool, kind: SharedKind, near: u64 = 0) {
+    if id <= 0 || id > END || room.is_new() { return }
+    let i = d.gallery(room, kind)
+    if !(kind is .Found(_)) { d.cut_shared(i, room.peer) }
+    if again { d.shared.items[i].searches.retain({ x => x.ticket != 0 }) }
+    for (at, side) in d.shared.items[i].missing(id, std.num.max(near, kind.near())) { if kind != .All || at != 0 { d.search_shared(i, room, kind, at, side, mut out) } }
+}
+/// The same for all messages of a part of a chat. With `END` it is the newest ones.
+pub fn Store.look_room(mut d: Store, room: Room, id: i64, mut out: app.Out, again: bool = false) { d.look_in(room, id, mut out, again, .All) }
+/// The messages of the room that are known without a gap around `id`.
+pub fn Store.range_in(d: Store, room: Room, id: i64) -> Option<Range> {
+    if room.part == .Whole { return d.range_over(room.peer, id) }
+    if room.is_new() { return .Some(Range { from: 0, till: END }) }
+    let g = d.shared.get(room, .All)?
+    let p = g.parts[g.part(id)?]
+    // The chat knows a stretch where nobody wrote in this room. That is not yet something to show.
+    if p.ids.is_empty() && p.range != (Range { from: 0, till: END }) { .None } else { .Some(p.range) }
+}
+/// Those of a range that a person may see, from old to new. Behind the end stand ours that the server does not have yet.
+pub fn Store.ids_in(d: Store, room: Room, from: i64, till: i64) -> Vec<i64> {
+    if room.part == .Whole && !is_plan(from) { return d.ids_over(room.peer, from, till) }
+    let .Some(c) = d.chats.get(room.peer) else { return [] }
+    if is_plan(from) { return [m.id for m in d.between(room.peer, from, till) if !c.hides(m.id) && m.is_in(room.part, d.me)] }
+    let ids = Vec.new<i64>()
+    if d.shared.get(room, .All) is .Some(g) && !g.parts.is_empty() && g.parts[0].range.from == 0 { for id in d.roots_in(room) { if id >= from && id <= till && d.shows(room.peer, id) { ids.push(id) } } }
+    if d.shared.get(room, .All) is .Some(g) { for p in g.parts { for id in p.ids.view_of()[seek_id(p.ids, from)..seek_id(p.ids, till + 1)] { if d.shows(room.peer, id) { ids.push(id) } } } }
+    if till >= END { for m in d.between(room.peer, std.num.max(from, END + 1), till) { if !c.hides(m.id) && m.is_in(room.part, d.me) { ids.push(m.id) } } }
+    ids
+}
+pub fn Store.has_in(d: Store, room: Room, id: i64) -> bool { match d.message(room.peer, id) { .Some(m) => m.is_in(room.part, d.me) || d.roots_in(room).contains(id), .None => false } }
+/// `requestSharedMedia`: once at a time.
+fn Store.search_shared(mut d: Store, i: u64, room: Room, kind: SharedKind, at: i64, side: Side, mut out: app.Out) {
+    if d.shared.items[i].searches.find_index({ x => x.id == at && x.side == side }).is_some() { return }
+    if kind == .All {
+        let ticket = d.ask_replies(room, at, side, mut out)
+        return d.shared.items[i].searches.push(Search { id: at, side, ticket })
+    }
+    // `PrepareSearchRequest`
+    let limit = if at == 0 { 0 } else { SHARED_PAGE }
+    let (what, words) = d.shared.wish(kind)
+    let from = std.num.min(at + if side == .After { 1 } else { 0 }, MOST_OFFSET)
+    let ticket = out.ask(tl.rpc.messages.Search {
+        top_msg_id: room.part.root(), saved_peer_id: d.saved_in(room)
+        peer: d.input(room.peer), q: tl.Str.of(words), filter: filter_of(what), min_date: 0, max_date: 0, limit, max_id: 0, min_id: 0, hash: 0
+        offset_id: from.to_i32(), add_offset: match side { .Before => 0, .Around => 0 - limit / 2, .After => 0 - limit }
+    }) { f => .Data(.Shared(f, room, kind, at, side)) }
+    d.shared.items[i].searches.push(Search { id: at, side, ticket })
+}
+/// `PrepareSearchFilter`
+fn filter_of(kind: SharedKind) -> tl.MessagesFilter {
+    match kind {
+        .Photo => .InputMessagesFilterPhotos
+        .Video => .InputMessagesFilterVideo
+        .File => .InputMessagesFilterDocument
+        .Link => .InputMessagesFilterUrl
+        .Song => .InputMessagesFilterMusic
+        .Voice => .InputMessagesFilterRoundVoice
+        .Pinned => .InputMessagesFilterPinned
+        .Face => .InputMessagesFilterChatPhotos
+        _ => .InputMessagesFilterPhotoVideo
+    }
+}
+/// `RepliesList::loadAround`, `loadBefore`, `loadAfter`
+fn Store.ask_replies(d: Store, room: Room, at: i64, side: Side, mut out: app.Out) -> u64 {
+    let (from, add): (i64, i32) = if at == END { (0, 0) } else { match side { .Before => (at, 0), .Around => (at, 0 - ROOM_PAGE / 2), .After => (at + 1, 0 - ROOM_PAGE) } }
+    if room.part is .With(who) {
+        // `SavedSublist::loadAround`, `loadBefore`, `loadAfter`
+        let q = tl.rpc.messages.GetSavedHistory { peer: d.input(who), offset_id: from.to_i32(), offset_date: 0, add_offset: add, limit: ROOM_PAGE, max_id: 0, min_id: 0, hash: 0 }
+        return out.ask(q) { f => .Data(.Shared(f, room, .All, at, side)) }
+    }
+    let q = tl.rpc.messages.GetReplies {
+        peer: d.input(room.peer), msg_id: room.part.root() ?? 0, offset_id: from.to_i32(), offset_date: 0, add_offset: add, limit: ROOM_PAGE, max_id: 0, min_id: 0, hash: 0
+    }
+    out.ask(q) { f => .Data(.Shared(f, room, .All, at, side)) }
+}
+/// Where `PrepareSearchRequest` cuts an id.
+const MOST_OFFSET: i64 = 0x3fff_ffff
+/// Its place, with what the chat has already.
+fn Store.gallery(mut d: Store, room: Room, kind: SharedKind) -> u64 {
+    if d.shared.find(room, kind) is .Some(i) { return i }
+    let i = d.shared.put(room, kind, Gallery { cuts: d.cuts_of(room.peer) })
+    // What the words of a search find is for the server to say.
+    if !(kind is .Found(_)) { d.feed_shared(room, kind) }
+    i
+}
+/// The one that lies `by` places behind `id`, or before it. None: there is none, or nobody knows it yet.
+pub fn Store.shared_near(d: Store, peer: PeerId, id: i64, by: i64) -> Option<i64> { d.near_in(Room.whole(peer), id, by, .Media) }
+fn Store.near_in(d: Store, room: Room, id: i64, by: i64, kind: SharedKind) -> Option<i64> {
+    let .Some(s) = d.shared.get(room, kind) else { return .None }
+    let .Some(i) = s.part(id) else { return .None }
+    let at = seek_id(s.parts[i].ids, id).to_i64() + by
+    if at < 0 { .None } else { s.parts[i].ids.get_cloned(at.to_u64()) }
+}
+/// The one `by` places behind it, or before it. None: there is none, or `id` is not one of them.
+pub fn Store.sound_near(d: Store, room: Room, id: i64, by: i64, kind: SharedKind) -> Option<i64> { if d.near_in(room, id, 0, kind) == .Some(id) { d.near_in(room, id, by, kind) } else { .None } }
+/// Nothing lies on this side of `id` but what `shared_near` knows.
+pub fn Store.is_shared_whole(d: Store, peer: PeerId, id: i64, is_newer: bool, kind: SharedKind = .Media) -> bool {
+    let .Some(s) = d.shared.get(Room.whole(peer), kind) else { return false }
+    let .Some(i) = s.part(id) else { return false }
+    let (before, after) = s.skipped(i)
+    (if is_newer { after } else { before }) == .Some(0)
+}
+/// Where somebody has to look who goes to `id` and looked at `was`: `validSharedMedia`.
+pub fn Store.shared_key(d: Store, peer: PeerId, was: i64, id: i64) -> i64 {
+    let .Some(s) = d.shared.get(Room.whole(peer), .Media) else { return id }
+    let .Some(i) = s.part(was) else { return id }
+    if s.part(id) != .Some(i) { return id }
+    let (a, b) = (seek_id(s.parts[i].ids, was), seek_id(s.parts[i].ids, id))
+    if std.num.max(a, b) - std.num.min(a, b) < FAR { was } else { id }
+}
+/// The number of a photo or video in the chat, from 1, and how many there are.
+pub fn Store.shared_number(d: Store, peer: PeerId, id: i64, kind: SharedKind = .Media) -> Option<(i64, i64)> {
+    let .Some(s) = d.shared.get(Room.whole(peer), kind) else { return .None }
+    let .Some(i) = s.part(id) else { return .None }
+    let .Some(count) = s.count else { return .None }
+    let .Some(before) = s.skipped(i).0 else { return .None }
+    let at = seek_id(s.parts[i].ids, id)
+    if at == s.parts[i].ids.len() || s.parts[i].ids[at] != id { .None } else { .Some((before + at.to_i64() + 1, count)) }
+}
+
+// -- What makes them known
+
+fn Store.cuts_of(d: Store, peer: PeerId) -> u64 { match d.chats.get(peer) { .Some(c) => c.cuts, .None => 0 } }
+/// `setNotLoadedAtBottom`
+fn Store.cut_shared(mut d: Store, i: u64, peer: PeerId) {
+    let cuts = d.cuts_of(peer)
+    if d.shared.items[i].cuts == cuts { return }
+    d.shared.items[i].cuts = cuts
+    d.shared.items[i].cut()
+}
+/// `addToSharedMedia`: the messages that the chat has. Where the chat knows all, a part of it does, too.
+fn Store.feed_shared(mut d: Store, room: Room, kind: SharedKind) {
+    let known: Vec<Range> = match d.chats.get(room.peer) { .Some(c) => if c.is_cleared { [] } else { c.known.clone() }, .None => [] }
+    for r in known { d.feed_range(room, kind, r) }
+}
+fn Store.feed_range(mut d: Store, room: Room, kind: SharedKind, r: Range) {
+    let (.Some(i), .Some(c)) = (d.shared.find(room, kind), d.chats.get(room.peer)) else { return }
+    if c.is_cleared { return }
+    d.shared.items[i].add([m.id for m in d.between(room.peer, r.from, r.till) if m.is_shared(kind) && m.is_in(room.part, d.me) && !c.hides(m.id)], r)
+}
+/// Every piece of news, in its order.
+fn Store.tell_shared(mut d: Store, n: News) {
+    let peer = match n {
+        .Older { peer, .. } | .Newer { peer, .. } | .New { peer, .. } | .Changed { peer, .. } | .Gone { peer, .. } | .Renamed { peer, .. } | .Cleared { peer } => peer,
+        _ => return,
+    }
+    let whole = Room.whole(peer)
+    if d.shared.find(whole, .Pinned).is_none() && d.brings_pin(peer, n) { let _ = d.gallery(whole, .Pinned) }
+    for kind in KEPT { d.tell_kind(whole, kind, n) }
+    for k in 0..d.shared.wishes.len() { d.tell_found(whole, .Found(k), n) }
+    if d.shared.parts.lookup(peer) is .Some(parts) { for part in parts {
+        let room = Room { peer, part }
+        for kind in KEPT { d.tell_kind(room, kind, n) }
+        d.tell_kind(room, .All, n)
+        for k in 0..d.shared.wishes.len() { d.tell_found(room, .Found(k), n) }
+    } }
+}
+fn Store.tell_kind(mut d: Store, room: Room, kind: SharedKind, n: News) {
+    let .Some(i) = d.shared.find(room, kind) else { return }
+    d.cut_shared(i, room.peer)
+    match n {
+        .Older { from, till, .. } | .Newer { from, till, .. } => if room.part == .Whole { d.feed_shared(room, kind) } else { d.feed_range(room, kind, Range { from, till }) },
+        .New { id, .. } | .Renamed { id, .. } => if d.has_shared(room, kind, id) { d.shared.items[i].add([id], Range { from: id, till: END }, .None, true) },
+        // It stays in its room.
+        .Changed { .. } if kind == .All => {},
+        .Changed { id, .. } => if d.message(room.peer, id).is_some() { if d.has_shared(room, kind, id) { d.shared.items[i].add([id], Range { from: id, till: id }) } else { d.shared.items[i].remove(id) } },
+        .Gone { id, .. } => d.shared.items[i].remove(id),
+        .Cleared { .. } => {
+            d.shared.items[i] = Gallery { cuts: d.cuts_of(room.peer) }
+            d.feed_shared(room, kind)
+        },
+        _ => {},
+    }
+    d.shared.items[i].searches.retain({ x => x.ticket != 0 })
+}
+/// `SearchController::simpleIdsSlice`: of what was found, messages only go.
+fn Store.tell_found(mut d: Store, room: Room, kind: SharedKind, n: News) {
+    let .Some(i) = d.shared.find(room, kind) else { return }
+    match n {
+        .Gone { id, .. } => d.shared.items[i].remove(id),
+        .Cleared { .. } => d.shared.items[i] = Gallery { count: .Some(0), parts: [Stretch { ids: [], range: Range { from: 0, till: END } }] },
+        _ => {},
+    }
+}
+fn Store.has_shared(d: Store, room: Room, kind: SharedKind, id: i64) -> bool { d.shows(room.peer, id) && match d.message(room.peer, id) { .Some(m) => m.is_shared(d.shared.wish(kind).0) && m.is_in(room.part, d.me), .None => false } }
+
+/// Keeps some messages of a chat that lie anywhere in it: the chat, the id and the flags of each, and how many there are in all.
+fn Store.take_page(mut d: Store, peer: PeerId, page: Option<tl.messages.Messages>, mut out: app.Out) -> Option<(Vec<(PeerId, i64, u32)>, i64)> {
+    match page {
+        .Some(.Messages(x)) => {
+            let got = d.keep_single(x.messages, x.users, x.chats)
+            d.add_topics(peer, x.topics, mut out)
+            .Some((move got, x.messages.len().to_i64()))
+        },
+        .Some(.MessagesSlice(x)) => {
+            let got = d.keep_single(x.messages, x.users, x.chats)
+            d.add_topics(peer, x.topics, mut out)
+            .Some((move got, x.count.to_i64()))
+        },
+        .Some(.ChannelMessages(x)) => {
+            if peer.is_channel() { d.arrived(peer, x.pts, 0, .Count, mut out) }
+            let got = d.keep_single(x.messages, x.users, x.chats)
+            d.add_topics(peer, x.topics, mut out)
+            .Some((move got, x.count.to_i64()))
+        },
+        _ => .None,
+    }
+}
+/// `ParseSearchResult`
+fn Store.got_shared(mut d: Store, f: net.For<tl.messages.Messages>, room: Room, kind: SharedKind, id: i64, side: Side, a: net.Answer, mut out: app.Out) {
+    let peer = room.peer
+    let .Some(i) = d.shared.find(room, kind) else { return }
+    // The chat was cleared since.
+    let .Some(k) = d.shared.items[i].searches.find_index({ x => x.ticket == f.id }) else { return }
+    let .Some((got, count)) = d.take_page(peer, (move try a.read(f)).ok(), mut out) else {
+        d.shared.items[i].searches[k].ticket = 0
+        if kind == .All { d.news.push(.Refused { room, is_lost: is_shut(a) }) }
+        return
+    }
+    d.shared.items[i].searches.retain({ x => x.ticket != f.id && x.ticket != 0 })
+    let r = Range { from: id, till: id }
+    let ids = Vec.new<i64>()
+    for (who, x, _) in got { if who == peer {
+        if d.has_shared(room, kind, x) { ids.push(x) }
+        r = Range { from: std.num.min(r.from, x), till: std.num.max(r.till, x) }
+    } }
+    // The original looks only whether there is any. One that brings nothing further would be asked for without end.
+    if id != 0 {
+        let has_older = ids.find_index({ x => x < id }).is_some()
+        let has_newer = ids.find_index({ x => x > id }).is_some()
+        if (side == .Before && !has_older) || (side == .Around && ids.is_empty()) { r.from = 0 }
+        // Nothing has a lower number.
+        if id == 1 { r.from = 0 }
+        if (side == .After && !has_newer) || (side == .Around && ids.is_empty()) { r.till = END }
+    }
+    d.shared.items[i].add(ids, r, .Some(count))
+    if kind == .All {
+        if room.part is .With(_) { let _ = d.know_saved_top(room) }
+        d.news.push(.Found { room, from: r.from, till: r.till })
+    }
+}

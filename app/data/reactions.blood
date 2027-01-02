@@ -1,0 +1,451 @@
+/// The reactions to messages: what a person adds or takes back, and how we hear of the others
+/// (`data/data_message_reactions.cpp`). How they look is in `app/reactions`.
+/// Still to come: tags in Saved Messages, and reactions with Stars.
+namespace data
+
+pub enum ReactMsg {
+    /// Adds this one, or takes it back.
+    /// `is_picked`: from all that there are, and not by a click on one under the message.
+    Toggle { peer: PeerId, id: i64, what: tl.Reaction, is_picked: bool = false }
+    /// The next message on the screen is old enough to be asked for again.
+    Poll
+    /// Asks again which ones there are, those that people take most, and those that this person took last.
+    Refresh
+    Top
+    Recent
+    /// The own tags: `saved_tags.blood`.
+    Tags
+    /// Makes this one the quick one.
+    Favour(tl.Reaction)
+    /// Adds this one to the favourites, or takes it away: `Quick Reaction` in the settings.
+    Prefer(tl.Reaction)
+}
+pub enum ReactThen {
+    Sent(net.For<tl.Updates>, PeerId, i64)
+    Polled(net.For<tl.Updates>, PeerId, Vec<i64>)
+    Read(net.For<tl.messages.AffectedMessages>)
+    ReadInChannel(net.For<bool>)
+    Taken(net.For<tl.Updates>)
+    AllTaken(net.For<bool>)
+    /// A tag got another name.
+    Named(net.For<bool>)
+}
+
+/// By chat and message.
+struct Reacting {
+    /// `_reactionsLastRefreshed`: when the server last said what the reactions of a message are, in nanoseconds. A message that
+    /// never had one is not here, and nobody asks for it: the first one comes as an edit.
+    heard: Map<(PeerId, i64), u64> = Map.new<(PeerId, i64), u64>()
+    /// `_sentRequests`. What the server says in between is older than what the person did.
+    sending: Map<(PeerId, i64), u64> = Map.new<(PeerId, i64), u64>()
+    /// What each window shows, by its number, and what the server is asked for now.
+    shown: Vec<(u64, PeerId, i64)> = []
+    /// `_participants`: who reacted, from the list of them, for messages that came without. They are as old as the number says.
+    learned: Map<(PeerId, i64), (Vec<Given>, u64)> = Map.new<(PeerId, i64), (Vec<Given>, u64)>()
+    asked: Vec<(PeerId, i64)> = []
+}
+
+struct Given { what: tl.Reaction, who: Vec<PeerId> }
+
+/// `updateReactionsUnknown`
+const UNKNOWN: u64 = 1
+/// `kPollEach`
+const POLL_REACTIONS: u64 = 20_000 * MS
+
+fn Store.on_react(mut d: Store, m: ReactMsg, mut out: app.Out) {
+    match m {
+        .Toggle { peer, id, what, is_picked } => d.react(peer, id, what, is_picked, mut out),
+        .Poll => d.poll_reactions(mut out),
+        .Refresh => d.ask_offered(mut out),
+        .Top => d.ask_most_used(mut out),
+        .Recent => if d.offered.is_recent_due { d.ask_last_used(mut out) },
+        .Tags => d.ask_changed_tags(mut out),
+        .Favour(what) => d.favour(what, mut out),
+        .Prefer(what) => d.prefer(what, mut out),
+    }
+}
+fn Store.reacted_to(mut d: Store, t: ReactThen, a: net.Answer, mut out: app.Out) {
+    match t {
+        .Sent(f, peer, id) => {
+            if d.reacting.sending.lookup((peer, id)) == .Some(f.id) { let _ = d.reacting.sending.remove((peer, id)) }
+            // After an error the original leaves what the person did, until it asks again.
+            if move (try a.read(f)).ok() is .Some(u) { d.apply(move u, mut out) }
+        },
+        .Polled(f, peer, ids) => {
+            let is_there = move (try a.read(f)).ok() is .Some(u) && d.heard_all(move u, mut out)
+            d.reacting.asked.retain({ x => x.0 != peer || !ids.contains(x.1) })
+            for id in ids {
+                let last = d.reacting.heard.lookup((peer, id)) ?? 0
+                if last == 0 || last + POLL_REACTIONS > out.now { continue }
+                // `pollCollected`: the server says nothing of a message without reactions. After an error the original forgets them, too;
+                // we keep them and ask later.
+                if is_there { d.hear_reactions(peer, id, .None, out.now) } else { let _ = d.reacting.heard.insert((peer, id), out.now) }
+            }
+            d.poll_reactions(mut out)
+        },
+        .Read(f) => if move (try a.read(f)).ok() is .Some(x) { d.arrived(ACCOUNT, x.pts, x.pts_count, .Count, mut out) },
+        .Taken(f) => if move (try a.read(f)).ok() is .Some(u) { d.apply(move u, mut out) },
+        .ReadInChannel(_) | .AllTaken(_) | .Named(_) => {},
+    }
+}
+fn Store.heard_all(mut d: Store, move u: tl.Updates, mut out: app.Out) -> bool {
+    d.apply(move u, mut out)
+    true
+}
+
+/// Lent until the store changes.
+pub fn Message.reactions(m: Message) -> Option<view tl.MessageReactions> from { m } { match m.more.get() { .Some(x) => x.reactions.get(), .None => .None } }
+
+/// `reactionsAreTags`: in Saved Messages they are the person's own labels.
+pub fn Store.has_tags(d: Store, peer: PeerId, m: Message) -> bool { peer == d.me || match m.reactions() { .Some(r) => r.is_reactions_as_tags(), .None => false } }
+
+/// `kMaxRecentUserpics`: with more reactions than these a message shows numbers and no people.
+const MOST_FACES: i32 = 3
+/// `InlineListDataFromMessage`: who gave each of `results`, or nothing if numbers are shown.
+pub fn Store.givers(d: Store, peer: PeerId, m: Message) -> Vec<Vec<PeerId>> {
+    let none: Vec<Vec<PeerId>> = []
+    let .Some(r) = m.reactions() else { return none }
+    if d.has_tags(peer, m) { return none }
+    // Both are known, however many reactions there are.
+    if peer.is_user() { return [both(peer, d.me, c.chosen_order.is_some(), c.count) for c in r.results] }
+    let recent = r.recent_reactions.clone() ?? []
+    let all: Vec<Vec<PeerId>> = []
+    let sum: i32 = 0
+    for c in r.results {
+        sum = std.i32.saturating_add(sum, c.count)
+        if c.count <= 0 || sum > MOST_FACES { return none }
+        let who = givers_in(recent, c)
+        if who.len() < c.count.to_u64() { who = d.learned_of(peer, m.id, c.reaction) }
+        if who.len() != c.count.to_u64() { return none }
+        all.push(move who)
+    }
+    all
+}
+fn givers_in(recent: Vec<tl.MessagePeerReaction>, c: tl.ReactionCount) -> Vec<PeerId> {
+    let who = [PeerId.of(x.peer_id) for x in recent if is_same(x.reaction, c.reaction)]
+    who[0..std.num.min(who.len(), std.num.max(c.count, 0).to_u64())].to_vec()
+}
+fn Store.learned_of(d: Store, peer: PeerId, id: i64, what: tl.Reaction) -> Vec<PeerId> {
+    if d.reacting.learned.get_view((peer, id)) is .Some(x) { for g in x.0 { if is_same(g.what, what) { return g.who.clone() } } }
+    []
+}
+/// `reactionParticipantsHandler`, `applyParticipants`: the server has told who reacted, all of them or those with `what`. If the
+/// message has few and does not know them all, this is where its small pictures come from.
+pub fn Store.learn_givers(mut d: Store, peer: PeerId, id: i64, what: Option<tl.Reaction>, x: tl.messages.MessageReactionsList, now: u64) {
+    if peer.is_user() || d.reacting.sending.contains((peer, id)) { return }
+    let .Some(new) = d.givers_from(peer, id, what, x) else { return }
+    let (all, _) = d.reacting.learned.lookup((peer, id)) ?? ([], 0)
+    all.retain({ g => !new.any({ n => is_same(n.what, g.what) }) })
+    for g in new { all.push(Given { what: g.what.clone(), who: g.who.clone() }) }
+    let _ = d.reacting.learned.insert((peer, id), (move all, now))
+    d.news.push(.Changed { peer, id })
+}
+/// Nothing if the message needs none, or if the list does not fit what we know of the message.
+fn Store.givers_from(d: Store, peer: PeerId, id: i64, what: Option<tl.Reaction>, x: tl.messages.MessageReactionsList) -> Option<Vec<Given>> {
+    let m = d.message(peer, id)?
+    let r = m.reactions()?
+    if d.has_tags(peer, m) || !r.is_can_see_list() || x.next_offset.is_some() || x.count.to_i64() != x.reactions.len().to_i64() { return .None }
+    let recent = r.recent_reactions.clone() ?? []
+    let out: Vec<Given> = []
+    let (sum, expected): (i32, i32) = (0, 0)
+    let is_missing = false
+    for c in r.results {
+        sum = std.i32.saturating_add(sum, c.count)
+        if c.reaction is .ReactionPaid || sum > MOST_FACES { return .None }
+        if what is .Some(w) { if !is_same(w, c.reaction) { continue } }
+        expected = std.i32.saturating_add(expected, c.count)
+        let who = [PeerId.of(y.peer_id) for y in x.reactions if is_same(y.reaction, c.reaction)]
+        if who.len().to_i64() != c.count.to_i64() || !who.all({ p => d.knows(p) }) { return .None }
+        for i in 0..who.len() { for j in 0..i { if who[i] == who[j] { return .None } } }
+        let known = givers_in(recent, c)
+        if !known.all({ p => who.contains(p) }) { return .None }
+        if known.len() < who.len() {
+            is_missing = true
+            out.push(Given { what: c.reaction.clone(), who: move who })
+        }
+    }
+    if !is_missing || expected != x.count { return .None }
+    .Some(move out)
+}
+fn both(peer: PeerId, me: PeerId, is_mine: bool, count: i32) -> Vec<PeerId> {
+    let who: Vec<PeerId> = if !is_mine || count > 1 { [peer] } else { [] }
+    if is_mine { who.push(me) }
+    who
+}
+
+/// `HistoryItem::canReact`
+pub fn Store.can_react(d: Store, peer: PeerId, m: Message) -> bool {
+    if !m.is_regular() { return false }
+    if m.is_service() { return m.flags & tl.d.MessageService.REACTIONS_ARE_POSSIBLE != 0 }
+    let a = d.about(peer)
+    match a.kind { .Group | .Supergroup | .Monoforum => a.rights.is_admin || !a.rights.holds(tl.ChatBannedRights.SEND_REACTIONS), _ => true }
+}
+
+/// `SentReactionsLimit`
+fn Store.reaction_limit(d: Store) -> u64 {
+    let n = if d.about(d.me).is_premium { d.config.int("reactions_user_max_premium", 3) } else { d.config.int("reactions_user_max_default", 1) }
+    std.num.max(n, 0).to_u64()
+}
+
+/// `toggleReaction`, by a click on one under a message. The caller has asked `can_react`.
+fn Store.react(mut d: Store, peer: PeerId, id: i64, what: tl.Reaction, is_picked: bool, mut out: app.Out) {
+    let .Some(m) = d.message(peer, id) else { return }
+    // `toggleReaction`: in a group everybody can see who reacted, but not in the comments of a channel.
+    let sees = if d.about(peer).is_group() && d.post_of(peer, m).is_none() { tl.MessageReactions.CAN_SEE_LIST } else { 0 }
+    let r = match m.reactions() { .Some(r) => r.to_owned(), .None => tl.MessageReactions { flags: sees, results: [] } }
+    let flags: u32 = 0
+    let recent = r.recent_reactions.clone() ?? []
+    let me = d.me
+    let was = chosen_of(r)
+    if r.results.find_index({ x => x.chosen_order.is_some() && is_same(x.reaction, what) }) is .Some(k) { take_back(mut r, k, mut recent, me) } else {
+        if is_picked { flags = tl.rpc.messages.SendReaction.ADD_TO_RECENT }
+        // `MessageReactions::add`: the first ones stay as long as there is room for the new one.
+        let mine = chosen_of(r)
+        let limit = d.reaction_limit()
+        for i in 0..mine.len() { if i + 1 >= limit {
+            if r.results.find_index({ x => is_same(x.reaction, mine[i]) }) is .Some(k) { take_back(mut r, k, mut recent, me) }
+        } }
+        let order: i32 = 0
+        for x in r.results { if x.chosen_order is .Some(n) { order = std.num.max(order, n + 1) } }
+        if r.results.find_index({ x => is_same(x.reaction, what) }) is .Some(k) {
+            r.results[k].count += 1
+            r.results[k].chosen_order = .Some(order)
+        } else { r.results.push(tl.ReactionCount { reaction: what.clone(), count: 1, chosen_order: .Some(order) }) }
+        if r.is_can_see_list() || peer.is_user() {
+            let _ = try recent.insert(0, tl.MessagePeerReaction { flags: tl.MessagePeerReaction.MY, peer_id: d.sends_as(peer).tl(), date: out.date, reaction: what.clone() })
+        }
+    }
+    r.recent_reactions = if recent.is_empty() { .None } else { .Some(move recent) }
+    let chosen = chosen_of(r)
+    if d.has_tags(peer, m) {
+        for x in was { if !chosen.any({ y => is_same(x, y) }) { d.count_tag(id, x, false) } }
+        for x in chosen { if !was.any({ y => is_same(x, y) }) { d.count_tag(id, x, true) } }
+    }
+    d.put_reactions(peer, id, if r.results.is_empty() { .None } else { tl.Opt.of(move r) })
+    if d.reacting.sending.lookup((peer, id)) is .Some(ticket) { out.cancel(ticket) }
+    let q = tl.rpc.messages.SendReaction { flags, peer: d.input(peer), msg_id: id.to_i32(), reaction: if chosen.is_empty() { .None } else { .Some(move chosen) } }
+    let ticket = out.ask(q) { f => .Data(.React(.Sent(f, peer, id))) }
+    let _ = d.reacting.sending.insert((peer, id), ticket)
+}
+
+/// `MessageReactions::chosen` without Stars: what the person has put there, in that order.
+fn chosen_of(r: tl.MessageReactions) -> Vec<tl.Reaction> {
+    let mine: Vec<(i32, u64)> = []
+    for k in 0..r.results.len() { if r.results[k].chosen_order is .Some(n) && !(r.results[k].reaction is .ReactionPaid) { mine.push((n, k)) } }
+    mine.sort_by { a, b => a.0.cmp(b.0) }
+    [r.results[x.1].reaction.clone() for x in mine]
+}
+fn take_back(mut r: tl.MessageReactions, k: u64, mut recent: Vec<tl.MessagePeerReaction>, me: PeerId) {
+    let what = r.results[k].reaction.clone()
+    r.results[k].chosen_order = .None
+    r.results[k].count -= 1
+    let is_gone = r.results[k].count <= 0
+    if is_gone { let _ = r.results.try_remove(k) }
+    recent.retain({ x => !is_same(x.reaction, what) || !(is_gone || x.is_my() || PeerId.of(x.peer_id) == me) })
+}
+
+// -- What an admin takes away
+
+/// `CanModerateReactionByDeleteMessages`: whether this person may take the reactions of `who` away.
+pub fn Store.can_take(d: Store, peer: PeerId, who: PeerId) -> bool { !peer.is_user() && who != d.me && d.about(peer).can_delete }
+/// `IsExcludedModerateParticipant`: not from the chat itself, and not from the channel whose posts it is about.
+pub fn Store.can_take_all(d: Store, peer: PeerId, who: PeerId) -> bool { d.can_take(peer, who) && who != peer && !d.is_linked(peer, who) }
+
+/// `deleteParticipantReaction`, `deleteAllReactionsFromParticipant`: those of `who` on this message, or on all messages of the chat.
+/// `what` is the one that the admin saw. They go here at once. After an error they come back when the server is asked again.
+pub fn Store.take_reactions(mut d: Store, peer: PeerId, id: i64, who: PeerId, what: tl.Reaction, is_all: bool, mut out: app.Out) {
+    if !is_all {
+        d.lose_giver(peer, id, who, .Some(what.clone()))
+        let _ = out.ask(tl.rpc.messages.DeleteParticipantReaction { peer: d.input(peer), msg_id: id.to_i32(), participant: d.input(who) }) { f => .Data(.React(.Taken(f))) }
+        return
+    }
+    let ids: Vec<i64> = match d.chats.find(peer) { .Some(i) => [m.id for m in d.chats.items[i].messages if m.reactions().is_some()], .None => [] }
+    for x in ids { d.lose_giver(peer, x, who, if x == id { .Some(what.clone()) } else { .None }) }
+    let _ = out.ask(tl.rpc.messages.DeleteParticipantReactions { peer: d.input(peer), participant: d.input(who) }) { f => .Data(.React(.AllTaken(f))) }
+}
+/// `removeFromParticipant`. `known` counts if the message does not say itself that `who` is there.
+fn Store.lose_giver(mut d: Store, peer: PeerId, id: i64, who: PeerId, known: Option<tl.Reaction>) {
+    let .Some(m) = d.message(peer, id) else { return }
+    let .Some(x) = m.reactions() else { return }
+    let r = x.to_owned()
+    let recent = r.recent_reactions.clone() ?? []
+    let lost: Vec<(tl.Reaction, i32)> = [(x.reaction.clone(), 1) for x in recent if PeerId.of(x.peer_id) == who]
+    if d.reacting.learned.get_view((peer, id)) is .Some(l) {
+        for g in l.0 { if g.who.contains(who) && !lost.any({ y => is_same(y.0, g.what) }) { lost.push((g.what.clone(), 1)) } }
+    }
+    recent.retain({ x => PeerId.of(x.peer_id) != who })
+    let top = r.top_reactors.clone() ?? []
+    for x in top { if is_from(x, who) { lost.push((.ReactionPaid, x.count)) } }
+    top.retain({ x => !is_from(x, who) })
+    if lost.is_empty() { if known is .Some(k) { lost.push((k.clone(), 1)) } }
+    for (what, n) in lost { if r.results.find_index({ c => is_same(c.reaction, what) }) is .Some(k) {
+        r.results[k].count -= n
+        if r.results[k].count <= 0 { let _ = r.results.try_remove(k) }
+    } }
+    r.recent_reactions = if recent.is_empty() { .None } else { .Some(move recent) }
+    r.top_reactors = if top.is_empty() { .None } else { .Some(move top) }
+    d.put_reactions(peer, id, if r.results.is_empty() { .None } else { tl.Opt.of(move r) })
+}
+fn is_from(x: tl.MessageReactor, who: PeerId) -> bool { match x.peer_id { .Some(p) => PeerId.of(p) == who, .None => false } }
+
+// -- What we hear
+
+/// `updateMessageReactions`
+fn Store.reacted(mut d: Store, peer: PeerId, id: i64, r: tl.MessageReactions, mut out: app.Out) {
+    let .Some(i) = d.chats.find(peer) else { return }
+    if d.chats.items[i].find(id) is .Some(_) { return d.hear_reactions(peer, id, tl.Opt.of(r.clone()), out.now) }
+    // The count may be another one now.
+    if has_new(r) || d.chats.items[i].entry.reactions > 0 { d.refresh(peer) }
+    if has_new(r) && d.misses_nudge(peer, id) { d.want(peer, id, mut out) }
+}
+
+/// `HistoryItem::updateReactions`: this is what the server has, or nothing.
+fn Store.hear_reactions(mut d: Store, peer: PeerId, id: i64, r: tl.Opt<tl.MessageReactions>, now: u64) {
+    if d.message(peer, id) is .None { return }
+    let key = (peer, id)
+    // `MessageReactions::change`: nobody knows whether they are still the same people.
+    if !d.reacting.sending.contains(key) && d.reacting.learned.lookup(key) is .Some((_, at)) && at + POLL_REACTIONS <= now {
+        let _ = d.reacting.learned.remove(key)
+        d.news.push(.Changed { peer, id })
+    }
+    if r.is_some() || d.reacting.heard.contains(key) { let _ = d.reacting.heard.insert(key, now) }
+    let new: tl.Opt<tl.MessageReactions> = .None
+    if r.get() is .Some(x) { if !x.results.is_empty() {
+        if d.reacting.sending.contains(key) { return }
+        let was: Option<tl.MessageReactions> = match d.message(peer, id) { .Some(m) => match m.reactions() { .Some(o) => .Some(o.to_owned()), .None => .None }, .None => .None }
+        if was is .Some(o) { if x.is_min() && has_new(o) {
+            // `min` does not say what is new, so it cannot replace something that is.
+            if !is_alike(o, x) { let _ = d.reacting.heard.insert(key, UNKNOWN) }
+            return
+        } }
+        new = tl.Opt.of(merged(was, x))
+    } }
+    d.put_reactions(peer, id, move new)
+}
+
+/// Also counts the message in the entry of its chat, and draws it again if anything is another now.
+fn Store.put_reactions(mut d: Store, peer: PeerId, id: i64, move r: tl.Opt<tl.MessageReactions>) {
+    let .Some(i) = d.chats.find(peer) else { return }
+    let .Some(k) = d.chats.items[i].find(id) else { return }
+    let m = d.chats.items[i].messages[k]
+    let was_new = m.has_new_reaction()
+    let same = match m.reactions() { .Some(a) => match r.get() { .Some(b) => tl_bytes(a) == tl_bytes(b), .None => false }, .None => r.get() is .None }
+    if same { return }
+    // `clearParticipants`
+    let _ = d.reacting.learned.remove((peer, id))
+    d.chats.items[i].messages[k].set_reactions(move r)
+    let is_new = d.chats.items[i].messages[k].has_new_reaction()
+    if is_new != was_new {
+        let root = d.chats.items[i].messages[k].topic()
+        if is_new { d.nudge(peer, id, root, .Reaction, true) } else { d.unnudge(peer, id, root, .Reaction) }
+    }
+    d.news.push(.Changed { peer, id })
+}
+
+fn tl_bytes(r: tl.MessageReactions) -> Vec<u8> {
+    let w = tl.Out.new()
+    r.write(mut w)
+    std.bytes.Bytes.into_vec(move w.b)
+}
+
+fn Message.set_reactions(mut m: Message, move r: tl.Opt<tl.MessageReactions>) {
+    if r.get() is .None && m.reactions() is .None { return }
+    let more = match m.more.get() { .Some(x) => x.to_owned(), .None => More {} }
+    more.reactions = move r
+    m.more = tl.Opt.of(move more)
+}
+
+/// `MessageReactions::change`: what came in short (`min`) does not know which ones are ours.
+fn merged(was: Option<tl.MessageReactions>, r: tl.MessageReactions) -> tl.MessageReactions {
+    let new = r.clone()
+    // It says that something is missing, and nothing is from here on.
+    new.flags = new.flags & (0xffff_ffff ^ tl.MessageReactions.MIN)
+    if !r.is_min() { return new }
+    let .Some(old) = was else { return new }
+    for i in 0..new.results.len() { for o in old.results { if is_same(o.reaction, new.results[i].reaction) { new.results[i].chosen_order = o.chosen_order } } }
+    if new.recent_reactions is .Some(xs) {
+        let own = xs.clone()
+        for i in 0..own.len() { if is_ours(old, own[i]) { own[i].flags = own[i].flags | tl.MessagePeerReaction.MY } }
+        new.recent_reactions = .Some(move own)
+    }
+    new
+}
+/// `IsMyRecent`
+fn is_ours(old: tl.MessageReactions, x: tl.MessagePeerReaction) -> bool {
+    match old.recent_reactions { .Some(xs) => xs.any({ o => o.is_my() && PeerId.of(o.peer_id) == PeerId.of(x.peer_id) && is_same(o.reaction, x.reaction) }), .None => false }
+}
+
+/// `checkIfChanged`: the same numbers, from the same people.
+fn is_alike(a: tl.MessageReactions, b: tl.MessageReactions) -> bool {
+    if a.results.len() != b.results.len() { return false }
+    for x in b.results { if !a.results.any({ y => y.count == x.count && is_same(y.reaction, x.reaction) }) { return false } }
+    let (p, q) = (a.recent_reactions.clone() ?? [], b.recent_reactions.clone() ?? [])
+    if p.len() != q.len() { return false }
+    for x in q { if !p.any({ y => PeerId.of(y.peer_id) == PeerId.of(x.peer_id) && is_same(y.reaction, x.reaction) && y.is_big() == x.is_big() }) { return false } }
+    true
+}
+
+pub fn is_same(a: tl.Reaction, b: tl.Reaction) -> bool {
+    match a {
+        .ReactionEmoji(x) => if b is .ReactionEmoji(y) { x.emoticon.shown() == y.emoticon.shown() } else { false },
+        .ReactionCustomEmoji(x) => if b is .ReactionCustomEmoji(y) { x.document_id == y.document_id } else { false },
+        .ReactionPaid => b is .ReactionPaid,
+        .ReactionEmpty => b is .ReactionEmpty,
+    }
+}
+
+/// `Reactions::HasUnread`
+fn has_new(r: tl.MessageReactions) -> bool { match r.recent_reactions { .Some(xs) => xs.any({ x => x.is_unread() }), .None => false } }
+fn Message.has_new_reaction(m: Message) -> bool { match m.reactions() { .Some(r) => has_new(r), .None => false } }
+
+/// Messages came or went. Those with reactions are as new as this moment.
+fn Store.note_reactions(mut d: Store, now: u64) { for n in d.news.clone() { d.note_news(n, now) } }
+fn Store.note_news(mut d: Store, n: News, now: u64) {
+    let (peer, from, till): (PeerId, i64, i64) = match n {
+        .Older { peer, from, till } | .Newer { peer, from, till } => (peer, from, till),
+        .New { peer, id } | .Changed { peer, id } => (peer, id, id),
+        .Gone { peer, id } => {
+            let _ = d.reacting.heard.remove((peer, id))
+            let _ = d.reacting.learned.remove((peer, id))
+            let _ = d.reacting.sending.remove((peer, id))
+            return
+        },
+        _ => return,
+    }
+    let ids = [m.id for m in d.between(peer, from, till) if m.reactions().is_some()]
+    for id in ids { if !d.reacting.heard.contains((peer, id)) { let _ = d.reacting.heard.insert((peer, id), now) } }
+}
+
+// -- What is on the screen
+
+/// These messages of the chat can be seen.
+pub fn Store.watch_reactions(mut d: Store, peer: PeerId, ids: Vec<i64>, mut out: app.Out) {
+    d.hide_reactions(out.at.window)
+    for id in ids { d.reacting.shown.push((out.at.window, peer, id)) }
+    d.poll_reactions(mut out)
+}
+/// The window shows no message of this account any more.
+pub fn Store.hide_reactions(mut d: Store, window: u64) { d.reacting.shown.retain({ x => x.0 != window }) }
+
+/// `Reactions::poll`, `pollCollected`: every 20 seconds, one round after the other. In a chat with one person all of it comes by itself.
+fn Store.poll_reactions(mut d: Store, mut out: app.Out) {
+    let next: u64 = 0
+    let due: Vec<(PeerId, i64)> = []
+    for (_, peer, id) in d.reacting.shown {
+        let x = (peer, id)
+        let last = d.reacting.heard.lookup(x) ?? 0
+        if last == 0 || x.0.is_user() || d.reacting.asked.contains(x) || due.contains(x) { continue }
+        // Grouped by a second.
+        let at = (last + 1000 * MS - 1) / (1000 * MS) * 1000 * MS + POLL_REACTIONS
+        if at <= out.now { due.push(x) } else if next == 0 || at < next { next = at }
+    }
+    if next != 0 { out.later("reactions", (next - out.now + MS - 1) / MS, .Data(out.at, .React(.Poll))) }
+    if due.is_empty() || !d.reacting.asked.is_empty() { return }
+    d.reacting.asked = due.clone()
+    let peers: Vec<PeerId> = []
+    for x in due { if !peers.contains(x.0) { peers.push(x.0) } }
+    for peer in peers {
+        let ids = [x.1 for x in due if x.0 == peer]
+        let _ = out.ask(tl.rpc.messages.GetMessagesReactions { peer: d.input(peer), id: [x.to_i32() for x in ids] }) { f => .Data(.React(.Polled(f, peer, ids.clone()))) }
+    }
+}

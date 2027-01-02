@@ -1,0 +1,202 @@
+/// Files and pictures that come from another program, dropped on a chat or pasted: `DragArea`, `HistoryWidget::confirmSendingFiles`.
+namespace files
+
+/// What a person gives: files on the disk, or something that is no file.
+pub struct Given {
+    paths: Vec<str> = []
+    /// A PNG, a JPEG or a long text, and a name for it.
+    data: Vec<u8> = []
+    name: str = ""
+    /// Photos or files, if the person said so with the place where they dropped it: `overrideSendImagesAsPhotos`.
+    photos: Option<bool> = .None
+    /// A text that came with the picture. It goes into the field if the picture is not sent: `insertTextOnCancel`.
+    rest: str = ""
+    /// The text of the field, or a part of it: the caption begins without it.
+    is_words: bool = false
+    /// It takes the place of this file of the box.
+    swaps: i64 = 0
+    /// Dropped where they become one ZIP: `archiveDropped`.
+    is_pack: bool = false
+    /// They come out of this pack of the box, and take its place.
+    opens: i64 = 0
+    /// Whose clock a ZIP shows.
+    locale: lng.Locale = lng.Locale {}
+}
+/// `filedialogDefaultName`: the original makes a name from the time.
+fn Given.of_picture(bytes: Vec<u8>, date: i32, r: lng.Locale) -> Given {
+    let x = r.moment(date.to_i64())
+    let is_jpeg = native.image.Kind.of(bytes) == .Some(.Jpeg)
+    Given { data: bytes.clone(), name: "${if is_jpeg { "photo" } else { "image" }}_${x.date.year}-${two(x.date.month.to_i64())}-${two(x.date.day.to_i64())}_${two(x.time.hour.to_i64())}-${two(x.time.minute.to_i64())}-${two(x.time.second.to_i64())}${if is_jpeg { ".jpg" } else { ".png" }}" }
+}
+/// `Ui::PrepareTextAsFile`
+fn Given.of_words(text: str) -> Given { Given { data: std.bytes.of_str(text), name: "message.txt", is_words: true } }
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// What the files are that are held over a window: `MimeDataState`.
+@derive(Copy, Eq, Show) pub enum Sort {
+    /// Each can go as a photo.
+    Photos
+    /// By its name each is a picture or a film.
+    Media
+    Files
+    /// One folder.
+    Folder
+    /// A folder among others, or a file that is too large for everybody.
+    Nothing
+}
+pub struct Sorted { pub paths: Vec<str>, pub sort: Sort }
+/// `ComputeMimeDataState`
+fn sort_of(paths: Vec<str>) -> Sort needs { std.sys.Fs } {
+    let r = if paths.all({ x => is_seen(x) }) { Sort.Media } else { Sort.Files }
+    let are_photos = true
+    for path in paths {
+        let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => {
+            are_photos = false
+            continue
+        } }
+        if st.kind == .Dir && paths.len() == 1 { return .Folder }
+        if st.kind == .Dir || st.len > MOST_PREMIUM { return .Nothing }
+        are_photos = are_photos && st.len <= MOST_READ && can_be_photo(path, first_of(path, st.len))
+    }
+    if are_photos { .Photos } else { r }
+}
+/// `DetectNameType`: a picture or a film.
+fn is_seen(path: str) -> bool {
+    let parts = std.text.ascii_lower_str(name_of(path)).split(".")
+    parts.len() > 1 && SEEN.contains(" ${parts[parts.len() - 1]} ")
+}
+const SEEN: str = " afdesign ai avif bmp dng gif heic icns ico jfif jpeg jpg jpg-large jxl nef png png-large psd qoi raw sketch svg tga tif tiff webp 3g2 3gp 3gpp aep avi flv h264 m4s m4v mkv mov mp4 mpeg mpg ogv srt tgs tgv vob webm wmv "
+fn first_of(path: str, len: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return [] }
+    defer std.sys.Fs.close_quiet(move fd)
+    (try std.sys.Fs.read_exact_at(fd, 0, std.num.min(len, START))).ok() ?? []
+}
+fn can_be_photo(path: str, start: [u8]) -> bool {
+    let kind = native.image.Kind.of(start)
+    kind.is_some() && kind != .Some(.Gif) && type_of(name_of(path), start).starts_with("image/")
+}
+
+/// What is held over a chat.
+struct Over { at: app.At, paths: Vec<str>
+    /// Until a thread has looked, nobody knows.
+    sort: Option<Sort> = .None
+}
+/// Where it can be dropped.
+@derive(Copy, Eq, Show) pub enum Area { Files, Photos, Pack }
+
+/// Something comes over the window. True if it is files or a picture.
+pub fn State.comes(mut s: State, what: mac.Copied, has_picture: bool, mut out: app.Out) -> bool {
+    s.over = .None
+    if !what.forward.is_empty() || (what.files.is_empty() && !has_picture) { return false }
+    let over = Over { at: out.at, paths: what.files.clone() }
+    if over.paths.is_empty() { over.sort = .Some(.Photos) } else { out.effects.push(.Files(.Sort { paths: over.paths.clone() })) }
+    s.over = .Some(move over)
+    true
+}
+pub fn State.goes(mut s: State) { s.over = .None }
+pub fn sorted(mut s: State, x: Sorted) { if move s.over.take() is .Some(o) { s.over = .Some(if o.paths == x.paths { Over { sort: .Some(x.sort), ..move o } } else { move o }) } }
+
+/// From top to bottom, of the same height. The box has one for files: there the way is chosen already.
+/// The original offers the pack for several files only while Shift, Option or Cmd is held, and then for photos too. Nobody finds
+/// that, so files always have it. Photos do not, for there the area for photos is what a person wants. The box packs them.
+pub fn State.areas(s: State, at: app.At) -> Vec<Area> {
+    let .Some(o) = s.over else { return [] }
+    let .Some(sort) = o.sort else { return [] }
+    if o.at != at || sort == .Nothing { return [] }
+    if sort == .Folder { return [.Files, .Pack] }
+    if sort == .Files { return if o.paths.len() > 1 && s.placed(at) is .None { [.Files, .Pack] } else { [.Files] } }
+    if s.placed(at) is .Some(i) { return [if s.trays[i].s.way.photos { Area.Photos } else { .Files }] }
+    if o.paths.is_empty() { [.Photos] } else { [.Files, .Photos] }
+}
+/// The one at this part of the height.
+fn area_at(areas: Vec<Area>, part: f32) -> Option<Area> { if areas.is_empty() { .None } else { .Some(areas[std.num.min((part * areas.len().to_f32()).to_u64(), areas.len() - 1)]) } }
+/// Something that could be sent, as far as is known.
+pub fn State.holds(s: State) -> bool { s.over is .Some(o) && o.sort != .Some(.Nothing) }
+/// Whether it can be dropped into this field.
+pub fn State.takes(s: State, d: data.Store, to: Option<data.Field>) -> bool { s.holds() && to is .Some(f) && if d.edited(f) != 0 { edits_in(d, f).is_some() } else { nothing_goes(d, f.room) is .None } }
+
+/// It is dropped, at this part of the height.
+pub fn State.dropped(mut s: State, d: data.Store, p: lng.Pack, to: Option<data.Field>, what: mac.Copied, part: f32, mut out: app.Out) {
+    let area = area_at(s.areas(out.at), part)
+    s.over = .None
+    let photos: Option<bool> = match area { .Some(.Files) => .Some(false), .Some(.Photos) => .Some(true), _ => .None }
+    let x = if what.files.is_empty() { Given { photos, ..Given.of_picture(what.picture, out.date, p.locale) } } else { Given { paths: what.files.clone(), photos, is_pack: area == .Some(.Pack) } }
+    if x.paths.is_empty() && x.data.is_empty() { return }
+    out.effects.push(.Front { win: out.at.win(), activate: true })
+    s.take(d, p, to, move x, mut out)
+}
+/// It is dropped on a chat or topic in the list, which opens: `filesOrForwardDrop`.
+pub fn State.dropped_on(mut s: State, d: data.Store, p: lng.Pack, room: data.Room, what: mac.Copied, mut out: app.Out) {
+    // The usual way: there were no two places for photos to choose from.
+    s.over = .None
+    if nothing_goes(d, room) is .Some(r) {
+        return out.note(if r is .Premium | .Frozen | .Boosts(_) { choose.why(.No(.File, r), d, p, room.peer) } else { lng.forward_send_files_cant.now(p).to_owned() })
+    }
+    out.effects.push(.Show { at: out.at, peer: room.peer, spot: app.Spot { part: room.part } })
+    s.dropped(d, p, .Some(room.field()), what, 0.0, mut out)
+}
+/// After `Effect.Take`: files and pictures go before texts. False if there is only a text, which the field wants then.
+pub fn State.took(mut s: State, d: data.Store, p: lng.Pack, to: Option<data.Field>, what: mac.Copied, is_plain: bool, mut out: app.Out) -> bool {
+    if (what.files.is_empty() && what.picture.is_empty()) || (is_plain && !what.text.is_empty()) || to.is_none() { return false }
+    if !what.files.is_empty() { s.take(d, p, to, Given { paths: what.files.clone() }, mut out) } else {
+        // `InsertTextOnImageCancel`
+        let rest = if s.placed(out.at).is_some() || what.text.starts_with("data:image") { "" } else { what.text.clone() }
+        s.take(d, p, to, Given { rest: move rest, ..Given.of_picture(what.picture, out.date, p.locale) }, mut out)
+    }
+    true
+}
+fn State.take(s: State, d: data.Store, p: lng.Pack, to: Option<data.Field>, move x: Given, mut out: app.Out) {
+    let .Some(to) = to else { return }
+    if d.edited(to) != 0 && edits_in(d, to) is .None { return out.note(lng.edit_caption_attach.now(p)) }
+    x.locale = p.locale.clone()
+    out.effects.push(.Files(.Look { at: out.at, to, given: move x, has_premium: d.about(d.me).is_premium }))
+}
+
+/// `AnyFileRestrictionError`: why no kind of file may go there.
+fn nothing_goes(d: data.Store, room: data.Room) -> Option<data.Refusal> {
+    let all: Vec<data.Sort> = [.Sticker, .Gif, .Photo, .Video, .Music, .File]
+    if all.all({ x => d.refusal_in(room, x).is_some() }) { d.refusal_in(room, .File) } else { .None }
+}
+
+/// Over the chat, while something is held above it. `y`: where the pointer is, from the top.
+pub fn draw_areas(s: State, a: app.State, at: app.At, size: ui.Size, y: f32, mut v: ui.View<app.Msg>) {
+    // The box shows its own.
+    if s.placed(at).is_some() { return }
+    let areas = s.areas(at)
+    let n = areas.len()
+    if n == 0 { return }
+    let held = area_at(areas, y / size.h)
+    v.col("areas", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), gap: AREA_PAD, style: v.style(ui.Style { bg: .Some(a.look.colors().bg), pad: ui.Insets.all(AREA_PAD) }) }) { mut v => for x in areas {
+        draw_area(x, s.sort(), n > 1, held == .Some(x), a, .Fixed((size.h - AREA_PAD * (n + 1).to_f32()) / n.to_f32()), mut v)
+    } }
+}
+/// The same for the box, all over it.
+fn State.draw_box_areas(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let areas = s.areas(at)
+    if areas.is_empty() { return }
+    // `State.dropped` goes by the height of the window.
+    let held = area_at(areas, match a.drag { .Some(h) => std.num.clamp(h.y / a.chat_size(at).h, 0.0, 1.0), .None => 0.0 })
+    v.col("areas", ui.Box { h: .Fill, gap: GAP, style: v.style(ui.Style { bg: .Some(a.look.colors().bg) }) }) { mut v => for x in areas { draw_area(x, s.sort(), false, held == .Some(x), a, .Fill, mut v) } }
+}
+const AREA_PAD: f32 = 12.0
+fn State.sort(s: State) -> Sort { match s.over { .Some(o) => o.sort ?? .Nothing, .None => .Nothing } }
+/// `has_other`: the person chooses between photos and files.
+fn draw_area(x: Area, sort: Sort, has_other: bool, is_over: bool, a: app.State, h: ui.Sizing, mut v: ui.View<app.Msg>) {
+    let t = a.look.colors()
+    // Not only photos, but nothing that is neither.
+    let has_films = sort == .Media
+    let is_folder = sort == .Folder
+    let are_photos = has_other && sort == .Photos
+    let (key, sign, words, how) = match x {
+        .Files => ("files", "doc", if is_folder { lng.drag_folder_here } else if are_photos { lng.drag_images_here } else { lng.drag_files_here }, if is_folder { lng.drag_to_send_folder_files } else if are_photos { lng.drag_to_send_no_compression } else { lng.drag_to_send_files }),
+        .Photos => ("photos", "photo", if has_films { lng.drag_media_here } else { lng.drag_photos_here }, if has_films { lng.drag_to_send_media } else { lng.drag_to_send_quick }),
+        .Pack => ("pack", "doc.zipper", if is_folder { lng.drag_folder_here } else { lng.drag_files_here }, if is_folder { lng.drag_to_send_folder } else { lng.drag_to_send_files_archive }),
+    }
+    // In the box it hides the corners of a button.
+    let radius: f32 = if h is .Fill { 4.0 } else { 12.0 }
+    v.col(key, ui.Box { h, align: .Center, justify: .Center, gap: 8.0, style: v.style(ui.Style { bg: .Some(t.bg), border_w: 2.0, border: .Some(if is_over { t.accent } else { t.border }), radius }) }) { mut v =>
+        v.system_symbol("sign", sign, 32.0, 24.0, ui.FACE_MEDIUM, .Color { color: if is_over { t.accent } else { t.muted } })
+        v.text("text", words.now(a.pack), v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(t.text) }))
+        v.text("how", how.now(a.pack), v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) }))
+    }
+}

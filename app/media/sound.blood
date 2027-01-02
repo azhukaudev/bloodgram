@@ -1,0 +1,146 @@
+/// The sound of what plays: decoded ahead, handed to OpenAL, and asked what is heard now. `Mixer::Track` and `Loaders`
+/// of the original for one sound.
+namespace media
+
+/// `kDefaultFrequency`
+const RATE: i64 = 48000
+/// `kPreloadSeconds`
+const AHEAD: i64 = 96000
+/// What OpenAL gets at once, a tenth of a second.
+const PIECE: i64 = 4800
+
+@derive(Copy) struct Piece { buffer: native.audio.Buffer, samples: i64 }
+
+/// Positions are samples of the sound at its own speed, as people count time in it.
+struct Voice {
+    sound: native.media.Sound
+    source: native.audio.Source
+    speed: f64
+    /// What OpenAL has, the oldest first.
+    queued: Vec<Piece> = []
+    /// Where `queued` begins.
+    from: f64
+    /// Decoded, not enough for a piece yet.
+    rest: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// So many samples come before the place where it goes on.
+    skip: i64 = 0
+    /// Everything is decoded.
+    is_read: bool = false
+    is_on: bool = false
+}
+
+/// Takes the decoder and its first frame, which is at `at_ms`.
+fn Voice.new(decoder: native.media.Decoder, first: native.media.Frame, duration_ms: i64, at_ms: i64, speed: f64, volume: f32) -> Voice
+    needs { native.media.Sys, native.audio.Sys } fails { native.media.SoundFailed } {
+    let sound = native.media.Sound.child(decoder, .Some(first), RATE.to_i32(), duration_ms, at_ms, speed)?
+    let source = native.audio.Source.streaming()
+    source.gain(volume)
+    Voice { sound, source, speed, from: (at_ms * RATE / 1000).to_f64() }
+}
+
+fn Voice.free(mut v: Voice) needs { native.media.Sys, native.audio.Sys } {
+    v.empty()
+    v.source.free()
+    v.sound.free()
+}
+
+fn Voice.empty(mut v: Voice) needs { native.audio.Sys } {
+    v.source.stop()
+    v.source.set_buffer(.None)
+    for p in v.queued { p.buffer.free() }
+    v.queued.clear()
+}
+
+fn Voice.waiting(v: Voice) -> i64 {
+    let n: i64 = 0
+    for p in v.queued { n += p.samples }
+    n
+}
+
+/// Decodes until two seconds wait. It takes less when no packets are left.
+fn Voice.fill(mut v: Voice) needs { native.media.Sys, native.audio.Sys } {
+    v.sweep()
+    let ahead = v.waiting()
+    let size = v.sound.info.sample_size.to_i64()
+    while !v.is_read && ahead < AHEAD {
+        let is_dry = false
+        match v.sound.read() {
+            .Samples(b) => {
+                let from = std.num.min(v.skip, b.len().to_i64() / size)
+                v.skip -= from
+                v.rest.push_bytes(b[(from * size).to_u64()..b.len()])
+            },
+            .Retry | .RetryNotQueued => continue,
+            .Wait => is_dry = true,
+            // The original plays what it has of a broken sound too.
+            .End | .Other => v.is_read = true,
+        }
+        let n = v.rest.len().to_i64() / size
+        if n > 0 && (n >= PIECE || is_dry || v.is_read) {
+            let p = Piece { buffer: native.audio.Buffer.new(), samples: n }
+            p.buffer.fill(v.sound.info.format, v.rest.view_of(), RATE.to_i32())
+            v.source.queue(p.buffer)
+            v.queued.push(p)
+            v.rest.clear()
+            ahead += n
+        }
+        if is_dry { break }
+    }
+    if v.is_on && v.source.state() is .Stopped && !v.queued.is_empty() && v.source.processed().to_u64() < v.queued.len() { v.source.play() }
+}
+
+/// Takes back what has been played. A source that stopped played everything it had, and it calls everything it is given
+/// then played too, so this comes before `queue`.
+fn Voice.sweep(mut v: Voice) needs { native.media.Sys, native.audio.Sys } {
+    let n = std.num.min(v.source.processed().to_i64(), v.queued.len().to_i64())
+    if n == 0 { return }
+    for _ in 0..n {
+        let _ = v.source.unqueue()
+        if v.queued.try_remove(0) is .Some(p) {
+            p.buffer.free()
+            v.from += p.samples.to_f64() * v.speed
+        }
+    }
+    // For another speed the samples from here on are needed again.
+    v.sound.drop_till(v.from.to_i64())
+}
+
+/// Nothing is left to hear, for now or for good.
+fn Voice.is_dry(v: Voice) -> bool needs { native.audio.Sys } {
+    v.queued.is_empty() || (v.is_on && v.source.state() is .Stopped && v.source.processed().to_u64() == v.queued.len())
+}
+fn Voice.is_over(v: Voice) -> bool needs { native.audio.Sys } { v.is_read && v.is_dry() }
+
+/// What comes out of the speaker now, in microseconds. Headphones without a wire are late by a fifth of a second.
+fn Voice.heard_us(v: Voice) -> i64 needs { native.audio.Sys } {
+    let samples = v.from + (if v.is_dry() { v.waiting().to_f64() } else {
+        let o = v.source.offset(RATE.to_i32())
+        (o.offset - o.latency).to_f64()
+    }) * v.speed
+    std.num.max((samples * 1000000.0 / RATE.to_f64()).to_i64(), 0)
+}
+
+fn Voice.play(mut v: Voice) needs { native.audio.Sys } {
+    v.is_on = true
+    if !v.queued.is_empty() && !(v.source.state() is .Playing) { v.source.play() }
+}
+fn Voice.pause(mut v: Voice) needs { native.audio.Sys } {
+    v.is_on = false
+    if v.source.state() is .Playing { v.source.pause() }
+}
+
+/// `rebufferOnSpeedChange`: what waits in OpenAL is made again at the new speed.
+fn Voice.set_speed(mut v: Voice, speed: f64) needs { native.media.Sys, native.audio.Sys } {
+    let played = if v.is_dry() { v.waiting() } else { v.source.offset(RATE.to_i32()).offset }
+    let at = v.from + played.to_f64() * v.speed
+    v.empty()
+    v.rest.clear()
+    v.sound.drop_till(at.to_i64())
+    let first = v.sound.restart(speed)
+    v.speed = speed
+    v.from = at
+    v.is_read = false
+    v.skip = if first < 0 { 0 } else { std.num.max(((at - first.to_f64()) / speed).to_i64(), 0) }
+    v.fill()
+    if v.is_on { v.play() }
+}

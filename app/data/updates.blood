@@ -1,0 +1,360 @@
+/// The one place where updates change data (`api/api_updates.cpp`).
+/// Still to come: secret chats, and most kinds of updates. Each comes with the section that
+/// shows it: count its points in `feed`, if it has any, and do the rest in `change`.
+namespace data
+
+/// `mtpUpdateReceived`: something that the server sent by itself. An answer to a request of ours goes to `apply`.
+pub fn Store.receive(mut d: Store, move u: tl.Updates, mut out: app.Out) {
+    d.heard(mut out)
+    if !d.is_asking(ACCOUNT) || has_last_word(u) { return d.apply(move u, mut out) }
+    // The difference will have it, too. Only the people are taken now: `applyGroupCallParticipantUpdates`.
+    match u {
+        .Updates(x) => d.add_people(x.users, x.chats),
+        .UpdatesCombined(x) => d.add_people(x.users, x.chats),
+        _ => {},
+    }
+    if d.progress.dropped is .Some(_) { d.remember(u) }
+    d.feed_sim(u, mut out)
+}
+
+/// `rememberDroppedMessages`
+fn Store.remember(mut d: Store, u: tl.Updates) {
+    let new = Vec.new<(PeerId, i32)>()
+    match u {
+        .UpdateShortMessage(x) => new.push((PeerId.user(x.user_id), x.pts)),
+        .UpdateShortChatMessage(x) => new.push((PeerId.chat(x.chat_id), x.pts)),
+        _ => {},
+    }
+    each_update(u) { one => match one {
+        .UpdateNewMessage(x) => if peer_of(x.message) is .Some(p) { new.push((p, x.pts)) },
+        .UpdateNewChannelMessage(x) => if peer_of(x.message) is .Some(p) { new.push((p, x.pts)) },
+        _ => {},
+    } }
+    let all = std.mem.replace(mut d.progress.dropped, .None) ?? []
+    for (peer, pts) in new {
+        if all.find_index({ x => x.0 == peer }) is .Some(i) { all[i] = (peer, std.num.max(all[i].1, pts)) } else { all.push((peer, pts)) }
+    }
+    d.progress.dropped = .Some(move all)
+}
+
+fn Store.feed_sim(mut d: Store, u: tl.Updates, mut out: app.Out) {
+    let is_paused: Option<bool> = .None
+    each_update(u) { one => if one is .UpdateSimBindState(x) { is_paused = .Some(x.state.is_restricted()) } }
+    if is_paused is .Some(p) { d.sim_changed(p, mut out) }
+}
+
+fn each_update(u: tl.Updates, f: |tl.Update| -> ()) {
+    match u {
+        .UpdateShort(x) => f(x.update),
+        .Updates(x) => for one in x.updates { f(one) },
+        .UpdatesCombined(x) => for one in x.updates { f(one) },
+        _ => {},
+    }
+}
+
+/// `applyUpdates`
+pub fn Store.apply(mut d: Store, move u: tl.Updates, mut out: app.Out) {
+    match u {
+        .UpdatesTooLong => d.ask_difference(ACCOUNT, .Unknown, mut out),
+        .UpdateShort(x) => d.feed(x.update, mut out),
+        .Updates(x) => if d.is_next(x.seq, u, mut out) { d.feed_packet(x.users, x.chats, x.updates, x.date, x.seq, mut out) },
+        .UpdatesCombined(x) => if d.is_next(x.seq_start, u, mut out) { d.feed_packet(x.users, x.chats, x.updates, x.date, x.seq, mut out) },
+        .UpdateShortMessage(x) => {
+            let peer = PeerId.user(x.user_id)
+            if !d.knows_all([peer], x.fwd_from.get(), x.via_bot_id, x.reply_to.get(), x.entities) { return d.ask_difference(ACCOUNT, .Unknown, mut out) }
+            let m = tl.d.Message {
+                flags: (x.flags & SHORT).to_u64(), id: x.id, from_id: .Some(if x.is_out() { d.me.tl() } else { peer.tl() }), peer_id: peer.tl(), date: x.date
+                message: x.message.clone(), entities: x.entities.clone(), fwd_from: x.fwd_from.clone(), via_bot_id: x.via_bot_id, reply_to: x.reply_to.clone(), ttl_period: x.ttl_period
+            }
+            d.arrived(ACCOUNT, x.pts, x.pts_count, .Update(.UpdateNewMessage(tl.d.UpdateNewMessage { message: .Message(move m), pts: x.pts, pts_count: x.pts_count })), mut out)
+        },
+        .UpdateShortChatMessage(x) => {
+            let (peer, from) = (PeerId.chat(x.chat_id), PeerId.user(x.from_id))
+            if !d.knows_all([peer, from], x.fwd_from.get(), x.via_bot_id, x.reply_to.get(), x.entities) { return d.ask_difference(ACCOUNT, .Unknown, mut out) }
+            let m = tl.d.Message {
+                flags: (x.flags & SHORT).to_u64(), id: x.id, from_id: .Some(from.tl()), peer_id: peer.tl(), date: x.date
+                message: x.message.clone(), entities: x.entities.clone(), fwd_from: x.fwd_from.clone(), via_bot_id: x.via_bot_id, reply_to: x.reply_to.clone(), ttl_period: x.ttl_period
+            }
+            d.arrived(ACCOUNT, x.pts, x.pts_count, .Update(.UpdateNewMessage(tl.d.UpdateNewMessage { message: .Message(move m), pts: x.pts, pts_count: x.pts_count })), mut out)
+        },
+        // Who sent it knows what was in it.
+        .UpdateShortSentMessage(x) => d.arrived(ACCOUNT, x.pts, x.pts_count, .Sent, mut out),
+    }
+}
+
+/// The flags that a short message shares with a whole one: out, mentioned, media unread, silent.
+const SHORT: u32 = 0x2032
+
+/// Whether this packet follows the last one. If it is early it waits, and if it is old it goes.
+fn Store.is_next(mut d: Store, seq: i32, whole: tl.Updates, mut out: app.Out) -> bool {
+    if seq == 0 || seq == d.progress.seq + 1 { return true }
+    if seq <= d.progress.seq { return false }
+    let at = d.progress.early.find_index({ e => e.0 >= seq }) ?? d.progress.early.len()
+    if at == d.progress.early.len() || d.progress.early[at].0 != seq { let _ = try d.progress.early.insert(at, (seq, whole.clone())) }
+    d.progress.seq_at = out.now + SKIPPED * MS
+    d.set_timer(mut out)
+    false
+}
+
+fn Store.feed_packet(mut d: Store, users: Vec<tl.User>, chats: Vec<tl.Chat>, updates: Vec<tl.Update>, date: i32, seq: i32, mut out: app.Out) {
+    d.add_people(users, chats)
+    d.turn_to_plans(updates)
+    for u in updates { d.feed(u, mut out) }
+    // Only what has a number moves the date from which `getDifference` goes on.
+    if seq != 0 { d.set_state(0, if d.is_asking(ACCOUNT) { d.progress.date } else { date }, d.progress.qts, seq, mut out) }
+}
+
+/// `peerLoaded`: more than the few words that come along with a message.
+fn Store.knows(d: Store, peer: PeerId) -> bool { match d.peers.get(peer) { .Some(p) => !p.is_min, .None => false } }
+
+/// `DataIsLoaded`: whether everybody that a short message names is known.
+fn Store.knows_all(d: Store, peers: Vec<PeerId>, from: Option<view tl.MessageFwdHeader>, bot: Option<i64>, reply: Option<view tl.MessageReplyHeader>, marks: Option<Vec<tl.MessageEntity>>) -> bool {
+    for p in peers { if !d.knows(p) { return false } }
+    if bot is .Some(b) { if !d.knows(PeerId.user(b)) { return false } }
+    if from is .Some(f) { if !d.knows_source(f) { return false } }
+    if marks is .Some(m) { if !d.knows_named(m) { return false } }
+    match reply {
+        .Some(.MessageReplyHeader(r)) => {
+            if r.reply_to_peer_id is .Some(p) { if !d.knows(PeerId.of(p)) { return false } }
+            if r.reply_from.get() is .Some(f) { if !d.knows_source(f) { return false } }
+            if r.quote_entities is .Some(m) { return d.knows_named(m) }
+            true
+        },
+        .Some(.MessageReplyStoryHeader(r)) => d.knows(PeerId.of(r.peer)),
+        .None => true,
+    }
+}
+fn Store.knows_source(d: Store, f: tl.MessageFwdHeader) -> bool {
+    for p in [f.from_id, f.saved_from_peer, f.saved_from_id] { if p is .Some(x) { if !d.knows(PeerId.of(x)) { return false } } }
+    true
+}
+fn Store.knows_named(d: Store, marks: Vec<tl.MessageEntity>) -> bool {
+    for m in marks { if m is .MessageEntityMentionName(x) { if !d.knows(PeerId.user(x.user_id)) { return false } } }
+    true
+}
+
+/// `feedUpdate`: counts the points of an update, then lets it change the data, now or later.
+fn Store.feed(mut d: Store, u: tl.Update, mut out: app.Out) {
+    let (pts, count) = match u {
+        .UpdateNewMessage(x) => {
+            // The difference brings the people.
+            if !d.is_asking(ACCOUNT) { if peer_of(x.message) is .Some(p) { if !d.knows(p) { return d.ask_difference(ACCOUNT, .Unknown, mut out) } } }
+            (x.pts, x.pts_count)
+        },
+        .UpdateEditMessage(x) => (x.pts, x.pts_count),
+        .UpdateDeleteMessages(x) => (x.pts, x.pts_count),
+        .UpdateReadHistoryInbox(x) => (x.pts, x.pts_count),
+        .UpdateReadHistoryOutbox(x) => (x.pts, x.pts_count),
+        .UpdateReadMessagesContents(x) => (x.pts, x.pts_count),
+        .UpdatePinnedMessages(x) => (x.pts, x.pts_count),
+        .UpdateFolderPeers(x) => (x.pts, x.pts_count),
+        .UpdateWebPage(x) => (x.pts, x.pts_count),
+        .UpdateMessageWidgetData(x) => (x.pts, x.pts_count),
+        .UpdateNewChannelMessage(x) => {
+            let peer = peer_of(x.message)
+            let is_known = if peer is .Some(p) { d.knows(p) } else { false }
+            if !d.is_asking(ACCOUNT) && !is_known { return d.saw_unknown(mut out) }
+            return d.feed_in_channel(peer, x.pts, x.pts_count, u, mut out)
+        },
+        .UpdateEditChannelMessage(x) => return d.feed_in_channel(peer_of(x.message), x.pts, x.pts_count, u, mut out),
+        .UpdateDeleteChannelMessages(x) => return d.feed_in_channel(.Some(PeerId.channel(x.channel_id)), x.pts, x.pts_count, u, mut out),
+        .UpdatePinnedChannelMessages(x) => return d.feed_in_channel(.Some(PeerId.channel(x.channel_id)), x.pts, x.pts_count, u, mut out),
+        .UpdateChannelWebPage(x) => return d.feed_in_channel(.Some(PeerId.channel(x.channel_id)), x.pts, x.pts_count, u, mut out),
+        .UpdateChannelTooLong(x) => {
+            let who = PeerId.channel(x.channel_id)
+            if !d.knows(who) { return }
+            if x.pts is .Some(p) { if d.counters.items[d.counter(who)].current() >= p { return } }
+            return d.ask_difference(who, .Unknown, mut out)
+        },
+        .UpdateChannelReadMessagesContents(x) if !d.knows(PeerId.channel(x.channel_id)) => return d.saw_unknown(mut out),
+        .UpdateSimBindState(x) => return d.sim_changed(x.state.is_restricted(), mut out),
+        _ => return d.change(u, mut out),
+    }
+    d.arrived(ACCOUNT, pts, count, .Update(u.clone()), mut out)
+}
+
+/// `_byMinChannelTimer`: something happened in a channel that we do not know. The difference will tell of it.
+fn Store.saw_unknown(mut d: Store, mut out: app.Out) {
+    if d.progress.unknown_at == 0 { d.progress.unknown_at = out.now + SKIPPED * MS }
+    d.set_timer(mut out)
+}
+
+fn Store.feed_in_channel(mut d: Store, who: Option<PeerId>, pts: i32, count: i32, u: tl.Update, mut out: app.Out) {
+    let .Some(p) = who else { return }
+    if d.is_in_channel || !d.knows(p) { return d.change(u, mut out) }
+    // Its difference will have this, too.
+    if d.is_asking(p) { return }
+    d.arrived(p, pts, count, .Update(u.clone()), mut out)
+}
+
+/// `applyUpdateNoPtsCheck`: the update itself. Its points are counted.
+fn Store.change(mut d: Store, u: tl.Update, mut out: app.Out) {
+    match u {
+        .UpdateConfig => {
+            out.effects.push(.Settings { account: out.at.account })
+            d.ask_config(mut out, true)
+        },
+        .UpdateDcOptions(x) => out.effects.push(.Addresses { account: out.at.account, list: x.dc_options.clone() }),
+        .UpdateServiceNotification(x) => d.announced(x, mut out),
+        .UpdateNewAuthorization(x) => d.saw_session(x, mut out),
+        .UpdatePhoneCall(x) => match x.phone_call {
+            .PhoneCallRequested(c) => { let by = PeerId.user(c.admin_id); if d.knows(by) && by != d.me && PeerId.user(c.participant_id) == d.me { d.news.push(.Called { by, id: c.id, date: c.date, is_video: c.is_video() }) } },
+            .PhoneCallDiscarded(c) => d.news.push(.CallEnded { id: c.id }),
+            .PhoneCallAccepted(c) => d.news.push(.CallEnded { id: c.id }),
+            .PhoneCall(c) => d.news.push(.CallEnded { id: c.id }),
+            .PhoneCallEmpty(c) => d.news.push(.CallEnded { id: c.id }),
+            .PhoneCallWaiting(_) => {},
+        },
+        .UpdatePrivacy(x) => d.heard_audience(x, mut out),
+        .UpdateLangPack(x) => out.effects.push(.Say(.Language(out.at, .Changed(x.difference.clone())))),
+        .UpdateLangPackTooLong(x) => out.effects.push(.Say(.Language(out.at, .TooLong { id: x.lang_code.shown() }))),
+        .UpdateUserName(x) => d.renamed(x),
+        .UpdateBotCommands(x) => d.new_commands(x),
+        .UpdateUserPhone(x) => d.phone_changed(x),
+        .UpdateNewMessage(x) => {
+            d.add_new(x.message, out.date)
+            d.look_at_gif(x.message, mut out)
+        },
+        .UpdateNewChannelMessage(x) => {
+            d.add_new(x.message, out.date)
+            d.look_at_gif(x.message, mut out)
+        },
+        .UpdateNewScheduledMessage(x) => d.heard_plan(x.message),
+        .UpdateDeleteScheduledMessages(x) => d.plans_gone(PeerId.of(x.peer), x.messages),
+        .UpdateEditMessage(x) => d.edit(x.message, out.now),
+        .UpdateEditChannelMessage(x) => d.edit(x.message, out.now),
+        .UpdateDeleteMessages(x) => for id in x.messages { if d.owners.remove(id) is .Some(peer) { d.drop_message(peer, id.to_i64()) } },
+        .UpdateDeleteChannelMessages(x) => {
+            let .Some(i) = d.chats.find(PeerId.channel(x.channel_id)) else { return }
+            for id in x.messages {
+                let is_there = d.chats.items[i].find(id.to_i64()).is_some()
+                if is_there { d.drop_message(d.chats.items[i].id, id.to_i64()) }
+                // `unknownMessageDeleted`: it may have been one of the unread ones.
+                else if (d.chats.items[i].is_known || d.chats.items[i].read_till != 0) && id.to_i64() > d.chats.items[i].read_till { d.refresh(d.chats.items[i].id) }
+            }
+        },
+        .UpdateChannelMessageViews(x) => d.set_views(PeerId.channel(x.channel_id), x.id.to_i64(), x.views),
+        .UpdateChannelMessageForwards(x) => d.set_forwards(PeerId.channel(x.channel_id), x.id.to_i64(), x.forwards),
+        .UpdateChannelAvailableMessages(x) => d.clear_till(PeerId.channel(x.channel_id), x.available_min_id.to_i64()),
+        .UpdateReadHistoryInbox(x) => d.was_read(PeerId.of(x.peer), x.max_id.to_i64(), .Some(x.still_unread_count)),
+        .UpdateReadChannelInbox(x) => {
+            let peer = PeerId.channel(x.channel_id)
+            // The number is only right for the same state of the channel.
+            let is_same = d.counters.items[d.counter(peer)].current() == x.pts
+            d.was_read(peer, x.max_id.to_i64(), if is_same { .Some(x.still_unread_count) } else { .None })
+        },
+        .UpdateReadHistoryOutbox(x) => {
+            d.others_read(PeerId.of(x.peer), x.max_id.to_i64())
+            if d.chat(PeerId.of(x.peer)).is_some() { d.is_there(PeerId.of(x.peer), out) }
+        },
+        .UpdateFolderPeers(x) => for p in x.folder_peers { if d.chats.find(PeerId.of(p.peer)) is .Some(i) { d.set_place(i, list_of(p.folder_id)) } },
+        // We joined it, maybe on another device, or left it.
+        .UpdateChannel(x) => {
+            let peer = PeerId.channel(x.channel_id)
+            if d.peers.find(peer).is_none() || !d.is_in(peer) { return }
+            // What a member may do there can be another now: `updateFullForced` in `api_updates.cpp`.
+            let a = d.about(peer)
+            if a.kind == .Supergroup && !a.rights.is_admin { d.ask_full(peer, mut out) }
+            if match d.chat(peer) { .Some(c) => !c.is_known || c.newest_at().is_none(), .None => true } { d.refresh(peer) }
+        },
+        .UpdateRecentReactions => d.recent_changed(mut out),
+        .UpdateNewStickerSet(_) | .UpdateStickerSetsOrder(_) | .UpdateMoveStickerSetToTop(_) | .UpdateStickerSets(_) | .UpdateRecentStickers | .UpdateFavedStickers | .UpdateSavedGifs => d.change_stickers(u, mut out),
+        .UpdateMessagePoll(x) => d.heard_poll(x),
+        .UpdateSavedReactionTags => d.saved_tags_changed(mut out),
+        .UpdateWebPage(x) => d.page_changed(x.webpage, out.date),
+        .UpdateChannelWebPage(x) => d.page_changed(x.webpage, out.date),
+        // Only of somebody whose full info was here before.
+        .UpdateUser(x) => { let peer = PeerId.user(x.user_id); if d.full.get(peer) is .Some(f) { if f.at != 0 { d.ask_full(peer, mut out) } } },
+        .UpdatePeerBlocked(x) => { let peer = PeerId.of(x.peer_id); if d.peers.find(peer).is_some() { d.set_blocked(peer, x.is_blocked(), mut out) } },
+        .UpdateStarsBalance(x) => d.set_purse(x.balance, out),
+        .UpdatePeerSettings(x) => { let peer = PeerId.of(x.peer); if d.has_peer(peer) { d.set_bar(peer, x.settings) } },
+        .UpdatePeerHistoryTTL(x) => d.know_timer(PeerId.of(x.peer), x.ttl_period ?? 0),
+        .UpdateMessageID(x) => if d.is_topic_on_its_way(x.random_id) { d.topic_made(x.random_id, x.id.to_i64(), mut out) } else { d.named(x.random_id, x.id.to_i64()) },
+        .UpdateReadChannelOutbox(x) => d.others_read(PeerId.channel(x.channel_id), x.max_id.to_i64()),
+        .UpdatePinnedMessages(x) => d.pins_changed(PeerId.of(x.peer), x.messages, x.is_pinned()),
+        .UpdatePinnedChannelMessages(x) => d.pins_changed(PeerId.channel(x.channel_id), x.messages, x.is_pinned()),
+        .UpdateReadChannelDiscussionInbox(_) | .UpdateReadChannelDiscussionOutbox(_) | .UpdatePinnedForumTopic(_) | .UpdatePinnedForumTopics(_) | .UpdateEditForumTopic(_) => d.change_topics(u, mut out),
+        .UpdatePinnedSavedDialogs(_) | .UpdateSavedDialogPinned(_) => d.change_saved(u, mut out),
+        .UpdateChannelViewForumAsMessages(x) => d.set_flat(PeerId.channel(x.channel_id), x.enabled),
+        .UpdateNotifySettings(x) if x.peer is .NotifyForumTopic(_) => d.change_topics(u, mut out),
+        _ => d.change_entry(u, mut out),
+    }
+}
+
+fn Store.add_new(mut d: Store, m: tl.Message, now: i32) {
+    d.plan_came(m, now)
+    d.add_newest(m, true)
+}
+
+/// `applyInboxReadUpdate`: we read this far on another device.
+fn Store.was_read(mut d: Store, peer: PeerId, till: i64, left: Option<i32>) {
+    let .Some(i) = d.chats.find(peer) else { return }
+    if till > d.chats.items[i].read_till { d.inbox_read(i, till, left) }
+}
+/// `inboxRead`
+fn Store.inbox_read(mut d: Store, i: u64, till: i64, left: Option<i32>) {
+    let peer = d.chats.items[i].id
+    let n = if left.is_some() && d.chats.items[i].is_known { left } else { d.chats.items[i].left(till) }
+    if n is .Some(x) { d.set_unread(i, x) } else { d.refresh(peer) }
+    d.grow_read(i, till)
+    d.news.push(.Read { peer })
+}
+/// `setUnreadCount`: when none or one is left, it is clear which messages were read.
+fn Store.set_unread(mut d: Store, i: u64, n: i32) {
+    if d.chats.items[i].is_known && d.chats.items[i].unread == n { return }
+    d.chats.items[i].unread = n
+    let newest = d.chats.items[i].newest()
+    if newest == 0 || n > 1 { return }
+    let is_mine = d.chats.items[i].has_end() && match d.chats.items[i].find(newest) { .Some(k) => d.chats.items[i].messages[k].flags & OUT != 0, .None => false }
+    if n == 0 || !is_mine { d.grow_read(i, newest - n.to_i64()) }
+}
+fn Store.others_read(mut d: Store, peer: PeerId, till: i64) {
+    let .Some(i) = d.chats.find(peer) else { return }
+    d.chats.items[i].read_out = std.num.max(d.chats.items[i].read_out, till)
+    d.news.push(.Read { peer })
+}
+
+fn Store.edit(mut d: Store, m: tl.Message, now: u64) {
+    let .Some(peer) = peer_of(m) else { return }
+    let .Some(x) = Message.of(m) else { return }
+    let .Some(i) = d.chats.find(peer) else { return }
+    let id = x.id
+    d.learn_poll(peer, x)
+    if d.chats.items[i].find(id) is .Some(k) {
+        // The first reaction of a message comes this way. It has its own rules.
+        let new: tl.Opt<tl.MessageReactions> = match x.reactions() { .Some(r) => tl.Opt.of(r.to_owned()), .None => .None }
+        x.set_reactions(match d.chats.items[i].messages[k].reactions() { .Some(r) => tl.Opt.of(r.to_owned()), .None => .None })
+        // `applyEdition`: the server says that it is read already, but it stays until its time is over.
+        if d.chats.items[i].messages[k].is_fleeting() && new.is_some() { return d.hear_reactions(peer, id, new, now) }
+        x.keep(d.chats.items[i].messages[k], .Some(d.counters.items[d.counter(if peer.is_channel() { peer } else { ACCOUNT })].current()))
+        d.chats.items[i].note_end(x.ends())
+        d.chats.items[i].note_page(x.waits())
+        x.goes_on(d.chats.items[i].messages[k])
+        d.chats.items[i].messages[k] = move x
+        d.news.push(.Changed { peer, id })
+        d.hear_reactions(peer, id, new, now)
+    } else if x.has_new_reaction() {
+        // `CheckUnknownForUnread`
+        d.refresh(peer)
+    }
+}
+
+fn Store.drop_message(mut d: Store, peer: PeerId, id: i64) {
+    if is_plan(id) { return d.drop_plan(peer, id) }
+    let .Some(i) = d.chats.find(peer) else { return }
+    let .Some(k) = d.chats.items[i].find(id) else { return }
+    let was_newest = id == d.chats.items[i].newest()
+    let was_unread = d.chats.items[i].messages[k].flags & OUT == 0 && id > d.chats.items[i].read_till && d.chats.items[i].unread > 0
+    if d.chats.items[i].messages.try_remove(k) is .Some(m) {
+        d.nudge_went(peer, m)
+        d.went_from_topic(peer, m)
+        d.count_answer(peer, m, -1)
+        d.went_from_saved(peer, m)
+    }
+    if was_newest { d.chats.items[i].top = 0 }
+    // `requestChatListMessage`: without the end of the chat nobody knows which message is the newest now.
+    if was_newest && (!d.chats.items[i].has_end() || d.chats.items[i].last_loaded().is_none()) { d.refresh(peer) } else { d.sort_chat(i) }
+    if was_unread { d.set_unread(i, d.chats.items[i].unread - 1) }
+    d.news.push(.Gone { peer, id })
+    d.unmention(peer, id)
+}

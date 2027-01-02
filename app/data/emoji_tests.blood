@@ -1,0 +1,94 @@
+namespace data
+
+fn want_all(mut d: app.Drive, ids: Vec<i64>, near: Option<(PeerId, i64)> = .None) needs { parts.text.Shaper } {
+    for id in ids { d.s.accounts[0].data.want_emoji(id, near) }
+    d.say(.Woke)
+}
+/// What the request on its way asks for, or nothing.
+fn asked_for(d: app.Drive) -> Vec<i64> { match d.asked<tl.rpc.messages.GetCustomEmojiDocuments>() { .Some((_, q)) => q.document_id.clone(), .None => [] } }
+fn emoji_file(id: i64) -> tl.Document {
+    .Document(tl.d.Document { id, access_hash: 1, file_reference: [], date: 1, dc_id: 2, mime_type: tl.Str.of("application/x-tgsticker"), size: 100, attributes: [.DocumentAttributeCustomEmoji(tl.d.DocumentAttributeCustomEmoji { alt: tl.Str.of("🙂"), stickerset: .InputStickerSetEmpty })] })
+}
+/// The server gives those that `has` lets through.
+fn give_emoji(mut d: app.Drive, has: |i64| -> bool) needs { parts.text.Shaper } {
+    assert d.answer { q: tl.rpc.messages.GetCustomEmojiDocuments => [emoji_file(id) for id in q.document_id if has(id)] }
+}
+fn knows(d: app.Drive, id: i64) -> bool { d.s.accounts[0].data.emoji(id).is_some() }
+
+/// A message with one emoji in the text, or in a reaction.
+fn with_emoji(id: i32, emoji: i64, is_reaction: bool) -> tl.Message {
+    match app.fake.message(1, id, "x") {
+        .Message(m) => .Message(if is_reaction {
+            tl.d.Message { reactions: tl.Opt.of(tl.MessageReactions { results: [tl.ReactionCount { reaction: .ReactionCustomEmoji(tl.d.ReactionCustomEmoji { document_id: emoji }), count: 1 }] }), ..m }
+        } else {
+            tl.d.Message { entities: .Some([.MessageEntityCustomEmoji(tl.d.MessageEntityCustomEmoji { offset: 0, length: 1, document_id: emoji })]), ..m }
+        }),
+        x => x,
+    }
+}
+
+test "the emoji of a turn are asked for together, the largest first, and one request at a time" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    let ids = [i for i in 1i64..=150]
+    // The numbers have no sign on the server, so this is the largest.
+    ids.push(-1)
+    ids.push(7)
+    want_all(mut d, ids)
+    let first = asked_for(d)
+    assert first.len() == EMOJI_AT_ONCE && first[0] == -1 && first[1] == 150 && first[99] == 52
+    // Those on their way are not asked for again, and nothing goes out before the answer.
+    want_all(mut d, [150, 200])
+    assert asked_for(d) == first
+    give_emoji(mut d, { _ => true })
+    let second = asked_for(d)
+    assert second.len() == 52 && second[0] == 200 && second[51] == 1
+    give_emoji(mut d, { _ => true })
+    assert knows(d, -1) && knows(d, 1) && knows(d, 200) && asked_for(d).is_empty()
+    want_all(mut d, ids)
+    assert asked_for(d).is_empty()
+} }
+
+test "a request with room takes along the emoji of the messages nearby" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    let ann = PeerId.user(1)
+    d.say(.Chatlist(app.At {}, .Chosen(ann)))
+    // One emoji for each message, every third in a reaction.
+    assert d.answer { _q: tl.rpc.messages.GetHistory =>
+        let all = [with_emoji(1200 - i, 5000 + (1200 - i).to_i64(), i % 3 == 0) for i in 0i32..200]
+        tl.messages.Messages.Messages(tl.d.messages.Messages { messages: move all, topics: [], chats: [], users: [app.fake.user(1, "Ann")] })
+    }
+    want_all(mut d, [6100, 9], .Some((ann, 1100)))
+    let ids = asked_for(d)
+    assert ids.len() == EMOJI_AT_ONCE && ids[0] == 6149 && ids.contains(6100) && ids.contains(6051) && ids[99] == 9
+    assert !ids.contains(6040) && !ids.contains(6160)
+    give_emoji(mut d, { _ => true })
+    // Only what somebody sees starts a request.
+    assert asked_for(d).is_empty()
+    want_all(mut d, [6100], .Some((ann, 1100)))
+    assert asked_for(d).is_empty()
+} }
+
+test "an emoji that the server does not give is asked for again when a chat is opened" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(2)
+    want_all(mut d, [1, 2])
+    give_emoji(mut d, { id => id == 1 })
+    want_all(mut d, [1, 2])
+    assert knows(d, 1) && !knows(d, 2) && asked_for(d).is_empty()
+    want_all(mut d, [3])
+    assert d.refuse<tl.rpc.messages.GetCustomEmojiDocuments>(400, "DOCUMENT_INVALID")
+    want_all(mut d, [2, 3])
+    assert asked_for(d).is_empty()
+    d.say(.Chatlist(app.At {}, .Chosen(PeerId.user(1))))
+    want_all(mut d, [2, 3])
+    assert asked_for(d) == [3, 2]
+} }
+
+test "a document that came another way is known, but only a sticker is an emoji" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    let file: Option<tl.d.Document> = match emoji_file(4) { .Document(x) => .Some(x), _ => .None }
+    let assert .Some(x) = file
+    assert d.s.accounts[0].data.know_emoji(x) && knows(d, 4)
+    assert !d.s.accounts[0].data.know_emoji(tl.d.Document { id: 5, attributes: [], ..x }) && !knows(d, 5)
+    want_all(mut d, [4, 5])
+    assert asked_for(d) == [5]
+} }

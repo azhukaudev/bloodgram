@@ -1,0 +1,215 @@
+/// mtproto/connection_tcp.cpp without the socket: bytes in, bytes and events out.
+namespace mtp
+
+pub const FULL_CONNECTION_TIMEOUT: i64 = 8000
+const PACKET_SIZE_MAX: u64 = 0x04000000
+
+/// `TcpConnection::Protocol`: `Plain` is `Version0`, `Obfuscated` is `Version1`, `Padded` is `VersionD`.
+pub enum TcpProtocol { Plain, Obfuscated { secret: Vec<u8> }, Padded { secret: Vec<u8> } }
+
+/// `secret` must have passed `DcOptions::ValidateSecret` or `ProxyData`: any other length stops the original.
+pub fn TcpProtocol.create(secret: [u8]) -> TcpProtocol {
+    if (secret.len() >= 21 && secret[0] == 0xee) || (secret.len() == 17 && secret[0] == 0xdd) {
+        return .Padded { secret: secret[1..17].to_vec() }
+    }
+    if secret.len() == 16 { return .Obfuscated { secret: secret.to_vec() } }
+    assert secret.is_empty()
+    .Plain
+}
+
+fn TcpProtocol.id(p: TcpProtocol) -> u32 { if p is .Padded { .. } { 0xdddddddd } else { 0xefefefef } }
+
+fn TcpProtocol.prepare_key(p: TcpProtocol, source: [u8]) -> Vec<u8> needs { native.crypto.Sys } {
+    match p {
+        .Plain => source.to_vec(),
+        .Obfuscated { secret } | .Padded { secret } => native.crypto.sha256(concat([source, secret])).to_vec(),
+    }
+}
+
+/// Puts the length in front, and for `Padded` 0 to 15 random bytes behind.
+fn TcpProtocol.finalize_packet(p: TcpProtocol, packet: [u8]) -> Vec<u8> needs { std.sys.Random } requires packet.len > 0 && packet.len < 0x4000004 {
+    let d = Vec.with_capacity<u8>(packet.len() + 20)
+    if p is .Padded { .. } {
+        let padding = (std.bytes.load_u32_le(random_bytes(4), 0) & 0x0f).to_u64()
+        d.push_u32_le((packet.len() + padding).to_u32())
+        d.push_bytes(packet)
+        while d.len() < 4 + packet.len() + padding { d.push_bytes(random_bytes(4)) }
+        d.truncate(4 + packet.len() + padding)
+    } else {
+        let ints = (packet.len() / 4).to_u32()
+        if ints < 0x7f { d.push(ints.to_u8()) } else { d.push_u32_le(0x7f | (ints << 8)) }
+        d.push_bytes(packet)
+    }
+    d
+}
+
+@derive(Copy)
+enum PacketLength { Unknown, Invalid, Known { header: u64, size: u64 } }
+
+/// `size` counts the header.
+fn TcpProtocol.read_packet_length(p: TcpProtocol, d: [u8]) -> PacketLength {
+    if p is .Padded { .. } {
+        if d.len() < 4 { return .Unknown }
+        let size = std.bytes.load_u32_le(d, 0).wrapping_add(4).to_u64()
+        return if size >= 8 && size < PACKET_SIZE_MAX { .Known { header: 4, size } } else { .Invalid }
+    }
+    if d.is_empty() { return .Unknown }
+    let first = d[0].to_u64()
+    if first == 0x7f {
+        if d.len() < 4 { return .Unknown }
+        let ints = (std.bytes.load_u32_le(d, 0) >> 8).to_u64()
+        return if ints >= 0x7f { .Known { header: 4, size: ints * 4 + 4 } } else { .Invalid }
+    }
+    if first > 0 && first < 0x7f { .Known { header: 1, size: first * 4 + 1 } } else { .Invalid }
+}
+
+/// `TcpSocket::isGoodStartNonce`: the first bytes must not look like another protocol.
+pub fn is_good_start_nonce(nonce: [u8]) -> bool requires nonce.len >= 8 {
+    let first = std.bytes.load_u32_le(nonce, 0)
+    nonce[0] != 0xef && std.bytes.load_u32_le(nonce, 4) != 0
+        && !(first is 0x44414548 | 0x54534f50 | 0x20544547 | 0xeeeeeeee | 0xdddddddd | 0x02010316)
+}
+
+/// `Any` is for a disguised socket: nobody sees its first bytes.
+@derive(Copy, Eq)
+pub enum StartNonce { Checked, Any }
+
+@derive(Copy, Eq)
+pub enum TcpStatus { Waiting, Ready, Finished }
+
+pub enum TcpEvent {
+    /// The fake `req_pq` was answered: this way works.
+    Connected
+    ReceivedData { packet: Vec<u8> }
+    /// A part of a packet came.
+    ReceivedSome
+    Error { code: i32 }
+}
+
+/// What goes to the socket. `prefix` is there in the first packet only.
+pub struct TcpWrite { pub prefix: Vec<u8>, pub data: Vec<u8> }
+
+pub struct TcpConnection {
+    priv protocol: TcpProtocol
+    priv protocol_dc_id: i16
+    priv start_nonce: StartNonce
+    priv check_nonce: tl.Int128
+    priv check_for_key_creation: bool
+    priv check_answer: Option<tl.ResPQ>
+    priv status: TcpStatus
+    priv started: bool
+    priv send: native.crypto.Ctr
+    priv receive: native.crypto.Ctr
+    priv inbox: std.bytes.Bytes
+    priv fresh: bool
+    priv ping_time: i64
+}
+
+pub fn random_int128() -> tl.Int128 needs { std.sys.Random } {
+    let d = random_bytes(16)
+    tl.Int128 { lo: std.bytes.load_u64_le(d, 0), hi: std.bytes.load_u64_le(d, 8) }
+}
+
+/// `check_for_key_creation`: the check answer will start a key, so ask with `req_pq_multi`.
+pub fn TcpConnection.new(secret: [u8], protocol_dc_id: i16, check_for_key_creation: bool, start_nonce: StartNonce = .Checked) -> TcpConnection
+    needs { std.sys.Random } {
+    TcpConnection {
+        protocol: TcpProtocol.create(secret), protocol_dc_id, start_nonce, check_nonce: random_int128(),
+        check_for_key_creation, check_answer: .None, status: .Waiting,
+        started: false, send: native.crypto.Ctr.new([0u8; 32], [0u8; 16]), receive: native.crypto.Ctr.new([0u8; 32], [0u8; 16]),
+        inbox: std.bytes.Bytes.new(), fresh: false, ping_time: 0,
+    }
+}
+
+pub fn TcpConnection.is_connected(c: TcpConnection) -> bool { c.status == .Ready }
+pub fn TcpConnection.ping_time(c: TcpConnection) -> i64 { if c.is_connected() { c.ping_time } else { 0 } }
+pub fn TcpConnection.take_check_answer(mut c: TcpConnection) -> Option<tl.ResPQ> { std.mem.take(mut c.check_answer) }
+
+/// The answer to a fake `req_pq` tells which of several connections works.
+pub fn TcpConnection.socket_connected(mut c: TcpConnection, u: UnixTime) -> TcpWrite
+    needs { std.sys.Random, std.sys.Clock, Uptime, native.crypto.Sys } fails { native.crypto.CryptoFailed } {
+    let id = u.msg_id()
+    let request = if c.check_for_key_creation {
+        call_bytes(tl.rpc.ReqPqMulti { nonce: c.check_nonce })
+    } else {
+        call_bytes(tl.rpc.ReqPq { nonce: c.check_nonce })
+    }
+    let packet = prepare_not_secure_packet(request, id)
+    c.ping_time = now()
+    c.send_data(packet)?
+}
+
+pub fn TcpConnection.send_data(mut c: TcpConnection, packet: [u8]) -> TcpWrite
+    needs { std.sys.Random, native.crypto.Sys } fails { native.crypto.CryptoFailed } {
+    let prefix = if c.started { [] } else { c.start()? }
+    let data = c.protocol.finalize_packet(packet)
+    c.send.xor(mut data.items.slice_mut(0, data.len()))?
+    TcpWrite { prefix, data }
+}
+
+/// `prepareConnectionStartPrefix`: 64 random bytes that hold both keys, the protocol and the data centre.
+priv fn TcpConnection.start(mut c: TcpConnection) -> Vec<u8>
+    needs { std.sys.Random, native.crypto.Sys } fails { native.crypto.CryptoFailed } {
+    c.started = true
+    let nonce = random_bytes(64)
+    while c.start_nonce == .Checked && !is_good_start_nonce(nonce) { nonce = random_bytes(64) }
+    let back = Vec.with_capacity<u8>(48)
+    for i in 0..48 { back.push(nonce[55 - i]) }
+    c.send = native.crypto.Ctr.new(c.protocol.prepare_key(nonce[8..40]), nonce[40..56])
+    c.receive = native.crypto.Ctr.new(c.protocol.prepare_key(back[0..32]), back[32..48])
+    std.bytes.store_u32_le(mut nonce.items, 56, c.protocol.id())
+    std.bytes.store_u16_le(mut nonce.items, 60, c.protocol_dc_id.to_u16())
+    let sealed = nonce.clone()
+    c.send.xor(mut sealed.items.slice_mut(0, 64))?
+    nonce.truncate(56)
+    nonce.push_bytes(sealed[56..64])
+    nonce
+}
+
+/// Bytes from the socket. Call `next` until it has nothing more.
+pub fn TcpConnection.feed(mut c: TcpConnection, d: [u8]) needs { native.crypto.Sys } fails { native.crypto.CryptoFailed } {
+    let at = c.inbox.len()
+    c.inbox.push_bytes(d)
+    c.fresh = true
+    c.receive.xor(mut c.inbox.slice_mut(at, at + d.len()))?
+}
+
+/// The next thing that the received bytes mean. After an `Error` the caller drops the connection.
+pub fn TcpConnection.next(mut c: TcpConnection) -> Option<TcpEvent> needs { std.sys.Clock } {
+    loop {
+        if c.status == .Finished { return .None }
+        match c.protocol.read_packet_length(c.inbox.view_of()) {
+            .Unknown => return .None,
+            .Invalid => {
+                c.status = .Finished
+                return .Some(.Error { code: ERROR_CODE_OTHER })
+            },
+            .Known { header, size } => {
+                if c.inbox.len() < size {
+                    return if std.mem.replace(mut c.fresh, false) { .Some(.ReceivedSome) } else { .None }
+                }
+                // The random bytes of `Padded` may leave up to three ints more.
+                let packet = c.inbox.view_of()[header..header + (size - header) / 4 * 4].to_vec()
+                c.inbox.consume(size)
+                if c.packet(move packet) is .Some(e) { return .Some(move e) }
+            },
+        }
+    }
+}
+
+/// `socketPacket`
+priv fn TcpConnection.packet(mut c: TcpConnection, move packet: Vec<u8>) -> Option<TcpEvent> needs { std.sys.Clock } {
+    if packet.len() < 12 {
+        // Nothing, or an error code.
+        let code = std.bytes.load_i32_le(packet, 0)
+        return if code == 0 { .None } else { .Some(.Error { code }) }
+    }
+    if c.status == .Ready { return .Some(.ReceivedData { packet: move packet }) }
+    let answer: Option<tl.ResPQ> = match parse_not_secure_response(packet) { .Some(d) => read_all<tl.ResPQ>(d), .None => .None }
+    let .Some(res) = answer else { return .Some(.Error { code: ERROR_CODE_OTHER }) }
+    if res.nonce != c.check_nonce { return .Some(.Error { code: ERROR_CODE_OTHER }) }
+    c.status = .Ready
+    c.ping_time = now() - c.ping_time
+    if c.check_for_key_creation { c.check_answer = .Some(move res) }
+    .Some(.Connected)
+}

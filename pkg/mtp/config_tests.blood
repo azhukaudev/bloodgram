@@ -1,0 +1,163 @@
+/// The search for settings, replayed from fixtures/config.cpp.
+namespace mtp
+
+struct ConfigWorld {
+    is_time: bool
+    is_told: bool = false
+    c: ConfigLoader
+    t: Vec<SpecialConfig> = []
+    p: LoaderPlace
+    o: DcOptions
+    was: str = ""
+    /// The numbers of requests go down here, and up from 1 there.
+    said: Vec<str> = []
+}
+
+fn number_of(id: i32) -> i32 { std.i32.MAX - id }
+
+fn show_options(o: DcOptions) -> str {
+    let r = Vec.new<str>()
+    for i in 0..o.endpoints.len() {
+        for e in o.endpoints.values[i] { r.push("${o.endpoints.keys[i]}/${e.flags}/${e.ip}/${e.port}/${show_name(e.secret)}") }
+    }
+    std.text.join(r, ",")
+}
+
+fn read_options(s: str) -> DcOptions fails { std.Malformed, std.Overflow } {
+    let o = DcOptions.new()
+    for x in s.split(",") {
+        let f = x.split("/")
+        let _ = o.add(std.num.parse_i64(f[0])?.to_i32(), Endpoint {
+            flags: std.num.parse_u64(f[1])?.to_u32(), ip: f[2].clone(), port: std.num.parse_i64(f[3])?.to_i32(), secret: from_dash(f[4])?,
+        })
+    }
+    o
+}
+
+fn ConfigWorld.settle(mut w: ConfigWorld, u: UnixTime) needs { std.sys.Clock } {
+    let web = Vec.new<WebOp>()
+    for op in std.mem.replace(mut w.c.ops, Vec.new<LoaderOp>()) {
+        match op {
+            .Send { id, dc } => w.said.push("send ${number_of(id)} $dc"),
+            .Drop { id } => w.said.push("drop ${number_of(id)}"),
+            .Kill { dc } => w.said.push("kill $dc"),
+            .Web { op } => if op is .Start { .. } { show_ops(mut w.said, [op.clone()]) } else { web.push(op.clone()) },
+        }
+    }
+    if w.t.len() > 0 {
+        for op in std.mem.replace(mut w.t[0].ops, Vec.new<WebOp>()) { if op is .Start { .. } { show_ops(mut w.said, [op.clone()]) } else { web.push(op.clone()) } }
+        // The original says it once, and what comes later finds nobody.
+        if w.t[0].is_done && !std.mem.replace(mut w.is_told, true) { w.said.push("done") }
+    }
+    show_ops(mut w.said, web)
+    let options = show_options(w.o)
+    if options != w.was {
+        w.said.push("options $options")
+        w.was = options
+    }
+    w.said.push("clock ${u.http_now()} ${if u.http_valid() { "1" } else { "0" }}")
+}
+
+/// Gives the number of cases.
+fn replay_config(lines: [str]) -> u64 needs { std.test.Asserts, native.crypto.Sys } fails { std.Malformed, std.Overflow } {
+    assert lines[0].starts_with("key ")
+    let key = text_of(hex(lines[0][4..])?)
+    let count: u64 = 0
+    let at: u64 = 1
+    if lines[at].starts_with("original-key ") {
+        assert lines[at][13..] == show(std.bytes.of_str(SPECIAL_KEY))
+        at += 1
+    }
+    while at < lines.len() {
+        let f = lines[at].split(" ")
+        assert f[0] == "case"
+        count += 1
+        at += 1
+        let draws = script(std.num.parse_u64(f[3])?, [])
+        defer { Shared.release_mutex(move draws) }
+        let clock = Shared.new_mutex(clock_at(100000))
+        defer { Shared.release_mutex(move clock) }
+        provide { Replay(draws.share()), ScriptClock(clock.share()) } {
+            let u = UnixTime.new(1)
+            defer { UnixTime.release(move u) }
+            let w = ConfigWorld { is_time: false, c: ConfigLoader.new("", false), p: LoaderPlace { main_dc: 0, is_test_mode: false, ids: LastIds {} }, o: DcOptions.new() }
+            while at < lines.len() && !lines[at].starts_with("case ") {
+                let from = at
+                let g = lines[at].split(" ")
+                assert g[0] == ">"
+                at += 1
+                let expected = expected_lines(lines, mut at)
+                match g[1] {
+                    "load" => {
+                        w.p.main_dc = std.num.parse_i64(g[2])?.to_i32()
+                        w.c = ConfigLoader.new(text_of(from_dash(g[3])?), g[4] == "1")
+                        w.c.key = key.clone()
+                        w.p.is_test_mode = g[5] == "1"
+                        w.o = read_options(g[6])?
+                        w.was = show_options(w.o)
+                        assert w.was == g[6]
+                        w.c.load(mut w.p)
+                    },
+                    "time" => {
+                        w.is_time = true
+                        w.t.push(SpecialConfig.new(true, g[2] == "1", "", mut w.p.ids.web))
+                    },
+                    "wait" => {
+                        let end = now() + std.num.parse_i64(g[2])?
+                        run_until(clock, end, { =>
+                            if w.is_time {
+                                if w.t[0].timer.is_active() && w.t[0].timer.next <= now() { w.t[0].send_next(mut w.p.ids.web) }
+                                w.t[0].timer.next
+                            } else {
+                                w.c.run_timers(mut w.o, mut w.p)
+                                w.c.next_timer()
+                            }
+                        })
+                    },
+                    "web" => {
+                        let id = std.num.parse_u64(g[2])?
+                        let a = WebAnswer { ok: g[3] == "1", date: text_of(from_dash(g[4])?), body: from_dash(g[5])? }
+                        assert if w.is_time { w.t[0].answered(id, a, u) } else { w.c.answered(id, a, u) }
+                    },
+                    "answer" => {
+                        let from = tl.In.new(hex(g[3])?)
+                        match move (try tl.Config.read(mut from)).ok() {
+                            .Some(c) => if number_of(w.c.special_request) == std.num.parse_i64(g[2])?.to_i32() {
+                                let _ = w.o.set_from_list(c.dc_options)
+                            } else {
+                                w.said.push("done")
+                            },
+                            .None => w.said.push("bad"),
+                        }
+                    },
+                    "phone" => w.c.set_phone(text_of(from_dash(g[2])?), mut w.p),
+                    "proxy" => w.c.set_proxy_on(g[2] == "1"),
+                    "main" => w.p.main_dc = std.num.parse_i64(g[2])?.to_i32(),
+                    _ => if w.is_time { w.t[0].close() } else { w.c.close() },
+                }
+                w.settle(u)
+                let said = std.mem.replace(mut w.said, Vec.new<str>())
+                same("${f[2]} ${f[3]}, line ${from + 1}: ${lines[from]}", std.text.join(said, "\n"), std.text.join(expected, "\n"))
+            }
+        }
+    }
+    count
+}
+
+test "configs: as the original looks for them" {
+    provide { std.sys.SystemFs, native.crypto.Sys } { assert replay_config(std.sys.Fs.read_text("pkg/mtp/fixtures/config.txt")?.lines())? == 30 }
+}
+
+test "configs: random answers" {
+    provide { std.sys.SystemFs, native.crypto.Sys } { assert replay_config(std.sys.Fs.read_text("pkg/mtp/fixtures/config_random.txt")?.lines())? > 0 }
+}
+
+test "the addresses and keys that are built in" { provide { std.sys.SystemFs, native.crypto.Sys } {
+    let said = Vec.new<str>()
+    for (name, is_test) in [("real", false), ("test", true)] {
+        let o = DcOptions.built_in(is_test)?
+        for i in 0..o.endpoints.len() { for e in o.endpoints.values[i] { said.push("$name ${o.endpoints.keys[i]} ${e.flags} ${e.ip} ${e.port} ${e.secret.len()}") } }
+        for k in o.keys { said.push("$name key ${k.fingerprint}") }
+    }
+    assert said == std.sys.Fs.read_text("pkg/mtp/fixtures/built_in.txt")?.lines()
+} }

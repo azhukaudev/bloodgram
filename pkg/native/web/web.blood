@@ -1,0 +1,89 @@
+/// A GET over HTTPS by macOS, for the few servers besides Telegram's own that the program asks for addresses and for the
+/// time. No cookies, no cache, and never through a proxy. Pictures and web pages do not come this way.
+namespace native.web
+
+/// `headers` replace what macOS would say itself. A `host` that differs from the one in `url` reaches the server, while
+/// the certificate must still be that of `url`. The original means to do the same, but Qt leaves `host` out over HTTP/2,
+/// so there the server in front gets the question.
+pub struct Request {
+    pub url: str
+    pub headers: Vec<(str, str)> = []
+    /// For all of it, from `start` to the last byte.
+    pub timeout_ms: u32 = 30000
+    /// A longer body is an error.
+    pub limit: u64 = 1048576
+}
+
+@derive(Copy, Eq)
+pub enum Failure { Canceled, TimedOut, TooLarge, Other { code: i32 } }
+
+/// `status` is 0 and `date` empty if no answer came. After a failure `body` holds what had come until then.
+pub struct Answer {
+    pub failure: Option<Failure>
+    pub status: i32
+    pub date: str
+    pub body: Vec<u8>
+}
+
+/// Neither the connection nor the server failed.
+pub fn Answer.is_ok(a: Answer) -> bool { a.failure.is_none() && a.status > 0 && a.status < 400 }
+
+/// Not a web address, or a header with a line break.
+pub struct BadRequest {}
+
+/// A request on its way.
+@derive(Copy, Eq)
+pub struct Get { priv id: u64 }
+
+pub shareable extern service Sys {
+    priv fn c_start(url: [u8], headers: [u8], timeout_ms: u32, limit: u64) -> u64 = "rg_web_start"
+    priv fn c_wait(id: u64, mut status: i32, mut size: u64) -> i32 = "rg_web_wait"
+    priv fn c_header(id: u64, name: [u8], mut out: [u8]) -> i64 = "rg_web_header"
+    priv fn c_take(id: u64, mut out: [u8]) -> i32 = "rg_web_take"
+    priv fn c_cancel(id: u64) = "rg_web_cancel"
+}
+
+const CANCELED: i32 = -999
+const TIMED_OUT: i32 = -1001
+const TOO_LARGE: i32 = 1
+
+/// Returns at once. Every `Get` needs one `wait`, which frees it.
+pub fn start(r: Request) -> Get needs { Sys } fails { BadRequest } {
+    let headers = ""
+    for h in r.headers {
+        let pair = "${h.0}${h.1}"
+        if pair.contains("\n") || pair.contains("\r") || pair.contains("\0") { fail BadRequest {} }
+        headers.push("${h.0}\n${h.1}\n")
+    }
+    let id = Sys.c_start(std.bytes.of_str(r.url), std.bytes.of_str(headers), r.timeout_ms, r.limit)
+    if id == 0 { fail BadRequest {} }
+    Get { id }
+}
+
+/// Blocks the thread until the answer is there.
+pub fn Get.wait(g: Get) -> Answer needs { Sys } {
+    let status: i32 = 0
+    let size: u64 = 0
+    let code = Sys.c_wait(g.id, mut status, mut size)
+    let date = g.header("date")
+    let body = Vec.filled(size, 0u8)
+    let _ = Sys.c_take(g.id, mut body)
+    let failure: Option<Failure> = match code {
+        0 => .None,
+        CANCELED => .Some(.Canceled),
+        TIMED_OUT => .Some(.TimedOut),
+        TOO_LARGE => .Some(.TooLarge),
+        _ => .Some(.Other { code }),
+    }
+    Answer { failure, status, date, body: move body }
+}
+
+/// From any thread: `wait` returns soon. Nothing happens if it already has.
+pub fn Get.cancel(g: Get) needs { Sys } { Sys.c_cancel(g.id) }
+
+fn Get.header(g: Get, name: str) -> str needs { Sys } {
+    let out = Vec.filled(256, 0u8)
+    let size = Sys.c_header(g.id, std.bytes.of_str(name), mut out)
+    if size <= 0 || size.to_u64() > out.len() { return "" }
+    std.text.from_utf8_slice(out[0..size.to_u64()]) ?? ""
+}

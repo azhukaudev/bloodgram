@@ -1,0 +1,346 @@
+/// The threads of a player, with a file that arrives in parts. What they show is in `show_tests.blood`.
+namespace media
+
+layer Silent: mtp.MainThread { fn notify(_sessions: u64) {} }
+
+/// A player, and somebody who brings it the parts of its file.
+linear struct Stand { p: Player, speaker: Speaker, file: Vec<u8>, loads: Vec<u64>, writes: u64, told: Vec<str>, shots: Vec<i64>, last: u32, till: i64, at: i64, kept: Map<u64, Vec<u8>> = Map.new<u64, Vec<u8>>() }
+
+fn Stand.open(path: str, is_remote: bool, has_cache: bool = false) -> Stand needs { std.sys.Fs, std.sys.Threads, native.media.Sys, native.audio.Sys, mtp.MainThread } fails { std.sys.IoError } {
+    let file = std.sys.Fs.read(path)?
+    let speaker = Speaker.new(false)
+    let p = Player.open(7, if is_remote { .Remote { size: file.len(), has_cache } } else { .Bytes(file.clone()) }, speaker, 0)
+    Stand { p: move p, speaker: move speaker, file, loads: [], writes: 0, told: [], shots: [], last: 0, till: 0, at: 0 }
+}
+fn Stand.close(move s: Stand) needs { native.media.Sys } {
+    let Stand { p, speaker, .. } = move s
+    Player.close(move p)
+    Speaker.release(move speaker)
+}
+
+/// A busy machine needs longer.
+fn Stand.until(mut s: Stand, told: str, limit: u64 = std.u64.MAX) needs { std.sys.Clock, native.media.Sys, native.audio.Sys, std.test.Asserts } {
+    for _ in 0..500 {
+        if s.told.contains(told) { return }
+        s.run(10, limit)
+    }
+    assert "$told did not come" == ""
+}
+
+/// Does what the loop would do for so many milliseconds. Parts from `limit` on do not come.
+fn Stand.run(mut s: Stand, ms: u64, limit: u64 = std.u64.MAX) needs { std.sys.Clock, native.media.Sys, native.audio.Sys } {
+    let begun = std.perf.now_ns()
+    let out = Vec.filled(9600, 0i16)
+    let played: u64 = 0
+    while std.perf.now_ns() - begun < ms * MS {
+        let owed = std.num.min((std.perf.now_ns() - begun) * 48 / 1_000_000 - played, 4800)
+        if owed > 0 {
+            let _ = native.audio.render(mut out.items.slice_mut(0, owed * 2))
+            played += owed
+        }
+        while move s.p.take() is .Some(e) { match move e {
+            .Wish(.Load { offset }) => {
+                s.loads.push(offset)
+                if offset < limit { s.p.came(offset, s.file[offset..std.num.min(offset + parts.video.PART, s.file.len())].to_vec()) }
+            },
+            .Wish(.Read { entry, sizes }) => s.p.kept(entry, s.kept.lookup(entry) ?? [], Vec.filled(sizes, 0u64)),
+            .Wish(.Write { entry, bytes }) => {
+                s.writes += 1
+                s.kept.insert(entry, move bytes)
+            },
+            .Wish(_) => {},
+            .Trouble(t) => s.told.push("trouble $t"),
+            .Gone => s.told.push("gone"),
+            .Told(.Opened(a)) => s.told.push("${a.width}x${a.height}"),
+            .Told(.Waits(on)) => s.told.push(if on { "waits" } else { "goes" }),
+            .Told(.At { ms, till_ms }) => {
+                s.at = ms
+                s.till = till_ms
+            },
+            .Told(.Shown(_)) => {},
+            .Told(.Over) => s.told.push("over"),
+            .Told(.Broken) => s.told.push("broken"),
+        } }
+        if s.p.take_shot() is .Some(shot) {
+            s.shots.push(shot.at_ms)
+            let p = shot.surface.pixels()
+            s.last = p[p.len() / 2] & 0xff
+            shot.surface.free()
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+test "a video plays while it loads" {
+    provide { std.sys.SystemFs, std.sys.Threads.Live, std.sys.Clock.Live, native.media.Sys, native.audio.Sys, Silent } {
+        let _ = native.audio.open_loopback(48000, 2)?
+        defer native.audio.close()
+        let s = Stand.open(STEPS, true)?
+        defer s.close()
+        s.p.play(Options {})
+        s.until("goes")
+        s.run(1000)
+        assert s.told == ["64x36", "goes"]
+        assert s.shots[0] == 0 && s.shots.len() >= 20 && s.at >= 800 && s.at <= 1200
+        assert s.loads == [0]
+    }
+}
+
+test "a saved file plays from its place on the disk, and one that is gone does not" {
+    provide { std.sys.SystemFs, std.sys.Threads.Live, std.sys.Clock.Live, native.media.Sys, native.audio.Sys, Silent } {
+        let _ = native.audio.open_loopback(48000, 2)?
+        defer native.audio.close()
+        for (path, want) in [(STEPS, "64x36"), ("$STEPS.no", "broken")] {
+            let s = Stand.open(STEPS, false)?
+            defer s.close()
+            Player.close(move std.mem.replace(mut s.p, Player.open(7, .Path(path.clone()), s.speaker, 0)))
+            s.p.play(Options {})
+            s.until(want)
+            assert s.told[0] == want && s.loads.is_empty()
+        }
+    }
+}
+
+test "nobody but the reader waits while a saved file opens" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, native.media.Sys, native.audio.Sys, Silent } {
+        let t = std.r#test.TempDir.with_prefix("bloodgram")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // To open a pipe takes until somebody writes to it, as on a very slow disk.
+        let path = "${t.path()}/slow.mp4"
+        let pipe = std.sys.command("/usr/bin/mkfifo")
+        pipe.args = [path.clone()]
+        let _ = std.sys.Process.run(pipe)?
+        let s = Stand.open(STEPS, false)?
+        defer s.close()
+        Player.close(move std.mem.replace(mut s.p, Player.open(7, .Path(path.clone()), s.speaker, 0)))
+        s.p.play(Options {})
+        s.run(100)
+        let was_told = !s.told.is_empty()
+        std.sys.Fs.close_quiet(move std.sys.Fs.open(path, .Append)?)
+        s.until("broken")
+        assert !was_told && s.told == ["broken"]
+    }
+}
+
+/// Files of a stranger. `empty`: a track of video without one picture, and sound beside it.
+const TRAPS: str = "pkg/native/media/fixtures"
+test "a file without an end is broken, each time that somebody opens it, and nobody reads on" {
+    provide { std.sys.SystemFs, std.sys.Threads.Live, std.sys.Clock.Live, native.media.Sys, native.audio.Sys, Silent } {
+        let _ = native.audio.open_loopback(48000, 2)?
+        defer native.audio.close()
+        for (name, is_loop) in [("endless.mp4", false), ("endless.mp4", true), ("circle.mp4", false), ("circle.mp4", true), ("empty.webm", true)] {
+            for way in 0..3 {
+                let s = Stand.open("$TRAPS/$name", way == 1)?
+                defer s.close()
+                if way == 2 { Player.close(move std.mem.replace(mut s.p, Player.open(7, .Path("$TRAPS/$name"), s.speaker, 0))) }
+                for _ in 0..2 {
+                    s.told = []
+                    s.p.play(Options { is_loop })
+                    s.until("broken")
+                }
+            }
+        }
+    }
+}
+
+test "whoever closes a saved film, or goes to another place in it, stops its reader" {
+    provide { std.sys.SystemFs, std.sys.Threads.Live, std.sys.Clock.Live, native.media.Sys, native.audio.Sys, Silent } {
+        let open = native.media.OpenOptions { plain: false, ignore_edit_list: false, seekable: true }
+        for is_path in [true, false] {
+            let file = if is_path { File.Path(STEPS) } else { File.Bytes(std.sys.Fs.read(STEPS)?) }
+            let speaker = Speaker.new(false)
+            let p = Player.open(7, move file, speaker, 0)
+            for _ in 0..2 { p.play(Options {}) }
+            let (old, new) = (p.runs[0].source, p.runs[1].source)
+            assert (try native.media.Input.open(old, open)).is_err()
+            let input = try native.media.Input.open(new, open)
+            assert input.is_ok()
+            if input is .Ok(x) { x.free() }
+            p.end()
+            assert (try native.media.Input.open(new, open)).is_err()
+            Player.close(move p)
+            Speaker.release(move speaker)
+        }
+    }
+}
+
+/// Says whether it heard that the file cannot be played.
+fn hears_broken(mut p: Player) -> bool needs { std.sys.Clock, native.media.Sys } {
+    for _ in 0..3000 {
+        if move p.take() is .Some(.Told(.Broken)) { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+/// The reading thread is often done here before `play` is.
+test "a file that is gone is told every time" {
+    provide { std.sys.Threads.Live, std.sys.Clock.Live, native.media.Sys, native.audio.Sys, Silent } {
+        let speaker = Speaker.new(false)
+        let p = Player.open(7, .Path("$STEPS.no"), speaker, 0)
+        let lost: u64 = 0
+        for _ in 0..500 {
+            p.play(Options {})
+            if !hears_broken(mut p) { lost += 1 }
+            let _ = p.sweep()
+        }
+        assert lost == 0
+        Player.close(move p)
+        Speaker.release(move speaker)
+    }
+}
+
+/// `bell` is a box with a mark.
+layer Bell: mtp.MainThread { fn notify(bell: u64) { while std.hot.try_with_box_mut<bool, bool>(bell, { mut m => std.mem.replace(mut m, true) }).is_none() {} } }
+
+test "without threads a video is told as broken, and the loop wakes for it" {
+    provide { std.sys.Clock.Live, native.media.Sys, native.audio.Sys, Bell } {
+        for (has_later, is_remote) in [(false, true), (false, false), (true, true)] {
+            let speaker = Speaker.new(false)
+            let bell = std.hot.box_new_shared<bool>(false)
+            let file = if is_remote { File.Remote { size: 1000, has_cache: false } } else { File.Path(STEPS) }
+            let p = provide { std.sys.Threads.Denied } { Player.open(7, move file, speaker, bell) }
+            // Only the thread that brings the parts is missing in the last case.
+            if has_later { provide { std.sys.Threads.Live } { p.play(Options {}) } } else { provide { std.sys.Threads.Denied } { p.play(Options {}) } }
+            assert hears_broken(mut p)
+            Player.close(move p)
+            Speaker.release(move speaker)
+            assert std.hot.box_into_inner<bool>(bell)
+        }
+    }
+}
+
+test "a player that is closed while it loads ends at once, and so does a file that is none" {
+    provide { std.sys.SystemFs, std.sys.Threads.Live, std.sys.Clock.Live, native.media.Sys, native.audio.Sys, Silent } {
+        let _ = native.audio.open_loopback(48000, 2)?
+        defer native.audio.close()
+        let s = Stand.open(STEPS, true)?
+        s.p.play(Options {})
+        // The file never comes.
+        s.run(100, 0)
+        assert s.told.is_empty() && s.loads == [0]
+        let begun = std.perf.now_ns()
+        s.p.end()
+        while !s.p.sweep() { s.run(1, 0) }
+        assert std.perf.now_ns() - begun < 500 * MS
+        s.close()
+        let s = Stand.open("app/media/player.blood", true)?
+        s.p.play(Options {})
+        s.until("broken")
+        assert s.told == ["broken"]
+        s.close()
+        let s = Stand.open(STEPS, true)?
+        s.p.play(Options {})
+        s.p.failed()
+        s.until("broken", 0)
+        assert std.text.join(s.told, ", ") == "trouble Trouble.LoadFailed, broken"
+        s.close()
+    }
+}
+
+test "what was watched is kept when the player ends, and is not loaded again" {
+    provide { std.sys.SystemFs, std.sys.Threads.Live, std.sys.Clock.Live, native.media.Sys, native.audio.Sys, Silent } {
+        let _ = native.audio.open_loopback(48000, 2)?
+        defer native.audio.close()
+        let kept = Map.new<u64, Vec<u8>>()
+        for turn in 0u64..2 {
+            let s = Stand.open(STEPS, true, true)?
+            s.kept = kept.clone()
+            s.p.play(Options {})
+            s.until("goes")
+            assert s.writes == 0 && s.loads.len() == (if turn == 0 { 1u64 } else { 0 })
+            s.p.end()
+            // Its threads have ended, but it still has something to say.
+            let begun = std.perf.now_ns()
+            while !s.p.feeder.view_linear().all({ t => t.is_finished() }) { assert !s.p.sweep() && std.perf.now_ns() - begun < 5000 * MS }
+            assert !s.p.sweep()
+            s.run(1)
+            assert s.p.sweep() && s.told[s.told.len() - 1] == "gone"
+            // The second one has nothing new.
+            assert s.writes == 1 - turn && s.kept.lookup(0) == .Some(s.file.clone())
+            kept = s.kept.clone()
+            s.close()
+        }
+    }
+}
+
+test "somebody jumps around in a video" {
+    provide { std.sys.SystemFs, std.sys.Threads.Live, std.sys.Clock.Live, native.media.Sys, native.audio.Sys, Silent } {
+        let _ = native.audio.open_loopback(48000, 2)?
+        defer native.audio.close()
+        for is_remote in [false, true] {
+            let s = Stand.open(STEPS, is_remote)?
+            defer s.close()
+            s.p.play(Options {})
+            s.run(200)
+            for at in [4000i64, 1000, 3000, 2000] { s.p.play(Options { from_ms: at }) }
+            s.shots.clear()
+            s.told.clear()
+            s.until("goes")
+            s.run(300)
+            assert s.told == ["64x36", "goes"]
+            assert s.shots[0] >= 2000 && s.shots[s.shots.len() - 1] <= 2500
+            // Only the last one is left.
+            let _ = s.p.sweep()
+            assert s.p.runs.len_linear() == 1
+            s.p.pause()
+            s.run(100)
+            let n = s.shots.len()
+            s.run(200)
+            assert s.shots.len() == n
+            s.p.resume()
+            s.run(200)
+            assert s.shots.len() > n
+            // What was loaded once is not asked for again.
+            assert s.loads.len() == (if is_remote { 1u64 } else { 0 })
+        }
+    }
+}
+
+test "steps of one picture" {
+    provide { std.sys.SystemFs, std.sys.Threads.Live, std.sys.Clock.Live, native.media.Sys, native.audio.Sys, Silent } {
+        let _ = native.audio.open_loopback(48000, 2)?
+        defer native.audio.close()
+        for is_remote in [false, true] {
+            let s = Stand.open(STEPS, is_remote)?
+            defer s.close()
+            s.p.play(Options { from_ms: 1160, is_paused: true })
+            s.until("goes")
+            s.run(20)
+            for (step, want) in [(1i64, 1200i64), (1, 1240), (-1, 1200), (-1, 1160), (-1, 1120), (1, 1160)] {
+                s.shots.clear()
+                s.told.clear()
+                s.p.play(Options { step, is_paused: true })
+                s.until("goes")
+                s.run(20)
+                assert s.shots == [want]
+            }
+            s.p.resume()
+            s.run(200)
+            assert s.shots[1] == 1200 && s.at >= 1200
+        }
+    }
+}
+
+test "a reader that has ended asks for nothing" {
+    provide { native.media.Sys, native.audio.Sys, Silent } {
+        for (run, loads) in [(1u64, 0u64), (2, 1)] {
+            let needs = std.sync.Channel.unbounded<Need>()
+            let events = std.sync.Channel.unbounded<Event>()
+            let s = Speaker.new(false)
+            let (one, two) = (native.media.Source.bytes([]), native.media.Source.bytes([]))
+            for x in [one, two] { let _ = needs.try_send(.Source(x)) }
+            let _ = needs.try_send(.Bytes { run, offset: 0, amount: 100 })
+            needs.close()
+            needs.with_receiver { r => feed(Feeder { needs: r.share(), back: events.sink(), bell: 0, size: 1000000, has_cache: false, speaker: s.share(), id: 1 }) }
+            let n: u64 = 0
+            while move events.try_recv() is .Ok(e) { if e is .Wish(.Load { .. }) { n += 1 } }
+            assert (n > 0) == (loads > 0)
+            one.free()
+            two.free()
+            Speaker.release(move s)
+            std.sync.Channel.release(move needs)
+            std.sync.Channel.release(move events)
+        }
+    }
+}

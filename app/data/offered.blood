@@ -1,0 +1,190 @@
+/// Which reactions there are, and which of them a person can add to a message (`Data::Reactions`, `LookupPossibleReactions`).
+/// Still to come: custom emoji, Stars, and tags to add in Saved Messages.
+namespace data
+
+pub enum OfferThen {
+    Every(net.For<tl.messages.AvailableReactions>)
+    Top(net.For<tl.messages.Reactions>)
+    Recent(net.For<tl.messages.Reactions>)
+    Favoured(net.For<bool>)
+    Tags(net.For<tl.messages.SavedReactionTags>, Room)
+}
+struct Offered {
+    /// `_available`, and whether each is still offered to everybody (`_active`).
+    all: Vec<(tl.Reaction, bool)> = []
+    top: Vec<tl.Reaction> = []
+    recent: Vec<tl.Reaction> = []
+    /// `extraFavoriteReactions`: the favourites after the quick one. The server knows only that one, in `Config.favourite`.
+    favourites: Vec<tl.Reaction> = []
+    all_hash: i32 = 0
+    top_hash: i64 = 0
+    recent_hash: i64 = 0
+    /// Requests on their way.
+    all_ticket: u64 = 0
+    top_ticket: u64 = 0
+    recent_ticket: u64 = 0
+    /// `_recentRequestScheduled`
+    is_recent_due: bool = false
+}
+
+/// `kRefreshFullListEach`, in milliseconds
+const EVERY_AGAIN: u64 = 3_600_000
+/// `kTopRequestDelay`
+const TOP_DELAY: u64 = 60_000
+/// `kRecentRequestTimeout`
+const RECENT_DELAY: u64 = 10_000
+/// `kTopReactionsLimit`, `kRecentReactionsLimit`
+const TOPS: i32 = 14
+const RECENTS: i32 = 40
+
+/// As emoji, in their order.
+const FAVOURITES: disk.Kept<Vec<str>> = disk.Kept { name: "favourite_reactions", of: .Account, first: [] }
+/// `StripPreview::MaxSlotCount`, with the quick one
+pub const MOST_FAVOURITES: u64 = 9
+
+/// `refreshDefault`: when the account starts, and then every hour.
+fn Store.ask_offered(mut d: Store, mut out: app.Out) {
+    d.offered.favourites = [emoji_of(x) for x in out.kept(FAVOURITES)]
+    out.later("offered", EVERY_AGAIN, .Data(out.at, .React(.Refresh)))
+    if d.offered.all_ticket == 0 { d.offered.all_ticket = out.ask(tl.rpc.messages.GetAvailableReactions { hash: d.offered.all_hash }) { f => .Data(.Offer(.Every(f))) } }
+}
+fn Store.ask_most_used(mut d: Store, mut out: app.Out) {
+    if d.offered.top_ticket != 0 { return }
+    // `_topRefreshTimer.cancel()`. A timer of the data belongs to the account, and `never` looks only at the place of the moment.
+    let at = out.at
+    out.at = at.of_account()
+    out.never("top")
+    out.at = at
+    d.offered.top_ticket = out.ask(tl.rpc.messages.GetTopReactions { limit: TOPS, hash: d.offered.top_hash }) { f => .Data(.Offer(.Top(f))) }
+}
+fn Store.ask_last_used(mut d: Store, mut out: app.Out) {
+    if d.offered.recent_ticket != 0 { return }
+    d.offered.is_recent_due = false
+    d.offered.recent_ticket = out.ask(tl.rpc.messages.GetRecentReactions { limit: RECENTS, hash: d.offered.recent_hash }) { f => .Data(.Offer(.Recent(f))) }
+}
+/// `refreshRecentDelayed`
+fn Store.recent_changed(mut d: Store, mut out: app.Out) {
+    if d.offered.recent_ticket != 0 || d.offered.is_recent_due { return }
+    d.offered.is_recent_due = true
+    out.later("recent", RECENT_DELAY, .Data(out.at, .React(.Recent)))
+}
+
+/// `Reactions::setFavorite`. After an error the choice stays until the server says what it has.
+fn Store.favour(mut d: Store, what: tl.Reaction, mut out: app.Out) {
+    if d.config.favourite_ticket != 0 { out.cancel(d.config.favourite_ticket) }
+    d.config.favourite_ticket = out.ask(tl.rpc.messages.SetDefaultReaction { reaction: what.clone() }) { f => .Data(.Offer(.Favoured(f))) }
+    d.config.favourite = what.clone()
+}
+/// What a person has chosen, the quick one first: `selectedIds` of `ReactionsSettingsBox`. One that is not offered now is left out.
+pub fn Store.favourites(d: Store) -> Vec<tl.Reaction> {
+    let all = d.usual()
+    let r: Vec<tl.Reaction> = []
+    if holds(all, d.config.favourite) { r.push(d.config.favourite.clone()) }
+    for x in d.offered.favourites { if holds(all, x) && !holds(r, x) { r.push(x.clone()) } }
+    r
+}
+/// `toggle` of `ReactionsSettingsBox`: adds a favourite or takes it away. After the quick one the next is the quick one, and the last one stays.
+fn Store.prefer(mut d: Store, what: tl.Reaction, mut out: app.Out) {
+    let now = d.favourites()
+    let is_quick = is_same(what, d.config.favourite)
+    // Also when the quick one is a custom emoji, which nobody could see or take away here.
+    if now.is_empty() || !holds(now, d.config.favourite) { return d.favour(what, mut out) }
+    if is_quick && now.len() < 2 || !holds(now, what) && now.len() >= MOST_FAVOURITES { return }
+    let is_new = !holds(d.offered.favourites, what) && !is_quick
+    d.offered.favourites.retain({ x => !is_same(x, what) && !(is_quick && is_same(x, now[1])) })
+    if is_quick { d.favour(now[1], mut out) } else if is_new { d.offered.favourites.push(what.clone()) }
+    out.keep(FAVOURITES, [text_of(x) for x in d.offered.favourites])
+}
+fn text_of(r: tl.Reaction) -> str { match r { .ReactionEmoji(x) => x.emoticon.shown(), _ => "" } }
+/// `Reactions::list(Type::Active)`: those that everybody can use now.
+pub fn Store.usual(d: Store) -> Vec<tl.Reaction> { [x.0.clone() for x in d.offered.all if x.1] }
+
+fn Store.got_offered(mut d: Store, t: OfferThen, a: net.Answer, mut out: app.Out) {
+    match t {
+        .Every(f) => {
+            d.offered.all_ticket = 0
+            match move try a.read(f) {
+                .Ok(.AvailableReactions(x)) => {
+                    d.offered.all_hash = x.hash
+                    d.offered.all = [(emoji_of(r.reaction.shown()), !r.is_inactive()) for r in x.reactions]
+                    // `defaultUpdated`
+                    d.ask_most_used(mut out)
+                    d.ask_last_used(mut out)
+                    d.ask_saved_tags(Room.whole(d.me), mut out)
+                },
+                .Ok(_) => {},
+                .Err(_) => d.offered.all_hash = 0,
+            }
+        },
+        .Top(f) => {
+            d.offered.top_ticket = 0
+            match move try a.read(f) {
+                .Ok(.Reactions(x)) => {
+                    d.offered.top_hash = x.hash
+                    d.offered.top = x.reactions.clone()
+                },
+                .Ok(_) => {},
+                .Err(_) => d.offered.top_hash = 0,
+            }
+        },
+        .Recent(f) => {
+            d.offered.recent_ticket = 0
+            match move try a.read(f) {
+                .Ok(.Reactions(x)) => {
+                    d.offered.recent_hash = x.hash
+                    d.offered.recent = x.reactions.clone()
+                    out.later("top", TOP_DELAY, .Data(out.at, .React(.Top)))
+                },
+                .Ok(_) => {},
+                .Err(_) => d.offered.recent_hash = 0,
+            }
+        },
+        .Favoured(f) => if d.config.favourite_ticket == f.id { d.config.favourite_ticket = 0 },
+        .Tags(f, room) => d.got_saved_tags(f, room, a),
+    }
+}
+pub fn emoji_of(text: str) -> tl.Reaction { .ReactionEmoji(tl.d.ReactionEmoji { emoticon: tl.Str.of(text) }) }
+
+/// `discussionPostOriginalSender`: the channel, if the message is its post in the group where people talk about it.
+fn Store.post_of(d: Store, peer: PeerId, m: Message) -> Option<PeerId> {
+    if d.about(peer).kind != .Supergroup { return .None }
+    let x = m.more.get()?
+    let f = x.fwd.get()?
+    match f.saved_from_peer { .Some(p) => if PeerId.of(p).is_channel() { .Some(PeerId.of(p)) } else { .None }, .None => .None }
+}
+
+/// `LookupPossibleReactions`: what can be added to this message, the favourites first.
+pub fn Store.offers(d: Store, peer: PeerId, id: i64) -> Vec<tl.Reaction> {
+    let out: Vec<tl.Reaction> = []
+    let .Some(m) = d.message(peer, id) else { return out }
+    if !d.can_react(peer, m) || d.has_tags(peer, m) { return out }
+    let from = d.post_of(peer, m) ?? peer
+    let on: Vec<tl.Reaction> = match m.reactions() { .Some(r) => [c.reaction.clone() for c in r.results], .None => [] }
+    // `UniqueReactionsLimit`
+    let kinds = match d.full.get(from) { .Some(f) => f.kinds.to_i64(), .None => 0 }
+    if kinds == 0 { kinds = d.config.int("reactions_uniq_max", 11) }
+    let is_full = on.len().to_i64() >= kinds
+    // Those of the list of all: the server also names some that are gone.
+    let ranked = [r.clone() for r in d.offered.top if d.is_offered(r)]
+    for r in d.offered.recent { if d.is_offered(r) { ranked.push(r.clone()) } }
+    for r in d.offered.all { if r.1 { ranked.push(r.0.clone()) } }
+    for r in ranked { if !holds(out, r) && (if is_full { holds(on, r) } else { d.allows(from, r) }) { out.push(r.clone()) } }
+    // A group can allow one that nobody else is offered any more, and a message can have it.
+    let rest = if is_full { on } else { match d.full.get(from) { .Some(f) => match f.reactions { .Some(xs) => xs.clone(), _ => [] }, .None => [] } }
+    for r in rest { if !holds(out, r) && d.is_offered(r) { out.push(r.clone()) } }
+    if !is_full { for i in 0..d.offered.favourites.len() { to_front(mut out, d.offered.favourites[d.offered.favourites.len() - 1 - i]) } }
+    to_front(mut out, d.config.favourite)
+    out
+}
+fn to_front(mut all: Vec<tl.Reaction>, r: tl.Reaction) {
+    if all.find_index({ x => is_same(x, r) }) is .Some(i) { if all.try_remove(i) is .Some(_) { let _ = try all.insert(0, r.clone()) } }
+}
+/// `resolveById`
+fn Store.is_offered(d: Store, r: tl.Reaction) -> bool { d.offered.all.any({ x => is_same(x.0, r) }) }
+fn Store.allows(d: Store, peer: PeerId, r: tl.Reaction) -> bool {
+    if peer.is_user() { return true }
+    match d.full.get(peer) { .Some(f) => match f.reactions { .Some(xs) => holds(xs, r), _ => true }, .None => false }
+}
+fn holds(xs: Vec<tl.Reaction>, r: tl.Reaction) -> bool { xs.any({ x => is_same(x, r) }) }
+/// `chosenReactions`: what this person has put on it.
+pub fn Store.chosen(d: Store, peer: PeerId, id: i64) -> Vec<tl.Reaction> { match d.message(peer, id) { .Some(m) => match m.reactions() { .Some(r) => chosen_of(r), .None => [] }, .None => [] } }

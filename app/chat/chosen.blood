@@ -1,0 +1,412 @@
+/// A message that the keys have chosen, and what they do with it: `history_inner_widget_accessibility.h`, `HistoryInner::keyPressEvent`.
+/// There one chooses only while a screen reader runs. Here everybody can, and the message has the frame of the keyboard.
+namespace chat
+
+/// Where a person is with the keys.
+struct Keys {
+    /// The message, or 0. It stays while the keyboard is elsewhere, and when it is gone no other takes its place by itself.
+    id: i64 = 0
+    /// The part of it that is meant, or the whole message.
+    part: Option<message.Point> = .None
+    /// Where selecting with Shift has begun, or 0.
+    origin: i64 = 0
+    /// The list has the keyboard, and one can see that.
+    is_on: bool = false
+    /// It had, and a menu or a box that was opened from here has it now.
+    stays: bool = false
+    /// What is chosen comes into view.
+    is_sought: bool = false
+    /// It was in view and stays there, whatever comes or changes around it, until the person moves the list.
+    holds: bool = false
+    /// Once the messages around this one have come, the one there is chosen: the first of all, or the last.
+    goal: Option<i64> = .None
+}
+@derive(Copy, Eq, Show) pub enum Way { Up, Down, PageUp, PageDown, First, Last }
+/// `there`: where the list begins in the window.
+pub enum Stroke {
+    /// The list has the keyboard now, or something that was opened from it, or neither.
+    Turned { is_on: bool, stays: bool }
+    Move { way: Way, extends: bool }
+    Part { is_right: bool }
+    Enter { there: Spot }
+    /// Plays the message, or selects it while others are.
+    Space { there: Spot }
+    Toggle
+    /// The menu of the part.
+    Menu { there: Spot }
+    Copy
+}
+
+/// The list that a person sees.
+pub fn app.OpenChat.shown(x: app.OpenChat) -> view State from { x } { match x.list.get_view(0) { .Some(s) => s, .None => x.s } }
+/// What the list does not know yet about the keyboard. `is_on`: it has it. `is_over`: a menu or a box lies over the chat.
+pub fn app.OpenChat.turned(x: app.OpenChat, is_on: bool, is_over: bool) -> Option<Msg> {
+    let k: view Keys = x.shown().keys
+    // What the mouse has selected holds the keyboard for Cmd+C and Esc. Nothing is chosen there before an arrow.
+    let is_on = is_on && (k.id != 0 || x.shown().picked is .None)
+    let stays = !is_on && is_over && (k.is_on || k.stays)
+    if k.is_on == is_on && k.stays == stays { .None } else { .Some(.Key(.Turned { is_on, stays })) }
+}
+
+/// The row that shows the chosen message.
+fn State.chosen(s: State) -> Option<u64> { if s.keys.id == 0 { .None } else { s.home(s.keys.id) } }
+/// Its part, if that is still there.
+fn State.chosen_part(s: State, d: data.Store) -> Option<message.Point> {
+    let (at, i) = (s.keys.part?, s.chosen()?)
+    if s.spot_of(d, i, at).is_some() { .Some(at) } else { .None }
+}
+
+fn State.stroke(mut s: State, mut d: data.Store, pack: lng.Pack, k: Stroke, mut out: app.Out) {
+    if k is .Turned { is_on, stays } {
+        let was = s.keys.is_on
+        s.keys.is_on = is_on
+        s.keys.stays = stays
+        if is_on && !was {
+            if s.chosen().is_none() { s.choose(s.start(d)) }
+            s.keys.is_sought = true
+            out.effects.push(.Announce { at: out.at })
+        }
+        return
+    }
+    // The pointer has nothing to do with it any more.
+    s.corner = reactions.Corner {}
+    s.drop_hint(mut out)
+    s.keys.is_on = true
+    match k {
+        .Turned { .. } => {},
+        .Move { way, extends } => if !s.move_chosen(mut d, pack, way, extends, mut out) { return },
+        .Part { is_right } => {
+            let Option.Some(i) = s.chosen() else { return }
+            let all = s.steps(d, i)
+            let was: Option<u64> = match s.keys.part { .Some(at) => all.find_index({ x => x == at }), .None => .None }
+            let now: Option<message.Point> = if is_right { all.get_cloned(match was { .Some(n) => std.num.min(n + 1, all.len() - 1), .None => 0 }) } else { match was { .Some(n) if n > 0 => .Some(all[n - 1]), _ => .None } }
+            if now == s.keys.part { return }
+            s.keys.part = now
+            s.keys.is_sought = true
+        },
+        .Enter { there } => {
+            if s.has_rows() { s.toggle_chosen(d) } else {
+                let .Some(i) = s.chosen() else { return }
+                let part = s.chosen_part(d)
+                if part.is_none() { part = s.main_part(d, i) }
+                if part is .Some(at) { return s.press_part(d, pack, i, at, there, mut out) }
+                let .Some(at) = [x for x in s.steps(d, i) if is_deed(x)].get_cloned(0) else { return }
+                s.keys.part = .Some(at)
+                s.keys.is_sought = true
+            }
+        },
+        .Space { there } => {
+            if s.has_rows() { s.toggle_chosen(d) } else {
+                let .Some(i) = s.chosen() else { return }
+                if s.placed(i) is .Some(p) && p.plays() { s.press_part(d, pack, i, .File, there, mut out) }
+                return
+            }
+        },
+        .Toggle => s.toggle_chosen(d),
+        .Menu { there } => {
+            let (.Some(i), .Some(at)) = (s.chosen(), s.chosen_part(d)) else { return }
+            let .Some(p) = s.spot_of(d, i, at) else { return }
+            return s.touch(d, pack, .Menu { x: p.x, y: p.y, at_x: there.x + p.x, at_y: there.y + p.y, has_cmd: false }, mut out)
+        },
+        .Copy => {
+            let .Some(i) = s.chosen() else { return }
+            return s.copy_rows(d, pack, s.messages_of(i), mut out)
+        },
+    }
+    out.effects.push(.Announce { at: out.at })
+}
+
+fn State.choose(mut s: State, i: Option<u64>) {
+    s.keys.id = match i { .Some(i) => s.rows[i].id, .None => 0 }
+    s.keys.part = .None
+    s.keys.is_sought = true
+}
+/// Where somebody begins who comes to the list: at the last selected message in view, at the first unread one, or at the last one.
+fn State.start(s: State, d: data.Store) -> Option<u64> {
+    let (last, bar, picked): (Option<u64>, Option<u64>, Option<u64>) = (.None, .None, .None)
+    let y = s.top
+    for i in s.first..std.num.min(s.end, s.rows.len()) {
+        if s.rows[i].under != 0 { continue }
+        if y < s.size.h && d.message(s.peer, s.rows[i].id).is_some() {
+            last = .Some(i)
+            if s.rows[i].lead.bar { bar = last }
+            if s.has_picked(s.rows[i].id) { picked = last }
+        }
+        y += s.rows[i].h
+    }
+    if picked.is_some() { picked } else if bar.is_some() { bar } else { last }
+}
+
+/// False when there is nothing to say: nobody has moved, or the messages there are still to come.
+fn State.move_chosen(mut s: State, mut d: data.Store, pack: lng.Pack, way: Way, extends: bool, mut out: app.Out) -> bool {
+    if s.rows.is_empty() { return false }
+    let was = s.chosen()
+    if was is .Some(i) && !extends && s.goes_on(i, way) {
+        s.keys.part = .None
+        s.scroll(mut d, if way == .PageUp { 0.0 - s.size.h } else { s.size.h } * 0.9, mut out)
+        return false
+    }
+    if !extends { match way {
+        // The messages at the other end may not be here.
+        .First if !s.shows.is_list() && !(s.range is .Some(r) && r.from == 0 && s.part == .Whole) => return s.choose_at(mut d, pack, if s.part == .Whole && d.old_group(s.peer).is_some() { data.OLD + 1 } else { 1 }, mut out),
+        .Last if !s.shows.is_list() && !(s.range is .Some(r) && r.till == data.END) => return s.choose_at(mut d, pack, data.END, mut out),
+        _ => {},
+    } }
+    // The message is gone: the next one in that direction, if a person still looks there.
+    let k = s.seek(s.keys.id)
+    let is_lost = was.is_none() && s.keys.id != 0 && k >= s.first && k <= s.end
+    let now: Option<u64> = match was {
+        .Some(i) => s.next(i, way),
+        .None if is_lost => match way { .Up | .PageUp => s.ahead(k), .Down | .PageDown => s.from_row(k), _ => s.next(0, way) },
+        .None => .None,
+    }
+    if now.is_none() { now = if was.is_some() { was } else { s.start(d) } }
+    let .Some(now) = now else { return false }
+    if extends { s.extend_to(d, was, now) } else { s.keys.origin = 0 }
+    let has_moved = was != .Some(now) || s.keys.part.is_some() || extends
+    s.choose(.Some(now))
+    has_moved
+}
+/// A message that is higher than the window is read page by page before the next one comes.
+fn State.goes_on(s: State, i: u64, way: Way) -> bool {
+    if i < s.first || i >= s.end || s.rows[i].h <= s.size.h { return false }
+    let y = s.top_of(i)
+    match way { .PageUp => y < -1.0, .PageDown => y + s.rows[i].h > s.size.h + 1.0, _ => false }
+}
+/// This row, or the next one that a person sees.
+fn State.from_row(s: State, k: u64) -> Option<u64> { if k < s.rows.len() && s.rows[k].under == 0 { .Some(k) } else { s.behind(k) } }
+/// None at the end.
+fn State.next(s: State, i: u64, way: Way) -> Option<u64> {
+    match way {
+        .Up => s.ahead(i),
+        .Down => s.behind(i),
+        .First => s.from_row(0),
+        .Last => s.ahead(s.rows.len()),
+        .PageUp | .PageDown => {
+            let (at, h) = (i, 0.0f32)
+            while (if way == .PageUp { s.ahead(at) } else { s.behind(at) }) is .Some(k) {
+                h += s.rows[k].height()
+                if h > s.size.h && at != i { break }
+                at = k
+            }
+            if at == i { .None } else { .Some(at) }
+        },
+    }
+}
+fn State.choose_at(mut s: State, mut d: data.Store, pack: lng.Pack, id: i64, mut out: app.Out) -> bool {
+    s.keys.goal = .Some(id)
+    s.keys.origin = 0
+    s.open(mut d, pack, id, mut out)
+    false
+}
+/// The messages around `id` are here.
+fn State.choose_goal(mut s: State, id: i64, mut out: app.Out) {
+    let goal = move std.mem.replace(mut s.keys.goal, .None)
+    if goal != .Some(id) || s.rows.is_empty() { return }
+    s.choose(.Some(if id == data.END { s.rows.len() - 1 } else { 0 }))
+    if s.keys.is_on { out.effects.push(.Announce { at: out.at }) }
+}
+
+/// `extendAccessibilitySelection`, for each message on the way.
+fn State.extend_to(mut s: State, d: data.Store, was: Option<u64>, now: u64) {
+    if !s.can_pick(d) { return }
+    let ids = s.picked_ids()
+    let .Some(was) = was else {
+        s.keys.origin = s.rows[now].id
+        s.pick(d, mut ids, now, true)
+        return s.picked = rows_of(ids)
+    }
+    if s.keys.origin == 0 || ids.is_empty() || s.home(s.keys.origin).is_none() { s.keys.origin = s.rows[was].id }
+    let start = s.home(s.keys.origin) ?? was
+    let at = was
+    while at != now {
+        let .Some(k) = (if now > at { s.behind(at) } else { s.ahead(at) }) else { break }
+        if far(k, start) > far(at, start) {
+            if at == start { s.pick(d, mut ids, at, true) }
+            s.pick(d, mut ids, k, true)
+        } else { s.pick(d, mut ids, at, false) }
+        at = k
+    }
+    s.picked = rows_of(ids)
+}
+/// The message of a row, or its album.
+fn State.messages_of(s: State, i: u64) -> Vec<i64> { if s.rows[i].album.is_empty() { [s.rows[i].id] } else { s.rows[i].album.clone() } }
+fn State.toggle_chosen(mut s: State, d: data.Store) {
+    let .Some(i) = s.chosen() else { return }
+    let ids = s.picked_ids()
+    let all = s.messages_of(i)
+    let adds = all.any({ x => !ids.contains(x) })
+    if adds && !s.can_pick(d) { return }
+    s.pick(d, mut ids, i, adds)
+    s.picked = rows_of(ids)
+    s.keys.origin = 0
+    s.keys.part = .None
+}
+
+// -- The parts
+
+/// Where a part stands in the message of row `i`.
+fn State.place_of(s: State, i: u64, at: message.Point) -> ui.Rect {
+    match s.placed(i) { .Some(p) => match at { .Share => share.place(p), .Original => s.original_at(p), _ => p.where_is(at) }, .None => ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+}
+/// A place in the list where a click is on this part. None if a click does nothing with it now.
+fn State.spot_of(s: State, d: data.Store, i: u64, at: message.Point) -> Option<Spot> {
+    if i < s.first || i >= s.end { return .None }
+    let (m, p) = (s.said(d, i)?, s.placed(i)?)
+    let (x, y) = match at { .Share | .Original => match s.place_of(i, at) { r => (r.x + r.w / 2.0, r.y + r.h / 2.0) }, _ => p.spot_of(m, at, s.shows_spoilers(s.beside(i, m.id)))? }
+    let here = Spot { x, y: s.top_of(i) + s.rows[i].lead.height() + y }
+    if s.under(d, here.x, here.y) is .Some((point, k, _)) && point == at && k == i && (s.is_door(d, i, at) || at == .Text && p.alone.is_some()) { .Some(here) } else { .None }
+}
+fn State.steps(s: State, d: data.Store, i: u64) -> Vec<message.Point> {
+    let (.Some(m), .Some(p)) = (s.said(d, i), s.placed(i)) else { return [] }
+    let all = p.steps(m, s.shows_spoilers(s.beside(i, m.id)))
+    all.push(.Share)
+    all.push(.Original)
+    [x for x in all if s.spot_of(d, i, x).is_some()]
+}
+/// What a message is for, and not what stands around it.
+fn is_deed(at: message.Point) -> bool { match at { .Name | .Face | .Badge | .Source | .Answer | .Reaction(_) | .Share | .Original | .Check | .CheckHint | .CheckMark(_) => false, _ => true } }
+/// What Return does with the whole message: its picture or file, or the only thing that can be opened. Nobody votes or presses a
+/// button of a bot before they have heard which one it is.
+fn State.main_part(s: State, d: data.Store, i: u64) -> Option<message.Point> {
+    let all = [x for x in s.steps(d, i) if is_deed(x)]
+    if all.find_index({ x => match x { .Photo(_) | .File | .Film | .Card => true, _ => false } }) is .Some(k) { return .Some(all[k]) }
+    if all.any({ x => match x { .Key(_) | .Choice(_) | .Ballot | .CardAdd => true, _ => false } }) { return .None }
+    // The page of a link is the link once more.
+    if all.contains(.Page) && s.said(d, i) is .Some(m) && m.sheet() is .Some(w) { if shows_url(m, w.url.shown()) && all.len() == 2 { return .Some(.Page) } }
+    if all.len() == 1 { .Some(all[0]) } else { .None }
+}
+/// The same as a click there.
+fn State.press_part(mut s: State, d: data.Store, pack: lng.Pack, i: u64, at: message.Point, there: Spot, mut out: app.Out) {
+    let .Some(p) = s.spot_of(d, i, at) else { return }
+    let was = std.mem.replace(mut s.last, p)
+    s.press(d, p.x, p.y, 1, ui.Mods {})
+    s.release(d, pack, Spot { x: there.x + p.x, y: there.y + p.y }, mut out)
+    s.last = was
+}
+
+// -- The place in the window
+
+/// From above to below in the row: what has to be seen of what is chosen.
+fn State.chosen_span(s: State, i: u64) -> (f32, f32) {
+    if s.keys.part is .Some(at) { match s.place_of(i, at) { r => if r.h > 0.0 {
+        let y = s.rows[i].lead.height() + r.y
+        return (std.num.max(y - MARGIN, 0.0), std.num.min(y + r.h + MARGIN, s.rows[i].h))
+    } } }
+    (0.0, s.rows[i].h)
+}
+const MARGIN: f32 = 12.0
+fn State.sees_chosen(s: State) -> bool {
+    let .Some(i) = s.chosen() else { return false }
+    if i < s.first || i >= s.end { return false }
+    let (from, till) = s.chosen_span(i)
+    let y = s.top_of(i)
+    // Of something higher than the window a part is enough.
+    if till - from > s.size.h { y + from < s.size.h - MARGIN && y + till > MARGIN } else { y + from >= -1.0 && y + till <= s.size.h + 1.0 }
+}
+/// After `stand`.
+fn State.stand_chosen(mut s: State, d: data.Store, pack: lng.Pack, f: message.Frame) needs { parts.text.Shaper } {
+    // The messages have come after the keyboard.
+    if s.keys.is_on && s.keys.id == 0 { s.choose(s.start(d)) }
+    if s.bring_chosen(d, pack, f) { s.stand(d, pack, f) }
+    s.keys.holds = s.keys.is_on && s.sees_chosen()
+}
+/// Moves the list no further than it has to. True when it has to stand again.
+fn State.bring_chosen(mut s: State, d: data.Store, pack: lng.Pack, f: message.Frame) -> bool needs { parts.text.Shaper } {
+    let wants = std.mem.replace(mut s.keys.is_sought, false) || s.keys.holds && s.keys.is_on && !s.sees_chosen()
+    if !wants || s.size.h <= 0.0 { return false }
+    let .Some(i) = s.chosen() else { return false }
+    let h = s.measure(d, pack, f, i)
+    let (from, till) = s.chosen_span(i)
+    let is_high = till - from > s.size.h
+    if i >= s.first && i < s.end {
+        let y = s.top_of(i)
+        if y + from >= 0.0 && (if is_high { y + from < MARGIN } else { y + till <= s.size.h }) { return false }
+        if y + from >= 0.0 && !is_high { return s.stand_at(i, till - s.size.h) }
+    } else if i >= s.end && !is_high { return s.stand_at(i, std.num.min(till, h) - s.size.h) }
+    s.stand_at(i, from)
+}
+fn State.stand_at(mut s: State, i: u64, within: f32) -> bool {
+    s.is_centred = false
+    s.at = if s.behind(i).is_none() && within > 0.0 - s.size.h && s.keys.part.is_none() && s.rows[i].h <= s.size.h { .None } else { .Some((s.rows[i].id, within)) }
+    true
+}
+
+// -- What a person sees and hears
+
+/// Where the list begins in its window.
+fn State.corner_in(s: State, a: app.State, at: app.At) -> Spot {
+    Spot { x: a.chat_end(at) - s.size.w, y: shell.bar(a, at) + HEAD + search.tags_height(a, at) + s.stranger.height() + if s.pins.is_shown { PIN_BAR } else { 0.0 } }
+}
+/// The frame of the keyboard goes around the message, not around the list. It lies over the rows: the colour of a selected one would cover it.
+fn State.draw_frame(s: State, d: data.Store, mut v: ui.View<app.Msg>) {
+    if !s.keys.is_on { return }
+    let .Some(i) = s.chosen() else { return }
+    if i < s.first || i >= s.end { return }
+    let .Some(p) = s.placed(i) else { return }
+    let part = s.chosen_part(d)
+    let r = match part { .Some(at) => s.place_of(i, at), .None => p.whole() }
+    let y = s.top_of(i) + s.rows[i].lead.height() + r.y
+    v.stack("chosen", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.decorative()
+        v.stack("at", ui.Box { w: .Hug, pad: ui.Insets { left: r.x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.decorative()
+            v.stack("frame", ui.Box { w: .Fixed(r.w), h: .Fixed(r.h), style: v.style(ui.Style { radius: if part.is_some() { 6.0 } else { 14.0 }, focus_for: list_id() }) }) { mut v => v.decorative() }
+        }
+    }
+}
+/// Right after the list. Only the box that has the keyboard hears these.
+fn State.draw_strokes(s: State, a: app.State, d: data.Store, at: app.At, mut v: ui.View<app.Msg>) {
+    let (none, shift) = (ui.Mods {}, ui.Mods { shift: true })
+    for (key, way) in [(ui.KeyIn.Up, Way.Up), (ui.KeyIn.Down, Way.Down)] {
+        stroke(mut v, key, none, at, .Move { way, extends: false })
+        stroke(mut v, key, shift, at, .Move { way, extends: true })
+    }
+    if !s.keys.is_on { return }
+    for (key, way) in [(ui.KeyIn.PageUp, Way.PageUp), (ui.KeyIn.PageDown, Way.PageDown), (ui.KeyIn.Home, Way.First), (ui.KeyIn.End, Way.Last)] {
+        stroke(mut v, key, none, at, .Move { way, extends: false })
+        stroke(mut v, key, shift, at, .Move { way, extends: true })
+    }
+    let there = s.corner_in(a, at)
+    for (key, is_right) in [(ui.KeyIn.Left, false), (ui.KeyIn.Right, true)] { stroke(mut v, key, none, at, .Part { is_right }) }
+    stroke(mut v, .Space, none, at, .Space { there })
+    stroke(mut v, .Space, shift, at, .Toggle)
+    if s.picked is .None { stroke(mut v, .Char { ch: 'c' }, ui.Mods { cmd: true }, at, .Copy) }
+    let menu: Option<app.Msg> = if s.chosen_part(d).is_some() { .Some(.Chat(at, .Key(.Menu { there }))) } else { match s.chosen() { .Some(i) => s.asks_chosen(a, d, at, i), .None => .None } }
+    if menu is .Some(m) {
+        // What macOS has for a menu, what opens the menu of a chat in the list, and the key of other systems.
+        let keys: Vec<(ui.KeyIn, ui.Mods)> = [(.Enter, ui.Mods { ctrl: true }), (.Space, ui.Mods { ctrl: true }), (.Char { ch: '\\' }, ui.Mods { cmd: true }), (.F { n: 10 }, ui.Mods { ctrl: true }), (.F { n: 10 }, shift)]
+        for (key, mods) in keys { v.on_key(key, mods, m.clone()) }
+    }
+    // A message with nothing to open has its menu.
+    let is_plain = match s.chosen() { .Some(i) => !s.has_rows() && s.chosen_part(d).is_none() && !s.steps(d, i).any({ x => is_deed(x) }), .None => false }
+    if is_plain && menu is .Some(m) { v.on_key(.Enter, none, m.clone()) } else { stroke(mut v, .Enter, none, at, .Enter { there }) }
+    // First the selection ends. Where nobody can write, Esc does what it does elsewhere.
+    if s.picked is .None && s.shows.has_field() && a.placed(at) is .Some(k) && a.open[k].field.takes_keys(d) { v.on_key(.Escape, none, .Compose(at, .Focus)) }
+}
+/// Its menu begins at the message, and not in the middle of the chat.
+fn State.asks_chosen(s: State, a: app.State, d: data.Store, at: app.At, i: u64) -> Option<app.Msg> {
+    let (q, r) = (s.asks_at(a, d, at, i)?, s.placed(i)?.whole())
+    .Some(.Actions(at, .Open(actions.Ask { x: s.corner_in(a, at).x + r.x + r.w / 2.0, ..q })))
+}
+fn stroke(mut v: ui.View<app.Msg>, key: ui.KeyIn, mods: ui.Mods, at: app.At, move k: Stroke) { v.on_key(key, mods, .Chat(at, .Key(move k))) }
+
+/// What a screen reader says of what is chosen at a place, and "" if nothing is. The frame is ours, so the system knows nothing of it.
+pub fn chosen_words(a: app.State, at: app.At) -> str {
+    let .Some(k) = a.placed(at) else { return "" }
+    let s: view State = a.open[k].shown()
+    let d = a.data(at)
+    let .Some(i) = s.chosen() else { return "" }
+    let (.Some(m), .Some(p)) = (d.message(s.peer, s.rows[i].id), s.placed(i)) else { return "" }
+    let peer = s.from(d, s.rows[i].id)
+    if s.chosen_part(d) is .Some(x) { return match s.said(d, i) { .Some(said) => p.names(a, d, peer, m, said, x), .None => "" } }
+    let all: Vec<str> = []
+    if s.rows[i].lead.bar { all.push(lng.unread_bar_some.now(a.pack).to_owned()) }
+    if s.picked is .Rows(ids) {
+        if ids.contains(s.rows[i].id) { all.push("✓") }
+        all.push(picked_count(a.pack, ids.len()))
+    }
+    all.push(message.spoken(a, d, peer, m, [real(x) for x in s.rows[i].album]))
+    std.text.join(all, ", ")
+}
+fn picked_count(pack: lng.Pack, n: u64) -> str { lng.MediaSelectedMessage { count: lng.Count.of(n.to_i64()) }.now(pack) }

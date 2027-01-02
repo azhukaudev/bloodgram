@@ -1,0 +1,270 @@
+/// vectors.txt holds the cases of Telegram/SourceFiles/tests/test_mtproto_aes.cpp, made by fixtures/gen.cpp
+/// with the functions of OpenSSL that test calls. numbers.txt comes from Python, see fixtures/gen_numbers.py.
+namespace native.crypto
+
+/// The part of std::mt19937 that rebuilds the inputs of the C++ test.
+struct Mt { s: [u32; 624], at: u64 }
+
+@overflow(wrap)
+fn Mt.new(seed: u32) -> Mt {
+    let m = Mt { s: [0u32; 624], at: 624 }
+    m.s[0] = seed
+    for i in 1..624 { m.s[i] = 1812433253u32 * (m.s[i - 1] ^ (m.s[i - 1] >> 30)) + i.to_u32() }
+    m
+}
+
+@overflow(wrap)
+fn Mt.next(mut m: Mt) -> u32 {
+    if m.at == 624 {
+        for i in 0..624 {
+            let y = (m.s[i] & 0x80000000) | (m.s[(i + 1) % 624] & 0x7fffffff)
+            m.s[i] = m.s[(i + 397) % 624] ^ (y >> 1) ^ (if y & 1 == 1 { 0x9908b0dfu32 } else { 0 })
+        }
+        m.at = 0
+    }
+    let y = m.s[m.at]
+    m.at += 1
+    y = y ^ (y >> 11)
+    y = y ^ ((y << 7) & 0x9d2c5680)
+    y = y ^ ((y << 15) & 0xefc60000)
+    y ^ (y >> 18)
+}
+
+fn generate(size: u64, seed: u32) -> Vec<u8> {
+    let m = Mt.new(seed)
+    let r = Vec.with_capacity<u8>(size)
+    for _ in 0..size { r.push((m.next() & 255).to_u8()) }
+    r
+}
+
+fn hex(s: str) -> Vec<u8> fails { std.Malformed } {
+    if s == "-" { Vec.new<u8>() } else { std.enc.hex_decode_vec(s)? }
+}
+
+fn number(s: str) -> u32 fails { std.Malformed, std.Overflow } { std.num.parse_u64(s)?.to_u32() }
+
+fn ige_matches(f: Vec<str>) -> bool needs { Sys } fails { std.Malformed, std.Overflow, CryptoFailed } {
+    let seed = number(f[2])?
+    let key = generate(32, seed * 4 + 1)
+    let iv = generate(32, seed * 4 + 2)
+    let data = generate(std.num.parse_u64(f[1])?, seed * 4 + 3)
+    if f[0] == "E" { ige_encrypt(key, iv, mut data)? } else { ige_decrypt(key, iv, mut data)? }
+    std.enc.hex_str(sha256(data)) == f[3]
+}
+
+fn ctr_matches(f: Vec<str>) -> bool needs { Sys } fails { std.Malformed, std.Overflow, CryptoFailed } {
+    let seed = number(f[2])?
+    let sizes = [std.num.parse_u64(s)? for s in f[3].split(",")]
+    let total: u64 = 0
+    for s in sizes { total += s }
+    let c = Ctr.new(generate(32, seed * 2 + 1), hex(f[1])?)
+    let data = generate(total, seed * 2 + 2)
+    let at: u64 = 0
+    for n in sizes {
+        c.xor(mut data.items.slice_mut(at, at + n))?
+        at += n
+    }
+    // Used-up keystream is not part of the state.
+    let state = c.state
+    let used = state[32].to_u64()
+    for i in 0..16 { if used == 0 || i < used { state[16 + i] = 0 } }
+    std.enc.hex_str(sha256(data)) == f[4] && std.enc.hex_str(state) == f[5]
+}
+
+fn power_matches(f: Vec<str>) -> bool needs { Sys } fails { std.Malformed, CryptoFailed } {
+    std.enc.hex_str(mod_exp(hex(f[1])?, hex(f[2])?, hex(f[3])?)?) == f[4]
+}
+
+@tag("slow")
+test "1,098 vectors of the original's AES test and of key agreement" {
+    provide { std.sys.SystemFs, Sys } {
+        let count: u64 = 0
+        for line in std.sys.Fs.read_text("pkg/native/crypto/fixtures/vectors.txt")?.lines() {
+            let f = line.split(" ")
+            let good = match f[0] {
+                "E" | "D" => ige_matches(f)?,
+                "C" => ctr_matches(f)?,
+                "M" => power_matches(f)?,
+                _ => false,
+            }
+            if !good { std.test.fail_msg(line) }
+            count += 1
+        }
+        assert count == 1098
+    }
+}
+
+fn number_matches(f: Vec<str>) -> bool needs { Sys } fails { std.Malformed, std.Overflow, CryptoFailed } {
+    let out = Vec.filled(256, 0u8)
+    match f[0] {
+        "P" => return power_matches(f)?,
+        "S" => {
+            let p = hex(f[4])?
+            let g_b = srp_base(hex(f[1])?, hex(f[2])?, hex(f[3])?, p)?
+            if g_b[..] != hex(f[5])?[..] { return false }
+            return std.enc.hex_str(srp_secret(g_b, hex(f[6])?, hex(f[7])?, hex(f[8])?, p)?) == "${"0".repeat(512 - f[9].len())}${f[9]}"
+        },
+        "R" => {
+            let k = RsaKey { n: hex(f[1])?, e: hex(f[2])? }
+            let input = hex(f[3])?
+            return std.enc.hex_str(k.encrypt(input)?) == f[4] && std.enc.hex_str(k.decrypt(input)?) == f[4]
+        },
+        "K1" => pbkdf2_sha1(hex(f[1])?, hex(f[2])?, number(f[3])?, mut out)?,
+        "K5" => pbkdf2_sha512(hex(f[1])?, hex(f[2])?, number(f[3])?, mut out)?,
+        "Y" => scrypt(hex(f[1])?, hex(f[2])?, number(f[3])?.to_u64(), number(f[4])?.to_u64(), number(f[5])?.to_u64(), 192 * 1024 * 1024, mut out)?,
+        "A" => argon2id(hex(f[1])?, hex(f[2])?, number(f[3])?, number(f[4])?, number(f[5])?, mut out)?,
+        _ => return false,
+    }
+    std.enc.hex_str(out) == f[f.len() - 1]
+}
+
+@tag("slow")
+test "powers, SRP, raw RSA and key derivation equal Python's" {
+    provide { std.sys.SystemFs, Sys } {
+        let count: u64 = 0
+        for line in std.sys.Fs.read_text("pkg/native/crypto/fixtures/numbers.txt")?.lines() {
+            if !number_matches(line.split(" "))? { std.test.fail_msg(line) }
+            count += 1
+        }
+        assert count == 43
+    }
+}
+
+test "ige goes on from the last two blocks" {
+    provide { Sys } {
+        for split in [16u64, 1024, 1072] {
+            let plain = generate(split + 2080, 0x1ce)
+            let key = generate(32, 1)
+            let iv = generate(32, 2)
+            let whole = plain.clone()
+            ige_encrypt(key, iv, mut whole)?
+            let parts = plain.clone()
+            ige_encrypt(key, iv, mut parts.items.slice_mut(0, split))?
+            let next = parts[split - 16..split].to_vec()
+            for b in plain[split - 16..split] { next.push(b) }
+            ige_encrypt(key, next, mut parts.items.slice_mut(split, plain.len()))?
+            assert parts[..] == whole[..]
+            ige_decrypt(key, iv, mut whole)?
+            assert whole[..] == plain[..]
+        }
+    }
+}
+
+test "published vectors" {
+    provide { Sys } {
+        // FIPS 180-2, RFC 4231 case 2, RFC 7748 section 6.1, SP 800-38A F.2.5
+        assert std.enc.hex_str(sha1("abc")) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+        assert std.enc.hex_str(sha1("")) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+        assert std.enc.hex_str(sha256("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert std.enc.hex_str(sha512("abc")) == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        assert std.enc.hex_str(hmac_sha256("Jefe", "what do ya want for nothing?")) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        let secret: [u8; 32] = [0u8; 32]
+        let bytes = hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")?
+        for i in 0..32 { secret[i] = bytes[i] }
+        assert std.enc.hex_str(x25519_public(secret)?) == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        let key = hex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")?
+        let iv = hex("000102030405060708090a0b0c0d0e0f")?
+        let block = hex("6bc1bee22e409f96e93d7e117393172a")?
+        cbc_encrypt(key, iv, mut block)?
+        assert std.enc.hex_str(block) == "f58c4c04d6e5f1ba779eabfb5f7bfbd6"
+        cbc_decrypt(key, iv, mut block)?
+        assert std.enc.hex_str(block) == "6bc1bee22e409f96e93d7e117393172a"
+    }
+}
+
+test "both PEM formats give the same key" {
+    let pkcs1 = """
+        -----BEGIN RSA PUBLIC KEY-----
+        MIIBCgKCAQEA3m9KoNHOneYyqff5Lf3pg3uUCwyvjuSvjdKVjpKT824wbQgl9KGr
+        OKLLxIOmM05AKatETd0c5Bmr319GKPxSHUXPU985dUQ3uNT3kNf3exX3HLwIWY/7
+        cVeaR+Qs+woka/KcGy6qKgGIS7q+6FSC2OT5KIR3T2pm2srxiIkUH+RtZYlH4nvN
+        RnGYgAKm4GBjrqnh5ZNM3NofAlbt+XsmDbH7I3qhCCOTxaHevJc7RFG4Qb+0nnXL
+        HemZG3spCM5S27G1KX5GOPwKMdP8SSyrCqp84Q7QDPx8FY5ZBIG6F+L9E5V4m0nB
+        bbOOjhw8WjbWlf4sxxLfDpmC6fbBnIQjcQIDAQAB
+        -----END RSA PUBLIC KEY-----
+        """
+    let spki = """
+        -----BEGIN PUBLIC KEY-----
+        MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3m9KoNHOneYyqff5Lf3p
+        g3uUCwyvjuSvjdKVjpKT824wbQgl9KGrOKLLxIOmM05AKatETd0c5Bmr319GKPxS
+        HUXPU985dUQ3uNT3kNf3exX3HLwIWY/7cVeaR+Qs+woka/KcGy6qKgGIS7q+6FSC
+        2OT5KIR3T2pm2srxiIkUH+RtZYlH4nvNRnGYgAKm4GBjrqnh5ZNM3NofAlbt+Xsm
+        DbH7I3qhCCOTxaHevJc7RFG4Qb+0nnXLHemZG3spCM5S27G1KX5GOPwKMdP8SSyr
+        Cqp84Q7QDPx8FY5ZBIG6F+L9E5V4m0nBbbOOjhw8WjbWlf4sxxLfDpmC6fbBnIQj
+        cQIDAQAB
+        -----END PUBLIC KEY-----
+        """
+    provide { Sys } {
+        let a = RsaKey.from_pem(pkcs1)?
+        let b = RsaKey.from_pem(spki)?
+        let n = std.enc.hex_str(a.n)
+        assert n.len() == 512 && n.starts_with("de6f4aa0d1ce9de6") && n.ends_with("c19c842371")
+        assert std.enc.hex_str(a.e) == "010001"
+        assert a.n[..] == b.n[..] && a.e[..] == b.e[..]
+        assert (try RsaKey.from_pem("no key")).is_err()
+        assert (try RsaKey.from_pem("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----")).is_err()
+    }
+}
+
+test "bad sizes are errors" {
+    provide { Sys } {
+        let key = generate(32, 1)
+        let data = generate(17, 2)
+        assert (try ige_encrypt(key, key, mut data)).is_err()
+        assert (try ige_decrypt(key, key, mut data)).is_err()
+        assert (try cbc_encrypt(key, key, mut data)).is_err()
+        // An even modulus, and a key that is not 2048 bits.
+        assert (try mod_exp([3], [5], [8])).is_err()
+        assert (try RsaKey { n: Vec.filled(255, 255u8), e: [3] }.encrypt(Vec.filled(256, 0u8))).is_err()
+    }
+}
+
+/// Zero, one more and one less than what somebody expects.
+const LENGTHS: [u64; 11] = [0, 1, 15, 16, 17, 31, 32, 33, 255, 256, 257]
+
+fn of_length(n: u64) -> Vec<u8> { Vec.filled(n, 0x5au8) }
+
+/// Past the checks in Blood, because the door has to hold alone. `tools/sanitize` sees who reads or writes behind an end.
+test "no length leads the door out of its memory" {
+    provide { Sys } {
+        for a in LENGTHS {
+            for b in LENGTHS {
+                let (x, y) = (of_length(a), of_length(b))
+                for c in LENGTHS {
+                    let out = of_length(c)
+                    let fits = a == 32 && b == 32 && c % 16 == 0
+                    assert (Sys.c_ige_encrypt(x, y, mut out) == 0) == fits && (Sys.c_ige_decrypt(x, y, mut out) == 0) == fits
+                    for way in [0u32, 1] { assert (Sys.c_cbc(x, y, way, mut out) == 0) == (a == 32 && b == 16 && c % 16 == 0) }
+                    let state = of_length(b)
+                    if b == 33 { state[32] = 7 }
+                    assert (Sys.c_ctr_xor(x, mut state, mut out) == 0) == (a == 32 && b == 33)
+                    assert (Sys.c_hmac_sha256(x, y, mut out) == 0) == (c == 32)
+                    for which in [0u32, 1] { let _ = Sys.c_pbkdf2(x, y, 2, which, mut out) }
+                    let _ = Sys.c_mod_exp(x, y, x, mut out)
+                    let _ = Sys.c_srp_base(x, y, x, y, mut out)
+                    let _ = Sys.c_srp_secret(x, y, x, y, x, mut out)
+                    let _ = Sys.c_rsa_raw(x, y, 0, out.clone(), mut out)
+                    let _ = Sys.c_rsa_raw(x, [1, 0, 1], 1, y, mut out)
+                }
+                assert (Sys.c_sha1(x, mut y) == 0) == (b == 20) && (Sys.c_sha256(x, mut y) == 0) == (b == 32)
+                assert (Sys.c_sha512(x, mut y) == 0) == (b == 64) && (Sys.c_x25519_public(x, mut y) == 0) == (a == 32 && b == 32)
+                assert Sys.c_rsa_read_pem(x, 0, mut y) == -1 && Sys.c_rsa_read_pem(x, 1, mut y) == -1
+                let out = of_length(b)
+                let _ = Sys.c_scrypt(x, y, 16, 1, 1, 1 << 20, mut out)
+                let _ = Sys.c_argon2id(x, y, 32, 1, 1, mut out)
+            }
+            let _ = Sys.c_is_prime(of_length(a))
+        }
+    }
+}
+
+test "primes" {
+    provide { Sys } {
+        let p = hex("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed")?
+        p[0] = 0x7f
+        assert is_prime(p)
+        p[31] = 0xef
+        assert !is_prime(p)
+        assert !is_prime([])
+    }
+}

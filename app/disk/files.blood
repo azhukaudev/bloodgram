@@ -1,0 +1,248 @@
+/// The folder of the program and what lies in it.
+///
+///     key                the key of all files that are not `Key.known`, closed with the passcode
+///     values/HASH        what the program keeps
+///     1/keys             one account: who, which data centre, its keys. The folder is an account only while this can be read
+///     1/values/HASH      what the account keeps
+///     1/cache/NAME       what was loaded once: transfer/cache.blood
+///     1/open/NAME        what another program was to open, as it is. Gone with the next start
+///     NAME.bad-1         a file that could not be read. Nobody deletes it
+///
+/// There is no list of accounts: with one, two files could say different things after a crash. Signing in and signing out are
+/// one step of the file system each, that of `keys`.
+namespace disk
+
+/// `.Busy`: another Bloodgram has the folder. `.Passcode`: this one does not open it.
+@derive(Copy, Eq, Show) pub enum Refused { Busy, Passcode }
+
+/// What `Account::serializeMtpAuthorization` writes.
+@derive(std.Json, Eq, Show) pub struct Login {
+    /// 0 until somebody has signed in, and after they signed out.
+    pub user: u64 = 0
+    /// The digits of the number.
+    pub phone: str = ""
+    /// The main data centre, 0 if there is none yet.
+    pub home: i32 = 0
+    pub keys: Vec<DcKey> = []
+    /// The server has to forget these.
+    pub dying: Vec<DcKey> = []
+}
+/// Signed out. The account is here until the server has forgotten its keys.
+pub fn Login.is_over(x: Login) -> bool { x.user == 0 && x.keys.is_empty() }
+/// `bytes` are 256, as hex.
+@derive(std.Json, Eq, Show) pub struct DcKey { pub dc: i32, pub bytes: str }
+
+/// Everything the thread that writes needs to know.
+pub struct Folder { path: str, key: Key }
+
+/// What was in the folder. The number of an account in `values` is its place in `logins`.
+pub struct Start {
+    pub logins: Vec<(u64, Login)> = []
+    pub values: Values = Values {}
+    /// So many accounts could not be read. Tell the person.
+    pub lost: u64 = 0
+    /// The highest number of a folder.
+    top: u64 = 0
+}
+
+const PRIVATE_DIR: u32 = 448
+const PRIVATE_FILE: u32 = 384
+
+/// Reads everything. The caller holds the lock.
+fn Folder.read(path: str, passcode: str) -> (Folder, Start) needs { std.sys.Fs, std.sys.Random, native.crypto.Sys } fails { std.sys.IoError, Refused } {
+    let f = Folder { path: path.clone(), key: Key.known() }
+    sweep(path)?
+    // The key of the program's own values is known.
+    let s = Start {}
+    f.read_values(.None, .None, mut s)?
+    f.key = f.read_key(passcode)?
+    let numbers = Vec.new<u64>()
+    for e in std.sys.Fs.list(path)? { if e.kind == .Dir { if number_of(e.name) is .Some(n) { numbers.push(n) } } }
+    numbers.sort()
+    for n in numbers {
+        s.top = n
+        let place = "$n/keys"
+        let has_file = std.sys.Fs.exists("$path/$place")?
+        let login: Option<Login> = .None
+        if f.open_file(f.key, place)? is .Some(text) {
+            login = (try std.json.decode<Login>(text)).ok()
+            if login.is_none() { set_aside("$path/$place")? }
+        }
+        if move login is .Some(x) {
+            sweep("$path/$n")?
+            if x.is_over() { f.drop_rest(n)? }
+            // Nobody should be kept from the program by what stays here.
+            let _ = try drop_dir("$path/$n/open")
+            s.logins.push((n, move x))
+            f.read_values(.Some(n), .Some(s.logins.len() - 1), mut s)?
+        } else if has_file { s.lost += 1 } else if !has_bad("$path/$n")? {
+            // Signed out, and the program ended before the rest was gone.
+            std.sys.Fs.remove_tree("$path/$n")?
+        }
+    }
+    (move f, move s)
+}
+
+/// `1`, but not `01` or `+1`.
+fn number_of(name: str) -> Option<u64> {
+    let .Some(n) = (try std.num.parse_u64(name)).ok() else { return .None }
+    if "$n" == name && n > 0 { .Some(n) } else { .None }
+}
+
+fn Folder.read_key(f: Folder, passcode: str) -> Key needs { std.sys.Fs, std.sys.Random, native.crypto.Sys } fails { std.sys.IoError, Refused } {
+    if f.open_file(Key.known(), "key")? is .Some(text) {
+        if move (try std.json.decode<Lock>(text)).ok() is .Some(lock) {
+            for w in lock.ways { if move w.open(passcode) is .Some(k) { return k } }
+            fail .Passcode
+        }
+        set_aside("${f.path}/key")?
+    }
+    let k = Key.random()?
+    write_new("${f.path}/key", Key.known().seal("key", std.bytes.of_str(std.json.encode(Lock { ways: [Wrap.new(k, "", .Open)?] })))?, .Stable)?
+    k
+}
+
+/// The text of a file. Nothing if there is none, and also if it cannot be read, and then it stands aside. When the disk fails
+/// this fails too: a file that may be good stays where it is.
+fn Folder.open_file(f: Folder, key: Key, place: str) -> Option<str> needs { std.sys.Fs, native.crypto.Sys } fails { std.sys.IoError } {
+    let path = "${f.path}/$place"
+    if !std.sys.Fs.exists(path)? { return .None }
+    if key.open(place, std.sys.Fs.read(path)?) is .Some(b) { if move (try std.bytes.to_str(b)).ok() is .Some(text) { return .Some(move text) } }
+    set_aside(path)?
+    .None
+}
+fn set_aside(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 1
+    while std.sys.Fs.exists("$path.bad-$n")? { n += 1 }
+    std.sys.Fs.rename(path, "$path.bad-$n")?
+}
+fn has_bad(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? { if e.name.contains(".bad-") { return true } }
+    false
+}
+/// Drops what a write left behind that did not come to its end.
+fn sweep(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? { if e.kind == .File && e.name.contains(".blood-tmp-") { std.sys.Fs.remove("$dir/${e.name}")? } }
+}
+
+fn dir_of(number: Option<u64>) -> str { match number { .Some(n) => "$n/values", .None => "values" } }
+fn Folder.key_of(f: Folder, number: Option<u64>) -> Key needs { native.crypto.Sys } { if number.is_some() { f.key.sub("values") } else { Key.known() } }
+
+/// The first line of a value is its name, since that of the file says nothing.
+fn Folder.read_values(f: Folder, number: Option<u64>, account: Option<u64>, mut s: Start) needs { std.sys.Fs, native.crypto.Sys } fails { std.sys.IoError } {
+    let dir = dir_of(number)
+    if !std.sys.Fs.exists("${f.path}/$dir")? { return }
+    sweep("${f.path}/$dir")?
+    let key = f.key_of(number)
+    for e in std.sys.Fs.list("${f.path}/$dir")? {
+        if e.kind != .File || e.name.contains(".bad-") { continue }
+        let .Some(text) = move f.open_file(key, "$dir/${e.name}")? else { continue }
+        if (try text.find("\n")).ok() is .Some(i) { s.values.put(account, text[0..i].clone(), text[i + 1..text.len()].clone()) }
+    }
+}
+
+pub enum Job {
+    /// Answered with `Done.Login`. With `alone` it removes everything else.
+    Login { ticket: u64, number: u64, login: Login, alone: bool }
+    /// `number` is the folder, and `account` the place in `State.accounts`.
+    Value { number: Option<u64>, account: Option<u64>, name: str, text: str }
+    /// Removes an account and everything it has.
+    Forget { number: u64 }
+    /// A file for another program, over an old one with that name. Answered with `Done.Plain` if it is there.
+    Plain { number: u64, account: u64, window: u64, name: str, text: str }
+    /// More lines for a file outside of the folder. Without an answer: nobody misses them.
+    Lines { path: str, text: str }
+}
+pub enum Done {
+    /// `why`: the disk did not take it.
+    Login { ticket: u64, why: Option<std.sys.IoError> }
+    /// The disk did not take it. The value in memory is good.
+    Unwritten { account: Option<u64>, name: str }
+    Plain { account: u64, window: u64, path: str }
+}
+
+fn Folder.perform(f: Folder, j: Job) -> Option<Done> needs { std.sys.Fs, std.sys.Random, native.crypto.Sys } {
+    match j {
+        .Login { ticket, number, login, alone } => {
+            let why = (try f.write_login(number, login)).err()
+            // What stays is of nobody, and the next start removes it.
+            if why.is_none() && alone { let _ = try f.drop_rest(number) }
+            .Some(.Login { ticket, why: move why })
+        },
+        .Value { number, account, name, text } => if (try f.write_value(number, name, text)).is_ok() { .None } else { .Some(.Unwritten { account, name: name.clone() }) },
+        .Forget { number } => {
+            // What stays is no account any more, and the next start removes it.
+            let _ = try f.forget(number)
+            .None
+        },
+        .Plain { number, account, window, name, text } => match move (try f.write_plain(number, name, text)).ok() { .Some(path) => .Some(.Plain { account, window, path }), .None => .None },
+        .Lines { path, text } => {
+            let _ = try add_lines(path, text)
+            .None
+        },
+    }
+}
+fn Folder.write_login(f: Folder, number: u64, x: Login) needs { std.sys.Fs, std.sys.Random, native.crypto.Sys } fails { std.sys.IoError } {
+    make_dir(f.path, "$number")?
+    let place = "$number/keys"
+    write_new("${f.path}/$place", f.key.seal(place, std.bytes.of_str(std.json.encode(x)))?, .Stable)?
+}
+fn Folder.drop_rest(f: Folder, number: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in ["values", "cache", "open"] { drop_dir("${f.path}/$number/$name")? }
+}
+fn drop_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } { if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? } }
+/// Only an event for the calendar, and no name that leads to another folder.
+fn is_plain_name(name: str) -> bool {
+    if !name.ends_with(".ics") || name.len() == 4 { return false }
+    for c in name[0..name.len() - 4].chars() { if !(c == '_' || c == '-' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')) { return false } }
+    true
+}
+fn Folder.write_plain(f: Folder, number: u64, name: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "${f.path}/$number/open"
+    if !is_plain_name(name) { fail std.sys.io(.Denied, dir) }
+    make_dir("${f.path}/$number", "open")?
+    write_new("$dir/$name", std.bytes.of_str(text), .Ordered)?
+    "$dir/$name"
+}
+fn Folder.write_value(f: Folder, number: Option<u64>, name: str, text: str) needs { std.sys.Fs, std.sys.Random, native.crypto.Sys } fails { std.sys.IoError } {
+    let dir = dir_of(number)
+    let key = f.key_of(number)
+    let parent = match number { .Some(n) => "${f.path}/$n", .None => f.path.clone() }
+    make_dir(parent, "values")?
+    let place = "$dir/${std.enc.hex_str(key.sub(name).bytes[0..16])}"
+    write_new("${f.path}/$place", key.seal(place, std.bytes.of_str("$name\n$text"))?, .Ordered)?
+}
+fn Folder.forget(f: Folder, number: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "${f.path}/$number"
+    if std.sys.Fs.exists("$dir/keys")? {
+        std.sys.Fs.remove("$dir/keys")?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    }
+    std.sys.Fs.remove_tree(dir)?
+}
+
+/// A folder that a crash takes away again takes everything in it along, so its name is on the disk before anything else is.
+/// No test needs this sync: on the simulated disk a file that was synced keeps the folders above it.
+fn make_dir(parent: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("$parent/$name")? { return }
+    std.sys.Fs.create_dir_mode("$parent/$name", PRIVATE_DIR)?
+    if move (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))).err() is .Some(e) {
+        // Else the next call finds it and takes it for safe.
+        let _ = try std.sys.Fs.remove("$parent/$name")
+        fail e
+    }
+}
+fn add_lines(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, PRIVATE_FILE)?
+    defer std.sys.Fs.close_quiet(move f)
+    std.sys.Fs.write_all(f, std.bytes.of_str(text))?
+}
+/// Writes a file beside it, syncs that, and gives it the name: there is always the old one or the new one.
+fn write_new(path: str, bytes: [u8], how: std.os.SyncMode) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let t = std.sys.AtomicFile.create(path, PRIVATE_FILE)?
+    if move (try t.write_all(bytes)).err() is .Some(e) {
+        std.sys.AtomicFile.abort(move t)
+        fail e
+    }
+    std.sys.AtomicFile.commit_durable(move t, how)?
+}

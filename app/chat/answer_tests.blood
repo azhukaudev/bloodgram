@@ -1,0 +1,151 @@
+namespace chat
+
+/// Message `id` of the group, which answers with this header.
+fn reply(id: i32, text: str, h: tl.d.MessageReplyHeader) -> tl.Message {
+    match said(id, text) { .Message(m) => .Message(tl.d.Message { reply_to: tl.Opt.of(tl.MessageReplyHeader.MessageReplyHeader(h.clone())), ..m.clone() }), x => x.clone() }
+}
+fn to(id: i32) -> tl.d.MessageReplyHeader { tl.d.MessageReplyHeader { reply_to_msg_id: .Some(id) } }
+fn quote(text: str) -> tl.d.MessageReplyHeader { tl.d.MessageReplyHeader { flags: tl.d.MessageReplyHeader.QUOTE, quote_text: .Some(tl.Str.of(text)), ..to(1) } }
+fn box_of(d: app.Drive, id: i64) -> (str, str, bool) {
+    let s = feed(d)
+    let assert .Some(p) = s.placed(s.row(id) ?? 0)
+    assert p.is_apart()
+    p.answered()
+}
+fn tap_box(mut d: app.Drive, id: i64) needs { parts.text.Shaper } {
+    let s = feed(d)
+    let i = s.row(id) ?? 0
+    let assert .Some(p) = s.placed(i)
+    let r = p.answer_at()
+    tap(mut d, (r.x + r.w / 2.0, row_top(s, i) + s.rows[i].lead.height() + r.y + r.h / 2.0))
+}
+fn look(mut d: app.Drive) needs { parts.text.Shaper } {
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    d.wait(10)
+}
+fn none() -> tl.messages.Messages { .Messages(tl.d.messages.Messages { messages: [], topics: [], chats: [], users: [] }) }
+
+test "an answer says what it is for, and leads there" { provide { parts.text.Shaper.Fixed } {
+    let d = talk([said(1, "First\nline"), said(2, "Second"), reply(3, "Yes", to(1)), reply(5, "No", to(4))])
+    assert box_of(d, 3) == ("Bob", "First line", false) && box_of(d, 2) == ("", "", false)
+    assert box_of(d, 5) == ("", "Loading...", true)
+    // One that loads leads nowhere.
+    tap_box(mut d, 5)
+    assert feed(d).marked == 0
+    tap_box(mut d, 3)
+    assert feed(d).marked == 1
+    look(mut d)
+    assert d.answer { q: tl.rpc.channels.GetMessages =>
+        assert q.id.len() == 1 && q.id[0] is .InputMessageID(x) && x.id == 4
+        none()
+    }
+    assert box_of(d, 5) == ("", "Deleted message", true)
+    look(mut d)
+    assert d.asked<tl.rpc.channels.GetMessages>() is .None
+    // It says what the message says now.
+    d.s.accounts[0].data.add_messages(GROUP, [said(1, "Changed")], [], [], .Newer(0))
+    d.s.accounts[0].data.news.push(.Changed { peer: GROUP, id: 1 })
+    d.say(.Woke)
+    assert box_of(d, 3).1 == "Changed"
+    d.s.accounts[0].data.delete(GROUP, [1], true, mut d.s.out)
+    d.say(.Woke)
+    assert box_of(d, 3) == ("", "Deleted message", true)
+    look(mut d)
+    assert d.asked<tl.rpc.channels.GetMessages>() is .None
+} }
+
+test "the message comes later, and its box keeps its place" { provide { parts.text.Shaper.Fixed } {
+    let d = talk([said(10, "x"), reply(11, "Yes", to(4))])
+    look(mut d)
+    let before = feed(d).rows[1].h
+    assert d.answer { _q: tl.rpc.channels.GetMessages => tl.messages.Messages.Messages(tl.d.messages.Messages { messages: [said(4, "Here I am")], topics: [], chats: [], users: [] }) }
+    assert box_of(d, 11) == ("Ann", "Here I am", false) && feed(d).rows[1].h == before
+} }
+
+test "an answer to a message that waits to be deleted" { provide { parts.text.Shaper.Fixed } {
+    let d = talk([said(1, "First"), said(2, "x"), reply(3, "Yes", to(1))])
+    d.s.accounts[0].data.hide(GROUP, [1])
+    d.say(.Woke)
+    assert box_of(d, 3) == ("", "Deleted message", true)
+    tap_box(mut d, 3)
+    assert feed(d).marked == 0
+    // The person takes it back.
+    d.s.accounts[0].data.unhide(GROUP)
+    d.say(.Woke)
+    assert box_of(d, 3) == ("Bob", "First", false)
+} }
+
+test "an answer with reactions" { provide { parts.text.Shaper.Fixed } {
+    let thumb = tl.ReactionCount { reaction: .ReactionEmoji(tl.d.ReactionEmoji { emoticon: tl.Str.of("👍") }), count: 3 }
+    let both = match reply(3, "Yes", to(1)) { .Message(m) => tl.Message.Message(tl.d.Message { reactions: tl.Opt.of(tl.MessageReactions { results: [thumb] }), ..m }), x => x }
+    let d = talk([said(1, "First, and it is longer than the answer"), said(2, "x"), both])
+    assert box_of(d, 3) == ("Bob", "First, and it is longer than the answer", false)
+    let s = feed(d)
+    let assert .Some(p) = s.placed(s.row(3) ?? 0)
+    let r = p.reactions.chips[0].at
+    // The box, the words, the reactions, all in the bubble.
+    assert p.reactions_y + r.y >= p.answer_at().y + p.answer_at().h && p.reactions_y + r.y + r.h <= p.bubble.y + p.bubble.h && p.reactions_x == p.answer_at().x
+    let y = row_top(s, 2) + s.rows[2].lead.height()
+    assert s.under(d.s.accounts[0].data, p.reactions_x + r.x + r.w / 2.0, y + p.reactions_y + r.y + r.h / 2.0) is .Some(x) && x.0 == .Reaction(0)
+    tap_box(mut d, 3)
+    assert feed(d).marked == 1
+} }
+
+test "an answer to another chat" { provide { parts.text.Shaper.Fixed } {
+    let far = tl.Peer.PeerChannel(tl.d.PeerChannel { channel_id: 99 })
+    let from = tl.Opt.of(tl.MessageFwdHeader { from_id: .Some(app.fake.peer(2)), date: 1 })
+    let h = tl.d.MessageReplyHeader { flags: tl.d.MessageReplyHeader.QUOTE, reply_to_peer_id: .Some(far), reply_from: from, quote_text: .Some(tl.Str.of("a few\nwords")), ..to(5) }
+    let hidden = tl.d.MessageReplyHeader { quote_text: .Some(tl.Str.of("secret")), reply_from: tl.Opt.of(tl.MessageFwdHeader { from_name: .Some(tl.Str.of("Nobody")), date: 1 }) }
+    let d = talk([reply(1, "Yes", h), reply(2, "No", hidden)])
+    d.s.accounts[0].data.add_people([], [app.fake.group(99, "Others")])
+    assert box_of(d, 1) == ("", "Loading...", true)
+    look(mut d)
+    assert d.refuse<tl.rpc.channels.GetMessages>(400, "CHANNEL_PRIVATE")
+    assert box_of(d, 1) == ("Bob · Others", "a few\nwords", false) && box_of(d, 2) == ("Nobody", "secret", false)
+    // Nobody can go to a private chat of others.
+    tap_box(mut d, 2)
+    assert says(d, "This reply is from a private chat.") && feed(d).peer == GROUP
+    d.s.accounts[0].data.add_people([], [.ChannelForbidden(tl.d.ChannelForbidden { flags: tl.d.ChannelForbidden.MEGAGROUP, id: 99, access_hash: 1, title: tl.Str.of("Others") })])
+    tap_box(mut d, 1)
+    assert says(d, "Sorry, this group is not accessible.") && feed(d).peer == GROUP
+    d.s.accounts[0].data.add_people([], [app.fake.group(99, "Others")])
+    tap_box(mut d, 1)
+    assert feed(d).peer == data.PeerId.channel(99)
+} }
+
+test "a quote, a task and a service note" { provide { parts.text.Shaper.Fixed } {
+    let title = tl.TextWithEntities { text: tl.Str.of("List"), entities: [] }
+    let task = tl.TodoItem { id: 7, title: tl.TextWithEntities { text: tl.Str.of("Buy milk"), entities: [] } }
+    let list = tl.MessageMedia.MessageMediaToDo(tl.d.MessageMediaToDo { todo: tl.TodoList { title, list: [task] } })
+    let todo = match said(4, "") { .Message(m) => tl.Message.Message(tl.d.Message { media: tl.Opt.of(list), ..m }), x => x }
+    let d = talk([said(1, "one two three"), reply(2, "Yes", quote("two")), todo, reply(5, "Done", tl.d.MessageReplyHeader { todo_item_id: .Some(7), ..to(4) }), noted(6), reply(8, "Hm", to(6))])
+    assert box_of(d, 2) == ("Bob", "two", false) && box_of(d, 5) == ("Ann", "Buy milk", false)
+    // The name of who did it is there already.
+    assert box_of(d, 8).0 == "Ann" && !box_of(d, 8).1.starts_with("Ann") && box_of(d, 8).1 != ""
+} }
+
+test "the first click opens a long quote, the second goes there" { provide { parts.text.Shaper.Fixed } {
+    let d = talk([said(1, "one two three"), said(2, "x"), reply(3, "No", quote("a\nb\nc\nd\ne\nf\ng"))])
+    let h = feed(d).rows[2].h
+    tap_box(mut d, 3)
+    assert feed(d).rows[2].h > h && feed(d).marked == 0
+    tap_box(mut d, 3)
+    assert feed(d).marked == 1
+} }
+
+test "how answers look" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let long = "Hubert Blaine Wolfeschlegelsteinhausenbergerdorff Senior aus der langen Straße"
+    let q = tl.d.MessageReplyHeader { flags: tl.d.MessageReplyHeader.QUOTE, quote_text: .Some(tl.Str.of("words that somebody chose\nin two lines")), ..to(1) }
+    let wide = tl.d.MessageReplyHeader { flags: tl.d.MessageReplyHeader.QUOTE, quote_text: .Some(tl.Str.of("${"unbreakable".repeat(20)}\n1\n2\n3\n4\n5\nمرحبا")), ..to(1) }
+    let hearts = tl.ReactionCount { reaction: .ReactionEmoji(tl.d.ReactionEmoji { emoticon: tl.Str.of("❤") }), count: 12 }
+    let mine = match reply(6, "And this one is mine", to(2)) { .Message(m) => tl.Message.Message(tl.d.Message { flags: tl.d.Message.OUT, reactions: tl.Opt.of(tl.MessageReactions { results: [hearts] }), ..m }), x => x }
+    let d = talk([said(1, "words that somebody chose\nin two lines, and more"), said(2, "مرحبا يا صديقي abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij"), reply(3, "Ok", to(1)), reply(4, "A text that is longer than what it answers, so the box is as wide as the text", q), reply(5, "Hm", wide), mine, reply(7, "Where?", to(300))])
+    defer d.close()
+    d.s.accounts[0].data.add_people([app.fake.user(2, long)], [])
+    d.s.open[0].s.size = ui.Size { w: 0.0, h: 0.0 }
+    d.save(.Main, "answers")
+    d.light()
+    d.save(.Main, "answers-light")
+    d.light(false)
+    assert box_of(d, 7).2
+} }

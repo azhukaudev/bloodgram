@@ -1,0 +1,433 @@
+/// Links in a text that nobody marked as such (`TextUtilities::ParseEntities`): sites, mail, hashtags, mentions and
+/// commands of bots. Cashtags are not among them, they come only from the server.
+///
+///     parse.links("see t.me/durov or @durov")    [Link { kind: .Url, lo: 4, hi: 14 }, Link { kind: .Mention, lo: 18, hi: 24 }]
+///
+/// The original searches with five patterns again after every link. Here each kind keeps the next one it has found, so
+/// the time grows only with the length of the text, whatever is in it.
+namespace parse
+
+@derive(Copy, Eq, Show) pub enum Kind { Url, Email, Hashtag, Mention, Command }
+
+/// Bytes `lo` to `hi` of the text.
+@derive(Copy, Eq, Show) pub struct Link { pub kind: Kind, pub lo: u64, pub hi: u64 }
+
+/// What to look for beside sites and mail.
+@derive(Copy) pub struct Find { pub hashtags: bool = true, pub mentions: bool = true, pub commands: bool = true }
+
+/// A match. `at` is where the pattern of the original begins, which can be one character before `lo`. A match counts
+/// as long as the search begins at `at` or before it.
+@derive(Copy) priv struct Hit { at: u64, lo: u64, hi: u64 }
+
+priv const NONE: u64 = std.u64.MAX
+priv fn nothing() -> Hit { Hit { at: NONE, lo: NONE, hi: NONE } }
+
+priv fn find_byte(text: str, c: u8, from: u64) -> u64 {
+    let at = from
+    while at < text.len() {
+        if text.byte(at) == c { return at }
+        at += 1
+    }
+    NONE
+}
+/// The end of `[A-Za-z_0-9]*`
+priv fn plain_end(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && is_plain(text.byte(at).to_u32()) { at += 1 }
+    at
+}
+/// `([\W]|$)`
+priv fn word_ends(text: str, at: u64) -> bool { at == text.len() || !is_word(char_at(text, at)) }
+
+/// Where the pattern begins for a sign at `sign`, or nothing: `(^|[separators])`. `slash` allows "/" too.
+priv fn opening(text: str, sign: u64, from: u64, slash: bool) -> u64 {
+    if sign == 0 { return 0 }
+    let at = before(text, sign)
+    if at < from { return NONE }
+    let c = char_at(text, at)
+    if is_separator(c) || (slash && c == '/') { at } else { NONE }
+}
+
+/// `@` and up to `most` plain characters after `at`, or `at` itself.
+priv fn with_name(text: str, at: u64, least: u64, most: u64) -> u64 {
+    if at >= text.len() || text.byte(at) != '@' { return at }
+    let end = plain_end(text, at + 1)
+    let size = end - at - 1
+    if size >= least && size <= most && word_ends(text, end) { end } else { at }
+}
+
+priv fn next_hashtag(text: str, from: u64) -> Hit {
+    let sign = find_byte(text, '#', from)
+    while sign != NONE {
+        let at = opening(text, sign, from, true)
+        if at != NONE {
+            let end = sign + 1
+            let size: u64 = 0
+            while end < text.len() && size <= 64 {
+                let c = char_at(text, end)
+                if !is_word(c) { break }
+                end += std.text.scalar_len(text.byte(end))
+                size += 1
+            }
+            if size >= 2 && size <= 64 { return Hit { at, lo: sign, hi: with_name(text, end, 1, 32) } }
+        }
+        sign = find_byte(text, '#', sign + 1)
+    }
+    nothing()
+}
+/// `RegExpHashtagExclude`: a number is no hashtag.
+priv fn is_number(text: str, lo: u64, hi: u64) -> bool {
+    let at = lo
+    while at < hi {
+        if !is_digit(char_at(text, at)) { return false }
+        at += std.text.scalar_len(text.byte(at))
+    }
+    true
+}
+
+priv fn next_command(text: str, from: u64) -> Hit {
+    let sign = find_byte(text, '/', from)
+    while sign != NONE {
+        let at = opening(text, sign, from, false)
+        if at != NONE {
+            let end = plain_end(text, sign + 1)
+            let size = end - sign - 1
+            if size >= 1 && size <= 64 && word_ends(text, end) { return Hit { at, lo: sign, hi: with_name(text, end, 5, 32) } }
+        }
+        sign = find_byte(text, '/', sign + 1)
+    }
+    nothing()
+}
+
+/// The one who asks has to see to it that a letter comes first and no "_" last.
+priv fn next_mention(text: str, from: u64) -> Hit {
+    let sign = find_byte(text, '@', from)
+    while sign != NONE {
+        let at = opening(text, sign, from, true)
+        if at != NONE {
+            let end = plain_end(text, sign + 1)
+            let size = end - sign - 1
+            if size >= 1 && size <= 32 && word_ends(text, end) { return Hit { at, lo: sign, hi: end } }
+        }
+        sign = find_byte(text, '@', sign + 1)
+    }
+    nothing()
+}
+
+/// A site. The protocol stands between `lo` and `name`, with "://". The last part of the name begins at `top` and ends
+/// at `top_end`; a port can follow it.
+@derive(Copy) priv struct Site { lo: u64, name: u64, top: u64, top_end: u64, hi: u64 }
+priv fn no_site() -> Site { Site { lo: NONE, name: NONE, top: NONE, top_end: NONE, hi: NONE } }
+
+/// `[A-Za-zА-ЯЁа-яё0-9\-\_]`
+priv fn in_name(c: std.text.Char) -> bool { is_plain(c) || c == '-' || (c >= 0x410 && c <= 0x44f) || c == 0x401 || c == 0x451 }
+/// `[A-Za-zрф\-\d]`
+priv fn in_top(c: std.text.Char) -> bool { is_letter(c) || c == '-' || c == 0x440 || c == 0x444 || is_digit(c) }
+/// `(?<![\w\$\-\_%=\.])`
+priv fn may_begin(text: str, at: u64) -> bool {
+    if at == 0 { return true }
+    let c = char_at(text, before(text, at))
+    !(c == '$' || c == '-' || c == '%' || c == '=' || c == '.' || is_word(c))
+}
+
+/// The name of a site at `at`, with at least `least` points and at most ten.
+priv fn site_at(text: str, lo: u64, at: u64, least: u64) -> Option<Site> {
+    // Where the last part can begin, from the first point to the last one.
+    let starts: [u64; 11] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    starts[0] = at
+    let points: u64 = 0
+    let end = at
+    while points < 10 {
+        let part = end
+        while end < text.len() {
+            let c = char_at(text, end)
+            if !in_name(c) { break }
+            end += std.text.scalar_len(text.byte(end))
+        }
+        if end == part || end == text.len() || text.byte(end) != '.' { break }
+        end += 1
+        points += 1
+        starts[points] = end
+    }
+    loop {
+        if points < least { return .None }
+        let top = starts[points]
+        let end = top
+        let size: u64 = 0
+        while end < text.len() && size < 22 {
+            if !in_top(char_at(text, end)) { break }
+            end += std.text.scalar_len(text.byte(end))
+            size += 1
+        }
+        if size >= 2 {
+            let hi = end
+            if end < text.len() && text.byte(end) == ':' {
+                let port = end + 1
+                while port < text.len() && is_digit(char_at(text, port)) { port += std.text.scalar_len(text.byte(port)) }
+                if port > end + 1 { hi = port }
+            }
+            return .Some(Site { lo, name: at, top, top_end: end, hi })
+        }
+        if points == 0 { return .None }
+        points -= 1
+    }
+}
+
+/// The start of the letters before "://" at `colon`, or nothing when a site cannot begin there.
+priv fn protocol_before(text: str, colon: u64, from: u64) -> u64 {
+    let at = colon
+    while at > from && is_letter(text.byte(at - 1).to_u32()) { at -= 1 }
+    if at < colon && may_begin(text, at) { at } else { NONE }
+}
+
+/// `RegExpDomain`: with a point in the name.
+priv fn next_site(text: str, from: u64) -> Site {
+    let at = from
+    loop {
+        let point = find_byte(text, '.', at)
+        if point == NONE { return no_site() }
+        // The name can begin only at the start of all that could be part of it.
+        let name = point
+        while name > at {
+            let p = before(text, name)
+            let c = char_at(text, p)
+            if !in_name(c) && c != '.' { break }
+            name = p
+        }
+        if name >= 3 && text.byte(name - 1) == '/' && text.byte(name - 2) == '/' && text.byte(name - 3) == ':' {
+            let lo = protocol_before(text, name - 3, from)
+            if lo != NONE { if site_at(text, lo, name, 1) is .Some(site) { return site } }
+        }
+        if may_begin(text, name) { if site_at(text, name, name, 1) is .Some(site) { return site } }
+        at = point
+        while at < text.len() {
+            let c = char_at(text, at)
+            if !in_name(c) && c != '.' { break }
+            at += std.text.scalar_len(text.byte(at))
+        }
+    }
+}
+/// `RegExpDomainExplicit`: with a protocol, so it needs no point.
+priv fn next_explicit(text: str, from: u64) -> Site {
+    let at = from
+    loop {
+        let colon = find_byte(text, ':', at)
+        if colon == NONE || colon + 3 > text.len() { return no_site() }
+        at = colon + 1
+        if text[colon..text.floor_char_boundary(colon + 3)] != "://" { continue }
+        let lo = protocol_before(text, colon, from)
+        if lo != NONE { if site_at(text, lo, colon + 3, 0) is .Some(site) { return site } }
+    }
+}
+
+priv fn is_good_protocol(name: str) -> bool {
+    match std.text.ascii_lower_str(name) {
+        "http" | "https" | "ftp" | "tg" | "itmss" => true
+        _ => false
+    }
+}
+/// `IsValidTopDomain`
+pub fn is_top_domain(name: str) -> bool {
+    let name = std.text.ascii_lower_str(name)
+    let lo: u64 = 0
+    let hi = TOP_DOMAINS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match TOP_DOMAINS[mid].cmp(name) {
+            .Less => { lo = mid + 1 }
+            .Greater => { hi = mid }
+            .Equal => return true
+        }
+    }
+    false
+}
+/// Known protocols and, without one, known ends of a name.
+priv fn Site.is_good(s: Site, text: str) -> bool { if s.name > s.lo { is_good_protocol(text[s.lo..s.name - 3]) } else { is_top_domain(text[s.top..s.top_end]) } }
+
+/// The name of a mailbox in front of a site: `[a-zA-Z\-_\.0-9]{1,256}` before the "@". Nothing without one.
+priv fn mail_start(text: str, s: Site, from: u64) -> u64 {
+    if s.name > s.lo || s.lo <= from + 1 || text.byte(s.lo - 1) != '@' { return NONE }
+    let at = s.lo - 1
+    while at > from && s.lo - 1 - at < 256 {
+        let c = text.byte(at - 1).to_u32()
+        if !is_plain(c) && c != '-' && c != '.' { break }
+        at -= 1
+    }
+    if at == s.lo - 1 { NONE } else { at }
+}
+
+/// Finds where a link ends after its site. `until` and `open` are what the last long search saw: no bracket before
+/// `until` is closed by a wrong one, except the one at `open`.
+priv struct Tails { until: u64, open: u64 }
+
+/// The end of the link whose site ends at `from`, or nothing when the site turns out to be part of something else,
+/// such as "name.com#part".
+priv fn Tails.end(mut t: Tails, text: str, from: u64) -> u64 {
+    if from == text.len() { return from }
+    let c = char_at(text, from)
+    if c == '/' || c == '?' { return t.search(text, from) }
+    if ends_link(c) || c == ')' || c == ']' || c == '}' || c == '>' { return from }
+    if may_end_link(c) {
+        let at = from + 1
+        while at < text.len() && may_end_link(text.byte(at).to_u32()) { at += 1 }
+        return if at == text.len() || ends_link(char_at(text, at)) { from } else { NONE }
+    }
+    if c != '(' && c != '[' && c != '{' && c != '<' { return NONE }
+    if from >= t.until { t.search(text, from) }
+    if from == t.open { from } else { NONE }
+}
+/// Goes on to a space, to a bracket that nothing opened or, when a wrong one closes it, to the one that is open.
+priv fn Tails.search(mut t: Tails, text: str, from: u64) -> u64 {
+    let open: Vec<u64> = []
+    let at = from
+    t.open = NONE
+    while at < text.len() {
+        let c = char_at(text, at)
+        if ends_link(c) { break }
+        if may_end_link(c) {
+            let next = at + 1
+            while next < text.len() && may_end_link(text.byte(next).to_u32()) { next += 1 }
+            if next == text.len() || ends_link(char_at(text, next)) { break }
+            at = next
+            c = char_at(text, at)
+        }
+        if c == '(' || c == '[' || c == '{' || c == '<' {
+            open.push(at)
+        } else if c == ')' || c == ']' || c == '}' || c == '>' {
+            let last = open.pop() catch { NotFound => break }
+            let pair = text.byte(last)
+            if !((c == ')' && pair == '(') || (c == ']' && pair == '[') || (c == '}' && pair == '{') || (c == '>' && pair == '<')) {
+                t.until = at
+                t.open = last
+                return last
+            }
+        }
+        at += std.text.scalar_len(text.byte(at))
+    }
+    t.until = at
+    at
+}
+
+/// All links, from the first to the last one. They do not overlap.
+pub fn links(text: str, find: Find = Find {}) -> Vec<Link> {
+    let out: Vec<Link> = []
+    let tails = Tails { until: 0, open: NONE }
+    // `offset` is the end of the last link, and the name of a mailbox does not go beyond it. The search goes on at `from`.
+    let offset: u64 = 0
+    let from: u64 = 0
+    let mentions_from: u64 = 0
+    let site = next_site(text, 0)
+    let explicit = next_explicit(text, 0)
+    let hashtag = if find.hashtags { next_hashtag(text, 0) } else { nothing() }
+    let mention = if find.mentions { next_mention(text, 0) } else { nothing() }
+    let command = if find.commands { next_command(text, 0) } else { nothing() }
+    loop {
+        if site.lo < from { site = next_site(text, from) }
+        if explicit.lo < from { explicit = next_explicit(text, from) }
+        if hashtag.at < from { hashtag = next_hashtag(text, from) }
+        if mention.at < from { mention = next_mention(text, std.num.max(from, mentions_from)) }
+        if command.at < from { command = next_command(text, from) }
+        let bad_mention = false
+        while mention.at != NONE && !(is_letter(text.byte(mention.lo + 1).to_u32()) && text.byte(mention.hi - 1) != '_') {
+            mentions_from = mention.hi
+            let next = next_mention(text, mentions_from)
+            if next.at == NONE {
+                bad_mention = true
+                break
+            }
+            mention = next
+        }
+        let first = if explicit.lo < site.lo { explicit } else { site }
+        if first.lo == NONE && hashtag.at == NONE && mention.at == NONE && command.at == NONE { break }
+
+        let link = if mention.lo < hashtag.lo && mention.lo < first.lo && mention.lo < command.lo {
+            Link { kind: .Mention, lo: mention.lo, hi: mention.hi }
+        } else if hashtag.lo < first.lo && hashtag.lo < command.lo {
+            Link { kind: .Hashtag, lo: hashtag.lo, hi: hashtag.hi }
+        } else if command.lo < first.lo {
+            Link { kind: .Command, lo: command.lo, hi: command.hi }
+        } else {
+            Link { kind: .Url, lo: first.lo, hi: first.hi }
+        }
+        if bad_mention { mention = nothing() }
+        if link.kind == .Url {
+            let mail = mail_start(text, first, offset)
+            if mail != NONE {
+                link = Link { kind: .Email, lo: mail, hi: first.hi }
+            } else {
+                let end = if first.is_good(text) { tails.end(text, first.hi) } else { NONE }
+                if end == NONE {
+                    from = first.hi
+                    continue
+                }
+                link.hi = end
+            }
+        }
+        offset = link.hi
+        from = link.hi
+        if (link.kind == .Mention && bad_mention) || (link.kind == .Hashtag && is_number(text, link.lo + 1, link.hi)) { continue }
+        out.push(link)
+    }
+    out
+}
+
+/// `qthelp::validate_url`: the address of a link as a person typed it. It has to begin with a site; what comes behind does not count.
+pub fn typed_address(text: str) -> Option<str> {
+    let t = text.trim()
+    let explicit = next_explicit(t, 0)
+    let ip = ip_protocol(t)
+    if explicit.lo == NONE && ip == 0 { return if next_site(t, 0).lo == 0 { .Some("http://$t") } else { .None } }
+    if explicit.lo != 0 && ip == 0 { return .None }
+    match std.text.ascii_lower_str(t[0..if ip > 0 { ip } else { explicit.name - 3 }].clone()) {
+        "http" | "https" | "tg" | "ton" | "tonsite" => .Some(move t),
+        _ => .None,
+    }
+}
+/// `RegExpIpExplicit` at the start of a text: how long the protocol is, or 0. A number of one digit at the end is no name of a site.
+priv fn ip_protocol(text: str) -> u64 {
+    let size: u64 = 0
+    while size < text.len() && is_letter(text.byte(size).to_u32()) { size += 1 }
+    if size == 0 || !text[size..text.len()].starts_with("://") { return 0 }
+    let at = size + 3
+    for i in 0..4 {
+        let (n, from): (u32, u64) = (0, at)
+        while at < text.len() && at < from + 3 {
+            let c = text.byte(at).to_u32()
+            if c < '0' || c > '9' || n * 10 + (c - '0') > 255 { break }
+            n = n * 10 + (c - '0')
+            at += 1
+        }
+        if at == from { return 0 }
+        if i < 3 {
+            if at == text.len() || text.byte(at) != '.' { return 0 }
+            at += 1
+        }
+    }
+    size
+}
+
+/// Sites that the server can make a preview of while a message is written (`MessageLinksParser`): without mail, and only
+/// with a point in the name.
+pub fn sites(text: str) -> Vec<Link> {
+    let out: Vec<Link> = []
+    let tails = Tails { until: 0, open: NONE }
+    let offset: u64 = 0
+    let from: u64 = 0
+    loop {
+        let site = next_site(text, from)
+        if site.lo == NONE { return out }
+        if mail_start(text, site, offset) != NONE || !site.is_good(text) {
+            offset = site.hi
+            from = site.hi
+            continue
+        }
+        let end = tails.end(text, site.hi)
+        if end == NONE {
+            from = site.hi
+            continue
+        }
+        out.push(Link { kind: .Url, lo: site.lo, hi: end })
+        offset = end
+        from = end
+    }
+}

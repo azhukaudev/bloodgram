@@ -1,0 +1,460 @@
+/// Which parts of a file to load while it plays, and what of it to keep: `Streaming::Reader` and its `Slices`, without
+/// its threads and without the downloader that hangs on it. It asks for nothing itself: see `Reader.take_wishes`.
+namespace parts.video
+
+/// `Loader::kPartSize`
+pub const PART: u64 = 131072
+/// `kInSlice`: 64 parts. The cache keeps a slice in one entry.
+pub const SLICE: u64 = 8388608
+/// `kMaxPartsInHeader`
+const MOST_IN_HEADER: u64 = 64
+/// `kMaxOnlyInHeader`: up to 80 parts the whole file is in entry 0.
+const ONLY_HEADER: u64 = 10485760
+/// `kPartsOutsideFirstSliceGood`
+const GOOD_OUTSIDE: u64 = 8
+/// `kSlicesInMemory`
+const IN_MEMORY: u64 = 2
+/// `kPreloadPartsAhead`
+const AHEAD: u64 = 8
+/// `kLoadFromRemoteMax`
+const AT_ONCE: u64 = 8
+
+pub enum Wish {
+    /// `Loader::load`
+    Load { offset: u64 }
+    /// `Loader::cancel`, unless a download of the whole file waits for it too.
+    Cancel { offset: u64 }
+    /// `Loader::resetPriorities`: what is asked for from now on goes first.
+    Reset
+    /// An entry of the cache, and with it the sizes of the entries 1 to `sizes`. Answer with `Reader.cached`.
+    Read { entry: u64, sizes: u64 }
+    Write { entry: u64, bytes: Vec<u8> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Filled {
+    Done
+    WaitingCache
+    WaitingRemote
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum Trouble {
+    LoadFailed
+    /// Its header is too long or spread over the file: load it as a whole.
+    NotStreamable
+}
+
+/// `HeaderMode`
+@derive(Copy, Eq)
+enum Mode { Unknown, Small, Good, Full, NoCache }
+
+struct Part { offset: u64, bytes: Vec<u8> }
+
+/// The parts are in order.
+struct Slice {
+    parts: Vec<Part> = []
+    is_loading: bool = false
+    is_loaded: bool = false
+    is_changed: bool = false
+    is_full: bool = false
+}
+
+pub struct Reader {
+    pub size: u64
+    pub trouble: Option<Trouble> = .None
+    /// Everything is in the cache.
+    pub is_kept: bool = false
+    slices: Vec<Slice> = []
+    header: Slice = Slice {}
+    used: Vec<u64> = []
+    mode: Mode = .Unknown
+    loading: Queue = Queue {}
+    wishes: Vec<Wish> = []
+}
+
+/// `size` is not 0 and fits into 32 bits.
+pub fn Reader.new(size: u64, has_cache: bool) -> Reader {
+    assert size > 0 && size <= 0xffffffff
+    let r = Reader { size }
+    if has_cache { r.header.is_loading = true } else { r.mode = .NoCache }
+    if size > ONLY_HEADER { for _ in 0..slices_in(size) { r.slices.push(Slice {}) } }
+    if has_cache { r.read(0) }
+    r
+}
+
+/// What to ask of the server and of the cache, in this order.
+pub fn Reader.take_wishes(mut r: Reader) -> Vec<Wish> { std.mem.take(mut r.wishes) }
+
+/// Adds `amount` bytes from `offset` on to `out`, at most a slice. When it is not `Done`, `out` is as before: call it again
+/// after the next part or entry came.
+pub fn Reader.fill(mut r: Reader, offset: u64, amount: u64, mut out: std.bytes.Bytes) -> Filled {
+    assert amount > 0 && amount <= SLICE && offset + amount <= r.size
+    if r.trouble.is_some() { return .Failed }
+    let loads = Vec.new<u64>()
+    let written: Option<(u64, Vec<u8>)> = .None
+    let state: Filled = if r.mode != .NoCache && !r.header.is_loaded { .WaitingRemote } else if r.size <= ONLY_HEADER {
+        r.fill_from_header(offset, amount, mut out, mut loads)
+    } else { r.fill_from_slices(offset, amount, mut out, mut loads, mut written) }
+    if state != .Done && r.mode == .Unknown && r.header.parts.len() >= MOST_IN_HEADER {
+        r.trouble = .Some(.NotStreamable)
+        return .Failed
+    }
+    if move written is .Some((entry, bytes)) {
+        let first = (std.num.max(entry, 1) - 1) * SLICE
+        for x in r.loading.take_between(first, first + SLICE) { r.wishes.push(.Cancel { offset: x }) }
+        r.wishes.push(.Write { entry, bytes: move bytes })
+    }
+    if loads.len() > 0 { if r.loading.first() is .Some(f) { if f.offset != loads[0] {
+        r.loading.reset()
+        r.wishes.push(.Reset)
+    } } }
+    for x in loads { if r.loading.add(x) { r.wishes.push(.Load { offset: x }) } }
+    state
+}
+
+/// A part from the server. One that nobody waits for is dropped.
+pub fn Reader.came(mut r: Reader, offset: u64, move bytes: Vec<u8>) {
+    if r.trouble.is_some() { return }
+    if offset >= r.size || (bytes.len() != PART && offset + bytes.len() != r.size) { return r.load_failed() }
+    if !r.loading.remove(offset) { return }
+    if r.size <= ONLY_HEADER {
+        r.header.add(offset, move bytes)
+        r.check_full(0)
+    } else {
+        let i = offset / SLICE
+        r.slices[i].add(offset - i * SLICE, move bytes)
+        r.check_full(i + 1)
+    }
+}
+
+/// The server does not give a part. What is there goes to the cache, for the next reader.
+pub fn Reader.load_failed(mut r: Reader) {
+    if r.trouble.is_some() { return }
+    r.trouble = .Some(.LoadFailed)
+    r.finish()
+}
+
+/// The answer to `Wish.Read`: `bytes` is empty if there is no such entry, and a size is 0.
+pub fn Reader.cached(mut r: Reader, entry: u64, bytes: [u8], sizes: [u64]) {
+    if r.trouble.is_some() { return }
+    let first = Vec.new<Part>()
+    let rest = parse(mut first, bytes, r.entry_size(entry))
+    if entry == 0 && is_good_header(r.size, first) {
+        let second = Vec.new<Part>()
+        let _ = parse(mut second, bytes[rest..], r.entry_size(1))
+        r.take_entry(0, move first)
+        r.take_entry(1, move second)
+    } else { r.take_entry(entry, move first) }
+    if sizes.len > 0 { r.take_sizes(sizes) }
+}
+
+/// The streams of the file are known. What was read until now is the header, and the cache keeps it together.
+pub fn Reader.header_done(mut r: Reader) { r.end_header(false) }
+
+/// In bytes.
+pub fn Reader.header_size(r: Reader) -> u64 { r.header.parts.len() * PART }
+
+/// Nobody plays it any more: writes what the cache does not have.
+pub fn Reader.finish(mut r: Reader) {
+    if r.mode == .Unknown || r.mode == .NoCache { return }
+    loop {
+        let entry: u64 = 0
+        if !r.header.is_changed {
+            let .Some(i) = r.slices.find_index({ x => x.is_changed }) else { return }
+            entry = i + 1
+        }
+        let (at, bytes) = r.pack(entry)
+        r.wishes.push(.Write { entry: at, bytes: move bytes })
+    }
+}
+
+fn slices_in(size: u64) -> u64 { (size + SLICE - 1) / SLICE }
+
+/// `MaxSliceSize`
+fn Reader.entry_size(r: Reader, entry: u64) -> u64 {
+    if entry == 0 { r.size } else if entry == slices_in(r.size) { r.size - (entry - 1) * SLICE } else { SLICE }
+}
+
+fn is_good_header(size: u64, parts: [Part]) -> bool {
+    if size <= ONLY_HEADER { return false }
+    let outside: u64 = 0
+    for p in parts { if p.offset >= SLICE { outside += 1 } }
+    outside <= GOOD_OUTSIDE
+}
+
+/// `readFromCache`
+fn Reader.read(mut r: Reader, entry: u64) {
+    let sizes = if r.mode == .Unknown { r.slices.len() } else { 0 }
+    r.wishes.push(.Read { entry: if entry == 1 && r.mode == .Good { 0 } else { entry }, sizes })
+}
+
+/// The first part that starts after `offset`.
+fn Slice.after(s: Slice, offset: u64) -> u64 { s.parts.find_index({ p => p.offset > offset }) ?? s.parts.len() }
+
+fn Slice.has(s: Slice, offset: u64) -> bool { s.parts.find_index({ p => p.offset == offset }).is_some() }
+
+fn Slice.add(mut s: Slice, offset: u64, move bytes: Vec<u8>) {
+    if s.has(offset) { return }
+    s.parts.insert(s.after(offset), Part { offset, bytes: move bytes }) catch { NotFound {} => assert false }
+    if s.is_loaded { s.is_changed = true }
+}
+
+struct Prepared { loads: Vec<u64>, start: u64, finish: u64, is_ready: bool }
+
+/// `prepareFill`: which parts have the bytes, or which are missing, and in any case the next eight.
+fn Slice.prepare(s: Slice, from: u64, till: u64) -> Prepared {
+    let first = from / PART * PART
+    let end = (till + PART - 1) / PART * PART
+    let after = s.after(from)
+    if after == 0 { return Prepared { loads: s.missing(first, end + AHEAD * PART), start: 0, finish: 0, is_ready: false } }
+    let start = after - 1
+    let finish = start
+    while finish < s.parts.len() && s.parts[finish].offset < till { finish += 1 }
+    let have = have_till(s.parts[start..finish], first)
+    if have < till { return Prepared { loads: s.missing(have, end + AHEAD * PART), start, finish, is_ready: false } }
+    Prepared { loads: s.missing(end, end + AHEAD * PART), start, finish, is_ready: true }
+}
+
+/// `FindNotLoadedStart`
+fn have_till(parts: [Part], offset: u64) -> u64 {
+    let have = offset
+    for p in parts {
+        if p.offset > have || p.offset + p.bytes.len() < have { break }
+        have = p.offset + p.bytes.len()
+    }
+    have
+}
+
+/// `offsetsFromLoader`
+fn Slice.missing(s: Slice, from: u64, till: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let at = from
+    while at < till && out.len() < AT_ONCE {
+        if !s.has(at) { out.push(at) }
+        at += PART
+    }
+    out
+}
+
+/// `CopyLoaded`
+fn Slice.give(s: Slice, p: Prepared, from: u64, till: u64, mut out: std.bytes.Bytes) {
+    let at = from
+    for i in p.start..p.finish {
+        let start = s.parts[i].offset
+        let end = std.num.min(start + s.parts[i].bytes.len(), till)
+        out.push_bytes(s.parts[i].bytes[at - start..end - start])
+        at = end
+    }
+}
+
+fn Reader.fill_from_header(r: Reader, offset: u64, amount: u64, mut out: std.bytes.Bytes, mut loads: Vec<u64>) -> Filled {
+    let p = r.header.prepare(offset, offset + amount)
+    for x in p.loads { if x < r.size { loads.push(x) } }
+    if !p.is_ready { return .WaitingRemote }
+    r.header.give(p, offset, offset + amount, mut out)
+    .Done
+}
+
+fn Reader.fill_from_slices(mut r: Reader, offset: u64, amount: u64, mut out: std.bytes.Bytes, mut loads: Vec<u64>, mut written: Option<(u64, Vec<u8>)>) -> Filled {
+    let till = offset + amount
+    let all_ready = true
+    let prepared = Vec.new<Prepared>()
+    let first = offset / SLICE
+    let end = slices_in(till)
+    for i in first..end {
+        let p = r.slices[i].prepare(std.num.max(offset, i * SLICE) - i * SLICE, std.num.min(till, (i + 1) * SLICE) - i * SLICE)
+        if !r.lacks_cache(i) { for x in p.loads {
+            if x < SLICE && x + i * SLICE < r.size && loads.len() < AT_ONCE { loads.push(x + i * SLICE) }
+        } }
+        all_ready = all_ready && p.is_ready
+        prepared.push(move p)
+    }
+    if !all_ready {
+        let state: Filled = .WaitingRemote
+        for i in first..end { if r.lacks_cache(i) {
+            state = .WaitingCache
+            if !r.slices[i].is_loading {
+                r.slices[i].is_loading = true
+                r.read(i + 1)
+            }
+        } }
+        return state
+    }
+    for i in first..end {
+        // Moves it to the end of the list of what was used.
+        r.used.retain({ x => x != i })
+        r.used.push(i)
+        let p = prepared[i - first]
+        let from = std.num.max(offset, i * SLICE)
+        let to = std.num.min(till, (i + 1) * SLICE)
+        r.slices[i].give(p, from - i * SLICE, to - i * SLICE, mut out)
+        if r.mode == .Unknown { for k in p.start..p.finish {
+            if r.header.parts.len() < MOST_IN_HEADER { r.header.add(i * SLICE + r.slices[i].parts[k].offset, r.slices[i].parts[k].bytes.clone()) }
+        } }
+    }
+    written = r.unload_unused()
+    .Done
+}
+
+/// `cacheNotLoaded`
+fn Reader.lacks_cache(r: Reader, i: u64) -> bool { r.mode != .NoCache && r.mode != .Unknown && !r.slices[i].is_loaded }
+
+/// `serializeAndUnloadUnused`
+fn Reader.unload_unused(mut r: Reader) -> Option<(u64, Vec<u8>)> {
+    if r.mode == .Unknown || r.used.len() <= IN_MEMORY { return .None }
+    let i = r.used.try_remove(0) ?? 0
+    // All it has is from the header.
+    if !r.slices[i].is_loaded { return .None }
+    if r.mode == .NoCache || (!r.slices[i].is_changed && (r.mode != .Good || i > 0 || !r.header.is_changed)) {
+        r.slices[i].unload()
+        return .None
+    }
+    .Some(r.pack(i + 1))
+}
+
+/// `unloadSlice`
+fn Slice.unload(mut s: Slice) { s = Slice { is_full: s.is_full } }
+
+/// `serializeAndUnloadSlice`: the bytes of an entry. The header stays in memory, it is still needed.
+fn Reader.pack(mut r: Reader, entry: u64) -> (u64, Vec<u8>) {
+    if entry == 1 && r.mode == .Good { return r.pack(0) }
+    let with_first = entry == 0 && r.mode == .Good
+    let out = std.bytes.Bytes.new()
+    let parts = if entry == 0 { std.mem.take(mut r.header.parts) } else { std.mem.take(mut r.slices[entry - 1].parts) }
+    let last = if parts.is_empty() { 0 } else { parts[parts.len() - 1].offset }
+    if !with_first && have_till(parts, 0) > last {
+        for p in parts { out.push_bytes(p.bytes) }
+    } else {
+        push_parts(mut out, parts)
+        if with_first {
+            r.slices[0].parts.retain({ p => parts.find_index({ h => h.offset == p.offset }).is_none() })
+            push_parts(mut out, r.slices[0].parts)
+            r.slices[0].unload()
+        }
+        // It must not look like parts without gaps.
+        while is_plain(out.len(), r.entry_size(entry)) { out.push_byte(0) }
+    }
+    if entry == 0 {
+        r.header.parts = move parts
+        r.header.is_changed = false
+    } else { r.slices[entry - 1].unload() }
+    (entry, std.bytes.Bytes.into_vec(move out))
+}
+
+/// `SerializeComplexPartsMap`
+fn push_parts(mut out: std.bytes.Bytes, parts: [Part]) {
+    out.push_u32_le(parts.len.to_u32())
+    for p in parts {
+        out.push_u32_le(p.offset.to_u32())
+        out.push_u32_le(p.bytes.len().to_u32())
+        out.push_bytes(p.bytes)
+    }
+}
+
+/// `IsContiguousSerialization`
+fn is_plain(len: u64, most: u64) -> bool { len % PART == 0 || len == most }
+
+/// `ParseCachedMap`. Returns where the rest starts. Of a damaged entry the good parts at its start count.
+fn parse(mut out: Vec<Part>, data: [u8], most: u64) -> u64 {
+    if is_plain(data.len, most) {
+        if data.len > most { return data.len }
+        let at: u64 = 0
+        while at < data.len {
+            let end = std.num.min(at + PART, data.len)
+            out.push(Part { offset: at, bytes: data[at..end].to_vec() })
+            at = end
+        }
+        return data.len
+    }
+    if data.len < 4 { return data.len }
+    let count = std.bytes.load_u32_le(data, 0)
+    let at: u64 = 4
+    if count == 0 || count.to_u64() > ONLY_HEADER / PART { return at }
+    let found = Slice {}
+    for _ in 0..count {
+        if data.len - at < 8 { at = data.len; break }
+        let offset = std.bytes.load_u32_le(data, at).to_u64()
+        let size = std.bytes.load_u32_le(data, at + 4).to_u64()
+        at += 8
+        if offset % PART != 0 || offset + size > most || size > data.len - at || (size != PART && (size == 0 || offset + size != most)) { at = data.len; break }
+        found.add(offset, data[at..at + size].to_vec())
+        at += size
+    }
+    out = move found.parts
+    at
+}
+
+/// `processCacheResult`
+fn Reader.take_entry(mut r: Reader, entry: u64, move parts: Vec<Part>) {
+    if entry == 0 {
+        if r.mode == .Good {
+            // The first slice was wanted. It may be gone from memory by now.
+            if !r.slices[0].is_loading { return }
+            r.header.is_loading = true
+            r.header.is_loaded = false
+        }
+        if !r.header.is_loading { return }
+        r.header.take_cached(move parts)
+    } else {
+        if !r.slices[entry - 1].is_loading { return }
+        r.slices[entry - 1].take_cached(move parts)
+    }
+    r.check_full(entry)
+    if entry != 0 { return }
+    r.apply_header()
+    // The entry has the first slice too, so it comes next.
+    if r.mode == .Good { r.slices[0].is_loading = true }
+}
+
+fn Slice.take_cached(mut s: Slice, move parts: Vec<Part>) {
+    s.is_loaded = false
+    for p in move parts { s.add(p.offset, move p.bytes) }
+    s.is_loaded = true
+    s.is_loading = false
+}
+
+/// `applyHeaderCacheData`
+fn Reader.apply_header(mut r: Reader) {
+    if r.header.parts.is_empty() || (r.mode != .Good && r.mode != .Unknown) { return }
+    if r.size > ONLY_HEADER { for i in 0..r.header.parts.len() {
+        let at = r.header.parts[i].offset
+        if r.mode == .Good && at >= SLICE { break }
+        r.slices[at / SLICE].add(at % SLICE, r.header.parts[i].bytes.clone())
+    } }
+    r.end_header(true)
+}
+
+fn Reader.end_header(mut r: Reader, from_cache: bool) {
+    if r.mode != .Unknown { return }
+    r.mode = if r.size <= ONLY_HEADER { .Full } else if is_good_header(r.size, r.header.parts) { .Good } else { .Small }
+    if !from_cache { for i in 0..r.slices.len() { r.slices[i].is_loaded = true } }
+}
+
+/// `processCachedSizes`
+fn Reader.take_sizes(mut r: Reader, sizes: [u64]) {
+    r.is_kept = true
+    for i in 0..r.slices.len() {
+        if i < sizes.len && sizes[i] == r.entry_size(i + 1) { r.slices[i].is_full = true }
+        if !r.slices[i].is_full { r.is_kept = false }
+    }
+}
+
+/// `checkSliceFullLoaded`
+fn Reader.check_full(mut r: Reader, entry: u64) {
+    if entry == 0 && r.size > ONLY_HEADER { return }
+    let all = (r.entry_size(entry) + PART - 1) / PART
+    let was = false
+    let now = false
+    if entry == 0 {
+        was = r.header.is_full
+        now = r.header.parts.len() == all
+        r.header.is_full = now
+    } else {
+        was = r.slices[entry - 1].is_full
+        now = r.slices[entry - 1].parts.len() == all
+        r.slices[entry - 1].is_full = now
+    }
+    if was != now { r.is_kept = now && (entry == 0 || r.slices.all { s => s.is_full }) }
+}

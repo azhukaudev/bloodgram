@@ -1,0 +1,282 @@
+/// Which emoji stand for a word, in each language that a person writes: `ChatHelpers::EmojiKeywords`. There is one of it for the
+/// whole program, and it asks through the account that is active. Nothing is asked before somebody types.
+/// `panel.mine` adds the skin that a person has chosen.
+namespace keywords
+
+pub struct State {
+    /// `_localList`: the languages that the server was asked about.
+    wanted: Vec<str> = []
+    /// `_inputLanguages`: those of the keyboards that were used last, the newest at the end.
+    keyboards: Vec<Vec<str>> = []
+    ticket: u64 = 0
+    /// `_remoteList`: those of them that it has words for.
+    known: Vec<str> = []
+    /// The words of those, by the name of the language.
+    packs: Vec<Pack> = []
+    /// `_notUsedData`
+    spare: Vec<Pack> = []
+    /// Another number after each change of the words.
+    pub turn: u64 = 0
+}
+/// The words of one language, from A to Z. `asked_at`: when the server answered last, in nanoseconds of `Out.now`.
+struct Pack { id: str, version: i32 = 0, words: Vec<Word> = [], longest: u64 = 0, ticket: u64 = 0, asked_at: Option<u64> = .None }
+struct Word { key: str, emoji: Vec<Sign> }
+/// `text`: as the server writes it.
+struct Sign { text: str, emoji: emoji.One }
+
+pub enum Msg {
+    /// `handleTextChange`
+    Typed
+}
+pub enum Then {
+    Languages(net.For<Vec<tl.EmojiLanguage>>)
+    Words(net.For<tl.EmojiKeywordsDifference>, str)
+}
+
+/// `kRefreshEach`
+const EACH: u64 = 3_600_000_000_000
+/// `kKeepNotUsedLangPacksCount`
+const MOST_SPARE: u64 = 4
+/// `kKeepNotUsedInputLanguagesCount`
+const MOST_KEYBOARDS: u64 = 4
+
+/// `ReadLocalCache`, `WriteLocalCache`: a line for each word, and in it the emoji behind tabs.
+@derive(std.Json) struct Saved { version: i32 = 0, words: str = "" }
+fn kept(id: str) -> disk.Kept<Saved> { disk.Kept { name: "keywords_$id", of: .Program, first: Saved {} } }
+
+/// `EmojiKeywords::languages`: some are there twice, as in the original.
+fn State.languages(mut s: State, p: lng.Pack, suggested: str, out: app.Out) -> Vec<str> {
+    // `refreshInputLanguages`
+    if !out.typing.is_empty() {
+        s.keyboards.retain({ x => x != out.typing })
+        if s.keyboards.len() >= MOST_KEYBOARDS { let _ = s.keyboards.try_remove(0) }
+        s.keyboards.push(out.typing.clone())
+    }
+    let all = [p.id().clone(), "en", suggested.clone(), p.locale.language.clone()]
+    for x in out.languages { all.push(x.clone()) }
+    for k in s.keyboards { for x in k { all.push(x.clone()) } }
+    all.sort()
+    all
+}
+
+/// `EmojiKeywords::refresh`
+pub fn on(mut s: State, msg: Msg, p: lng.Pack, suggested: str, mut out: app.Out) {
+    let .Typed = msg
+    let languages = s.languages(p, suggested, out)
+    // The account that asked can be gone before the answer comes.
+    let is_lost = s.ticket != 0 && !out.waiting.contains(s.ticket)
+    if s.wanted == languages && !is_lost { return s.refresh(mut out) }
+    out.cancel(s.ticket)
+    s.wanted = languages.clone()
+    let here = out.at
+    out.at = here.of_account()
+    s.ticket = out.ask(tl.rpc.messages.GetEmojiKeywordsLanguages { lang_codes: [tl.Str.of(x) for x in languages] }) { f => .Keywords(.Languages(f)) }
+    out.at = here
+}
+/// `refreshFromRemoteList`. A large pack takes some milliseconds to read, so each turn of the program reads one.
+fn State.refresh(mut s: State, mut out: app.Out) {
+    let has_read = false
+    for id in s.known {
+        if s.packs.any({ p => p.id == id }) { continue }
+        let new = Pack { id: id.clone() }
+        if s.spare.find_index({ p => p.id == id }) is .Some(i) { if move s.spare.try_remove(i) is .Some(p) { new = move p } } else { 
+            new.read(out.values.get(kept(id), 0))
+            has_read = new.version > 0
+        }
+        let at = s.packs.find_index({ p => p.id > id }) ?? s.packs.len()
+        let _ = try s.packs.insert(at, move new)
+        s.turn += 1
+        if has_read { break }
+    }
+    if has_read && s.known.any({ id => !s.packs.any({ p => p.id == id }) }) { out.later("keywords", 1, .Keywords(out.at, .Typed)) }
+    for i in 0..s.packs.len() { s.packs[i].ask(mut out) }
+}
+/// `LangPack::refresh`: once in an hour.
+fn Pack.ask(mut p: Pack, mut out: app.Out) {
+    if p.ticket != 0 && out.waiting.contains(p.ticket) { return }
+    if p.asked_at is .Some(t) { if out.now - t < EACH { return } }
+    let id = p.id.clone()
+    let here = out.at
+    out.at = here.of_account()
+    p.ticket = if p.version > 0 {
+        out.ask(tl.rpc.messages.GetEmojiKeywordsDifference { lang_code: tl.Str.of(id), from_version: p.version }) { f => .Keywords(.Words(f, id.clone())) }
+    } else {
+        out.ask(tl.rpc.messages.GetEmojiKeywords { lang_code: tl.Str.of(id) }) { f => .Keywords(.Words(f, id.clone())) }
+    }
+    out.at = here
+}
+
+pub fn got(mut s: State, then: Then, a: net.Answer, mut out: app.Out) {
+    match then {
+        .Languages(f) => {
+            s.ticket = 0
+            let .Some(all) = move (try a.read(f)).ok() else { return }
+            s.known = [x.lang_code.shown() for x in all]
+            let rest: Vec<Pack> = []
+            for p in std.mem.take(mut s.packs) { if s.known.contains(p.id) { rest.push(p.clone()) } else {
+                if s.spare.len() >= MOST_SPARE { let _ = s.spare.try_remove(0) }
+                s.spare.push(p.clone())
+            } }
+            s.packs = move rest
+            s.turn += 1
+            s.refresh(mut out)
+        },
+        .Words(f, id) => {
+            let (now, answer) = (out.now, try a.read(f))
+            for i in 0..s.packs.len() { if s.packs[i].id == id {
+                s.packs[i].ticket = 0
+                s.packs[i].asked_at = .Some(now)
+                if answer is .Ok(x) { if s.packs[i].take(x) {
+                    s.turn += 1
+                    out.keep(kept(id), s.packs[i].saved())
+                } }
+            } }
+            for i in 0..s.spare.len() { if s.spare[i].id == id { s.spare[i].ticket = 0 } }
+        },
+    }
+}
+
+/// `applyDifference`. Whether anything is new.
+fn Pack.take(mut p: Pack, x: tl.EmojiKeywordsDifference) -> bool {
+    if x.lang_code.shown() != p.id {
+        p.version = 0
+        return false
+    }
+    if x.keywords.is_empty() && p.version >= x.version { return false }
+    // All of them came.
+    if p.version == 0 { p.words = [] }
+    let all = Map.new<str, Vec<Sign>>()
+    for w in p.words { all.insert(w.key.clone(), w.emoji.clone()) }
+    for k in x.keywords { match k {
+        .EmojiKeyword(k) => {
+            let key = key_of(k.keyword.shown())
+            if key.is_empty() { continue }
+            let list = all.get_cloned(key) ?? []
+            for t in k.emoticons { if sign(t.shown()) is .Some(e) { list.push(e) } }
+            all.insert(key, move list)
+        },
+        .EmojiKeywordDeleted(k) => {
+            let key = key_of(k.keyword.shown())
+            let .Some(list) = move all.get_cloned(key) else { continue }
+            for t in k.emoticons { list.retain({ e => e.text != t.shown() }) }
+            if list.is_empty() { let _ = all.remove(key) } else { all.insert(key, move list) }
+        },
+    } }
+    p.version = x.version
+    p.words = []
+    all.for_each { key, list => p.words.push(Word { key: key.clone(), emoji: list.clone() }) }
+    p.words.sort_by({ a, b => a.key.cmp(b.key) })
+    p.measure()
+    true
+}
+/// `NormalizeKey`. A tab or the end of a line would not come back from the disk.
+fn key_of(t: str) -> str { std.text.lower(t).replace("\t", " ").replace("\n", " ").trim() }
+/// `FindExact`, `MustAddPostfix`
+fn sign(text: str) -> Option<Sign> {
+    let whole = if text == "\u{2122}" || text == "\u{a9}" || text == "\u{ae}" { "$text${emoji.POSTFIX}" } else { text.clone() }
+    let f = emoji.find(whole)?
+    if f.to == whole.len() { .Some(Sign { text: text.clone(), emoji: f.emoji }) } else { .None }
+}
+fn Pack.measure(mut p: Pack) {
+    p.longest = 0
+    for w in p.words { p.longest = std.num.max(p.longest, units(w.key)) }
+}
+/// How long a text is for the original, in units of UTF-16.
+pub fn units(t: str) -> u64 {
+    let (n, i): (u64, u64) = (0, 0)
+    while i < t.len() {
+        let x = std.text.decode_char(t, i)
+        n += if x.len == 4 { 2 } else { 1 }
+        i += x.len
+    }
+    n
+}
+
+fn Pack.saved(p: Pack) -> Saved {
+    let out = ""
+    for w in p.words {
+        out.push(w.key)
+        for e in w.emoji { out.push("\t"); out.push(e.text) }
+        out.push("\n")
+    }
+    Saved { version: p.version, words: move out }
+}
+/// With an emoji that this version does not know all of them are asked for again.
+fn Pack.read(mut p: Pack, x: Saved) {
+    let all: Vec<Word> = []
+    for line in x.words.lines() {
+        let parts = line.split("\t")
+        let list: Vec<Sign> = []
+        for i in 1..parts.len() {
+            let .Some(e) = sign(parts[i]) else { return }
+            list.push(e)
+        }
+        all.push(Word { key: parts[0].clone(), emoji: move list })
+    }
+    p.version = x.version
+    p.words = move all
+    p.measure()
+}
+
+/// `maxQueryLength`, in units of UTF-16
+pub fn State.longest(s: State) -> u64 {
+    let n: u64 = 0
+    for p in s.packs { n = std.num.max(n, p.longest) }
+    n
+}
+
+/// The emoji for a word, or for all that begin like this and for the codes, as `:joy:`. Those of `recent` are the first.
+pub fn State.find(s: State, query: str, is_exact: bool, recent: Vec<emoji.One>) -> Vec<emoji.One> {
+    let q = std.text.lower(query)
+    let all: Vec<emoji.One> = []
+    if q.is_empty() { return all }
+    let has = Set.new<emoji.One>()
+    for p in s.packs {
+        if units(q) > p.longest || (is_exact && is_skipped(p.id, q)) { continue }
+        for i in p.first(q)..p.words.len() {
+            let w = p.words[i]
+            if if is_exact { w.key != q } else { !w.key.starts_with(q) } { break }
+            for e in w.emoji { if has.insert(e.emoji) { all.push(e.emoji) } }
+        }
+    }
+    // `AppendLegacySuggestions`
+    if !is_exact && is_code(query) { for x in emoji.suggestions(query) { if has.insert(x.emoji) { all.push(x.emoji) } } }
+    recent_first(mut all, recent)
+    all
+}
+/// The first word that is not before `q`.
+fn Pack.first(p: Pack, q: str) -> u64 {
+    let (low, high): (u64, u64) = (0, p.words.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if p.words[middle].key.cmp(q) is .Less { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+fn is_code(t: str) -> bool {
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '+') { return false }
+    }
+    true
+}
+/// `SkipExactKeyword`: too short to mean an emoji.
+fn is_skipped(language: str, q: str) -> bool {
+    let n = units(q)
+    if n == 1 && !std.text.is_alphabetic(std.text.decode_char(q, 0).c) { return true }
+    if q == "10" { return true }
+    if language != "en" { return false }
+    n == 1 || (n == 2 && q != "us" && q != "uk" && q != "hi" && q != "ok")
+}
+/// `PrioritizeRecent`. The words know only the yellow ones.
+fn recent_first(mut all: Vec<emoji.One>, recent: Vec<emoji.One>) {
+    let n: u64 = 0
+    for x in recent {
+        let e = x.original()
+        let .Some(i) = all.find_index({ x => x == e }) else { continue }
+        if i < n { continue }
+        let _ = all.try_remove(i)
+        let _ = try all.insert(n, e)
+        n += 1
+    }
+}

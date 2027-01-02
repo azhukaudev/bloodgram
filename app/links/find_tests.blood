@@ -1,0 +1,455 @@
+namespace links
+
+const HOME: app.At = app.At {}
+const NEWS: i64 = 500
+const TALK: i64 = 600
+
+fn named(id: i64, name: str, flags: u64 = tl.d.Channel.BROADCAST, direct: Option<i64> = .None) -> tl.Chat {
+    .Channel(tl.d.Channel { flags, id, access_hash: .Some(id * 7), title: tl.Str.of("The $name"), username: .Some(tl.Str.of(name)), photo: .ChatPhotoEmpty, date: 1, linked_monoforum_id: direct })
+}
+fn person(id: i64, name: str, flags: u64 = 0, phone: Option<str> = .None) -> tl.User {
+    .User(tl.d.User { flags, id, access_hash: .Some(id * 7), first_name: .Some(tl.Str.of("Mx $name")), username: .Some(tl.Str.of(name)), phone: match phone { .Some(x) => .Some(tl.Str.of(x)), .None => .None } })
+}
+fn found(chats: Vec<tl.Chat>, users: Vec<tl.User>) -> tl.contacts.ResolvedPeer {
+    let peer = if chats.is_empty() { match users[0] { .User(x) => app.fake.peer(x.id), .UserEmpty(x) => app.fake.peer(x.id) } } else { match chats[0] { .Channel(x) => tl.Peer.PeerChannel(tl.d.PeerChannel { channel_id: x.id }), _ => app.fake.peer(0) } }
+    tl.contacts.ResolvedPeer { peer, chats: chats.clone(), users: users.clone() }
+}
+/// Knows the channel "news" with the group "talk", the bot "helper" and the person "ann".
+fn world(accounts: u64 = 1) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(3, accounts)
+    d.s.accounts[0].data.add_people([person(50, "ann", 0, .Some("15550100")), person(60, "helper", tl.d.User.BOT)], [named(NEWS, "news"), named(TALK, "talk", tl.d.Channel.MEGAGROUP)])
+    d
+}
+/// What is open at a place: the chat, and where.
+fn here(d: app.Drive, at: app.At = HOME) -> str {
+    let .Some(i) = d.s.placed(at) else { return "" }
+    let s = d.s.open[i].s
+    let thread = match s.spot.part { .Topic(root) => " in $root", _ => "" }
+    let text = if s.spot.text.is_empty() { "" } else { " \"${s.spot.text}\"" }
+    "${d.s.data(at).name(s.peer)} ${s.spot.message}$thread$text"
+}
+fn is_quiet(d: app.Drive) -> bool {
+    d.asked<tl.rpc.contacts.ResolveUsername>().is_none() && d.asked<tl.rpc.contacts.ResolvePhone>().is_none() && d.asked<tl.rpc.contacts.ImportContactToken>().is_none()
+        && d.asked<tl.rpc.channels.GetChannels>().is_none() && d.asked<tl.rpc.messages.GetDiscussionMessage>().is_none()
+        // A chat that opens asks for its full info too, so here only what `links` waits for counts.
+        && !d.s.links.finds.any({ f => d.s.out.waiting.contains(f.s.ticket) })
+}
+/// The server says nothing about the chats that are open, so that the next `GetFullChannel` is that of a link.
+fn no_info(mut d: app.Drive) needs { parts.text.Shaper } { while d.refuse<tl.rpc.channels.GetFullChannel>(500, "INTERNAL") {} }
+/// `messages.getDiscussionMessage` of a post: album 9 has the messages 70 to 72 of the group.
+fn copies(ids: Vec<i32>, album: Option<i64> = .None) -> tl.messages.DiscussionMessage {
+    let group = tl.Peer.PeerChannel(tl.d.PeerChannel { channel_id: TALK })
+    tl.messages.DiscussionMessage { messages: [tl.Message.Message(tl.d.Message { id, peer_id: group, date: 1, message: tl.Str.of("post"), grouped_id: album }) for id in ids], unread_count: 0, chats: [named(TALK, "talk", tl.d.Channel.MEGAGROUP)], users: [] }
+}
+
+test "a name leads to its chat, and only an unknown one is asked for" { provide { parts.text.Shaper.Fixed } {
+    let d = world()
+    for url in ["https://t.me/news", "t.me/NEWS", "tg://resolve?domain=news", "https://news.t.me", "https://telegram.me/s/news"] {
+        d.say(.Chatlist(HOME, .Chosen(data.PeerId.user(1))))
+        say(mut d, click(url))
+        assert here(d) == "The news 0" && is_quiet(d)
+    }
+    // Twice on the same address asks once.
+    say(mut d, click("https://t.me/other/42"))
+    say(mut d, click("https://t.me/other/42"))
+    assert here(d) == "The news 0"
+    assert d.answer { q: tl.rpc.contacts.ResolveUsername =>
+        assert q.username.shown() == "other" && q.referer.is_none()
+        found([named(501, "Other")], [])
+    }
+    assert here(d) == "The Other 42" && is_quiet(d)
+    // Known from now on, in any case.
+    say(mut d, click("https://t.me/OTHER/43"))
+    assert here(d) == "The Other 43" && is_quiet(d)
+    say(mut d, click("https://t.me/nobody_here"))
+    assert d.refuse<tl.rpc.contacts.ResolveUsername>(400, "USERNAME_NOT_OCCUPIED")
+    assert here(d) == "The Other 43" && note(mut d) == "Username @nobody_here not found."
+    // Who sent the person is for the server, even when the chat is known.
+    say(mut d, click("https://t.me/news?ref=friend"))
+    assert d.answer { q: tl.rpc.contacts.ResolveUsername =>
+        assert (match q.referer { .Some(x) => x.shown(), .None => "" }) == "friend"
+        found([named(NEWS, "news")], [])
+    }
+    assert here(d) == "The news 0"
+    say(mut d, click("https://t.me/news?ref=friend"))
+    assert d.refuse<tl.rpc.contacts.ResolveUsername>(400, "STARREF_EXPIRED")
+    assert note(mut d) == "This affiliate link is no longer active."
+} }
+
+/// Whose page is seen.
+fn page(d: app.Drive) -> str { match d.s.profile.room(HOME) { .Some(r) => d.s.data(HOME).name(r.peer).to_owned(), .None => "" } }
+fn mention(name: str) -> Click { Click { url: "tg://resolve?domain=$name", is_mention: true } }
+
+test "a mention opens the page of a person, and the chat of all others" { provide { parts.text.Shaper.Fixed } {
+    let d = world()
+    d.say(.Chatlist(HOME, .Chosen(data.PeerId.user(1))))
+    let was = here(d)
+    say(mut d, mention("ann"))
+    assert page(d) == "Mx ann" && here(d) == was && is_quiet(d)
+    d.say(.Profile(HOME, .Back))
+    for name in ["helper", "news", "talk"] {
+        say(mut d, mention(name))
+        assert page(d) == "" && here(d) == (if name == "helper" { "Mx helper 0" } else { "The $name 0" })
+    }
+    // The address says the chat.
+    say(mut d, click("tg://resolve?domain=ann"))
+    assert page(d) == "" && here(d) == "Mx ann 0"
+    // It is remembered until the server has said who it is.
+    say(mut d, mention("bo"))
+    assert page(d) == ""
+    assert d.answer { _q: tl.rpc.contacts.ResolveUsername => found([], [person(52, "bo")]) }
+    assert page(d) == "Mx bo" && here(d) == "Mx ann 0"
+} }
+
+test "an address can ask for the page" { provide { parts.text.Shaper.Fixed } {
+    let d = world()
+    d.say(.Chatlist(HOME, .Chosen(data.PeerId.user(1))))
+    let was = here(d)
+    for (name, says) in [("ann", "Mx ann"), ("helper", "Mx helper"), ("news", "The news"), ("talk", "The talk")] {
+        say(mut d, click("https://t.me/$name?profile"))
+        assert page(d) == says && here(d) == was && is_quiet(d)
+    }
+    d.say(.Shell(.Sized { win: .Main, w: 1200.0, h: 700.0 }))
+    say(mut d, click("https://t.me/other?profile"))
+    assert d.answer { _q: tl.rpc.contacts.ResolveUsername => found([named(501, "Other")], []) }
+    assert page(d) == "The Other" && here(d) == was
+} }
+
+test "a name that moved to somebody else leads there" { provide { parts.text.Shaper.Fixed } {
+    let d = world()
+    let gone = tl.Update.UpdateUserName(tl.d.UpdateUserName { user_id: 50, first_name: tl.Str.of("Ann"), last_name: tl.Str.of("B"), usernames: [tl.Username { flags: tl.Username.EDITABLE, username: tl.Str.of("ann") }, tl.Username { flags: tl.Username.ACTIVE, username: tl.Str.of("anna") }] })
+    let number = tl.Update.UpdateUserPhone(tl.d.UpdateUserPhone { user_id: 50, phone: tl.Str.of("15550111") })
+    d.take(.Updates { account: 0, updates: .Updates(tl.d.Updates { updates: [move gone, move number], users: [], chats: [], date: 1_700_002_000, seq: 0 }) })
+    say(mut d, click("https://t.me/anna"))
+    assert here(d) == "Ann B 0"
+    say(mut d, click("https://t.me/ann"))
+    assert d.answer { _q: tl.rpc.contacts.ResolveUsername => found([], [person(51, "ann")]) }
+    assert here(d) == "Mx ann 0" && d.s.open[0].s.peer == data.PeerId.user(51)
+    say(mut d, click("https://t.me/+15550111"))
+    assert here(d) == "Ann B 0" && is_quiet(d)
+    // What comes in short says no name and no number, and does not take them away.
+    d.s.accounts[0].data.add_people([.User(tl.d.User { flags: tl.d.User.MIN, id: 50, first_name: .Some(tl.Str.of("X")) })], [])
+    say(mut d, click("https://t.me/anna"))
+    assert here(d) == "Ann B 0" && is_quiet(d)
+} }
+
+test "a number leads to a person, or says that nobody has it" { provide { parts.text.Shaper.Fixed } {
+    let d = world()
+    say(mut d, click("https://t.me/+15550100"))
+    assert here(d) == "Mx ann 0" && is_quiet(d)
+    say(mut d, click("tg://resolve?phone=12345678901&text=hi"))
+    assert d.answer { q: tl.rpc.contacts.ResolvePhone =>
+        assert q.phone.shown() == "12345678901"
+        found([], [person(52, "bo")])
+    }
+    assert here(d) == "Mx bo 0 \"hi\""
+    say(mut d, click("tg://resolve?phone=12345678902"))
+    assert d.refuse<tl.rpc.contacts.ResolvePhone>(400, "PHONE_NOT_OCCUPIED")
+    assert note(mut d) == "User +1 234 567 8902 not found."
+} }
+
+test "a contact link leads to its person" { provide { parts.text.Shaper.Fixed } {
+    let d = world()
+    say(mut d, click("tg://contact?token=abc"))
+    say(mut d, click("tg://contact?token=abc"))
+    assert d.answer { q: tl.rpc.contacts.ImportContactToken =>
+        assert q.token.shown() == "abc"
+        person(53, "cy")
+    }
+    assert here(d) == "Mx cy 0" && is_quiet(d)
+    let errors: [(i32, str, str); 3] = [(400, "TOKEN_INVALID", "This link is invalid or has expired."), (420, "FLOOD_WAIT_30", "Too many tries. Please try again later."), (406, "ANY", "")]
+    for (code, what, says) in errors {
+        say(mut d, click("tg://contact?token=def"))
+        assert d.refuse<tl.rpc.contacts.ImportContactToken>(code, what)
+        assert note(mut d) == says && here(d) == "Mx cy 0"
+    }
+    say(mut d, click("tg://contact?token=ghi"))
+    assert d.answer { _q: tl.rpc.contacts.ImportContactToken => tl.User.UserEmpty(tl.d.UserEmpty { id: 54 }) }
+    assert note(mut d) == "This link is invalid or has expired." && here(d) == "Mx cy 0"
+} }
+
+test "a message of a chat without a name" { provide { parts.text.Shaper.Fixed } {
+    let d = world()
+    say(mut d, click("https://t.me/c/$NEWS/42"))
+    assert here(d) == "The news 42" && is_quiet(d)
+    say(mut d, click("tg://privatepost?channel=700&post=8"))
+    assert d.answer { q: tl.rpc.channels.GetChannels =>
+        assert match q.id[0] { .InputChannel(x) => x.channel_id == 700 && x.access_hash == 0, _ => false }
+        tl.messages.Chats.Chats(tl.d.messages.Chats { chats: [app.fake.group(700, "Club")] })
+    }
+    assert here(d) == "Club 8"
+    // Not ours, another one than we asked for, and an error.
+    let lost = tl.Chat.ChannelForbidden(tl.d.ChannelForbidden { id: 701, access_hash: 1, title: tl.Str.of("Lost") })
+    for answer in [lost, app.fake.group(702, "Else")] {
+        say(mut d, click("https://t.me/c/701/8"))
+        assert d.answer { _q: tl.rpc.channels.GetChannels => tl.messages.Chats.Chats(tl.d.messages.Chats { chats: [answer.clone()] }) }
+        assert here(d) == "Club 8" && note(mut d).ends_with("You aren't a member of the chat where it was posted.")
+    }
+    say(mut d, click("https://t.me/c/701/8"))
+    assert d.refuse<tl.rpc.channels.GetChannels>(400, "CHANNEL_INVALID")
+    assert note(mut d).ends_with("You aren't a member of the chat where it was posted.")
+    // Numbers that no chat can have.
+    for id in ["18446744073709551615", "281474976710656", "9223372036854775808"] {
+        say(mut d, click("https://t.me/c/$id/8"))
+        assert here(d) == "Club 8" && is_quiet(d) && note(mut d).ends_with("You aren't a member of the chat where it was posted.")
+    }
+} }
+
+test "a comment and a thread open in the group" { provide { parts.text.Shaper.Fixed } {
+    let d = world()
+    say(mut d, click("https://t.me/news/42?comment=77"))
+    assert here(d) == ""
+    assert d.answer { q: tl.rpc.messages.GetDiscussionMessage =>
+        assert q.msg_id == 42 && (match q.peer { .InputPeerChannel(x) => x.channel_id == NEWS && x.access_hash == NEWS * 7, _ => false })
+        copies([72, 71, 70], .Some(9))
+    }
+    // An album begins with its first message.
+    assert here(d) == "The talk 77 in 70"
+    say(mut d, click("https://t.me/talk/90?thread=80"))
+    assert d.answer { q: tl.rpc.messages.GetDiscussionMessage =>
+        assert q.msg_id == 80
+        copies([80])
+    }
+    assert here(d) == "The talk 90 in 80"
+    say(mut d, click("https://t.me/c/$TALK/81/91"))
+    // The first message of the thread is gone, and the rest is there.
+    assert d.answer { _q: tl.rpc.messages.GetDiscussionMessage => copies([]) }
+    assert here(d) == "The talk 91 in 81"
+    // Under a post there is nothing then.
+    for (what, says) in [("", "Message doesn't exist."), ("MSG_ID_INVALID", "Message doesn't exist."), ("CHANNEL_PRIVATE", "Sorry, this group is not accessible."), ("OTHER", "")] {
+        say(mut d, click("https://t.me/news/43?comment=5"))
+        if what.is_empty() { assert d.answer { _q: tl.rpc.messages.GetDiscussionMessage => copies([]) } } else { assert d.refuse<tl.rpc.messages.GetDiscussionMessage>(400, what) }
+        assert here(d) == "The talk 91 in 81" && note(mut d) == says && is_quiet(d)
+    }
+    // Two answers, one behind the other, for a channel that nobody knows.
+    say(mut d, click("https://t.me/far/42?comment=78"))
+    assert d.answer { _q: tl.rpc.contacts.ResolveUsername => found([named(502, "far")], []) }
+    say(mut d, click("https://t.me/far/42?comment=78"))
+    assert d.answer { _q: tl.rpc.messages.GetDiscussionMessage => copies([79]) }
+    assert here(d) == "The talk 78 in 79" && is_quiet(d)
+    // "General" is always there.
+    d.s.accounts[0].data.add_people([], [named(503, "forum", tl.d.Channel.MEGAGROUP | tl.d.Channel.FORUM)])
+    say(mut d, click("https://t.me/forum/1/5"))
+    assert here(d) == "The forum 5 in 1" && is_quiet(d)
+} }
+
+test "the direct messages of a channel" { provide { parts.text.Shaper.Fixed } {
+    let d = world()
+    let talk = tl.Chat.Channel(tl.d.Channel { flags: tl.d.Channel.MEGAGROUP | tl.d.Channel.MONOFORUM, id: 801, access_hash: .Some(1), title: tl.Str.of("Write to us"), photo: .ChatPhotoEmpty, date: 1 })
+    say(mut d, click("https://t.me/news?direct"))
+    let settings = tl.PeerNotifySettings {}
+    let full = tl.ChatFull.ChatFull(tl.d.ChatFull { id: NEWS, about: tl.Str.of(""), participants: .ChatParticipantsForbidden(tl.d.ChatParticipantsForbidden { chat_id: 1 }), notify_settings: move settings })
+    assert d.answer { q: tl.rpc.channels.GetFullChannel =>
+        assert match q.channel { .InputChannel(x) => x.channel_id == NEWS, _ => false }
+        tl.messages.ChatFull { full_chat: full.clone(), chats: [named(NEWS, "news", tl.d.Channel.BROADCAST, .Some(801)), talk.clone()], users: [] }
+    }
+    assert here(d) == "Write to us 0"
+    d.say(.Chatlist(HOME, .Chosen(data.PeerId.user(1))))
+    say(mut d, click("https://t.me/news?direct"))
+    assert here(d) == "Write to us 0" && is_quiet(d)
+    // One that has none.
+    say(mut d, click("https://t.me/talk?direct"))
+    assert here(d) == "The talk 0" && is_quiet(d)
+    d.s.accounts[0].data.add_people([], [named(504, "dry")])
+    no_info(mut d)
+    say(mut d, click("https://t.me/dry?direct"))
+    assert d.answer { _q: tl.rpc.channels.GetFullChannel => tl.messages.ChatFull { full_chat: full.clone(), chats: [], users: [] } }
+    assert here(d) == "The dry 0"
+} }
+
+test "a text waits in the field and is not sent" { provide { parts.text.Shaper.Fixed } {
+    let d = world()
+    say(mut d, click("https://t.me/ann?text=Hello%20there"))
+    assert here(d) == "Mx ann 0 \"Hello there\""
+    assert d.s.open[0].field.field.text.text == "Hello there" && d.asked<tl.rpc.messages.SendMessage>().is_none()
+    // The name of a bot at the beginning would ask that bot.
+    say(mut d, click("https://t.me/ann?text=@gif%20cats"))
+    assert here(d) == "Mx ann 0 \" @gif cats\""
+    say(mut d, click("https://t.me/ann?text=%EF%BF%BC@gif%20cats"))
+    assert here(d).contains("\" ")
+    // Not for a group.
+    say(mut d, click("https://t.me/talk?text=Hello"))
+    assert here(d) == "The talk 0"
+    assert d.asked<tl.rpc.messages.SendMessage>().is_none() && d.asked<tl.rpc.messages.SaveDraft>().is_none()
+} }
+
+test "a message of a bot is an app with that name, unless the bot has topics" { provide { parts.text.Shaper.Fixed } {
+    let d = world()
+    d.s.accounts[0].data.add_people([person(60, "helper", tl.d.User.BOT), .User(tl.d.User { flags: tl.d.User.BOT | tl.d.User.BOT_FORUM_VIEW, id: 61, access_hash: .Some(1), first_name: .Some(tl.Str.of("Sorter")), username: .Some(tl.Str.of("sorter")) })], [])
+    say(mut d, click("https://t.me/helper"))
+    assert here(d) == "Mx helper 0"
+    say(mut d, click("https://t.me/helper/42"))
+    assert here(d) == "Mx helper 0" && note(mut d) == PHONE
+    say(mut d, click("https://t.me/sorter/7/42"))
+    assert here(d) == "Sorter 42 in 7"
+    // Only channels and groups have messages that others can name.
+    say(mut d, click("https://t.me/ann/42"))
+    assert here(d) == "Mx ann 0" && is_quiet(d)
+} }
+
+test "the newest click counts, and nothing comes to a place that is gone" { provide { parts.text.Shaper.Fixed } {
+    let d = world(2)
+    say(mut d, click("https://t.me/slow"))
+    let .Some((ticket, _)) = d.asked<tl.rpc.contacts.ResolveUsername>() else { assert false }
+    say(mut d, click("https://t.me/quick"))
+    assert d.answer { q: tl.rpc.contacts.ResolveUsername =>
+        assert q.username.shown() == "quick"
+        found([named(505, "quick")], [])
+    }
+    assert here(d) == "The quick 0" && is_quiet(d)
+    d.take(.Answer { ticket, answer: net.Answer.of(found([named(506, "slow")], [])) })
+    assert here(d) == "The quick 0"
+    // A chat that is known does not wait either.
+    say(mut d, click("https://t.me/slow2"))
+    say(mut d, click("https://t.me/news"))
+    assert here(d) == "The news 0" && is_quiet(d)
+    // Another account in the window.
+    say(mut d, click("https://t.me/slow3"))
+    d.say(.Account { index: 1 })
+    assert is_quiet(d) && here(d) == "" && d.s.links.finds.is_empty()
+    // The second account does not know what the first one knows.
+    let second = app.At { account: 1 }
+    say(mut d, click("https://t.me/news/9"), second)
+    let .Some((asked, _)) = d.asked<tl.rpc.contacts.ResolveUsername>() else { assert false }
+    assert d.s.out.waiting.get_view(asked) is .Some(w) && w.at == second
+    assert d.answer { _q: tl.rpc.contacts.ResolveUsername => found([named(NEWS, "news")], []) }
+    assert here(d, second) == "The news 9" && here(d) == ""
+} }
+
+test "windows of their own" { provide { parts.text.Shaper.Fixed } {
+    let d = world(2)
+    let own = app.At { window: 1 }
+    say(mut d, click("https://t.me/news/5?tdesktop_target=blank"))
+    assert here(d, own) == "The news 5" && here(d) == ""
+    // There is one for each chat.
+    say(mut d, click("https://t.me/news/6?tdesktop_target=blank"))
+    assert here(d, own) == "The news 6" && d.s.open.len() == 1
+    // From there: a message of the same chat stays, and another chat goes to the main window, whatever that shows.
+    say(mut d, click("https://t.me/news/7"), own)
+    assert here(d, own) == "The news 7" && d.s.open.len() == 1
+    d.say(.Account { index: 1 })
+    d.say(.Shell(.Closed(.Main)))
+    assert d.s.shell.is_hidden
+    say(mut d, click("https://t.me/talk/3"), own)
+    assert here(d, own) == "The news 7" && here(d) == "The talk 3" && d.s.active == 0 && !d.s.shell.is_hidden
+    // It closes before the answer comes.
+    say(mut d, click("https://t.me/slow"), own)
+    d.say(.Shell(.Closed(.Chat(1))))
+    assert is_quiet(d) && d.s.links.finds.is_empty() && here(d) == "The talk 3"
+} }
+
+test "a window of its own for what has to be asked for first" { provide { parts.text.Shaper.Fixed } {
+    let d = world()
+    let settings = tl.PeerNotifySettings {}
+    let full = tl.ChatFull.ChatFull(tl.d.ChatFull { id: NEWS, about: tl.Str.of(""), participants: .ChatParticipantsForbidden(tl.d.ChatParticipantsForbidden { chat_id: 1 }), notify_settings: move settings })
+    say(mut d, click("https://t.me/news?direct&tdesktop_target=blank"))
+    assert d.answer { _q: tl.rpc.channels.GetFullChannel => tl.messages.ChatFull {
+        full_chat: full.clone()
+        chats: [named(NEWS, "news", tl.d.Channel.BROADCAST, .Some(801)), .Channel(tl.d.Channel { flags: tl.d.Channel.MEGAGROUP | tl.d.Channel.MONOFORUM, id: 801, access_hash: .Some(1), title: tl.Str.of("Write to us"), photo: .ChatPhotoEmpty, date: 1 })]
+        users: []
+    } }
+    assert here(d, app.At { window: 1 }) == "Write to us 0" && here(d) == ""
+    // A thread in a group, whose first message is gone.
+    say(mut d, click("https://t.me/talk/9?thread=5&tdesktop_target=blank"))
+    assert d.answer { _q: tl.rpc.messages.GetDiscussionMessage => copies([]) }
+    assert here(d, app.At { window: 2 }) == "The talk 9 in 5" && here(d) == ""
+} }
+
+/// `messages.getHistory` of "news", which has the messages `first` to `last` without `gone`.
+fn history(q: tl.rpc.messages.GetHistory, first: i64, last: i64, gone: i64 = 0) -> tl.messages.Messages {
+    let newest = if q.offset_id == 0 { last } else { std.num.min(last, q.offset_id.to_i64() - 1 - q.add_offset.to_i64()) }
+    let news = tl.Peer.PeerChannel(tl.d.PeerChannel { channel_id: NEWS })
+    let out: Vec<tl.Message> = []
+    let id = newest
+    while id >= first && out.len() < q.limit.to_u64() {
+        if id != gone { out.push(.Message(tl.d.Message { flags: tl.d.Message.POST, id: id.to_i32(), peer_id: news, date: 1_700_000_000 + id.to_i32() * 60, message: tl.Str.of("Post number $id") })) }
+        id -= 1
+    }
+    .Messages(tl.d.messages.Messages { messages: move out, topics: [], chats: [], users: [] })
+}
+
+test "the chat stands at the message of the address" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    // The message is there, it is gone, and it is the last one.
+    let cases: [(i64, i64, i64); 3] = [(500, 0, 500), (500, 500, 501), (1000, 0, 1000)]
+    for (post, gone, shown) in cases {
+        let d = world()
+        defer d.close()
+        say(mut d, click("https://t.me/news/$post"))
+        for _ in 0..6 {
+            for _ in 0..3 { let _ = d.turn() }
+            let _ = d.answer({ q: tl.rpc.messages.GetHistory => history(q, 1, 1000, gone) })
+        }
+        let s = d.s.open[0].s
+        let is_there = false
+        for i in s.first..s.end { if s.rows[i].id == shown { is_there = true } }
+        assert is_there && s.marked == if gone == 0 { shown } else { 0 }
+        if post == 500 && gone == 0 {
+            d.save(.Main, "links-message-dark")
+            d.light()
+            say(mut d, click("https://t.me/a_name_that_is_as_long_as_they_are"))
+            assert d.refuse<tl.rpc.contacts.ResolveUsername>(400, "USERNAME_NOT_OCCUPIED")
+            d.save(.Main, "links-nobody-light")
+            d.wait(5000)
+            say(mut d, click("https://t.me/c/77/8"))
+            assert d.refuse<tl.rpc.channels.GetChannels>(400, "CHANNEL_INVALID")
+            d.save(.Main, "links-not-ours-light")
+        }
+    }
+} }
+
+test "a message that was never there does not ask for ever" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    for post in [999_999_999u32, 2_147_483_646, 2_147_483_647, 3] {
+        let d = world()
+        defer d.close()
+        say(mut d, click("https://t.me/news/$post"))
+        let asks: u64 = 0
+        for _ in 0..20 {
+            for _ in 0..3 { let _ = d.turn() }
+            if d.answer({ q: tl.rpc.messages.GetHistory => history(q, 10, 20) }) { asks += 1 }
+        }
+        assert asks <= 3 && d.asked<tl.rpc.messages.GetHistory>().is_none()
+        let s = d.s.open[0].s
+        assert s.rows.len() == 11 && s.goal.is_none()
+    }
+} }
+
+test "saved messages, and the field of the search" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = world(2)
+    defer d.close()
+    d.s.accounts[0].data.me = data.PeerId.user(50)
+    say(mut d, click("tg://settings/saved-messages"))
+    assert here(d) == "Mx ann 0" && is_quiet(d)
+    // From the window of a chat it goes to the main window, whatever stood there.
+    d.s.out.effects.push(.Open { account: 0, peer: data.PeerId.channel(NEWS) })
+    let _ = d.turn()
+    d.say(.Account { index: 1 })
+    d.say(.Search(app.At { account: 1 }, .Typed { text: "old words" }))
+    let window = d.s.open[d.s.open.len() - 1].at
+    assert window.window != 0
+    d.say(.Links(window, .Clicked(click("tg://chats/search"))))
+    assert d.s.active == 0 && d.s.search.query.is_empty()
+    d.typed(.Main, "a")
+    assert d.s.search.query == "a"
+    // The chat in the main window stays.
+    say(mut d, click("tg://settings/saved-messages"))
+    d.say(.Links(window, .Clicked(click("tg://chats/search"))))
+    assert here(d) == "Mx ann 0" && d.s.search.query.is_empty()
+} }
+
+test "the address that a service message has for a message" { provide { parts.text.Shaper.Fixed } {
+    let d = world()
+    d.s.accounts[0].data.add_people([], [.Chat(tl.d.Chat { id: 50, title: tl.Str.of("Fifty"), photo: .ChatPhotoEmpty, participants_count: 2, date: 1, version: 1 })])
+    say(mut d, click("tg://openmessage?user_id=50&message_id=7"))
+    assert here(d) == "Mx ann 7"
+    // A group and a person can have the same number.
+    say(mut d, click("tg://openmessage?chat_id=50&message_id=8"))
+    assert here(d) == "Fifty 8"
+    assert d.asked<tl.rpc.help.GetDeepLinkInfo>().is_none()
+    for bad in ["user_id=51&message_id=7", "user_id=50", "message_id=7", "user_id=18446744073709551615&message_id=1", "user_id=50&message_id=4294967296", "user_id=50&message_id=-1", "user_id=&message_id=", "user_id=50&message_id=7&x=1", "&&", ""] {
+        say(mut d, click("tg://openmessage?$bad"))
+        assert here(d) == "Fifty 8"
+    }
+    // Another program cannot turn the pages here.
+    d.take(.Link { url: "tg://openmessage?user_id=50&message_id=7" })
+    assert here(d) == "Fifty 8"
+} }

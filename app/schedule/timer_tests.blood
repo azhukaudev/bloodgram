@@ -1,0 +1,126 @@
+namespace schedule
+
+const DAY: i32 = 86400
+const GROUP: data.PeerId = data.PeerId.channel(81)
+const POSTS: data.PeerId = data.PeerId.channel(80)
+fn store(d: app.Drive) -> view data.Store from { d } { d.s.accounts[0].data }
+fn chosen(d: app.Drive) -> i32 { if d.s.schedule.timers.is_empty() { -1 } else { d.s.schedule.timers[0].s.seconds } }
+fn timer_id() -> ui.Id { ui.Id.root().child("window").child("timer").child("center").child("middle").child("panel") }
+fn choice_id(n: u64) -> ui.Id { timer_id().child("times").index(n / IN_ROW).child("$n") }
+fn below(key: str) -> ui.Id { timer_id().child("buttons").child(key) }
+fn beside() -> ui.Id { app.root().child("chat").child("write").child("timer") }
+fn to_peer(p: data.PeerId) -> tl.Peer { if p.is_channel() { .PeerChannel(tl.d.PeerChannel { channel_id: p.bare() }) } else { .PeerUser(tl.d.PeerUser { user_id: p.bare() }) } }
+fn changed(p: data.PeerId, seconds: i32) -> tl.Updates {
+    let u: tl.Update = .UpdatePeerHistoryTTL(tl.d.UpdatePeerHistoryTTL { flags: if seconds == 0 { 0 } else { 1 }, peer: to_peer(p), ttl_period: if seconds == 0 { .None } else { .Some(seconds) } })
+    .UpdateShort(tl.d.UpdateShort { update: move u, date: 1 })
+}
+/// Another device has set it.
+fn hears(mut d: app.Drive, p: data.PeerId, seconds: i32) needs { parts.text.Shaper } { d.take(.Updates { account: 0, updates: changed(p, seconds) }) }
+fn with_groups(own: u64, all: u32) -> app.Drive needs { parts.text.Shaper } {
+    let d = opened(2)
+    let banned: tl.Opt<tl.ChatBannedRights> = tl.Opt.of(tl.ChatBannedRights { flags: all, until_date: 0 })
+    d.s.accounts[0].data.add_people([], [
+        .Channel(tl.d.Channel { flags: tl.d.Channel.BROADCAST | own, id: 80, access_hash: .Some(1), title: tl.Str.of("Posts"), photo: .ChatPhotoEmpty, date: 1 }),
+        .Channel(tl.d.Channel { flags: tl.d.Channel.MEGAGROUP | own, id: 81, access_hash: .Some(1), title: tl.Str.of("Group"), photo: .ChatPhotoEmpty, date: 1, default_banned_rights: move banned }),
+    ])
+    d
+}
+
+test "a time is chosen, and the chat shows it beside its field" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened(2)
+    defer d.close()
+    assert !d.press(.Main, beside())
+    d.say(.Schedule(at(), .Timer(.Asked { peer: person(2) })))
+    assert chosen(d) == DAY
+    d.save(.Main, "timer-first")
+    assert !d.press(.Main, below("off")) && d.press(.Main, choice_id(7)) && chosen(d) == 14 * DAY
+    d.save(.Main, "timer")
+    d.light()
+    d.save(.Main, "timer-light")
+    assert d.press(.Main, below("save")) && chosen(d) == -1 && last_note(d) == ""
+    assert d.answer { q: tl.rpc.messages.SetHistoryTTL =>
+        assert q.period == 14 * DAY && q.peer is .InputPeerUser(u) && u.user_id == 2
+        changed(person(2), 14 * DAY)
+    }
+    assert store(d).timer(person(2)) == 14 * DAY
+    std.test.assert_eq("note", last_note(d), "New messages in this chat will be automatically deleted after 2 weeks.")
+    d.save(.Main, "timer-button-light")
+    d.light(false)
+    d.save(.Main, "timer-button")
+    // The keyboard is in the field, and what stood there still does.
+    d.typed(.Main, "!")
+    assert d.s.open[0].field.field.text.text == "Happy new year!"
+
+    // The button opens the box again, and there it can be turned off.
+    assert d.press(.Main, beside()) && chosen(d) == 14 * DAY
+    d.save(.Main, "timer-on")
+    assert d.press(.Main, below("off")) && chosen(d) == -1
+    assert d.answer { q: tl.rpc.messages.SetHistoryTTL => assert q.period == 0; changed(person(2), 0) }
+    assert store(d).timer(person(2)) == 0 && last_note(d) == "Auto-delete is now disabled." && !d.press(.Main, beside())
+} }
+
+test "the menu of the chat leads to the box, and says what is set" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened(2)
+    defer d.close()
+    hears(mut d, person(2), 31 * DAY)
+    d.say(.Chatlist(at(), .Asked { peer: person(2), x: 880.0, y: 40.0, from: .Head }))
+    d.save(.Main, "timer-menu")
+    // The first row mutes, the one below its line opens the page of the person, and then comes this one.
+    for _ in 0..3 { d.key(.Main, ui.engine.HOST_KEY_DOWN) }
+    d.key(.Main, 13)
+    assert chosen(d) == 31 * DAY
+} }
+
+test "with the keys of the box" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = opened(2)
+    defer d.close()
+    hears(mut d, person(2), 7 * DAY)
+    assert d.press(.Main, beside()) && chosen(d) == 7 * DAY
+    d.key(.Main, 27)
+    assert chosen(d) == -1 && d.asked<tl.rpc.messages.SetHistoryTTL>() is .None
+    assert d.press(.Main, beside())
+    d.key(.Main, 13)
+    assert chosen(d) == -1 && d.asked<tl.rpc.messages.SetHistoryTTL>() is .Some((_, q)) && q.period == 7 * DAY
+    assert d.asked<tl.rpc.messages.SendMessage>() is .None && d.s.open[0].field.field.text.text == "Happy new year"
+    // When the server refuses, it stays as it was, and nobody is told that it changed.
+    assert d.refuse<tl.rpc.messages.SetHistoryTTL>(400, "CHAT_NOT_MODIFIED") && store(d).timer(person(2)) == 7 * DAY && last_note(d) == ""
+} }
+
+test "who may set it, and what the others are told" { provide { parts.text.Shaper.Fixed } {
+    let d = with_groups(tl.d.Channel.CREATOR, tl.ChatBannedRights.CHANGE_INFO)
+    for p in [person(2), GROUP, POSTS] { assert store(d).can_set_timer(p) }
+    d.s.accounts[0].data.me = person(3)
+    for p in [person(3), data.NOTIFICATIONS, data.VERIFY_CODES] { assert !store(d).can_set_timer(p) }
+    // A member of a group may, if the group lets them. Whoever reads a channel may not.
+    let free = with_groups(0, 0)
+    assert store(free).can_set_timer(GROUP) && !store(free).can_set_timer(POSTS)
+    let held = with_groups(0, tl.ChatBannedRights.CHANGE_INFO)
+    assert !store(held).can_set_timer(GROUP)
+    held.say(.Chatlist(at(), .Chosen(GROUP)))
+    hears(mut held, GROUP, DAY)
+    held.say(.Schedule(at(), .Timer(.Asked { peer: GROUP })))
+    assert chosen(held) == -1 && last_note(held) == "New messages in this chat will be automatically deleted after 1 day."
+} }
+
+test "the box offers the time that is nearest" {
+    for t in TIMES { assert nearest(t) == t }
+    assert nearest(0) == DAY && nearest(5) == DAY && nearest(3600) == DAY && nearest(8 * DAY) == 7 * DAY && nearest(300 * DAY) == 365 * DAY && nearest(900 * DAY) == 365 * DAY
+}
+
+test "the box is gone with its chat" { provide { parts.text.Shaper.Fixed } {
+    let d = opened(2)
+    d.say(.Schedule(at(), .Timer(.Asked { peer: person(2) })))
+    assert chosen(d) == DAY
+    // A notice brings another one.
+    d.s.out.effects.push(.Show { at: at(), peer: person(3) })
+    d.say(.Compose(at(), .Focus))
+    assert d.s.open[0].s.peer == person(3) && chosen(d) == -1
+    // The box for a time would send what stands in the field of the wrong chat.
+    write(mut d, "Hello")
+    d.say(.Compose(at(), .Ways))
+    d.say(.Compose(at(), .Picked(1)))
+    assert box_of(d) is .Some(_)
+    d.s.out.effects.push(.Show { at: at(), peer: person(2) })
+    d.say(.Compose(at(), .Focus))
+    assert d.s.open[0].s.peer == person(2) && box_of(d) is .None
+} }

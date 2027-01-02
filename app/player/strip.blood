@@ -1,0 +1,99 @@
+/// A voice message in its bubble: the button, the waveform, and the line with the time below it. `Document` of the original with
+/// `HistoryDocumentVoice`.
+namespace player
+
+/// How it is laid out. `low`: how far the line with the time can reach.
+@derive(Copy) pub struct Strip { pub w: f32, pub low: f32 }
+/// How high it is, and how wide its button. The waveform begins at `X`.
+pub const STRIP: f32 = 44.0
+const X: f32 = 54.0
+const WAVE: f32 = 22.0
+/// A longer message has a longer waveform, from here to there.
+const LEAST: f32 = 130.0
+const MOST: f32 = 240.0
+const PER_SECOND: f32 = 3.0
+const DOT: f32 = 6.0
+
+/// None if the message has no voice message. While it plays, nothing here changes.
+pub fn lay_strip(host: u64, pack: lng.Pack, m: data.Message, small: f32, most: f32) -> Option<Strip> needs { parts.text.Shaper } {
+    if !transfer.has_voice(m) { return .None }
+    let v = transfer.voice_in(m)?
+    let seconds = v.duration_ms / 1000
+    let time = parts.text.short(host, parts.text.plain(pack.played(seconds, seconds)), small, most - X).laid.w
+    let w = std.num.min(X + std.num.min(LEAST + PER_SECOND * seconds.to_f32(), MOST), most)
+    .Some(Strip { w: std.f32.ceil(w), low: X + time + DOT + 4.0 })
+}
+
+/// `is_picking`: messages are selected, so a press on the waveform selects, too.
+pub fn strip(a: app.State, at: app.At, peer: data.PeerId, m: data.Message, x: Strip, small: f32, is_picking: bool, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let .Some(voice) = transfer.voice_in(m) else { return }
+    let c = a.look.colors()
+    let link = a.look.tint(.Link)
+    let t = a.player.track(at.account, peer, m.id)
+    let is_unheard = a.data(at).is_unheard(peer, m, a.out.date)
+    let (length, now): (i64, i64) = match t { .Some(t) => (t.length, t.held ?? t.at), .None => (voice.duration_ms, 0) }
+    let part = if length > 0 { std.num.clamp((now.to_f64() / length.to_f64()).to_f32(), 0.0f32, 1.0) } else { 0.0 }
+    v.row("voice", ui.Box { w: .Fixed(x.w), h: .Fixed(STRIP), gap: X - STRIP }) { mut v =>
+        button(a, at, peer, m, STRIP, c.bg, mut v, mut seen)
+        v.col("right", ui.Box { h: .Fill, justify: .SpaceBetween }) { mut v =>
+            let size = ui.Size { w: x.w - X, h: WAVE }
+            v.stack("wave", ui.Box.fixed(size.w, size.h)) { mut v =>
+                // What nobody has heard is all bright. One that vanishes runs empty.
+                let done: f32 = if t.is_none() { if is_unheard && !m.is_out() || voice.is_once { 1.0 } else { 0.0 } } else if voice.is_once { 1.0 - part } else { part }
+                parts.pictures.waveform(mut v, "bars", size, voice.waveform, done, link, c.muted.with_alpha(0.5))
+                if t is .Some(t) && !voice.is_once && !is_picking { seek(t, at, mut v) }
+                v.decorative()
+            }
+            v.row("low", ui.Box { h: .Fixed(LOW), gap: 4.0, align: .Center }) { mut v =>
+                v.text("time", words(a, at, peer, m), v.style(ui.Style { color: .Some(c.muted), font: ui.Font { size_pt: small, tabular_digits: true } }))
+                if is_unheard { v.row("dot", ui.Box { w: .Fixed(DOT), h: .Fixed(DOT), style: v.style(ui.Style { bg: .Some(link), corners: .Circle }) }) { mut v => v.decorative() } }
+            }
+        }
+    }
+}
+const LOW: f32 = 18.0
+/// A sign on the button: it can be played one time.
+fn once(ink: ui.Color, paper: ui.Color, mut v: ui.View<app.Msg>) {
+    v.col("once", ui.Box { h: .Fill, align: .End, justify: .End }) { mut v =>
+        v.row("ring", ui.Box { w: .Fixed(ONCE), h: .Fixed(ONCE), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(paper), border_w: 1.5, border: .Some(ink), corners: .Circle }) }) { mut v =>
+            v.text("one", "1", v.style(ui.Style { color: .Some(ink), font: ui.Font { size_pt: 10.0, face: ui.FACE_SEMIBOLD } }))
+        }
+        v.decorative()
+    }
+}
+const ONCE: f32 = 17.0
+
+fn button_label(pack: lng.Pack, m: data.Message, is_once: bool, t: Option<Track>) -> view str from { pack } {
+    let .Some(t) = t else { return lng.mac_menu_player_resume.now(pack) }
+    if is_once { return if m.is_out() { lng.close.now(pack) } else { lng.ttl_voice_close_in.now(pack) } }
+    if t.is_paused { lng.mac_menu_player_resume.now(pack) } else { lng.mac_menu_player_pause.now(pack) }
+}
+/// What the pointer says after a moment on the button, or nothing: only what cannot be undone.
+pub fn hint(a: app.State, account: u64, peer: data.PeerId, m: data.Message) -> str { if a.player.ends(account, peer, m) { lng.ttl_voice_close_in.now(a.pack).to_owned() } else { "" } }
+/// A click on its button throws it away.
+pub fn State.ends(s: State, account: u64, peer: data.PeerId, m: data.Message) -> bool { match s.voice { .Some(t) => t.is_once && !m.is_out() && t.is_at(account, peer, m.id), .None => false } }
+
+/// `VoiceSeekClickHandler`: only in the message that plays.
+fn seek(t: Track, at: app.At, mut v: ui.View<app.Msg>) {
+    let is_held = t.held.is_some()
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel)) { move e =>
+        let to = e.x / std.num.max(e.rect.w, 1.0f32)
+        match e.kind {
+            .Down { button: .Left, .. } => if e.mods.ctrl { .Pass } else { .Send(.Player(at, .Slid { to })) },
+            .Move => if is_held { .Send(.Player(at, .Slid { to })) } else { .Pass },
+            .Up { button: .Left } => if is_held { .Send(.Player(at, .Released)) } else { .Pass },
+            .Cancel => .Send(.Player(at, .Dropped)),
+            _ => .Pass,
+        }
+    }
+}
+
+/// A click on a voice message, on its button or anywhere else beside the waveform, on a video message, or on a song. `on_corner`: on the
+/// small button of that.
+pub fn press(room: data.Room, m: data.Message, on_corner: bool, mut out: app.Out) -> bool {
+    if !transfer.has_sound(m) { return false }
+    // It is still on its way, so the server does not have its file.
+    if m.is_local() { return true }
+    out.effects.push(.Say(.Player(out.at, if on_corner { .Corner { room, id: m.id } } else { .Toggled { room, id: m.id } })))
+    true
+}

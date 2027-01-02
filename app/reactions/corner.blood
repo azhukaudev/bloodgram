@@ -1,0 +1,96 @@
+/// The buttons beside the message under the pointer: the favourite reaction, all reactions, and an answer
+/// (`history_view_reactions_button.cpp`, `history_view_reply_button.cpp`). The chat keeps the message and says when they come.
+namespace reactions
+
+pub enum Button { Sign(tl.Reaction), All, Reply }
+/// `id`: the message under the pointer, or 0. It has no buttons yet while `all` is empty.
+/// `x` and `y`: where the list is in the window.
+pub struct Corner { pub id: i64 = 0, pub all: Vec<Button> = [], pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+pub const REACTS: disk.Kept<bool> = disk.Kept { name: "corner_reaction", of: .Program, first: true }
+pub const REPLIES: disk.Kept<bool> = disk.Kept { name: "corner_reply", of: .Program, first: true }
+/// `kButtonShowDelay`
+pub const CORNER_DELAY: u64 = 300
+
+const CELL: f32 = 28.0
+const NEAR: f32 = 8.0
+const EDGE: f32 = 4.0
+
+/// What the message can have there. In an album the reactions are those of its first part.
+pub fn buttons(d: data.Store, peer: data.PeerId, id: i64, out: app.Out) -> Vec<Button> {
+    let all: Vec<Button> = []
+    let .Some(m) = d.message(peer, id) else { return all }
+    if out.kept(REACTS) {
+        let signs = d.offers(peer, first_of(d, peer, id))
+        if signs.get_cloned(0) is .Some(x) { all.push(.Sign(x)) }
+        if signs.len() > 1 { all.push(.All) }
+    }
+    // `Message::displayFastReply`
+    if out.kept(REPLIES) && d.about(peer).is_group() && !m.is_out() && !m.is_service() && actions.can_answer(d, peer, m) { all.push(.Reply) }
+    all
+}
+fn first_of(d: data.Store, peer: data.PeerId, id: i64) -> i64 {
+    let album = d.album(peer, id)
+    if album.is_empty() { id } else { album[0] }
+}
+
+/// Where they are in the row: on the free side of the bubble, or over its upper corner where there is no room.
+/// `beside`: how much of that side is taken. `width`: of the row.
+pub fn Corner.place(c: Corner, p: message.Placed, beside: f32, width: f32) -> ui.Rect {
+    let w = c.all.len().to_f32() * CELL
+    let (left, right) = (p.bubble.x, p.bubble.x + p.bubble.w)
+    let is_mine = left > width - right
+    let x = if is_mine { left - NEAR - beside - w } else { right + NEAR + beside }
+    if x >= EDGE && x + w <= width - EDGE { return ui.Rect { x, y: std.num.max(p.bubble.y + p.bubble.h - CELL, 0.0), w, h: CELL } }
+    ui.Rect { x: std.num.max(if is_mine { left + EDGE } else { std.num.min(right, width) - EDGE - w }, 0.0), y: p.bubble.y + EDGE, w, h: CELL }
+}
+/// The button at this place of the row.
+pub fn Corner.under(c: Corner, r: ui.Rect, x: f32, y: f32) -> Option<u32> {
+    if c.all.is_empty() || x < r.x || x >= r.x + r.w || y < r.y || y >= r.y + r.h { return .None }
+    .Some(std.num.min(((x - r.x) / CELL).to_u32(), c.all.len().to_u32() - 1))
+}
+
+/// In the row of the message, over it. `r` is from `place`.
+pub fn Corner.draw(c: Corner, r: ui.Rect, a: app.State, chosen: Vec<tl.Reaction>, mut v: ui.View<app.Msg>) {
+    let t = a.look.colors()
+    v.stack("corner", ui.Box { w: .Hug, pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("pill", ui.Box { w: .Fixed(r.w), h: .Fixed(r.h), style: v.style(ui.Style { corners: .Capsule, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border) }) }) { mut v =>
+            for i in 0..c.all.len() {
+                let is_on = match c.all[i] { .Sign(x) => chosen.any({ y => data.is_same(x, y) }), _ => false }
+                v.row_ix(i, ui.Box { w: .Fixed(CELL), h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: if is_on { .Some(t.border) } else { .None }, hover_bg: .Some(t.border) }) }) { mut v => match c.all[i] {
+                    .Sign(x) => {
+                        v.text("sign", sign(x), v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR) }))
+                        v.describe_label(sign(x))
+                    },
+                    .All => symbol("face.smiling", lng.context_seen_reacted_all.now(a.pack), t.muted, mut v),
+                    .Reply => symbol("arrowshape.turn.up.left", lng.context_reply_msg.now(a.pack), t.muted, mut v),
+                } }
+            }
+        }
+    }
+}
+fn symbol(name: str, label: str, ink: ui.Color, mut v: ui.View<app.Msg>) {
+    v.icon("symbol", name, ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { weight: 1, pt_size: 13.0, tint: .Color { color: ink } })
+    v.describe_label(label)
+}
+
+/// A right click on this one, here in the window. `peer` and `id`: the message as the server knows it. False: it is no reaction.
+pub fn Corner.ask(c: Corner, peer: data.PeerId, id: i64, k: u32, x: f32, y: f32, mut out: app.Out) -> bool {
+    let .Some(.Sign(what)) = c.all.get_cloned(k.to_u64()) else { return false }
+    out.effects.push(.Say(.Actions(out.at, .AskQuick { peer, id, what, x, y })))
+    true
+}
+/// A click on this one.
+pub fn Corner.click(c: Corner, d: data.Store, peer: data.PeerId, id: i64, k: u32, r: ui.Rect, top: f32, mut out: app.Out) {
+    match c.all.get_cloned(k.to_u64()) {
+        // It may not be allowed any more.
+        .Some(.Sign(what)) => {
+            let id = first_of(d, peer, id)
+            // `reactionChosen`: this one is a choice to remember.
+            if d.offers(peer, id).any({ x => data.is_same(x, what) }) { out.effects.push(.Say(.Data(out.at, .React(.Toggle { peer, id, what, is_picked: true })))) }
+        },
+        .Some(.All) => out.effects.push(.Say(.Actions(out.at, .Signs { peer, id, x: c.x + r.x, y: c.y + top + r.y }))),
+        .Some(.Reply) => out.effects.push(.Say(.Actions(out.at, .Answer { peer, id }))),
+        .None => {},
+    }
+}

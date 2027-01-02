@@ -1,0 +1,76 @@
+/// Which messages belong together as an album: `Data::Groups`. The menu, the selection and the bubbles all ask here.
+namespace data
+
+/// `GroupedMedia::Mode`: pictures lie in one grid, files one below the other.
+@derive(Copy, Eq, Show) pub enum Part { None, Picture, File }
+
+/// `Media::canBeGrouped`. Words, stickers, round videos and themes with a picture stand alone, whatever number they have.
+pub fn Message.part(m: Message) -> Part {
+    let .Some(x) = m.media() else { return .None }
+    match x {
+        .MessageMediaPhoto(p) => if p.photo() is .Some(.Photo(_)) { .Picture } else { .None },
+        .MessageMediaDocument(f) => {
+            if f.is_round() { return .None }
+            let .Some(.Document(d)) = f.document.get() else { return .None }
+            let (is_picture, is_theme) = (d.mime_type.text == "image/gif", d.mime_type.text == "application/x-tgtheme-tdesktop")
+            for a in d.attributes { match a {
+                .DocumentAttributeSticker(_) => return .None,
+                .DocumentAttributeVideo(v) => {
+                    if v.is_round_message() { return .None }
+                    is_picture = true
+                },
+                .DocumentAttributeAnimated => is_picture = true,
+                .DocumentAttributeFilename(n) => {
+                    let name = std.text.ascii_lower_str(n.file_name.shown())
+                    if name.ends_with(".tdesktop-theme") || name.ends_with(".tdesktop-palette") { is_theme = true }
+                },
+                _ => {},
+            } }
+            if is_picture { .Picture } else if is_theme && d.thumbs.is_some() { .None } else { .File }
+        },
+        _ => .None,
+    }
+}
+
+/// `kMaxItemsInGroup`
+const MOST_PARTS: u64 = 10
+
+/// A message of an album, and the first one of that album. Both are ids.
+@derive(Copy, Eq, Show) pub struct Member { pub id: i64, pub first: i64 }
+
+/// All members of albums in a range that a person sees, by their ids. An album that has one part so far is here, too. Others may
+/// write between the parts.
+pub fn Store.members(d: Store, peer: PeerId, r: Range) -> Vec<Member> {
+    let out: Vec<Member> = []
+    // An album is in one of the two groups.
+    if is_old(r.from) {
+        if d.old_group(peer) is .Some(old) { for x in d.members(old, Range { from: r.from - OLD, till: std.num.min(r.till, -1) - OLD }) { out.push(Member { id: OLD + x.id, first: OLD + x.first }) } }
+        if !is_old(r.till) { for x in d.members(peer, Range { from: 0, till: r.till }) { out.push(x) } }
+        return out
+    }
+    let .Some(c) = d.chat(peer) else { return out }
+    // The first part, and how many there are.
+    let begun = Map.new<i64, (i64, u64)>()
+    for m in d.between(peer, r.from, r.till) {
+        let group = m.group()
+        if group == 0 || m.part() == .None || c.hides(m.id) { continue }
+        let (first, n) = match begun.lookup(group) { .Some(x) => if x.1 < MOST_PARTS { x } else { (m.id, 0u64) }, .None => (m.id, 0u64) }
+        begun.insert(group, (first, n + 1))
+        out.push(Member { id: m.id, first })
+    }
+    out
+}
+
+/// The message and the others of its album, as far as they are here, the oldest first.
+pub fn Store.album(d: Store, peer: PeerId, id: i64) -> Vec<i64> {
+    if is_old(id) { return match d.old_group(peer) { .Some(old) => [OLD + x for x in d.album(old, id - OLD)], .None => [] } }
+    let .Some(m) = d.message(peer, id) else { return [] }
+    if m.group() == 0 || m.part() == .None { return [id] }
+    let .Some(c) = d.chat(peer) else { return [id] }
+    let r = ALL_PLANS
+    if !is_plan(id) { if if id > END { c.last() } else { c.range_at(id) } is .Some(x) { r = x } else { return [id] } }
+    let all = d.members(peer, r)
+    let .Some(k) = all.find_index({ x => x.id == id }) else { return [id] }
+    let first = all[k].first
+    [x.id for x in all if x.first == first]
+}

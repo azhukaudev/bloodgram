@@ -1,0 +1,183 @@
+namespace data
+
+const TO: PeerId = PeerId { raw: 2 }
+fn store(d: app.Drive) -> view Store from { d } { d.s.accounts[0].data }
+fn last(d: app.Drive, peer: PeerId = TO) -> Message {
+    let .Some(c) = store(d).chat(peer) else { return Message { id: 0, date: 0, from: peer, flags: 0, text: parts.text.plain("") } }
+    c.messages[c.messages.len() - 1].clone()
+}
+fn send(mut d: app.Drive, text: str, peer: PeerId = TO) -> bool needs { parts.text.Shaper } {
+    d.s.out.at = app.At {}
+    let is_sent = d.s.accounts[0].data.send_text(Room.whole(peer), parts.text.plain(text), Link {}, mut d.s.out)
+    d.say(.Woke)
+    is_sent
+}
+fn short(id: i32, pts: i32 = 2) -> tl.Updates { .UpdateShortSentMessage(tl.d.UpdateShortSentMessage { id, pts, pts_count: 1, date: 5 }) }
+
+test "a message stands in the chat at once and gets its number from the server" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(5)
+    assert send(mut d, " Hello  \n")
+    let m = last(d)
+    assert m.is_local() && m.text.text == "Hello" && m.is_out() && m.from == store(d).me && m.date == d.s.out.date && !m.has_failed()
+    // The chat goes to the top of the list.
+    assert store(d).order[store(d).order.len() - 1].peer == TO
+    assert d.answer { q: tl.rpc.messages.SendMessage =>
+        assert q.message.shown() == "Hello" && q.flags == tl.rpc.messages.SendMessage.CLEAR_DRAFT && q.random_id != 0 && q.entities is .None
+        assert q.peer is .InputPeerUser(u) && u.user_id == 2
+        short(1500)
+    }
+    assert last(d).id == 1500 && last(d).text.text == "Hello" && store(d).sendings.is_empty()
+    // Its points are counted: the next update of the account fits.
+    d.take(.Updates { account: 0, updates: app.fake.update(2, 1501, 3, "Hi") })
+    assert last(d).id == 1501 && store(d).chat(TO) is .Some(c) && c.find(1500).is_some()
+    // Only spaces are nothing.
+    assert !send(mut d, " \n ") && d.asked<tl.rpc.messages.SendMessage>() is .None
+} }
+
+test "messages of one chat wait for each other, and the answer to one is not taken for the other" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(5)
+    let _ = send(mut d, "one")
+    let _ = send(mut d, "two")
+    let _ = send(mut d, "to another", PeerId { raw: 3 })
+    let all = [(a.ticket, a.after) for e in d.s.out.effects if e is .Ask(a) && std.bytes.load_u32_le(a.call, 0) == tl.rpc.messages.SendMessage.ID]
+    assert all.len() == 3 && all[0].1 == 0 && all[1].1 == all[0].0 && all[2].1 == 0
+    assert d.answer { _q: tl.rpc.messages.SendMessage => short(1500, 2) }
+    assert last(d).text.text == "two" && last(d).is_local()
+    assert d.answer { _q: tl.rpc.messages.SendMessage => short(1501, 3) }
+    assert last(d).id == 1501 && last(d).text.text == "two"
+    // The one before is done, so nothing has to wait for it.
+    let _ = send(mut d, "three")
+    assert d.s.out.effects.find_index({ e => match e { .Ask(a) => std.bytes.load_u32_le(a.call, 0) == tl.rpc.messages.SendMessage.ID && a.after == 0 && a.ticket > all[2].0, _ => false } }).is_some()
+} }
+
+test "a long text goes out in parts, as long as the server allows" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(5)
+    let word = "abcdefghi "
+    let text = std.text.with_capacity(60_000)
+    for _ in 0..1000 { text.push(word) }
+    assert send(mut d, text)
+    let sizes: Vec<u64> = []
+    while (d.answer { q: tl.rpc.messages.SendMessage =>
+        sizes.push(q.message.shown().len())
+        short(1500 + sizes.len().to_i32(), 1 + sizes.len().to_i32())
+    }) {}
+    assert sizes.len() == 3 && sizes[0] <= 4096 && sizes[1] <= 4096 && sizes[0] + sizes[1] + sizes[2] == 9999 - 2
+    assert last(d).id == 1503
+} }
+
+test "marks go along, and what the server does not know does not" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(5)
+    let t = parts.text.plain("Ask Ann or Bob")
+    t.mark(0, 3, .Bold)
+    t.mark(4, 7, .MentionName { user: 4 })
+    t.mark(11, 14, .MentionName { user: 99 })
+    d.s.out.at = app.At {}
+    let _ = d.s.accounts[0].data.send_text(Room.whole(TO), t, Link { is_removed: true }, mut d.s.out)
+    let .Some((_, q)) = d.asked<tl.rpc.messages.SendMessage>() else { assert false; return }
+    // The bit of the marks is there too.
+    assert q.flags == tl.rpc.messages.SendMessage.CLEAR_DRAFT | tl.rpc.messages.SendMessage.NO_WEBPAGE | 8
+    let marks = q.entities ?? []
+    assert marks.len() == 2 && marks[0] is .MessageEntityBold(_)
+    assert marks[1] is .InputMessageEntityMentionName(m) && m.user_id is .InputUser(u) && u.user_id == 4 && u.access_hash == 28
+} }
+
+fn named(random: i64, id: i32) -> tl.Update { .UpdateMessageID(tl.d.UpdateMessageID { id, random_id: random }) }
+fn new(text: str, id: i32, pts: i32) -> tl.Update {
+    let m = tl.d.Message { flags: tl.d.Message.OUT, id, peer_id: app.fake.peer(2), date: 5, message: tl.Str.of(text) }
+    .UpdateNewMessage(tl.d.UpdateNewMessage { message: .Message(move m), pts, pts_count: 1 })
+}
+fn count(d: app.Drive, id: i64) -> u64 { match store(d).chat(TO) { .Some(c) => [m.id for m in c.messages if m.id == id || m.is_local()].len(), .None => 0 } }
+fn packet(updates: Vec<tl.Update>) -> tl.Updates { .Updates(tl.d.Updates { updates: updates.clone(), users: [], chats: [], date: 0, seq: 0 }) }
+
+test "the whole message can come with the answer, before it or twice" { provide { parts.text.Shaper.Fixed } {
+    for way in 0..3 {
+        let d = app.Drive.with_chats(5)
+        let _ = send(mut d, "mine")
+        // The account hears of it before the answer.
+        if way == 1 { d.take(.Updates { account: 0, updates: packet([new("mine", 1500, 2)]) }) }
+        assert d.answer { q: tl.rpc.messages.SendMessage => packet([named(q.random_id, 1500), new(if way == 1 { "mine" } else { "Mine" }, 1500, 2)]) }
+        if way == 2 { d.take(.Updates { account: 0, updates: packet([new("Mine", 1500, 2)]) }) }
+        assert count(d, 1500) == 1 && last(d).id == 1500 && last(d).text.text == (if way == 1 { "mine" } else { "Mine" })
+        assert store(d).sendings.is_empty()
+    }
+} }
+
+fn why(d: app.Drive) -> str { if d.s.notes.all.is_empty() { "" } else { d.s.notes.all[d.s.notes.all.len() - 1].note.text.clone() } }
+
+test "a refused text goes back into the draft, or stays with a sign if one has begun another" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(5)
+    let _ = send(mut d, "one")
+    assert d.refuse<tl.rpc.messages.SendMessage>(400, "PEER_FLOOD")
+    assert !last(d).is_local() && store(d).draft(Room.whole(TO).field()) is .Some(x) && x.text.text == "one" && x.to == 3
+    assert why(d).starts_with("Sorry, you can only send messages to")
+    let _ = send(mut d, "two")
+    assert store(d).draft(Room.whole(TO).field()) is .None
+    d.s.out.at = app.At {}
+    d.s.accounts[0].data.set_draft(Room.whole(TO).field(), Draft { text: parts.text.plain("next") }, mut d.s.out)
+    assert d.refuse<tl.rpc.messages.SendMessage>(400, "SOMETHING_ELSE")
+    assert last(d).has_failed() && last(d).text.text == "two" && why(d) == "SOMETHING_ELSE"
+    assert store(d).draft(Room.whole(TO).field()) is .Some(x) && x.text.text == "next"
+    // Somebody writes later: that is what the list shows.
+    d.s.out.date += 100
+    d.take(.Updates { account: 0, updates: app.fake.update(2, 1700, 2, "Hi") })
+    assert last(d).has_failed() && store(d).chat(TO) is .Some(c) && c.newest() == 1700
+    let _ = send(mut d, "x")
+    assert d.refuse<tl.rpc.messages.SendMessage>(400, "MESSAGE_EMPTY")
+    assert last(d).text.text == "two" && d.asked<tl.rpc.messages.SendMessage>() is .None
+} }
+
+fn ask(mut d: app.Drive, x: tl.d.Channel) -> Option<Refusal> {
+    d.s.accounts[0].data.add_people([], [.Channel(x.clone())])
+    d.s.accounts[0].data.refusal(PeerId.channel(x.id))
+}
+
+/// A person who takes messages only from people with Premium.
+fn shy(mut d: app.Drive, id: i64, flags: u64) -> Option<Refusal> {
+    d.s.accounts[0].data.add_people([.User(tl.d.User { id, access_hash: .Some(1), flags: 0x40000000000 | flags })], [])
+    d.s.accounts[0].data.refusal(PeerId.user(id))
+}
+
+test "somebody who asks for Premium" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    let who = PeerId.user(70)
+    // Nobody knows yet whether that is meant for us.
+    assert shy(mut d, 70, 0) is .None && shy(mut d, 70, tl.d.User.CONTACT) is .None
+    d.say(.Chatlist(app.At {}, .Chosen(who)))
+    assert d.answer { _q: tl.rpc.messages.GetHistory => tl.messages.Messages.Messages(tl.d.messages.Messages { messages: [], topics: [], chats: [], users: [] }) }
+    // We have the number, and there is not a word from the other side.
+    assert store(d).refusal(who) == .Some(.Premium)
+    assert shy(mut d, 70, tl.d.User.CONTACT | tl.d.User.MUTUAL_CONTACT) is .None && shy(mut d, 70, 0) is .None
+    assert shy(mut d, 70, tl.d.User.CONTACT) == .Some(.Premium)
+    d.take(.Updates { account: 0, updates: app.fake.update(70, 1500, 2, "Hi") })
+    assert store(d).refusal(who) is .None
+} }
+
+test "the direct messages to a channel" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    let channel = tl.d.Channel { flags: tl.d.Channel.BROADCAST, id: 7, title: tl.Str.of("x"), photo: .ChatPhotoEmpty, date: 0, linked_monoforum_id: .Some(8) }
+    let direct = tl.d.Channel { flags: tl.d.Channel.MEGAGROUP | tl.d.Channel.MONOFORUM, linked_monoforum_id: .Some(7), id: 8, ..channel.clone() }
+    let _ = ask(mut d, channel.clone())
+    assert ask(mut d, direct) is .None
+    // Whoever answers for the channel has to choose a person first.
+    let _ = ask(mut d, tl.d.Channel { admin_rights: tl.Opt.of(tl.ChatAdminRights { flags: tl.ChatAdminRights.MANAGE_DIRECT_MESSAGES }), ..channel.clone() })
+    assert store(d).refusal(PeerId.channel(8)) == .Some(.OnePerson)
+} }
+
+test "who may write" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    let off = tl.ChatBannedRights { flags: tl.ChatBannedRights.SEND_PLAIN, until_date: 77 }
+    let admin = tl.ChatAdminRights { flags: 2 }
+    let big = tl.d.Channel.MEGAGROUP
+    let base = tl.d.Channel { id: 7, title: tl.Str.of("x"), photo: .ChatPhotoEmpty, date: 0 }
+    assert ask(mut d, base.clone()) == .Some(.Reader)
+    assert ask(mut d, tl.d.Channel { admin_rights: tl.Opt.of(admin), ..base.clone() }) is .None
+    assert ask(mut d, tl.d.Channel { flags: big, ..base.clone() }) is .None
+    assert ask(mut d, tl.d.Channel { flags: big | tl.d.Channel.LEFT, ..base.clone() }) == .Some(.Reader)
+    assert ask(mut d, tl.d.Channel { flags: big | tl.d.Channel.LEFT | tl.d.Channel.HAS_LINK, ..base.clone() }) is .None
+    assert ask(mut d, tl.d.Channel { flags: big, banned_rights: tl.Opt.of(off), ..base.clone() }) == .Some(.Until(77))
+    assert ask(mut d, tl.d.Channel { flags: big, banned_rights: tl.Opt.of(off), default_banned_rights: tl.Opt.of(off), ..base.clone() }) == .Some(.ForAll)
+    assert ask(mut d, tl.d.Channel { flags: big, admin_rights: tl.Opt.of(admin), default_banned_rights: tl.Opt.of(off), ..base.clone() }) is .None
+    d.s.accounts[0].data.add_people([.User(tl.d.User { id: 71, flags: tl.d.User.DELETED })], [])
+    assert store(d).refusal(PeerId.user(71)) == .Some(.Deleted) && store(d).refusal(VERIFY_CODES) == .Some(.Reader)
+    assert !d.s.accounts[0].data.send_text(Room.whole(PeerId.user(71)), parts.text.plain("x"), Link {}, mut d.s.out)
+} }

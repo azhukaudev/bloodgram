@@ -1,0 +1,281 @@
+namespace tl
+
+/// Decoding stopped at byte `at`; `id` is the constructor that did not fit, or 0.
+@derive(Copy, Show)
+pub struct Bad { pub at: u64, pub id: u32 }
+
+/// Reads a TL byte stream. It owns the bytes: a reader that borrows them is refused by the checker as soon as a
+/// decoded value with text in it comes back through a second call.
+pub struct In { priv d: Vec<u8>, priv at: u64, priv deep: u32 = 0 }
+
+pub fn In.new(move bytes: Vec<u8>) -> In { In { d: bytes, at: 0 } }
+pub fn In.pos(r: In) -> u64 { r.at }
+pub fn In.left(r: In) -> u64 { r.d.len() - r.at }
+pub fn In.rewind(mut r: In) { r.at = 0 }
+
+/// How many values may stand in each other. Nothing that people write comes near, and the stack has room for many more.
+const DEEPEST: u32 = 128
+/// Around the `read` of each type that can hold itself.
+pub fn In.enter(mut r: In) fails { Bad } {
+    if r.deep == DEEPEST { fail short(r.at) }
+    r.deep += 1
+}
+@inline pub fn In.leave(mut r: In) { r.deep -= 1 }
+
+@cold
+priv fn short(at: u64) -> Bad { Bad { at, id: 0 } }
+
+@inline
+pub fn In.u32(mut r: In) -> u32 fails { Bad } {
+    let at = r.at
+    if r.d.len() - at < 4 { fail short(at) }
+    r.at = at + 4
+    std.bytes.load_u32_le(r.d, at)
+}
+@inline
+pub fn In.u64(mut r: In) -> u64 fails { Bad } {
+    let at = r.at
+    if r.d.len() - at < 8 { fail short(at) }
+    r.at = at + 8
+    std.bytes.load_u64_le(r.d, at)
+}
+@inline pub fn In.i32(mut r: In) -> i32 fails { Bad } { r.u32()?.to_i32() }
+@inline pub fn In.i64(mut r: In) -> i64 fails { Bad } { r.u64()?.to_i64() }
+@inline pub fn In.f64(mut r: In) -> f64 fails { Bad } { std.f64.from_bits(r.u64()?) }
+
+pub fn In.bool(mut r: In) -> bool fails { Bad } {
+    match r.u32()? {
+        0x997275b5 => true
+        0xbc799737 => false
+        id => fail Bad { at: r.pos(), id }
+    }
+}
+pub fn Out.bool(mut w: Out, x: bool) { w.u32(if x { 0x997275b5 } else { 0xbc799737 }) }
+
+@inline
+pub fn In.expect(mut r: In, id: u32) fails { Bad } {
+    let got = r.u32()?
+    if got != id { fail Bad { at: r.pos(), id: got } }
+}
+
+/// The bytes of a TL string, borrowed from the input.
+priv fn span(mut r: In) -> (u64, u64) fails { Bad } {
+    let at = r.at
+    let head = r.u32()?
+    let first = head & 255
+    if first == 255 { fail short(at) }
+    let from = at + 1
+    let len = first.to_u64()
+    if first == 254 {
+        from = at + 4
+        len = (head >> 8).to_u64()
+    }
+    let end = (from + len + 3) & ~3u64
+    if end > at + 4 {
+        if end > r.d.len() { fail short(at) }
+        r.at = end
+    }
+    (from, len)
+}
+
+pub fn In.bytes(mut r: In) -> Vec<u8> fails { Bad } {
+    let (from, len) = span(mut r)?
+    r.d.view_of()[from..from + len].to_vec()
+}
+
+/// A TL `string`: bytes that should be UTF-8. They come back unchanged when they are not.
+pub struct Str {
+    pub text: str
+    /// The bytes when they are not UTF-8; `text` is empty then.
+    pub raw: Option<Box<Vec<u8>>> = .None
+}
+
+/// `MTP_string`
+pub fn Str.of(s: str) -> Str { Str { text: s.clone() } }
+/// `MTP_bytes`
+pub fn Str.of_bytes(b: [u8]) -> Str {
+    match (try std.text.from_utf8_slice(b)).ok() {
+        .Some(text) => Str { text }
+        .None => Str { text: "", raw: .Some(Box.new(b.to_vec())) }
+    }
+}
+
+/// `v` of an `MTPstring`.
+pub fn Str.bytes(x: Str) -> Vec<u8> {
+    match x.raw {
+        .Some(b) => b.view().view_of().to_vec()
+        .None => std.bytes.of_str(x.text)
+    }
+}
+
+/// The text to show: every byte that starts no valid character becomes U+FFFD, as `qs` does in the original. Offsets
+/// of the server count in this text.
+pub fn Str.shown(x: Str) -> str {
+    let .Some(raw) = x.raw else { return x.text.clone() }
+    let b = raw.view().view_of()
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8)
+    let at: u64 = 0
+    while at < b.len() {
+        match (try std.bytes.decode_utf8_at(b, at)).ok() {
+            .Some(c) => {
+                out.push_bytes(b[at..at + c.len])
+                at += c.len
+            }
+            .None => {
+                out.push_str("\u{fffd}")
+                at += 1
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+impl Object for Str {
+    fn read(mut r: In) -> Str fails { Bad } {
+        let (from, len) = span(mut r)?
+        Str.of_bytes(r.d.view_of()[from..from + len])
+    }
+    fn write(x: Str, mut w: Out) {
+        match x.raw {
+            .Some(b) => w.bytes(b.view().view_of())
+            .None => w.bytes(x.text)
+        }
+    }
+}
+
+/// An optional value in its own heap cell: 8 bytes whatever `T` is. The second field is what makes the compiler
+/// give the variant a cell; `Opt.of` leaves it empty.
+pub enum Opt<T> { None, Some(T, Opt<T>) }
+
+pub fn Opt.of<T>(move v: T) -> Opt<T> { .Some(move v, .None) }
+@inline pub fn Opt.get<T>(x: Opt<T>) -> Option<view T> { match x { .Some(v, _) => .Some(v), .None => .None } }
+@inline pub fn Opt.is_some<T>(x: Opt<T>) -> bool { x is .Some(_, _) }
+
+@derive(Copy, Eq)
+pub struct Int128 { pub lo: u64, pub hi: u64 }
+@derive(Copy, Eq)
+pub struct Int256 { pub lo: Int128, pub hi: Int128 }
+pub const INT128_ZERO: Int128 = Int128 { lo: 0, hi: 0 }
+pub const INT256_ZERO: Int256 = Int256 { lo: INT128_ZERO, hi: INT128_ZERO }
+
+/// Writes a TL byte stream.
+pub struct Out { pub b: std.bytes.Bytes }
+
+pub fn Out.new() -> Out { Out { b: std.bytes.Bytes.new() } }
+@inline pub fn Out.u32(mut w: Out, v: u32) { w.b.push_u32_le(v) }
+@inline pub fn Out.u64(mut w: Out, v: u64) { w.b.push_u64_le(v) }
+@inline pub fn Out.i32(mut w: Out, v: i32) { w.b.push_u32_le(v.to_u32()) }
+@inline pub fn Out.i64(mut w: Out, v: i64) { w.b.push_u64_le(v.to_u64()) }
+@inline pub fn Out.f64(mut w: Out, v: f64) { w.b.push_u64_le(v.to_bits()) }
+
+pub fn Out.bytes(mut w: Out, v: [u8]) {
+    let n = v.len()
+    if n < 254 { w.b.push_byte(n.to_u8()) } else { w.b.push_u32_le((n.to_u32() << 8) | 254) }
+    w.b.push_bytes(v)
+    while w.b.len() % 4 != 0 { w.b.push_byte(0) }
+}
+
+/// A value with its constructor id in front.
+pub trait Object {
+    fn read(mut r: In) -> Self fails { Bad }
+    fn write(x: Self, mut w: Out)
+}
+
+/// A value whose type has one constructor, without the id.
+pub trait Bare {
+    fn read_bare(mut r: In) -> Self fails { Bad }
+    fn write_bare(x: Self, mut w: Out)
+}
+
+/// A method whose answer is an `R`.
+pub trait Rpc<R> {
+    fn write_call(x: Self, mut w: Out)
+}
+
+impl Object for i32 {
+    fn read(mut r: In) -> i32 fails { Bad } { r.i32()? }
+    fn write(x: i32, mut w: Out) { w.i32(x) }
+}
+impl Object for i64 {
+    fn read(mut r: In) -> i64 fails { Bad } { r.i64()? }
+    fn write(x: i64, mut w: Out) { w.i64(x) }
+}
+impl Object for f64 {
+    fn read(mut r: In) -> f64 fails { Bad } { r.f64()? }
+    fn write(x: f64, mut w: Out) { w.f64(x) }
+}
+impl Object for bool {
+    fn read(mut r: In) -> bool fails { Bad } { r.bool()? }
+    fn write(x: bool, mut w: Out) { w.bool(x) }
+}
+impl Object for Int128 {
+    fn read(mut r: In) -> Int128 fails { Bad } {
+        let lo = r.u64()?
+        Int128 { lo, hi: r.u64()? }
+    }
+    fn write(x: Int128, mut w: Out) {
+        w.u64(x.lo)
+        w.u64(x.hi)
+    }
+}
+impl Object for Int256 {
+    fn read(mut r: In) -> Int256 fails { Bad } {
+        let lo = Int128.read(mut r)?
+        Int256 { lo, hi: Int128.read(mut r)? }
+    }
+    fn write(x: Int256, mut w: Out) {
+        x.lo.write(mut w)
+        x.hi.write(mut w)
+    }
+}
+impl<T: Object> Object for Vec<T> {
+    fn read(mut r: In) -> Vec<T> fails { Bad } { read_vec<T>(mut r)? }
+    fn write(x: Vec<T>, mut w: Out) { write_vec(x, mut w) }
+}
+
+priv fn count(mut r: In) -> u64 fails { Bad } {
+    let n = r.u32()?.to_u64()
+    if n * 4 > r.left() { fail short(r.pos()) }
+    n
+}
+
+pub fn read_vec<T: Object>(mut r: In) -> Vec<T> fails { Bad } {
+    r.expect(0x1cb5c415)?
+    read_bare_vec<T>(mut r)?
+}
+pub fn read_bare_vec<T: Object>(mut r: In) -> Vec<T> fails { Bad } {
+    let n = count(mut r)?
+    let out = Vec.with_capacity<T>(n)
+    for _ in 0..n { out.push(T.read(mut r)?) }
+    out
+}
+pub fn read_bare_vec_bare<T: Bare>(mut r: In) -> Vec<T> fails { Bad } {
+    let n = count(mut r)?
+    let out = Vec.with_capacity<T>(n)
+    for _ in 0..n { out.push(T.read_bare(mut r)?) }
+    out
+}
+pub fn read_vec_bytes(mut r: In) -> Vec<Vec<u8>> fails { Bad } {
+    r.expect(0x1cb5c415)?
+    let n = count(mut r)?
+    let out = Vec.with_capacity<Vec<u8>>(n)
+    for _ in 0..n { out.push(r.bytes()?) }
+    out
+}
+pub fn write_vec<T: Object>(xs: Vec<T>, mut w: Out) {
+    w.u32(0x1cb5c415)
+    write_bare_vec(xs, mut w)
+}
+pub fn write_bare_vec<T: Object>(xs: Vec<T>, mut w: Out) {
+    w.u32(xs.len().to_u32())
+    for x in xs { x.write(mut w) }
+}
+pub fn write_bare_vec_bare<T: Bare>(xs: Vec<T>, mut w: Out) {
+    w.u32(xs.len().to_u32())
+    for x in xs { x.write_bare(mut w) }
+}
+pub fn write_vec_bytes(xs: Vec<Vec<u8>>, mut w: Out) {
+    w.u32(0x1cb5c415)
+    w.u32(xs.len().to_u32())
+    for x in xs { w.bytes(x) }
+}

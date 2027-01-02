@@ -1,0 +1,144 @@
+/// The page "Blocked users": settings/sections/settings_blocked_peers.cpp, `BlockedBoxController`. The list itself is in `data`.
+namespace privacy
+
+pub enum BlockedMsg {
+    Opened
+    Slow
+    /// The keyboard goes to the row of this one.
+    Marked { peer: data.PeerId, height: f32 }
+    Scrolled { by: f32, height: f32 }
+    /// Opens the chat.
+    Write(data.PeerId)
+    /// Asks whom to block.
+    Add
+    Block(data.PeerId)
+    Unblock(data.PeerId)
+    /// Nobody was chosen.
+    Back
+}
+
+/// How long the list may take before the page shows that it loads, in milliseconds.
+const PATIENCE: u64 = 300
+const ROW: f32 = 48.0
+const FACE: f32 = 32.0
+/// The button above the list.
+const ABOVE: f32 = 44.0
+/// The next page is asked for when so many screens are left: `kPreloadPagesCount` of `PeerListBox`.
+const AHEAD: f32 = 2.0
+
+fn blocked_id() -> ui.Id { settings.page_id("blocked") }
+fn add_id() -> ui.Id { blocked_id().child("above").child("add") }
+fn person_id(peer: data.PeerId) -> ui.Id { blocked_id().child("rows").index(peer.raw).child("choose") }
+
+fn State.on_blocked(mut s: State, m: BlockedMsg, mut d: data.Store, p: lng.Pack, mut out: app.Out) {
+    match m {
+        .Opened => {
+            s = State {}
+            out.later("privacy.slow", PATIENCE, .Privacy(out.at, .Blocked(.Slow)))
+            out.effects.push(.Say(.Data(out.at, .Blocked(.Look))))
+            // `BlockedBoxController::prepare`: the next page comes at once.
+            out.effects.push(.Say(.Data(out.at, .Blocked(.More))))
+        },
+        .Slow => s.is_slow = true,
+        .Marked { peer, height } => if d.blocked.all.find_index({ x => x == peer }) is .Some(i) {
+            s.scroll = std.num.max(std.num.min(s.scroll, i.to_f32() * ROW), (i + 1).to_f32() * ROW - height)
+            s.load_more(height, d, mut out)
+            out.focus(.Main, person_id(peer))
+        },
+        .Scrolled { by, height } => {
+            s.scroll = std.num.max(s.scroll + by, 0.0)
+            s.load_more(height, d, mut out)
+        },
+        .Write(peer) => out.effects.push(.Show { at: out.at, peer }),
+        .Add => out.choose(choose.Ask { title: lng.blocked_list_add_title.now(p).to_owned(), goal: .Block, from: .People }),
+        .Block(peer) => {
+            d.block(peer, true, mut out)
+            // `peerListScrollToTop`: there the new one comes.
+            s.scroll = 0.0
+            out.focus(.Main, add_id())
+        },
+        .Unblock(peer) => {
+            // The row goes away, and the keyboard must not go with it.
+            let all = d.blocked.all
+            let i = all.find_index({ x => x == peer }) ?? return
+            out.focus(.Main, if i + 1 < all.len() { person_id(all[i + 1]) } else if i > 0 { person_id(all[i - 1]) } else { add_id() })
+            d.block(peer, false, mut out)
+        },
+        .Back => out.focus(.Main, add_id()),
+    }
+}
+fn State.load_more(s: State, height: f32, d: data.Store, mut out: app.Out) {
+    if s.scroll + height * (AHEAD + 1.0) >= d.blocked.all.len().to_f32() * ROW { out.effects.push(.Say(.Data(out.at, .Blocked(.More)))) }
+}
+
+/// For the row that leads here.
+pub fn count_blocked(a: app.State, at: app.At) -> str {
+    match a.data(at).blocked.total { .None => "", .Some(0) => lng.settings_no_blocked_users.now(a.pack).to_owned(), .Some(n) => "$n" }
+}
+
+pub fn draw_blocked(a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let d = a.data(at)
+    let (t, kit) = (a.look.colors(), a.look.kit())
+    let n = d.blocked.all.len()
+    v.col("blocked", ui.Box { h: .Hug }) { mut v =>
+        v.row("above", ui.Box { h: .Fixed(ABOVE), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            ui.kit.button(mut v, "add", lng.blocked_list_add.now(a.pack), ui.kit.ButtonStyle {}, kit, .Privacy(at, .Blocked(.Add)))
+        }
+        if n == 0 {
+            v.col("none", ui.Box { h: .Fixed(settings.least(a) - ABOVE), align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                if d.blocked.total is .Some(_) {
+                    v.text("title", lng.blocked_list_empty_title.now(a.pack), v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(t.text) }))
+                    v.text_box("about", lng.blocked_list_about.now(a.pack), .Fixed(300.0), .Hug, v.style(ui.Style { color: .Some(t.muted), text_align: .Some(.Center) }))
+                } else if d.blocked.has_failed { app.draw_failed(a, .Data(at, .Blocked(.Look)), mut v) }
+                else if a.privacy.is_slow { ui.kit.spinner(mut v, "slow", 16.0, t.muted) }
+            }
+            return
+        }
+        let height = std.num.min(n.to_f32() * ROW, settings.room(a) - ABOVE)
+        let most = std.num.max(n.to_f32() * ROW - height, 0.0)
+        let top = std.num.min(a.privacy.scroll, most)
+        let first = (top / ROW).to_u64()
+        let end = std.num.min(first + (height / ROW).to_u64() + 2, n)
+        v.key(.Down, ui.Mods {}, .Privacy(at, .Blocked(.Marked { peer: d.blocked.all[first], height })))
+        v.list("rows", ui.Box { h: .Fixed(height) }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW - top, sticky: .None, count: n }) { mut v =>
+            seen.within(v)
+            for i in first..end { person(d.blocked.all, i, height, a, at, mut v, mut seen) }
+        }
+        v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind {
+            .Wheel { dy, .. } => .Send(.Privacy(at, .Blocked(.Scrolled { by: std.num.clamp(top + dy, 0.0, most) - a.privacy.scroll, height }))),
+            _ => .Pass,
+        } }
+    }
+}
+/// `BlockedBoxController::createRow`. That the number is not known is no news.
+fn known_by(peer: data.PeerId, a: app.State, at: app.At) -> str {
+    let d = a.data(at)
+    if !peer.is_user() { return lng.group_status.now(a.pack).to_owned() }
+    let (phone, name) = (d.phone(peer), d.username(peer))
+    if !phone.is_empty() { a.countries.phone(phone) } else if !name.is_empty() { "@$name" } else if d.about(peer).kind == .Bot { lng.status_bot.now(a.pack).to_owned() } else { "" }
+}
+fn person(all: [data.PeerId], i: u64, height: f32, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let t = a.look.colors()
+    let peer = all[i]
+    let name = a.data(at).title(a.pack, peer)
+    let below = known_by(peer, a, at)
+    let is_leaving = a.data(at).is_unblocking(peer)
+    v.stack_ix(peer.raw, ui.Box { h: .Fixed(ROW), pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        let id = v.scope_id().child("choose")
+        v.button_box("choose", "", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.border), radius: 6.0, focus_for: id }), .Privacy(at, .Blocked(.Write(peer))))
+        if i > 0 { v.on_key(.Up, ui.Mods {}, .Privacy(at, .Blocked(.Marked { peer: all[i - 1], height }))) }
+        if i + 1 < all.len() { v.on_key(.Down, ui.Mods {}, .Privacy(at, .Blocked(.Marked { peer: all[i + 1], height }))) }
+        v.describe_label(if below.is_empty() { name.clone() } else { "$name, $below" })
+        v.row("line", ui.Box { h: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.row("said", ui.Box { h: .Fill, gap: 12.0, align: .Center, style: v.style(ui.Style { opacity: if is_leaving { 0.5 } else { 1.0 } }) }) { mut v =>
+                v.decorative()
+                transfer.face(a, at, peer, "face", FACE, mut v, mut seen)
+                v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text_box("name", name, .Fill, .Fixed(18.0), v.style(ui.Style { color: .Some(t.text) }))
+                    if !below.is_empty() { v.text_box("below", below, .Fill, .Fixed(16.0), v.style(ui.Style { font: ui.Font { size_pt: 11.5, face: ui.FACE_REGULAR, tabular_digits: true }, color: .Some(t.muted) })) }
+                }
+            }
+            if !is_leaving { ui.kit.button(mut v, "unblock", lng.blocked_list_unblock.now(a.pack), ui.kit.ButtonStyle { size: .Sm }, a.look.kit(), .Privacy(at, .Blocked(.Unblock(peer)))) }
+        }
+    }
+}

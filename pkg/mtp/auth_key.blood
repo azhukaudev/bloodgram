@@ -1,0 +1,87 @@
+/// mtproto/mtproto_auth_key.cpp. The raw AES functions are `native.crypto`.
+namespace mtp
+
+pub const AUTH_KEY_SIZE: u64 = 256
+
+@derive(Copy, Eq)
+pub enum AuthKeyType { Generated, Temporary, ReadFromFile, Local }
+
+pub struct AuthKey {
+    pub kind: AuthKeyType
+    pub dc_id: i32
+    pub key_id: u64
+    pub data: [u8; 256]
+    /// `crl::now()` of the moment it was made, 0 if not known.
+    pub creation_time: i64
+    pub expires_at: i32
+}
+
+pub fn AuthKey.new(kind: AuthKeyType, dc_id: i32, data: [u8; 256]) -> AuthKey needs { std.sys.Clock, native.crypto.Sys } {
+    let creation_time: i64 = match kind {
+        .Generated | .Temporary => now(),
+        .ReadFromFile | .Local => 0,
+    }
+    AuthKey { kind, dc_id, key_id: count_key_id(data), data, creation_time, expires_at: 0 }
+}
+
+pub fn AuthKey.local(data: [u8; 256]) -> AuthKey needs { native.crypto.Sys } {
+    AuthKey { kind: .Local, dc_id: 0, key_id: count_key_id(data), data, creation_time: 0, expires_at: 0 }
+}
+
+/// `crl::now()`: milliseconds that only grow.
+pub fn now() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+/// The lower 64 bits of the SHA-1.
+priv fn count_key_id(data: [u8]) -> u64 needs { native.crypto.Sys } {
+    std.bytes.load_u64_le(native.crypto.sha1(data), 12)
+}
+
+@derive(Copy)
+pub struct AesKey { pub key: [u8; 32], pub iv: [u8; 32] }
+
+priv fn concat(parts: [[u8]]) -> Vec<u8> {
+    let r = Vec.new<u8>()
+    for p in parts { r.push_bytes(p) }
+    r
+}
+
+priv fn aes_key(key: [[u8]], iv: [[u8]]) -> AesKey {
+    let r = AesKey { key: [0u8; 32], iv: [0u8; 32] }
+    let k = concat(key)
+    let v = concat(iv)
+    for i in 0..32 {
+        r.key[i] = k[i]
+        r.iv[i] = v[i]
+    }
+    r
+}
+
+pub fn AuthKey.prepare_aes_oldmtp(k: AuthKey, msg_key: [u8], send: bool) -> AesKey needs { native.crypto.Sys } requires msg_key.len == 16 {
+    let d = k.data
+    let x: u64 = if send { 0 } else { 8 }
+    let a = native.crypto.sha1(concat([msg_key, d[x..x + 32]]))
+    let b = native.crypto.sha1(concat([d[32 + x..48 + x], msg_key, d[48 + x..64 + x]]))
+    let c = native.crypto.sha1(concat([d[64 + x..96 + x], msg_key]))
+    let e = native.crypto.sha1(concat([msg_key, d[96 + x..128 + x]]))
+    aes_key([a[0..8], b[8..20], c[4..16]], [a[8..20], b[0..8], c[16..20], e[0..8]])
+}
+
+pub fn AuthKey.prepare_aes(k: AuthKey, msg_key: [u8], send: bool) -> AesKey needs { native.crypto.Sys } requires msg_key.len == 16 {
+    let d = k.data
+    let x: u64 = if send { 0 } else { 8 }
+    let a = native.crypto.sha256(concat([msg_key, d[x..x + 36]]))
+    let b = native.crypto.sha256(concat([d[40 + x..76 + x], msg_key]))
+    aes_key([a[0..8], b[8..24], a[24..32]], [b[0..8], a[8..24], b[24..32]])
+}
+
+/// 32 bytes that go in front of the data when a message key is made.
+pub fn AuthKey.part_for_msg_key(k: AuthKey, send: bool) -> [u8] from { k } {
+    if send { k.data[88..120] } else { k.data[96..128] }
+}
+
+/// `ConstTimeIsDifferent`, the other way round. Every check of a secret or of a message key uses this.
+pub fn ct_eq(a: [u8], b: [u8]) -> bool requires a.len == b.len {
+    let different: u8 = 0
+    for i in 0..a.len() { different = (different | (a[i] ^ b[i])).black_box() }
+    different == 0
+}

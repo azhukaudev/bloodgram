@@ -1,0 +1,113 @@
+/// The tags on the messages that a person has saved, each with its name and how often it is there: `Reactions::requestMyTags`. There is
+/// a list for all of Saved Messages, and one for each saved chat that was asked for.
+namespace data
+
+pub struct SavedTag { pub what: tl.Reaction, pub title: str, pub count: i32 }
+struct SavedTags {
+    all: Vec<SavedTag> = []
+    hash: i64 = 0
+    ticket: u64 = 0
+    /// `requestScheduled`
+    is_due: bool = false
+}
+
+/// `kMyTagsRequestTimeout`
+const TAGS_AGAIN: u64 = 1_000
+
+/// `resolveByInfos`: the names are those of the whole list.
+pub fn Store.saved_tags(d: Store, room: Room) -> Vec<SavedTag> {
+    let .Some(x) = d.own_tags.get_view(room) else { return [] }
+    [SavedTag { title: if room.part == .Whole { t.title.clone() } else { d.tag_title(t.what) }, ..t.clone() } for t in x.all]
+}
+/// `myTagTitle`
+pub fn Store.tag_title(d: Store, what: tl.Reaction) -> str {
+    if d.own_tags.get_view(Room.whole(d.me)) is .Some(x) { for t in x.all { if is_same(t.what, what) { return t.title.clone() } } }
+    ""
+}
+/// `renameTag`. Without a name it has only its sign.
+pub fn Store.name_tag(mut d: Store, what: tl.Reaction, name: str, mut out: app.Out) {
+    let room = Room.whole(d.me)
+    if d.tag_title(what) == name { return }
+    let .Some(x) = move d.own_tags.remove(room) else { return }
+    let k = x.all.find_index({ t => is_same(t.what, what) })
+    if k is .Some(i) { x.all[i].title = name.clone() }
+    d.own_tags.insert(room, move x)
+    if k is .None { return }
+    d.retag([what.clone()])
+    let _ = out.ask(tl.rpc.messages.UpdateSavedReactionTag { reaction: what.clone(), title: if name.is_empty() { .None } else { .Some(tl.Str.of(name)) } }) { f => .Data(.React(.Named(f))) }
+}
+/// The messages with one of these look different now.
+fn Store.retag(mut d: Store, what: Vec<tl.Reaction>) {
+    let .Some(i) = d.chats.find(d.me) else { return }
+    if what.is_empty() { return }
+    for m in d.chats.items[i].messages { if m.reactions() is .Some(r) { if r.results.any({ c => what.any({ x => is_same(x, c.reaction) }) }) { d.news.push(.Changed { peer: d.me, id: m.id }) } } }
+}
+/// `incrementMyTag`, `decrementMyTag`: before the server has counted it, in the list of all and in that of its chat.
+fn Store.count_tag(mut d: Store, id: i64, what: tl.Reaction, is_more: bool) {
+    for room in d.own_tags.keys_view().to_vec() {
+        if !d.has_in(room, id) { continue }
+        let .Some(x) = move d.own_tags.remove(room) else { continue }
+        if is_more { x.add(what) } else { x.take(what) }
+        d.own_tags.insert(room, move x)
+    }
+}
+fn SavedTags.add(mut x: SavedTags, what: tl.Reaction) {
+    let i = x.all.find_index({ t => is_same(t.what, what) }) ?? x.all.len()
+    if i == x.all.len() { x.all.push(SavedTag { what: what.clone(), title: "", count: 0 }) }
+    x.all[i].count += 1
+    while i > 0 && x.all[i - 1].count < x.all[i].count {
+        x.all.swap(i, i - 1)
+        i -= 1
+    }
+}
+fn SavedTags.take(mut x: SavedTags, what: tl.Reaction) {
+    let .Some(k) = x.all.find_index({ t => is_same(t.what, what) }) else { return }
+    if x.all[k].count <= 0 { return }
+    let i = k
+    x.all[i].count -= 1
+    while i + 1 < x.all.len() && x.all[i + 1].count > x.all[i].count {
+        x.all.swap(i, i + 1)
+        i += 1
+    }
+}
+
+/// Somebody is going to see them.
+pub fn Store.ask_saved_tags(mut d: Store, room: Room, mut out: app.Out) {
+    let x = d.own_tags.remove(room) ?? SavedTags {}
+    if x.ticket == 0 {
+        x.is_due = false
+        x.ticket = out.ask(tl.rpc.messages.GetSavedReactionTags { peer: d.saved_in(room), hash: x.hash }) { f => .Data(.Offer(.Tags(f, room))) }
+    }
+    d.own_tags.insert(room, move x)
+}
+/// `refreshMyTagsDelayed`
+fn Store.saved_tags_changed(mut d: Store, mut out: app.Out) {
+    let room = Room.whole(d.me)
+    let x = d.own_tags.remove(room) ?? SavedTags {}
+    if x.ticket == 0 && !x.is_due {
+        x.is_due = true
+        out.later("saved tags", TAGS_AGAIN, .Data(out.at, .React(.Tags)))
+    }
+    d.own_tags.insert(room, move x)
+}
+fn Store.ask_changed_tags(mut d: Store, mut out: app.Out) {
+    let room = Room.whole(d.me)
+    if d.own_tags.get_view(room) is .Some(x) && x.is_due { d.ask_saved_tags(room, mut out) }
+}
+fn Store.got_saved_tags(mut d: Store, f: net.For<tl.messages.SavedReactionTags>, room: Room, a: net.Answer) {
+    let x = d.own_tags.remove(room) ?? SavedTags {}
+    x.ticket = 0
+    let renamed: Vec<tl.Reaction> = []
+    match move try a.read(f) {
+        .Ok(.SavedReactionTags(r)) => {
+            x.hash = r.hash
+            let old = std.mem.replace(mut x.all, [])
+            x.all = [SavedTag { what: t.reaction.clone(), title: match t.title { .Some(n) => n.shown().replace("\n", " "), .None => "" }, count: t.count } for t in r.tags]
+            if room.part == .Whole { for t in x.all { if t.title != (match old.find_index({ o => is_same(o.what, t.what) }) { .Some(k) => old[k].title.clone(), .None => "" }) { renamed.push(t.what.clone()) } } }
+        },
+        .Ok(_) => {},
+        .Err(_) => x.hash = 0,
+    }
+    d.own_tags.insert(room, move x)
+    d.retag(renamed)
+}

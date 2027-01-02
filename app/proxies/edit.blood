@@ -1,0 +1,121 @@
+/// The fields of one proxy: `ProxyBox`.
+namespace proxies
+
+@derive(Copy, Eq, Show) pub enum Part { Host, Port, User, Password, Secret, Address }
+
+/// `id` is the row that it replaces, or 0 for a new one. What was typed for another kind stays.
+struct Edit {
+    id: u64
+    kind: Kind
+    host: ui.TextField = ui.TextField {}
+    port: ui.TextField = ui.TextField {}
+    /// The address of a page: a name, and maybe a path.
+    page: ui.TextField = ui.TextField {}
+    user: ui.TextField = ui.TextField {}
+    password: parts.fields.Secret = parts.fields.Secret.new()
+    secret: ui.TextField = ui.TextField {}
+    /// What has to be another one before it can be saved.
+    wrong: Option<Part> = .None
+}
+
+fn Page.edit(mut p: Page, id: u64, x: Proxy, mut out: app.Out) {
+    let e = Edit { id, kind: x.kind }
+    if x.kind == .Web { e.page.set(x.shown()) } else {
+        e.host.set(x.host)
+        if x.port != 0 { e.port.set("${x.port}") }
+    }
+    if x.has_secret() { e.secret.set(x.password) } else {
+        e.user.set(x.user)
+        let _ = e.password.change(ui.FieldChange { operation: .Paste, selection: e.password.dots.selection, text: x.password.clone() })
+    }
+    p.edit = .Some(move e)
+    out.focus(out.at.win(), field_id(if x.kind == .Web { .Address } else { .Host }))
+}
+
+/// Enter goes to the next field, and in the last one it saves. A field that must not be empty keeps it: then saving says so.
+fn Edit.after(e: Edit, part: Part) -> Option<Part> {
+    match part {
+        .Host => if e.host.value.trim().is_empty() { .None } else { .Some(.Port) },
+        .Port => if e.port.value.is_empty() { .None } else { .Some(if e.kind == .Mtproto { .Secret } else { .User }) },
+        .Address => if e.page.value.trim().is_empty() { .None } else { .Some(.Secret) },
+        .User => .Some(.Password),
+        .Password | .Secret => .None,
+    }
+}
+
+/// Takes the letters out that cannot be in this field. The caret stays behind the same letter.
+fn keep(mut f: ui.TextField, good: |u8| -> bool) {
+    if all_bytes(f.value, good) { return }
+    let clean = ""
+    let caret: u64 = 0
+    for i in 0..f.value.len() { if good(f.value.byte(i)) {
+        clean.push(f.value[i..i + 1])
+        if i < f.selection.caret { caret += 1 }
+    } }
+    f.set(clean)
+    f.select(caret, caret)
+}
+fn all_bytes(s: str, good: |u8| -> bool) -> bool {
+    for i in 0..s.len() { if !good(s.byte(i)) { return false } }
+    true
+}
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// True when the port is next: somebody typed or pasted "1.2.3.4:443".
+fn Edit.typed(mut e: Edit, part: Part, x: ui.FieldChange) -> bool {
+    if e.wrong == .Some(part) { e.wrong = .None }
+    match part {
+        .Host => {
+            if !(e.host.apply_change(x) is .Changed) { return false }
+            // `HostInput::correctValue`
+            if e.host.value.contains(",") {
+                let caret = e.host.selection.caret
+                e.host.set(e.host.value.replace(",", "."))
+                e.host.select(caret, caret)
+            }
+            let text = e.host.value.trim().clone()
+            let .Some(at) = (try text.find(":")).ok() else { return false }
+            // An address of IPv6 has more of them, and no point in front.
+            let host = text[..at].clone()
+            let port = text[at + 1..].clone()
+            if e.host.selection.caret != e.host.value.len() || !host.contains(".") || !all_bytes(port, is_digit) { return false }
+            e.host.set(host)
+            e.port.set(port)
+            return true
+        },
+        .Port => {
+            let _ = e.port.apply_change(x)
+            keep(mut e.port, is_digit)
+        },
+        .Address => { let _ = e.page.apply_change(x) },
+        .User => { let _ = e.user.apply_change(x) },
+        .Password => { let _ = e.password.change(x) },
+        // `Base64UrlInput::correctValue`
+        .Secret => {
+            let _ = e.secret.apply_change(x)
+            keep(mut e.secret, { c => is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_' })
+        },
+    }
+    false
+}
+
+/// The proxy that was typed, or the field that is wrong: `collectData`.
+fn Edit.proxy(e: Edit) -> Result<Proxy, Part> {
+    if e.kind == .Web {
+        let d = mtp.ProxyData { kind: .Web, port: 443, password: std.bytes.of_str(e.secret.value) }
+        d.set_web_address(std.bytes.of_str(e.page.value))
+        return if d.host.is_empty() { .Err(.Address) } else if !d.valid() { .Err(.Secret) } else { .Ok(Proxy.of(d)) }
+    }
+    let port = (try std.num.parse_u64(e.port.value)).ok() ?? 0
+    let x = Proxy { kind: e.kind, host: e.host.value.trim().clone() }
+    if e.kind == .Mtproto { x.password = e.secret.value.clone() } else {
+        x.user = e.user.value.clone()
+        x.password = e.password.text()
+    }
+    if x.host.is_empty() { return .Err(.Host) }
+    if port == 0 || port > 65535 { return .Err(.Port) }
+    x.port = port.to_u32()
+    if e.kind != .Mtproto && x.user.is_empty() && !x.password.is_empty() { return .Err(.User) }
+    if !x.data().valid() { return .Err(if e.kind == .Mtproto { .Secret } else { .Host }) }
+    .Ok(x)
+}

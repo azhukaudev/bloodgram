@@ -1,0 +1,60 @@
+#!/bin/sh
+# Everything that `main` must pass: `tools/check`.
+# What a pull request must pass: `tools/check app/chat pkg/parts`, with the folders that it touches. Only their tests run, and
+# four of these run at a time (`tools/turn`). The arguments go to `blood test`.
+set -e
+cd "$(dirname "$0")/.."
+# A full run has a lock of its own.
+[ -z "$*" ] || [ -n "$REDGRAM_TURN" ] || exec tools/turn "tools/$(basename "$0")" "$@"
+PATH="$HOME/.blood/bin:$PATH"
+# As in `tools/turn`.
+export BLOOD_CACHE_MAX_GB="${BLOOD_CACHE_MAX_GB:-20}"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+
+# Runs functions side by side, prints what each wrote, and fails if one of them failed.
+together() {
+    for step; do
+        (if "$step" >"$out/$step.log" 2>&1; then echo 0; else echo 1; fi >"$out/$step.exit") &
+    done
+    wait
+    bad=0
+    for step; do
+        cat "$out/$step.log"
+        [ "$(cat "$out/$step.exit")" = 0 ] || { echo "tools/check: $step failed" >&2; bad=1; }
+    done
+    return $bad
+}
+native() { native/build.sh; }
+generated() { tools/gen --check; }
+bundle() { tools/bundle_test; }
+# Everybody can read this repository.
+public() { tools/source_test && tools/source --check; }
+# Nor has anybody to know where somebody keeps their work.
+folders() { ! git grep -naF -e "$HOME/" && ! git grep -nE '(Developer|Projects)/' -- ':!tools/check'; }
+# The name before 0.0.1. `app/disk/seal.blood` says why one stays.
+names() { ! git grep -nE 'Redgram|dev\.redgram|config/redgram|cache/redgram' -- ':!tools/check' ':!docs/release.md' ':!app/disk/seal.blood' ':!app/disk/disk_tests.blood'; }
+# `v.on_input` belongs to the node that was closed last, so as the first thing in an open box nobody hears it, and `ui` does not tell.
+handlers() {
+    git ls-files -z 'app/*.blood' 'pkg/*.blood' | xargs -0 awk '
+        FNR == 1 { opened = 0 }
+        /^ *(\/\/|$)/ || /^ *let / || /^ *v\.(on_(click|key|drag|right_click)|key|describe[a-z_]*)\(/ { next }
+        /mut v => *v\.on_input/ || (/^ *v\.on_input/ && opened) { print FILENAME ":" FNR ": this handler is dead: put it behind the box"; bad = 1 }
+        { opened = /mut v =>$/ }
+        END { exit bad }'
+}
+# A warning in our Objective-C stops us here and nobody who builds the public source: their Xcode may know other warnings.
+doors() {
+    flags=$(sed -n 's/^ *c_flags: \[\(.*\)\]$/\1/p' pkg/mac/package.blood | tr -d '",')
+    [ -n "$flags" ] || { echo "pkg/mac/package.blood: no line with c_flags"; return 1; }
+    printf '%s\0' pkg/mac/door/*.m | xargs -0 -n 1 -P 4 clang -fsyntax-only $flags -Werror
+}
+lint() { blood lint; }
+# One full run at a time on this Mac: side by side they take as long, need more disk, and tests that measure time fail.
+tests() { if [ -n "$args" ]; then blood test $args; else /usr/bin/lockf -k /tmp/redgram-tests.lock blood test --all-reaching; fi; }
+app() { tools/heavy blood build app.main -o "$out/bloodgram" && "$out/bloodgram" --version; }
+
+args="$*"
+together native generated bundle names public folders handlers doors
+blood check
+if [ -n "$args" ]; then together lint tests; else together lint tests app; fi

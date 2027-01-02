@@ -1,0 +1,199 @@
+/// Where the chats stand: which one a window shows, and how it comes and goes.
+namespace app
+
+/// Who waits for the panel in which a person chooses files. There is one at a time.
+fn State.asker(s: State) -> Option<At> { if s.files.asker() is .Some(at) { .Some(at) } else { s.portrait.asker() } }
+/// It did not open.
+fn State.no_panel(mut s: State) { if s.files.asker() is .Some(_) { s.files.unasked() } else { s.portrait.unasked() } }
+
+/// Closes the chat of a place and forgets what the sections there asked for.
+fn State.leave(mut s: State, at: At) {
+    s.out.leave(at)
+    s.viewer.leave(mut s.accounts, at, mut s.out)
+    s.links.leave(at)
+    s.proxies.leave(at, mut s.out)
+    s.share.leave(at)
+    s.packs.leave(at)
+    s.choose.leave(at)
+    s.folders.leave(at)
+    s.contacts.leave(at)
+    s.strangers.leave(at)
+    s.pay.leave(at)
+    s.create.leave(at)
+    s.manage.leave(at)
+    s.kind.leave(at)
+    s.portrait.leave(at)
+    s.schedule.leave(at)
+    notice.leave(mut s.notice, at)
+    s.carry.leave(at)
+    s.profile.leave(at)
+    s.drop_steps(at)
+    s.unshow(at)
+}
+/// Files and pictures from the clipboard are for the box or the chat.
+fn State.takes_files(mut s: State, at: At, what: mac.Copied, is_plain: bool) -> bool {
+    s.out.at = at
+    s.files.took(s.accounts[at.account].data, s.pack, s.taker_at(at), what, is_plain, mut s.out)
+}
+/// The field of a place, for files: of the chat, a topic, or what goes out later. The list of pinned messages has none.
+fn State.field_at(s: State, at: At) -> Option<data.Field> { match s.placed(at) { .Some(i) => match s.open[i].shows() { .History | .Plans => .Some(s.open[i].field.key()), _ => .None }, .None => .None } }
+/// For files that come now. Nobody sees a chat under a page, but its box over that page.
+fn State.taker_at(s: State, at: At) -> Option<data.Field> { if s.is_covered(at) && !s.files.is_open(at) { .None } else { s.field_at(at) } }
+fn State.unshow(mut s: State, at: At) {
+    let .Some(i) = s.placed(at) else { return }
+    let room = s.open[i].s.room()
+    let peer = room.peer
+    actions.leave(mut s.actions, at)
+    s.files.leave(at, mut s.accounts[at.account])
+    s.calendar.leave(at)
+    s.opening.leave(at)
+    s.search.leave_inside(at, mut s.out)
+    s.accounts[at.account].data.unwatch(peer, mut s.out)
+    s.accounts[at.account].data.hide_reactions(at.window)
+    let here = std.mem.replace(mut s.out.at, at)
+    s.accounts[at.account].data.unwatch_posts(mut s.out)
+    // `HistoryWidget::showHistory`
+    if room.part == .Whole { s.accounts[at.account].data.we_stop(room, .Typing, mut s.out) }
+    s.out.at = here
+    s.accounts[at.account].data.save_draft(room, mut s.out)
+    let _ = s.open.try_remove(i)
+}
+
+/// The place becomes empty, and the list has the keyboard.
+fn State.shut(mut s: State, at: At) {
+    s.profile.leave(at)
+    s.drop_steps(at)
+    s.unshow(at)
+    s.out.at = at
+    s.out.focus(at.win(), chatlist.list_id())
+}
+
+/// `Application::closeChatFromWindows`
+fn State.close(mut s: State, account: u64, peer: data.PeerId) {
+    s.steps.retain({ x => x.at.account != account || x.room.peer != peer })
+    let i: u64 = 0
+    while i < s.open.len() {
+        let at = s.open[i].at
+        if at.account != account || s.open[i].s.peer != peer { i += 1 } else if at.window == 0 {
+            s.profile.leave(at)
+            s.drop_steps(at)
+            s.unshow(at)
+        } else if !s.go_back(at) { s.leave(at) }
+    }
+}
+
+/// `showHistoryInDifferentWindow`: a window of one chat never shows another. Comments and topics open where the person is.
+fn State.place_for(mut s: State, at: At, room: data.Room) -> At {
+    if at.window == 0 || room.part != .Whole { return at }
+    if s.home(at) is .Some(x) && x.peer == room.peer { return at }
+    s.sort(.Account { index: at.account })
+    s.sort(.Shell(.Front))
+    At { account: at.account }
+}
+
+/// `handlePeerMigration`: a group that becomes a supergroup while it is open goes on there, at the same message. What lies over it or
+/// is being recorded for it comes to its end first.
+fn State.follow_groups(mut s: State) {
+    for k in 0..s.open.len() {
+        let (at, room) = (s.open[k].at, s.open[k].s.room())
+        let d: view data.Store = s.accounts[at.account].data
+        let (id, within) = s.open[k].s.at ?? (0, 0.0)
+        let (peer, id) = d.reading_place(room.peer, id)
+        if peer == room.peer || s.voice.holds(at) || s.is_covered(at) || s.has_frame() || s.kind.kind.is_some() || s.files.is_open(at) { continue }
+        s.show(at, peer, Spot { stood: if id == 0 { .None } else { .Some((id, within)) } }, .Back)
+    }
+}
+
+/// Comments still come with the whole group.
+fn State.room_of(s: State, account: u64, peer: data.PeerId, spot: Spot) -> data.Room { s.accounts[account].data.room_at(peer, spot.part) }
+fn State.show(mut s: State, at: At, peer: data.PeerId, move spot: Spot, way: Way = .Anew) {
+    s.viewer.leave(mut s.accounts, at, mut s.out)
+    // The settings lie over the chat.
+    if at.window == 0 { s.settings.close() }
+    s.manage.leave(at)
+    if s.is_covered(at) { s.profile.leave(at) }
+    // The topic that is open stays.
+    if !spot.tag.is_empty() && s.placed(at) is .Some(i) && s.open[i].s.peer == peer { return s.sort(.Chat(at, .Seek { tag: spot.tag.clone() })) }
+    if spot.start is .Some(word) { s.accounts[at.account].data.bring_word(peer, word) }
+    let part = s.room_of(at.account, peer, spot).part
+    let is_there = s.placed(at) is .Some(i) && s.open[i].s.room() == (data.Room { peer, part })
+    s.keep_step(at, data.Room { peer, part }, way, mut spot)
+    let (text, select, tag, keeps_focus) = (spot.text.clone(), spot.select, spot.tag.clone(), spot.keeps_focus && is_there)
+    let is_same_peer = s.placed(at) is .Some(i) && s.open[i].s.peer == peer
+    // The same chat once more goes to another place, and for the server nothing happened.
+    if is_there && s.placed(at) is .Some(i) { s.open[i].s.spot = move spot } else {
+        let search = s.search.lift(at)
+        s.unshow(at)
+        if move search is .Some(x) { s.search.inside.push(Placed { at, s: move x }) }
+        // `hideLayer`: what was asked is about the other chat.
+        s.schedule.leave(at)
+        notice.leave(mut s.notice, at)
+        s.accounts[at.account].data.watch(peer, mut s.out)
+        // `HistoryWidget` has whole chats, and topics and comments have a view of their own that does not ask.
+        if part == .Whole { s.accounts[at.account].data.want_entry(peer) }
+        s.out.at = at
+        s.accounts[at.account].data.want_full(peer, mut s.out)
+        s.accounts[at.account].data.want_bar(peer, mut s.out)
+        s.accounts[at.account].data.want_send_as(peer, mut s.out)
+        s.accounts[at.account].data.want_plans(peer, mut s.out)
+        s.accounts[at.account].data.take_old_draft(peer, mut s.out)
+        // From topic to topic the page of the group stays.
+        if !is_same_peer { s.profile.turn_to(mut s.accounts[at.account].data, peer, mut s.out) }
+        s.open.push(OpenChat { at, s: chat.State { peer, part, spot: move spot }, field: compose.State.of(s.accounts[at.account].data, data.Room { peer, part }.field()) })
+    }
+    let .Some(i) = s.placed(at) else { return }
+    if at.window == 0 && !keeps_focus { search.rest(mut s.search, mut s.out) }
+    s.out.at = at
+    chat.on(mut s.open[i], mut s.accounts[at.account].data, s.pack, .Shown, mut s.out)
+    if !keeps_focus { compose.on(mut s.open[i].field, mut s.accounts[at.account].data, s.pack, .Shown { text: move text, select }, mut s.out) }
+    if !tag.is_empty() { s.sort(.Search(at, .Inside(.Seek { room: s.open[i].s.room(), tag: move tag }))) }
+}
+
+fn State.show_page(mut s: State, at: At, room: data.Room, is_own: bool) {
+    if !s.accounts[at.account].data.has_peer(room.peer) { return }
+    s.viewer.leave(mut s.accounts, at, mut s.out)
+    if at.window == 0 { s.settings.close() }
+    s.manage.leave(at)
+    s.out.at = at
+    s.profile.show(mut s.accounts[at.account].data, room, is_own, mut s.out)
+    let covers = s.is_covered(at)
+    if covers { actions.leave(mut s.actions, at) }
+    s.profile.give_keys(covers, mut s.out)
+}
+
+/// `Manager::notificationActivated`, `notificationReplied`
+fn State.noticed(mut s: State, name: str, button: Option<str>) {
+    let .Some((me, peer, id)) = notify.read_name(name) else { return }
+    // It may be older than this run, and the account gone.
+    let .Some(i) = s.accounts.find_index({ a => a.stage == .In && a.data.me == me }) else { return }
+    s.out.at = At { account: i }
+    let room = s.accounts[i].data.room_of(peer, id)
+    s.notify.forget(s.accounts[i].data, i, room, mut s.out)
+    if notify.is_read(button) {
+        match room.part {
+            .Topic(root) => {
+                let top = match s.accounts[i].data.topic(peer, root) { .Some(t) => t.top ?? 0, .None => 0 }
+                s.accounts[i].data.read_topic(peer, root, std.num.max(top, id), mut s.out)
+            },
+            _ => {
+                let newest = match s.accounts[i].data.chat(peer) { .Some(c) => c.newest(), .None => 0 }
+                s.accounts[i].data.read(peer, newest, mut s.out)
+            },
+        }
+        return
+    }
+    s.show_there(i, peer, Spot { message: notify.place(s.accounts[i].data, peer, id), part: room.part })
+}
+/// Shows a chat in its own window or in the main one, and brings that to the front.
+fn State.show_there(mut s: State, i: u64, peer: data.PeerId, move spot: Spot) {
+    if s.holds_voice(.There { account: i, peer, spot: spot.clone() }) { return }
+    let room = s.room_of(i, peer, spot)
+    if s.open.find_index({ x => x.at.window != 0 && x.at.account == i && s.home(x.at) == .Some(room) }) is .Some(k) {
+        s.out.effects.push(.Show { at: s.open[k].at, peer, spot: move spot, way: .Step })
+        s.out.effects.push(.Front { win: s.open[k].at.win(), activate: true })
+        return
+    }
+    if s.active != i { s.sort(.Account { index: i }) }
+    s.out.effects.push(.Show { at: At { account: i }, peer, spot: move spot, way: .Step })
+    s.come_front()
+}

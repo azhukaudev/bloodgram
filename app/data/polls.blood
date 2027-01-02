@@ -1,0 +1,301 @@
+/// Polls: `data_poll.cpp`, `api_polls.cpp`. Every message with the same poll shows the same numbers, so these are kept by the id of the
+/// poll. Still to come: media of an answer and of the explanation, and adding an answer.
+namespace data
+
+/// `kShortPollTimeout`
+const RESULTS_EACH: u64 = 30_000 * MS
+/// `kReloadAfterAutoCloseDelay`, in milliseconds
+const AFTER_CLOSE: u64 = 1000
+/// `kMaxOptions`
+const MOST_CHOICES: u64 = 32
+
+/// Why a person cannot vote: `PollData::VoteRestriction`.
+@derive(Copy, Eq, Show) pub enum Unvotable { Outside, JoinedNow, Country }
+pub struct Choice {
+    pub option: Vec<u8>
+    pub text: parts.text.Rich
+    pub votes: i32 = 0
+    pub is_chosen: bool = false
+    pub is_correct: bool = false
+}
+pub struct Poll {
+    pub id: i64
+    pub question: parts.text.Rich = parts.text.Rich {}
+    pub choices: Vec<Choice> = []
+    /// Those of `tl.Poll`.
+    flags: u32 = 0
+    /// When it closes by itself, or 0.
+    pub closes: i32 = 0
+    pub countries: Vec<str> = []
+    hash: i64 = 0
+    /// How many people voted, and the last of them if it is public.
+    pub voters: i32 = 0
+    pub recent: Vec<PeerId> = []
+    pub solution: parts.text.Rich = parts.text.Rich {}
+    /// What the server said to a vote, and when, in its own time.
+    pub refusal: Option<Unvotable> = .None
+    pub refused: i32 = 0
+    /// Votes on their way.
+    pub sending: Vec<Vec<u8>> = []
+    /// When the numbers came, and from when on they are too old, whatever the time.
+    heard: u64 = 0
+    stale: u64 = 0
+    messages: Vec<(PeerId, i64)> = []
+}
+struct Polls {
+    items: Vec<Poll> = []
+    places: Map<i64, u64> = Map.new<i64, u64>()
+    /// One request for each message at a time.
+    voting: Vec<(PeerId, i64)> = []
+    asking: Vec<(PeerId, i64)> = []
+    /// The first time at which one closes, for which there is a timer.
+    next: i32 = 0
+}
+pub enum PollThen {
+    /// The last ones are what was chosen before a vote was taken back.
+    Voted(net.For<tl.Updates>, PeerId, i64, app.At, Vec<Vec<u8>>)
+    Results(net.For<tl.Updates>, PeerId, i64)
+}
+
+pub fn Poll.is_closed(p: Poll) -> bool { p.flags & tl.Poll.CLOSED != 0 }
+pub fn Poll.is_quiz(p: Poll) -> bool { p.flags & tl.Poll.QUIZ != 0 }
+pub fn Poll.is_public(p: Poll) -> bool { p.flags & tl.Poll.PUBLIC_VOTERS != 0 }
+pub fn Poll.takes_many(p: Poll) -> bool { p.flags & tl.Poll.MULTIPLE_CHOICE != 0 }
+pub fn Poll.is_final(p: Poll) -> bool { p.flags & tl.Poll.REVOTING_DISABLED != 0 }
+pub fn Poll.hides_results(p: Poll) -> bool { p.flags & tl.Poll.HIDE_RESULTS_UNTIL_CLOSE != 0 }
+pub fn Poll.is_shuffled(p: Poll) -> bool { p.flags & tl.Poll.SHUFFLE_ANSWERS != 0 }
+pub fn Poll.is_own(p: Poll) -> bool { p.flags & tl.Poll.CREATOR != 0 }
+pub fn Poll.is_for_members(p: Poll) -> bool { p.flags & tl.Poll.SUBSCRIBERS_ONLY != 0 }
+pub fn Poll.is_voted(p: Poll) -> bool { p.choices.any({ x => x.is_chosen }) }
+
+/// The answers in the order for this person: `HashPollShuffleValue`. Its author sees them as they were written.
+pub fn Poll.order(p: Poll, me: PeerId) -> Vec<u64> {
+    let all = [i for i in 0..p.choices.len()]
+    if !p.is_shuffled() || p.is_own() { return all }
+    let sorted: Vec<(u32, Vec<u8>, u64)> = [(p.hash_of(me, p.choices[i].option), p.choices[i].option.clone(), i) for i in all]
+    sorted.sort_by({ a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } })
+    [x.2 for x in sorted]
+}
+fn Poll.hash_of(p: Poll, me: PeerId, option: Vec<u8>) -> u32 {
+    let all = std.bytes.of_str("${me.bare()}")
+    for b in option { all.push(b) }
+    for b in std.bytes.of_str("${p.id.cast_unsigned()}") { all.push(b) }
+    std.hash.crc32(all)
+}
+/// `CountNicePercent`: together they are 100, and answers with as many votes have the same number.
+pub fn Poll.percents(p: Poll) -> Vec<i32> {
+    let total = p.voters.to_i64()
+    let out: Vec<i32> = Vec.filled(p.choices.len(), 0)
+    if total <= 0 { return out }
+    let left: i64 = 100
+    let all: Vec<(i64, i64, u64)> = []
+    for i in 0..p.choices.len() {
+        let n = p.choices[i].votes.to_i64() * 100
+        out[i] = (n / total).to_i32()
+        left -= n / total
+        all.push((n % total, n / total, i))
+    }
+    if left <= 0 || left > all.len().to_i64() { return out }
+    // The largest rests go up. Of those with the same rest all or none.
+    all.sort_by({ a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } })
+    let i: u64 = 0
+    while i < all.len() && all[i].0 != 0 {
+        let j = i + 1
+        while j < all.len() && all[j].0 == all[i].0 && all[j].1 == all[i].1 { j += 1 }
+        if (j - i).to_i64() <= left {
+            left -= (j - i).to_i64()
+            for k in i..j { out[all[k].2] += 1 }
+        }
+        i = j
+    }
+    out
+}
+
+/// `kExpiringVoteRestrictionDuration`, in seconds
+const REFUSED_FOR: i32 = 600
+/// `knownVoteRestriction`: why this person cannot vote, as far as anybody knows before they try.
+pub fn Store.unvotable(d: Store, peer: PeerId, p: Poll, now: i32) -> Option<Unvotable> {
+    if p.refusal is .Some(why) { if why != .JoinedNow || p.refused + REFUSED_FOR > now { return .Some(why) } }
+    if p.is_for_members() && peer.is_channel() && !d.is_in(peer) { return .Some(.Outside) }
+    let mine = d.config.text("phone_country_iso2")
+    if !p.countries.is_empty() && !mine.is_empty() && !p.countries.any({ c => std.text.eq_ignore_ascii_case(c, mine) }) { return .Some(.Country) }
+    .None
+}
+/// `AddPollActions`: the vote can be taken back.
+pub fn Store.can_unvote(d: Store, peer: PeerId, id: i64) -> bool {
+    let .Some(i) = d.poll_at(peer, id) else { return false }
+    let p = d.polls.items[i]
+    id < END && p.is_voted() && !p.is_closed() && !p.is_quiz() && !p.is_final()
+}
+
+/// Lent until the store changes.
+pub fn Store.poll_of(d: Store, id: i64) -> Option<view Poll> { match d.polls.places.lookup(id) { .Some(i) => d.polls.items.get_view(i), .None => .None } }
+/// The number of the poll in this message.
+pub fn Message.poll_id(m: Message) -> Option<i64> { if m.media() is .Some(.MessageMediaPoll(x)) { .Some(x.poll.id) } else { .None } }
+/// The place of the poll of a loaded message.
+fn Store.poll_at(d: Store, peer: PeerId, id: i64) -> Option<u64> { d.polls.places.lookup(d.message(peer, id)?.poll_id()?) }
+
+fn words_in(t: tl.TextWithEntities) -> parts.text.Rich { parts.text.received(t.text.shown(), t.entities) }
+
+/// `applyChanges`
+fn Poll.become(mut p: Poll, x: tl.Poll) -> bool {
+    let choices: Vec<Choice> = []
+    for a in x.answers { if choices.len() < MOST_CHOICES { if a is .PollAnswer(a) {
+        let old = p.choices.find_index({ c => c.option == a.option })
+        choices.push(match old { .Some(k) => Choice { text: words_in(a.text), ..p.choices[k].clone() }, .None => Choice { option: a.option.clone(), text: words_in(a.text) } })
+    } } }
+    let countries: Vec<str> = match x.countries_iso2 { .Some(all) => [c.shown() for c in all], .None => [] }
+    let question = words_in(x.question)
+    let closes = x.close_date ?? 0
+    let is_same = p.question == question && p.closes == closes && p.flags == x.flags && p.countries == countries && p.choices.len() == choices.len()
+    for k in 0..choices.len() { if is_same && (p.choices[k].option != choices[k].option || p.choices[k].text != choices[k].text) { is_same = false } }
+    if is_same { return false }
+    p.question = move question
+    p.closes = closes
+    p.flags = x.flags
+    p.countries = move countries
+    p.choices = move choices
+    p.hash = x.hash
+    true
+}
+/// `applyResults`. With `min` they do not say what this person chose.
+fn Poll.hear(mut p: Poll, x: tl.PollResults) -> bool {
+    let has_changed = false
+    let voters = x.total_voters ?? p.voters
+    if voters != p.voters { has_changed = true }
+    if x.results is .Some(all) {
+        for r in all {
+            let .Some(k) = p.choices.find_index({ c => c.option == r.option }) else { continue }
+            if r.voters is .Some(n) && n != p.choices[k].votes { p.choices[k].votes = n; has_changed = true }
+            if !x.is_min() && r.is_chosen() != p.choices[k].is_chosen { p.choices[k].is_chosen = r.is_chosen(); has_changed = true }
+            if r.is_correct() && !p.choices[k].is_correct { p.choices[k].is_correct = true; has_changed = true }
+        }
+    } else if !x.is_min() && voters == 0 && p.is_voted() {
+        for k in 0..p.choices.len() { p.choices[k].is_chosen = false }
+        has_changed = true
+    }
+    if x.recent_voters is .Some(all) {
+        let recent = [PeerId.of(w) for w in all]
+        if recent != p.recent { p.recent = move recent; has_changed = true }
+    }
+    if x.solution is .Some(t) {
+        let none: Vec<tl.MessageEntity> = []
+        let solution = parts.text.received(t.shown(), x.solution_entities ?? none)
+        if solution != p.solution { p.solution = move solution; has_changed = true }
+    }
+    p.voters = voters
+    p.heard = 0
+    has_changed
+}
+
+/// A message is here, or is here once more.
+fn Store.learn_poll(mut d: Store, peer: PeerId, m: Message) {
+    let .Some(.MessageMediaPoll(x)) = m.media() else { return }
+    let (poll, results) = (x.poll.clone(), x.results.clone())
+    let i = d.polls.places.lookup(poll.id) ?? d.polls.items.len()
+    if i == d.polls.items.len() {
+        let _ = d.polls.places.insert(poll.id, i)
+        d.polls.items.push(Poll { id: poll.id })
+    }
+    let is_other = d.polls.items[i].become(poll)
+    let has_results = d.polls.items[i].hear(results)
+    if is_other || has_results { d.tell_poll(i) }
+    // After the others have heard: this one may not be in the store yet, and `tell_poll` drops what is not there.
+    if !d.polls.items[i].messages.contains((peer, m.id)) { d.polls.items[i].messages.push((peer, m.id)) }
+}
+/// `updateMessagePoll`
+fn Store.heard_poll(mut d: Store, x: tl.d.UpdateMessagePoll) {
+    if d.polls.places.lookup(x.poll_id) is .Some(i) {
+        let is_other = if x.poll.get() is .Some(p) { d.polls.items[i].become(p) } else { false }
+        let has_results = d.polls.items[i].hear(x.results)
+        if is_other || has_results { d.tell_poll(i) }
+    }
+    if x.peer is .Some(p) { if d.chats.find(PeerId.of(p)).is_some() { d.refresh(PeerId.of(p)) } }
+}
+fn Store.tell_poll(mut d: Store, i: u64) {
+    let all = d.polls.items[i].messages.clone()
+    all.retain({ x => d.message(x.0, x.1).is_some() })
+    for (peer, id) in all { d.news.push(.Changed { peer, id }) }
+    d.polls.items[i].messages = move all
+}
+
+/// `sendVotes`. Without options the vote is taken back.
+pub fn Store.vote(mut d: Store, peer: PeerId, id: i64, options: Vec<Vec<u8>>, mut out: app.Out) {
+    let (peer, id) = d.source(peer, id)
+    let .Some(i) = d.poll_at(peer, id) else { return }
+    if id >= END || d.polls.voting.contains((peer, id)) { return }
+    let was = if options.is_empty() { [c.option.clone() for c in d.polls.items[i].choices if c.is_chosen] } else { [] }
+    if options.is_empty() { for k in 0..d.polls.items[i].choices.len() { d.polls.items[i].choices[k].is_chosen = false } } else { d.polls.items[i].sending = options.clone() }
+    d.tell_poll(i)
+    d.polls.voting.push((peer, id))
+    let at = out.at
+    let _ = out.ask(tl.rpc.messages.SendVote { peer: d.input(peer), msg_id: id.to_i32(), options: options.clone() }) { f => .Data(.Polls(.Voted(f, peer, id, at, was.clone()))) }
+}
+/// Somebody sees this message. The loop says so in every turn: `checkResultsReload`.
+fn Store.want_results(mut d: Store, peer: PeerId, id: i64, mut out: app.Out) {
+    let (peer, id) = d.source(peer, id)
+    let .Some(i) = d.poll_at(peer, id) else { return }
+    let is_stale = d.polls.items[i].stale != 0 && d.polls.items[i].stale <= out.now
+    if !is_stale {
+        if d.polls.items[i].heard == 0 { d.polls.items[i].heard = out.now; return }
+        if d.polls.items[i].is_closed() || d.polls.items[i].heard + RESULTS_EACH > out.now { return }
+    }
+    d.polls.items[i].stale = 0
+    d.polls.items[i].heard = out.now
+    if id >= END || d.polls.asking.contains((peer, id)) { return }
+    d.polls.asking.push((peer, id))
+    let _ = out.ask(tl.rpc.messages.GetPollResults { peer: d.input(peer), msg_id: id.to_i32(), poll_hash: d.polls.items[i].hash }) { f => .Data(.Polls(.Results(f, peer, id))) }
+}
+fn Store.got_polls(mut d: Store, t: PollThen, a: net.Answer, mut out: app.Out) {
+    match t {
+        .Results(f, peer, id) => {
+            d.polls.asking.retain({ x => x != (peer, id) })
+            if move (try a.read(f)).ok() is .Some(u) { d.apply(move u, mut out) }
+        },
+        .Voted(f, peer, id, at, was) => {
+            d.polls.voting.retain({ x => x != (peer, id) })
+            let place = d.poll_at(peer, id)
+            if place is .Some(i) { d.polls.items[i].sending = [] }
+            match move try a.read(f) {
+                .Ok(u) => {
+                    if place is .Some(i) { d.polls.items[i].refusal = .None }
+                    d.apply(move u, mut out)
+                },
+                .Err(e) => if place is .Some(i) {
+                    for k in 0..d.polls.items[i].choices.len() { if was.contains(d.polls.items[i].choices[k].option) { d.polls.items[i].choices[k].is_chosen = true } }
+                    if refusal_of(e.what) is .Some(why) {
+                        d.polls.items[i].refusal = .Some(why)
+                        d.polls.items[i].refused = out.date
+                        out.effects.push(.Say(.Chat(at, .Unvotable { peer, id, why })))
+                    }
+                },
+            }
+            if d.poll_at(peer, id) is .Some(i) { d.tell_poll(i) }
+        },
+    }
+}
+fn has_one(error: str, all: Vec<str>) -> bool { all.any({ x => error.contains(x) }) }
+/// `ParseVoteRestrictionError`: the names of these errors are not settled, so the original looks for a part of them.
+fn refusal_of(error: str) -> Option<Unvotable> {
+    if has_one(error, ["SUBSCRIBERS_TOO_RECENT", "SUBSCRIBER_TOO_RECENT", "JOINED_TOO_RECENTLY", "24_HOURS"]) { return .Some(.JoinedNow) }
+    if has_one(error, ["SUBSCRIBERS_ONLY", "POLL_MEMBER_RESTRICTED", "SUBSCRIBER_REQUIRED", "SUBSCRIBER_ONLY"]) { return .Some(.Outside) }
+    if has_one(error, ["COUNTRIES_ISO2", "COUNTRY_RESTRICTED", "COUNTRY_ISO2"]) { return .Some(.Country) }
+    .None
+}
+
+/// `checkPollsClosings`: in every turn.
+fn Store.close_polls(mut d: Store, mut out: app.Out) {
+    let next: i32 = 0
+    for i in 0..d.polls.items.len() {
+        let at = d.polls.items[i].closes
+        if at == 0 || d.polls.items[i].is_closed() { continue }
+        if at > out.date { next = if next == 0 { at } else { std.num.min(next, at) }; continue }
+        d.polls.items[i].flags |= tl.Poll.CLOSED
+        d.polls.items[i].stale = out.now + AFTER_CLOSE * MS
+        out.later("closed polls", AFTER_CLOSE, .Woke)
+        d.tell_poll(i)
+    }
+    if next == d.polls.next { return }
+    d.polls.next = next
+    if next == 0 { out.never("polls") } else { out.later("polls", (next - out.date).to_u64() * 1000, .Woke) }
+}

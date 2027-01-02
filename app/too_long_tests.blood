@@ -1,0 +1,109 @@
+/// `updates.differenceTooLong`: so much has happened that the server does not tell it.
+namespace app
+
+fn has_come(d: Drive, chat: i64, id: i64) -> bool { d.s.accounts[0].data.message(data.PeerId.user(chat), id).is_some() }
+
+test "after a difference that is too long everything is loaded as at the start" { provide { parts.text.Shaper.Fixed } {
+    let d = Drive.with_chats(3)
+    let (one, two) = (data.PeerId.user(1), data.PeerId.user(2))
+    // The second chat was read before, the first one is open.
+    d.say(.Chatlist(At {}, .Chosen(two)))
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    assert d.answer { q: tl.rpc.messages.GetHistory => fake.page(q, 2, 999) }
+    d.say(.Chatlist(At {}, .Chosen(one)))
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    assert d.answer { q: tl.rpc.messages.GetHistory => fake.page(q, 1, 1000) }
+    assert has_come(d, 1, 1000) && has_come(d, 2, 999)
+    while d.refuse<tl.rpc.messages.GetHistory>(400, "NO") {}
+
+    d.take(.Updates { account: 0, updates: .UpdatesTooLong })
+    assert d.answer { q: tl.rpc.updates.GetDifference =>
+        assert q.pts == 1
+        tl.updates.Difference.DifferenceTooLong(tl.d.updates.DifferenceTooLong { pts: 5000 })
+    }
+    // What comes now is part of the state that is on its way.
+    d.take(.Updates { account: 0, updates: fake.update(3, 1005, 5001, "too early") })
+    assert !has_come(d, 3, 1005)
+    // The newest page of the open chat: 1000 was deleted meanwhile.
+    assert d.answer { q: tl.rpc.messages.GetHistory =>
+        assert q.peer is .InputPeerUser(x) && x.user_id == 1 && q.offset_id == 0
+        tl.messages.Messages.MessagesSlice(tl.d.messages.MessagesSlice { count: 1009, topics: [], chats: [], users: [], messages: [fake.message(1, 1010i32 - i.to_i32(), "again") for i in 0..30 if i != 10] })
+    }
+    assert has_come(d, 1, 1010) && has_come(d, 1, 999) && !has_come(d, 1, 1000)
+    assert d.answer { _q: tl.rpc.updates.GetState => tl.updates.State { pts: 5002, ..fake.state() } }
+    assert d.answer { q: tl.rpc.messages.GetDialogs =>
+        assert q.offset_date == 0
+        tl.messages.Dialogs.Dialogs(tl.d.messages.Dialogs { dialogs: [fake.dialog(2, 1020, 5), fake.dialog(1, 1010, 0), fake.dialog(3, 1005, 1)], chats: [], users: []
+            messages: [fake.message(2, 1020, "missed"), fake.message(1, 1010, "again"), fake.message(3, 1005, "too early")] })
+    }
+    assert d.asked<tl.rpc.messages.GetPinnedDialogs>().is_some() && d.asked<tl.rpc.messages.GetDialogFilters>().is_some()
+    let store = d.s.accounts[0].data
+    assert [r.peer.bare() for r in store.order] == [3, 1, 2] && store.list.is_whole
+    assert store.chat(two) is .Some(c) && c.unread == 5 && c.newest() == 1020
+
+    // It hears what comes next, and a chat that was not open loads its page again.
+    d.take(.Updates { account: 0, updates: fake.update(3, 1030, 5003, "new") })
+    assert has_come(d, 3, 1030) && d.s.accounts[0].data.order[2].peer.bare() == 3
+    d.say(.Chatlist(At {}, .Chosen(two)))
+    assert d.asked<tl.rpc.messages.GetHistory>() is .Some((_, q)) && q.peer is .InputPeerUser(x) && x.user_id == 2
+    assert d.asked<tl.rpc.updates.GetDifference>().is_none()
+} }
+
+/// The newest chats by the word of the server, each with its newest message.
+fn tops(h: mtp.Host) -> Vec<(data.PeerId, i64)> {
+    let all: Vec<(data.PeerId, i64)> = []
+    h.town { mut t =>
+        let q = tl.rpc.messages.GetDialogs { offset_date: 0, offset_id: 0, offset_peer: .InputPeerEmpty, limit: 100, hash: 0 }
+        if move mtp.crowd.answer(mut t, mtp.boxed(q)) is .Some(said) {
+            let r = tl.In.new(move said)
+            if move (try tl.messages.Dialogs.read(mut r)).ok() is .Some(.DialogsSlice(x)) { for g in x.dialogs { if g is .Dialog(y) { all.push((data.PeerId.of(y.peer), y.top_message.to_i64())) } } }
+        }
+    }
+    all
+}
+
+@timeout(ms: 60000)
+test "a large account goes on after a difference that is too long" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bloodgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        let begun = l.w.date()
+        h.town { mut t =>
+            t.is_crowded = true
+            t.begun_at = begun
+        }
+        l.sign_in("6620001")
+        l.until("the whole list", { s => s.accounts[0].data.list.is_whole })
+        on(mut l.s, .Chatlist(At {}, .Chosen(crowd_peer(mtp.crowd.Chat { kind: .Person, n: 1 }))))
+        l.until("the open chat", { s => s.out.waiting.is_empty() })
+        // All this happens, and nobody tells us.
+        let long = mtp.boxed(tl.updates.Difference.DifferenceTooLong(tl.d.updates.DifferenceTooLong { pts: 7 }))
+        h.town { mut t =>
+            for _ in 0..4000 { mtp.crowd.next(mut t) }
+            t.news = [mtp.boxed(tl.Updates.UpdatesTooLong)]
+            t.calls = []
+            t.answers.insert(tl.rpc.updates.GetDifference.ID, long.clone())
+        }
+        l.wait(h, "question for the state", { t => t.count(tl.rpc.updates.GetState.ID) > 0 })
+        l.until("the new list", { s => s.accounts[0].data.list.is_whole && s.out.waiting.is_empty() })
+        let now = tops(h)
+        assert now.len() == 100
+        // The open chat has no gap up to its newest message.
+        assert l.s.open[0].s.range is .Some(r) && r.till == data.END
+        for (peer, top) in now { if peer == l.s.open[0].s.peer { assert l.s.open[0].s.rows.any({ x => x.id == top }) } }
+        for (peer, top) in now { assert l.s.accounts[0].data.chat(peer) is .Some(c) && c.newest() == top }
+        // And it hears the next message.
+        h.town { mut t => mtp.crowd.next(mut t) }
+        let end = mtp.now() + 20000
+        while tops(h).any({ x => match l.s.accounts[0].data.chat(x.0) { .Some(c) => c.newest() != x.1, .None => true } }) {
+            assert mtp.now() < end
+            let _ = l.step()
+        }
+        h.town { mut t => assert t.count(tl.rpc.updates.GetDifference.ID) == 1 && t.count(tl.rpc.updates.GetState.ID) == 1 }
+        Life.quit(move l)
+    }
+}

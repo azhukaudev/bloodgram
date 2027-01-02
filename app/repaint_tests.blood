@@ -1,0 +1,282 @@
+/// A new frame of a sticker or of a video comes to the window without a call of `draw`. A window of a test keeps what it was sent
+/// last, so these pictures do not have a frame that nobody has sent.
+namespace app
+
+fn pixels(mut r: ui.app.Runner<Win, Msg>, w: Win) -> Vec<u8> needs { ui.WindowHost } {
+    let all = Vec.new<u8>()
+    let _ = r.with_window(w) { mut sh =>
+        let z = sh.pixel_size()
+        all = Vec.filled(z.w.to_u64() * z.h.to_u64() * 4, 0u8)
+        assert sh.read_pixels(mut all.items.slice_mut(0, all.len())) == all.len()
+    }
+    all
+}
+/// The box around all that is different in the second one.
+fn change(mut r: ui.app.Runner<Win, Msg>, w: Win, a: Vec<u8>, b: Vec<u8>) -> ui.Rect needs { ui.WindowHost } {
+    let width: u64 = 1
+    let _ = r.with_window(w) { mut sh => width = sh.pixel_size().w.to_u64() }
+    assert a.len() == b.len()
+    let (x, y, right, below): (u64, u64, u64, u64) = (width, a.len(), 0, 0)
+    for i in 0..a.len() / 4 { if a[i * 4] != b[i * 4] || a[i * 4 + 1] != b[i * 4 + 1] || a[i * 4 + 2] != b[i * 4 + 2] {
+        x = std.num.min(x, i % width)
+        y = std.num.min(y, i / width)
+        right = std.num.max(right, i % width + 1)
+        below = std.num.max(below, i / width + 1)
+    } }
+    ui.Rect { x: x.to_f32(), y: y.to_f32(), w: right.to_f32() - x.to_f32(), h: below.to_f32() - y.to_f32() }
+}
+fn is_moving(mut r: ui.app.Runner<Win, Msg>) -> bool {
+    let any = false
+    for i in 0..r.open_count() { if move r.take_slot(i) is .Some(slot) {
+        any = any || slot.session.scene.wants_frame_now()
+        r.restore_slot(i, move slot)
+    } }
+    any
+}
+/// What a screen does sixty times a second as long as a window wants it. A window of a test has no screen, and without this what fades or
+/// rolls in it never ends.
+fn refresh(mut r: ui.app.Runner<Win, Msg>) needs { ui.WindowHost } {
+    for i in 0..r.open_count() { if move r.take_slot(i) is .Some(slot) {
+        if slot.session.scene.wants_frame_now() { let _ = slot.sh.post_event(ui.engine.EV_TICK, 0, 0, 0) }
+        r.restore_slot(i, move slot)
+    } }
+}
+/// What fades or rolls has come to its end.
+fn Drive.calm_down(mut d: Drive) needs { ui.WindowHost, std.sys.Clock, parts.text.Shaper, std.test.Asserts } {
+    for _ in 0..3 { let _ = d.turn() }
+    for _ in 0..300 {
+        if !is_moving(mut d.r) && !has_work(mut d.r) { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: 16_000_000 })
+        refresh(mut d.r)
+        for _ in 0..2 { let _ = d.turn() }
+    }
+    std.test.fail_msg("something in a window moves for ever")
+}
+/// A moment later.
+fn Drive.tick(mut d: Drive, mut g: Animator) -> u64 needs { ui.WindowHost, native.rust.Sys, native.media.Sys, parts.text.Shaper } {
+    // Threads make the frames.
+    let end = std.perf.now_ns() + 1_000_000
+    while std.perf.now_ns() < end {}
+    d.s.out.now += 16_666_667
+    g.turn(mut d.r, mut d.s, mut d.seen)
+}
+/// The boxes of what moves in this window.
+fn Drive.movers(mut d: Drive, w: Win) -> Vec<ui.Rect> needs { ui.WindowHost, parts.text.Shaper } {
+    let ids: Vec<ui.Id> = []
+    for x in d.seen { if x.0 == w { x.1.marks.for_each { id, m => if m.thing is .Mover { .. } { ids.push(id) } } } }
+    let all: Vec<ui.Rect> = []
+    for id in ids { if d.rect(w, id) is .Some(b) { all.push(b) } }
+    all
+}
+/// The next frame comes without `draw`, changes nothing beside the sticker, and is what `draw` would have shown.
+fn Drive.goes_on(mut d: Drive, mut g: Animator, what: str, w: Win = .Main) needs { ui.WindowHost, std.sys.Clock, native.rust.Sys, native.media.Sys, parts.text.Shaper, std.test.Asserts } {
+    d.calm_down()
+    let boxes = d.movers(w)
+    std.test.assert_eq("$what: stickers", boxes.len(), 1)
+    let was = pixels(mut d.r, w)
+    let now = was.clone()
+    let end = std.perf.now_ns() + 10_000_000_000
+    while now == was {
+        if std.perf.now_ns() > end { return std.test.fail_msg("$what: no new frame") }
+        let _ = d.tick(mut g)
+        std.test.assert_eq("$what: calls draw", has_work(mut d.r), false)
+        now = pixels(mut d.r, w)
+    }
+    let (c, b) = (change(mut d.r, w, was, now), boxes[0])
+    std.test.assert_eq("$what: only the sticker", c.x >= b.x - 1.0 && c.y >= b.y - 1.0 && c.x + c.w <= b.x + b.w + 1.0 && c.y + c.h <= b.y + b.h + 1.0, true)
+    d.r.invalidate_all()
+    let _ = d.turn()
+    std.test.assert_eq("$what: as if drawn", pixels(mut d.r, w) == now, true)
+}
+
+const PIN: str = "pkg/parts/pictures/fixtures/pin.tgs"
+fn a_pin(id: i64, size: u64) -> tl.MessageMedia { .MessageMediaDocument(tl.d.MessageMediaDocument { document: tl.Opt.of(chat.doc_of(id, chat.DRAWN, size, [chat.sized(512, 512), chat.marked()])) }) }
+fn Drive.give(mut d: Drive, file: Vec<u8>) -> bool needs { parts.text.Shaper } { d.answer { _q: tl.rpc.upload.GetFile => tl.upload.File.File(tl.d.upload.File { r#type: .FilePng, mtime: 0, bytes: file.clone() }) } }
+
+test "a new frame of a sticker needs no draw, whatever happens in between" { provide { ui.WindowHost, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, native.rust.Sys, native.media.Sys, native.image.Sys, parts.text.Shaper.Live } {
+    let file = std.sys.Fs.read(PIN)?
+    let g = Animator.open()
+    let all = [chat.said(i, "Line $i") for i in 1i32..=12]
+    all.push(chat.stuck(13, chat.doc_of(31, chat.DRAWN, file.len(), [chat.sized(512, 512), chat.marked()])))
+    for i in 14i32..=16 { all.push(chat.said(i, "Line $i")) }
+    let d = chat.talk(all.clone())
+    for _ in 0..4 { reactions.go_on(mut d, mut g) }
+    assert d.give(file)
+    d.move_pictures(mut g)
+    d.calm_down()
+    // The first frame takes the place of the outline, so all is drawn.
+    let end = std.perf.now_ns() + 10_000_000_000
+    while !has_work(mut d.r) {
+        assert std.perf.now_ns() < end
+        let _ = d.tick(mut g)
+    }
+    assert chat.is_shown(d)
+    d.goes_on(mut g, "at first")
+    let b = d.movers(.Main)[0]
+    let (x, y) = ((b.x + b.w / 2.0).to_i32(), (b.y + b.h / 2.0).to_i32())
+    d.point(.Main, x, y)
+    d.goes_on(mut g, "the pointer over it")
+
+    // The pointer moves all the time. `ui` looks at that, finds nothing new and would send nothing.
+    let (was, frames) = (pixels(mut d.r, .Main), 0u64)
+    for i in 0i32..60 {
+        let _ = d.r.with_window(.Main) { mut sh => let _ = sh.post_event(ui.engine.EV_MOVE, 0, (x + i % 2) * 16, y * 16) }
+        let _ = d.turn()
+        let _ = d.tick(mut g)
+        let _ = d.turn()
+        let now = pixels(mut d.r, .Main)
+        if now != was { frames += 1 }
+        d.r.invalidate_all()
+        let _ = d.turn()
+        assert pixels(mut d.r, .Main) == now
+        was = move now
+    }
+    assert frames > 5
+
+    d.say(.Chat(At {}, .Scrolled { by: -40.0 }))
+    d.goes_on(mut g, "scrolled")
+    d.s.accounts[0].data.add_newest(chat.said(17, "A new one"), false)
+    d.say(.Woke)
+    d.goes_on(mut g, "a new message")
+    d.light()
+    d.goes_on(mut g, "the light look")
+    let b = d.movers(.Main)[0]
+    d.click(.Main, (b.x + b.w / 2.0).to_i32(), (b.y + b.h / 2.0).to_i32(), 1 << 16)
+    assert d.s.actions.menu.is_some()
+    d.goes_on(mut g, "a menu over it")
+    d.key(.Main, 27)
+    assert d.s.actions.menu.is_none()
+
+    // The same picture in another size has another place.
+    let m = d.seen[0].1.movers[0]
+    let assert .Some(was) = d.seen[0].1.moving.get_cloned(m)
+    d.calm_down()
+    d.seen[0].1.moving.insert(m, parts.pictures.Moving { width: was.width + 1, ..was })
+    let end = std.perf.now_ns() + 10_000_000_000
+    while !has_work(mut d.r) {
+        assert std.perf.now_ns() < end
+        let _ = d.tick(mut g)
+    }
+    assert d.seen[0].1.moving.get_cloned(m) is .Some(x) && x.width == was.width
+
+    // The same one in a second window.
+    d.say(.Chatlist(At {}, .Opened(data.PeerId { raw: 2 << 48 | 77 })))
+    all.push(chat.said(17, "A new one"))
+    all.reverse()
+    // The first window has asked for older ones, and there are none.
+    while (d.answer { q: tl.rpc.messages.GetHistory => tl.messages.Messages.Messages(tl.d.messages.Messages { messages: if q.offset_id == 1 { [] } else { all.clone() }, topics: [], chats: [], users: [] }) }) {}
+    for _ in 0..4 { reactions.go_on(mut d, mut g) }
+    let _ = d.give(file)
+    let both = reactions.until(mut d, mut g, { d => d.seen.len() == 2 && d.seen.all({ s => !s.1.movers.is_empty() && s.1.movers.all({ m => s.1.has(m) }) }) })
+    std.test.assert_eq("windows with the sticker ${[show_movers(y.1) for y in d.seen]}", both, true)
+    d.goes_on(mut g, "the first of two windows")
+    d.goes_on(mut g, "the second of two windows", .Chat(1))
+    // One of them is behind other windows, then both are.
+    d.s.covered = [.Main]
+    d.calm_down()
+    let was = pixels(mut d.r, .Main)
+    d.goes_on(mut g, "the one that can be seen", .Chat(1))
+    assert pixels(mut d.r, .Main) == was
+    d.s.covered = [.Main, .Chat(1)]
+    d.calm_down()
+    assert d.tick(mut g) == 0
+    d.s.covered = []
+    d.say(.Shell(.Closed(.Chat(1))))
+    d.goes_on(mut g, "in sight again")
+    d.say(.Shell(.Closed(.Main)))
+    d.calm_down()
+    assert d.s.shell.is_hidden && d.tick(mut g) == 0
+    d.say(.Shell(.Front))
+    d.goes_on(mut g, "no longer hidden")
+    // The first lines fill the window.
+    d.say(.Chat(At {}, .Scrolled { by: -9000.0 }))
+    d.calm_down()
+    std.test.assert_eq("stickers in sight", d.seen[0].1.movers.len(), 0)
+    std.test.assert_eq("the next frame", d.tick(mut g), 0)
+    d.close()
+    g.close()
+} }
+
+fn due_of(s: State, name: str) -> u64 { match s.out.timers.find_index({ t => t.name == name }) { .Some(i) => s.out.timers[i].due, .None => 0 } }
+/// The program waits for the next frame of a sticker, and two alarms are set. Gives the turns until the first one and those between both.
+fn with_alarms(mut d: Drive, frame: u64) -> (u64, u64) needs { ui.WindowHost, parts.text.Shaper } {
+    d.r.sample_clock()
+    d.s.out.now = d.r.now_ns()
+    d.s.out.later("one", 40, .Woke)
+    d.s.out.later("two", 90, .Woke)
+    let dues = [due_of(d.s, "one"), due_of(d.s, "two")]
+    let (first, between) = (0u64, 0u64)
+    while due_of(d.s, "two") != 0 {
+        d.r.sample_clock()
+        let now = d.r.now_ns()
+        d.s.out.now = now
+        if due_of(d.s, "one") != 0 { first += 1 } else { between += 1 }
+        let _ = turn(mut d.r, mut d.s, mut d.seen, -1, if frame == 0 { 0 } else { now + frame * 1_000_000 }, false)
+        d.r.sample_clock()
+        for (i, name) in [(0u64, "one"), (1u64, "two")] {
+            // Not before its time, and not behind the turn in which that came.
+            if due_of(d.s, name) == 0 { assert d.r.now_ns() >= dues[i] } else { assert now < dues[i] }
+        }
+    }
+    (first, between)
+}
+test "the next frame of a sticker makes no alarm late, and an alarm makes no frame late" { provide { ui.WindowHost, std.sys.Clock.Live, parts.text.Shaper.Live, std.sys.SystemStdio } {
+    let d = Drive.with_chats(3)
+    d.calm_down()
+    // No sticker, one that moves now, and one that stands still for a minute.
+    for (frame, few) in [(0u64, true), (5, false), (60_000, true)] {
+        // A busy Mac may sleep over both, but not each time. Without an alarm it would sleep for a minute.
+        let all = [with_alarms(mut d, frame) for _ in 0..8]
+        std.sys.Stdio.eprintln("a frame in $frame ms: turns before the first alarm and between both $all")
+        assert all.any({ x => x.1 > 0 })
+        if few { assert all.any({ x => x.0 <= 3 && x.1 <= 3 }) } else { assert all.any({ x => x.0 > 3 && x.1 > 3 }) }
+    }
+    d.close()
+} }
+
+/// What the server hears of a channel with a sticker that somebody looks at for three seconds and as long as its first frame takes.
+/// The last number is all that time. With `draws` the window is drawn for each frame.
+fn heard_of(file: Vec<u8>, draws: bool) -> (Vec<data.Heard>, Vec<u8>, u64, i32) needs { ui.WindowHost, std.sys.Clock, native.rust.Sys, native.media.Sys, native.image.Sys, std.sys.Threads, parts.text.Shaper, std.test.Asserts } {
+    let g = Animator.open()
+    let d = chat.channel_with([data.an_advert(1)])
+    d.s.accounts[0].data.change(.UpdateNewChannelMessage(tl.d.UpdateNewChannelMessage { message: chat.with_media(data.post(700, 41), a_pin(31, file.len())), pts: 2, pts_count: 1 }), mut d.s.out)
+    d.say(.Woke)
+    chat.scrolled(mut d, 1.0)
+    chat.scrolled(mut d, 2000.0)
+    let begun = d.s.out.now
+    for _ in 0..4 { reactions.go_on(mut d, mut g) }
+    assert d.give(file)
+    assert reactions.until(mut d, mut g, chat.is_shown)
+    d.calm_down()
+    let now = d.s.out.now
+    while d.s.out.now < now + 3_000_000_000 {
+        let _ = d.tick(mut g)
+        if draws { d.r.invalidate_all() }
+        assert has_work(mut d.r) == draws
+        let _ = d.turn()
+    }
+    let ms = ((d.s.out.now - begun) / 1_000_000).to_i32()
+    d.s.covered = [.Main]
+    let _ = d.turn()
+    let reads: u64 = 0
+    for c in d.calls() { if call_of<tl.rpc.channels.ReadHistory>(c).is_some() { reads += 1 } }
+    let views = data.told_views(mut d)
+    let adverts = chat.told_seen(mut d)
+    d.close()
+    g.close()
+    (move views, move adverts, reads, ms)
+}
+test "what the server hears does not depend on how often the window is drawn" { provide { ui.WindowHost, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Threads.Live, native.rust.Sys, native.media.Sys, native.image.Sys, parts.text.Shaper.Live } {
+    let file = std.sys.Fs.read(PIN)?
+    let (a, b) = (heard_of(file, false), heard_of(file, true))
+    std.sys.Stdio.eprintln("not drawn: views ${a.0}, adverts ${a.1}, reads ${a.2}, ${a.3} ms")
+    std.sys.Stdio.eprintln("drawn: views ${b.0}, adverts ${b.1}, reads ${b.2}, ${b.3} ms")
+    assert a.1 == b.1 && a.2 == b.2 && a.0.len() == b.0.len()
+    for i in 0..a.0.len() {
+        let (x, y) = (a.0[i], b.0[i])
+        assert x.post == y.post && x.high == y.high && x.seen == y.seen && x.ms == x.active && y.ms == y.active
+        // Less than a turn beside the truth, and the same with and without.
+        for (v, all) in [(x, a.3), (y, b.3)] { assert v.ms <= all + 17 && v.ms >= all - 17 }
+    }
+    assert a.0.any({ x => x.post == 41 && x.ms >= 3000 }) && a.1 == [1u8]
+} }

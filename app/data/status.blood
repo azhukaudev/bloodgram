@@ -1,0 +1,129 @@
+/// First the line under a name. Then whether we are online, as the server and other people see it (`Updates::updateOnline`). The loop says after each turn whether
+/// the person looks at this account; here it becomes `account.updateStatus`.
+namespace data
+
+pub struct Status {
+    /// What the server heard last.
+    pub is_online: bool = false
+    /// When, in the time of `Out.now`.
+    set_at: u64 = 0
+    pub ticket: u64 = 0
+    /// Another program of this person went offline, and the server took that for all of them.
+    is_contradicted: bool = false
+    /// `online_update_period_ms`, more than 0
+    pub period: i32 = 120_000
+    /// `cOtherOnline`: until when another program of the person is there, or was, in the time of the server.
+    other: i32 = 0
+    /// `online_cloud_timeout_ms`, `notify_cloud_delay_ms`, `notify_default_delay_ms`
+    pub cloud_timeout: i32 = 300_000
+    pub cloud_delay: i32 = 30_000
+    pub default_delay: i32 = 1500
+}
+
+/// Tells the server if it does not know it yet, or not for sure. `is_here`: a window with this account has the keyboard.
+pub fn Store.tell_status(mut d: Store, is_here: bool, mut out: app.Out) {
+    let is_online = is_here && !out.is_away()
+    let again = std.mem.replace(mut d.status.is_contradicted, false) || out.now >= d.status.set_at + d.status.lasts()
+    if is_online == d.status.is_online && !(is_online && again) { return }
+    out.cancel(d.status.ticket)
+    d.status.is_online = is_online
+    d.status.set_at = out.now
+    d.status.ticket = out.ask(tl.rpc.account.UpdateStatus { offline: !is_online }) { f => .Data(.Told(f)) }
+    if d.peers.find(d.me) is .Some(i) {
+        d.peers.items[i].about.seen = lng.LastSeen.till(out.date.to_i64() + if is_online { (d.status.period / 1000).to_i64() } else { -1 })
+    }
+}
+
+/// In nanoseconds.
+fn Status.lasts(s: Status) -> u64 { s.period.to_u64() * MS }
+
+/// When to call `tell_status` again if nothing happens, or 0.
+pub fn Status.due(s: Status) -> u64 { if s.is_online { s.set_at + s.lasts() } else { 0 } }
+
+/// `mtpc_updateUserStatus`
+fn Store.heard_status(mut d: Store, x: tl.d.UpdateUserStatus) {
+    let who = PeerId.user(x.user_id)
+    if d.peers.find(who) is .Some(i) { d.peers.items[i].about.seen = lng.LastSeen.of(x.status, d.peers.items[i].about.seen) }
+    if who != d.me { return }
+    match x.status {
+        .UserStatusOffline(y) => {
+            d.status.is_contradicted = true
+            d.status.other = y.was_online
+        },
+        .UserStatusEmpty => d.status.is_contradicted = true,
+        .UserStatusOnline(y) => d.status.other = y.expires,
+        _ => {},
+    }
+}
+
+/// `System::countTiming`: how many milliseconds a notification waits, at least `least`. The person may read the message in another
+/// program right now, and then nobody needs it here.
+pub fn Store.notify_delay(d: Store, least: u64, out: app.Out) -> u64 {
+    let s = d.status
+    let (now, other) = (out.date.to_i64() * 1000, s.other.to_i64() * 1000)
+    let since = ((out.now - std.num.min(s.set_at, out.now)) / MS).to_i64()
+    if !s.is_online && other + s.cloud_timeout.to_i64() > now && other + since > now { std.num.max(s.cloud_delay, 0).to_u64() }
+    else if s.other >= out.date { std.num.max(s.default_delay, 0).to_u64() }
+    else { least }
+}
+
+/// What stands under the name of a chat.
+@derive(Eq) pub struct Line {
+    pub text: str
+    pub is_online: bool = false
+    /// Somebody does this now.
+    pub doing: Option<Action> = .None
+}
+
+/// `TopBarWidget::updateOnlineDisplay`. `.None`: the name says it all.
+/// Still to come: how many of a group are online, and the number of chats in the direct messages to a channel.
+pub fn Store.status_line(d: Store, pack: lng.Pack, peer: PeerId, now: i32) -> Option<Line> {
+    if peer == d.me || peer.is_replies() || peer == VERIFY_CODES { return .None }
+    if d.doing_text(pack, peer) is .Some((doing, text)) { return .Some(Line { text, doing: .Some(doing) }) }
+    let a = d.about(peer)
+    let count = lng.Count.decimal(a.members.to_i64())
+    let text = match a.kind {
+        .Person | .Bot => {
+            let is_fixed = d.fixed_status(pack, peer).is_some()
+            return .Some(Line { text: d.presence(pack, peer, now), is_online: !is_fixed && a.seen.is_online(now.to_i64()) })
+        },
+        .Group if !a.is_in() => lng.chat_status_unaccessible.now(pack).to_owned(),
+        .Group | .Supergroup => if a.members > 0 { lng.ChatStatusMembers { count }.now(pack) } else { lng.group_status.now(pack).to_owned() },
+        .Monoforum => lng.chat_status_direct.now(pack).to_owned(),
+        .Channel => if a.members > 0 { lng.ChatStatusSubscribers { count }.now(pack) } else { lng.channel_status.now(pack).to_owned() },
+    }
+    .Some(Line { text })
+}
+
+/// When `status_line` says something else although nothing happens, in the time of the server.
+pub fn Store.status_ages(d: Store, pack: lng.Pack, peer: PeerId, now: i32) -> i64 {
+    if peer == d.me || d.about(peer).kind != .Person || d.fixed_status(pack, peer).is_some() { return std.i64.MAX }
+    now.to_i64() + pack.online_change_timeout(d.about(peer).seen, now.to_i64())
+}
+
+/// `Data::OnlineText` of a person: when they were here.
+pub fn Store.presence(d: Store, pack: lng.Pack, peer: PeerId, now: i32) -> str { d.fixed_status(pack, peer) ?? pack.online_text(d.about(peer).seen, now.to_i64()) }
+
+/// `OnlineTextSpecial`: accounts that are never online.
+fn Store.fixed_status(d: Store, pack: lng.Pack, peer: PeerId) -> Option<str> {
+    let a = d.about(peer)
+    let key = if peer == NOTIFICATIONS { lng.status_service_notifications }
+        else if a.is_support { lng.status_support }
+        else if a.kind == .Bot {
+            if a.users > 0 { return .Some(lng.BotStatusUsers { count: lng.Count.decimal(a.users.to_i64()) }.now(pack)) }
+            bot_status(d.username(peer))
+        }
+        else if peer.raw % 1000 == 0 { lng.status_support }
+        else { return .None }
+    .Some(key.now(pack).to_owned())
+}
+/// `BotStatusText`: some bots say by their name what they are.
+fn bot_status(username: str) -> lng.Key {
+    let name = std.text.ascii_lower_str(username)
+    if name.ends_with("app") { lng.status_bot_app }
+    else if name.ends_with("agent") { lng.status_bot_agent }
+    else if name.ends_with("ai") { lng.status_bot_ai }
+    else if name.ends_with("game") { lng.status_bot_game }
+    else if name.ends_with("gay") { lng.status_bot_gay }
+    else { lng.status_bot }
+}

@@ -1,0 +1,147 @@
+/// A file in its bubble: its name, its size, and the button that saves it. `Document` of the original. A song is laid out like one, and
+/// `app/player` draws its button.
+namespace transfer
+
+/// The document of a message that is shown as a file.
+fn paper_in(m: data.Message) -> Option<tl.d.Document> {
+    if m.part() == .Picture { return .None }
+    let .Some(f) = saved_in(m) else { return .None }
+    for a in f.attributes { match a {
+        .DocumentAttributeSticker(_) | .DocumentAttributeVideo(_) => return .None,
+        .DocumentAttributeAudio(x) => if x.is_voice() { return .None },
+        _ => {},
+    } }
+    .Some(move f)
+}
+fn is_song(f: tl.d.Document) -> bool { f.mime_type.text.starts_with("audio/") || f.attributes.any({ a => a is .DocumentAttributeAudio(_) }) }
+
+/// `FormatSongNameFor`, in one line.
+fn title_of(f: tl.d.Document, pack: lng.Pack) -> str {
+    let (title, performer) = song_name(f, pack)
+    if performer.is_empty() { title } else { "$performer – $title" }
+}
+/// `setFileName`: else "a[mark]gpj.exe" looks like a picture. More signs than in the original: two names must not look the same.
+fn harmless(name: str) -> str {
+    let all = [c for c in name.chars()]
+    let (r, in_flag) = ("", false)
+    for i in 0..all.len() {
+        let c = all[i]
+        let is_tag = c >= 0xe0020 && c <= 0xe007f
+        // The flag of Wales is a black one with letters behind it that nobody sees.
+        in_flag = c == 0x1f3f4 || is_tag && in_flag
+        let joins = is_joiner(c) && i > 0 && i + 1 < all.len() && can_join(all[i - 1]) && can_join(all[i + 1])
+        if is_hiding(c) && !joins && !(is_tag && in_flag) { r.push("_") } else { std.text.push_char(mut r, c) }
+    }
+    r
+}
+/// They make one emoji of two, and Persian and the languages of India write with them.
+fn is_joiner(c: u32) -> bool { c == 0x200c || c == 0x200d }
+/// No letter of Europe does.
+fn can_join(c: u32) -> bool { c >= 0x0600 && !is_hiding(c) }
+
+/// How the bubble of a file is laid out. The name begins at `PAPER_X`.
+pub struct Paper { pub name: parts.text.Short, pub w: f32
+    /// How far the line below the name can reach.
+    pub low: f32
+    /// It can be played, and what saves it is a button of its own.
+    pub is_song: bool = false
+}
+/// How high it is, and how wide its button.
+pub const PAPER: f32 = 44.0
+pub const PAPER_X: f32 = 54.0
+/// Wide enough for the line below every name.
+const LEAST_PAPER: f32 = 200.0
+
+/// None if the message has no file, or one that is shown in another way. Nothing in it changes while the file loads.
+pub fn lay_paper(host: u64, pack: lng.Pack, m: data.Message, size: f32, small: f32, most: f32) -> Option<Paper> needs { parts.text.Shaper } {
+    let .Some(f) = paper_in(m) else { return .None }
+    let is_song = has_song(m)
+    let title = title_of(f, pack)
+    // The end of a file's name says what it is, that of a song's does not.
+    let name = if is_song { parts.text.short(host, bold(title), size, most - PAPER_X) } else { file_line(host, title, size, most - PAPER_X) }
+    let says: Vec<str> = [pack.downloaded(f.size, f.size)]
+    if is_song {
+        let seconds = said_of(f).seconds.to_i64()
+        says.push(pack.duration_and_size(seconds, f.size))
+        says.push(pack.played(seconds, seconds))
+    }
+    let widest: f32 = 0.0
+    for x in says { widest = std.num.max(widest, parts.text.short(host, parts.text.plain(x), small, most - PAPER_X).laid.w) }
+    let w = std.num.max(PAPER_X + name.laid.w, LEAST_PAPER)
+    .Some(Paper { name: move name, w: std.num.min(std.f32.ceil(w), most), low: PAPER_X + widest, is_song })
+}
+/// A name that is too long loses letters in front of its ending: what kind of file it is, a person sees always.
+fn file_line(host: u64, name: str, size: f32, most: f32) -> parts.text.Short needs { parts.text.Shaper } {
+    let whole = parts.text.short(host, bold(name), size, most)
+    if whole.text.text == name { return whole }
+    let (base, end) = ended(name)
+    if end.len() > LONGEST_END { return whole }
+    // "Minut…ring.pdf"
+    let at = base.floor_char_boundary(base.len() - std.num.min(base.len(), STAYS))
+    let last = "${base[at..base.len()]}$end"
+    let head = bold(base[0..at].clone())
+    let room = most - parts.text.short(host, bold(last), size, most).laid.w
+    // Side by side the letters can be a little wider.
+    for _ in 0..4 {
+        let cut = parts.text.short(host, head, size, room)
+        if room <= 0.0 || cut.text.text.is_empty() { break }
+        // It fits alone.
+        if cut.text.text == head.text {
+            room = cut.laid.w - 1.0
+            continue
+        }
+        let name = "${cut.text.text}$last"
+        let line = parts.text.short(host, bold(name), size, most)
+        if line.text.text == name { return line }
+        room -= 2.0
+    }
+    whole
+}
+const STAYS: u64 = 6
+fn bold(t: str) -> parts.text.Rich {
+    let r = parts.text.plain(t)
+    r.mark(0, t.len(), .Bold)
+    r
+}
+
+/// What lies on the button. `gone`: how much of it has gone up.
+fn State.paper_mark(s: State, m: data.Message, document: i64, gone: Option<f32> = .None) -> parts.pictures.Mark {
+    if gone is .Some(done) { return .Busy { done } }
+    if m.has_own_file() && !m.is_told() { return if m.has_failed() { .None } else { .Wait } }
+    match s.saved(document) { .None => .Load, .Loading { ready, total } => .Busy { done: part_of(ready, total) }, .There { .. } => .None }
+}
+
+/// The button and the line below the name. The name is painted by the bubble.
+pub fn paper(a: app.State, at: app.At, peer: data.PeerId, m: data.Message, width: f32, small_size: f32, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let .Some(f) = paper_in(m) else { return }
+    let s: view State = a.accounts[at.account].transfer
+    let gone = going(a, at, peer, m.id)
+    let mark = s.paper_mark(m, f.id, gone)
+    let t = a.look.colors()
+    let far = if gone is .Some(done) { a.pack.downloaded((done * f.size.to_f32()).to_i64(), f.size) } else { match s.saved(f.id) { .Loading { ready, total } => a.pack.downloaded(ready.to_i64(), total.to_i64()), _ => a.pack.size(f.size) } }
+    v.row("file", ui.Box { w: .Fixed(width), h: .Fixed(PAPER), gap: PAPER_X - PAPER }) { mut v =>
+        // `isSong`: the cover of a song is for its player.
+        if has_small(m) && !is_song(f) { small(a, at, peer, m, "button", PAPER, mut v, mut seen, mark) } else {
+            parts.pictures.disc(mut v, "button", PAPER, mark, t.border, t.text, if is_song(f) { "music.note" } else { "doc.fill" })
+        }
+        v.col("size", ui.Box { h: .Fill, justify: .End, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+            v.text("text", far, v.style(ui.Style { color: .Some(t.muted), font: ui.Font { size_pt: small_size, tabular_digits: true } }))
+        }
+        v.describe_label("${a.pack.size(f.size)}${match mark { _ if gone.is_some() => ", ${lng.context_cancel_upload.now(a.pack)}", .Busy { .. } => ", ${lng.sr_message_downloading.now(a.pack)}", .Load => ", ${lng.media_download.now(a.pack)}", _ => "" }}")
+    }
+}
+
+/// A person clicked on the file of a message, `on_button` or beside it.
+pub fn press_paper(peer: data.PeerId, m: data.Message, on_button: bool, mut out: app.Out) {
+    if paper_in(m).is_some() && !m.has_own_file() { out.effects.push(.PressFile { at: out.at, peer, message: m.id, on_button }) }
+}
+/// `_savel`, `_cancell`, and then `_openl`: while it loads, only the button does something.
+fn State.press_paper(mut s: State, d: data.Store, at: app.At, peer: data.PeerId, message: i64, on_button: bool, mut out: app.Out) {
+    let .Some(m) = d.message(peer, message) else { return }
+    let .Some(f) = paper_in(m) else { return }
+    match s.saved(f.id) {
+        .None => s.save(d, peer, message, mut out, at.win()),
+        .Loading { .. } => if on_button { s.cancel(f.id, mut out) },
+        .There { .. } => s.look_then(f.id, .Open { at, peer, message }, mut out),
+    }
+}

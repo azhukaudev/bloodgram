@@ -1,0 +1,208 @@
+namespace chat
+
+fn a_line(id: i32, text: str = "", under: i32 = 100) -> tl.Message {
+    match data.a_comment(id, 5 + id.to_i64() % 3) {
+        .Message(m) => .Message(tl.d.Message { message: tl.Str.of(if text.is_empty() { "Comment $id" } else { text }), reply_to: data.under(under, 0, false), ..m }),
+        x => x,
+    }
+}
+fn talk_from(first: i32, last: i32) -> Vec<tl.Message> { [a_line(i) for i in first..=last] }
+/// Somebody opens the comments of post 9, of which the server has these. `read`: so far the person has read them.
+fn thread_of(all: Vec<tl.Message>, read: i32 = 0) -> app.Drive needs { ui.WindowHost, parts.text.Shaper } {
+    let d = data.commented()
+    // The window is there first: it knows how high a line is.
+    let _ = d.turn()
+    d.s.out.at = at()
+    data.Store.open_comments(data.POSTS, 9, mut d.s.out)
+    d.say(.Woke)
+    let unread = [data.number_of(m) for m in all if data.number_of(m) > read].len().to_i32()
+    assert d.answer { _q: tl.rpc.messages.GetDiscussionMessage =>
+        tl.messages.DiscussionMessage { messages: [data.the_copy()], max_id: if all.is_empty() { .None } else { .Some(data.number_of(all[all.len() - 1])) }, read_inbox_max_id: if read == 0 { .None } else { .Some(read) }, unread_count: unread, chats: [], users: [] }
+    }
+    feed_talk(mut d, all)
+    d
+}
+fn feed_talk(mut d: app.Drive, all: Vec<tl.Message>) needs { parts.text.Shaper } {
+    d.take(.Seen { win: .Main, active: false, things: [] })
+    while (d.answer { q: tl.rpc.messages.GetReplies =>
+        assert q.msg_id == 100 && q.peer is .InputPeerChannel(p) && p.channel_id == 701
+        data.answers(q, all)
+    }) { d.take(.Seen { win: .Main, active: false, things: [] }) }
+}
+fn row_ids(d: app.Drive) -> Vec<i64> { [r.id for r in feed(d).rows] }
+fn head_says(d: app.Drive) -> str { "${feed(d).head.says}, ${match feed(d).head.line { .Some(x) => x.text.clone(), .None => "" }}" }
+
+test "the comments of a post stand under it, and begin where the discussion does" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = thread_of(talk_from(101, 130))
+    defer d.close()
+    d.save(.Main, "thread-dark")
+    assert feed(d).part == .Topic(100) && row_ids(d) == [i for i in 100..=130i64]
+    // Nobody has read any: the first one is at the top, with the line above it.
+    assert feed(d).rows[0].is_start && !feed(d).rows[1].is_start && feed(d).at == .Some((100, feed(d).rows[0].h - LEAD))
+    assert head_says(d) == "30 comments, Talk"
+    // There is no menu, and nothing asks for mentions or pinned messages.
+    assert !feed(d).has_menu(d.s.accounts[0].data) && d.asked<tl.rpc.messages.Search>() is .None && d.asked<tl.rpc.messages.GetUnreadMentions>() is .None
+    // The post is out of sight, so the bar has it. A click leads there, and the bar goes.
+    let bar = app.root().child("chat").child("pinned").child("bar")
+    assert feed(d).pins.is_shown && feed(d).pins.line is .Some(l) && l.key.title == "Paper" && l.key.text.text == "Post 100"
+    assert d.press(.Main, bar.child("to"))
+    d.light()
+    d.save(.Main, "thread-light")
+    assert feed(d).at == .Some((100, 0.0)) && !feed(d).pins.is_shown
+    // Down and up again: what a person reads does not jump when the bar comes.
+    let (post, line) = (feed(d).rows[0].h, feed(d).rows[1].h)
+    d.say(.Chat(at(), .Scrolled { by: 600.0 }))
+    for _ in 0..3 {
+        let _ = d.turn()
+        // All comments are as high as the first one.
+        let down = post + (feed(d).first.to_f32() - 1.0) * line - feed(d).top
+        assert feed(d).pins.is_shown && std.num.max(down - 600.0 - PIN_BAR, 600.0 + PIN_BAR - down) < 1.0
+    }
+    d.say(.Chat(at(), .Scrolled { by: -600.0 }))
+    let _ = d.turn()
+    assert !feed(d).pins.is_shown && feed(d).at is .Some((100, y)) && y < 60.0
+    // The search stays among them.
+    d.say(.Search(at(), .Inside(.Open { room: feed(d).room() })))
+    d.say(.Search(at(), .Inside(.Typed { text: "comment" })))
+    d.wait(5000)
+    assert d.answer { q: tl.rpc.messages.Search =>
+        assert q.q.shown() == "comment" && q.top_msg_id == .Some(100) && q.peer is .InputPeerChannel(p) && p.channel_id == 701
+        tl.messages.Messages.MessagesSlice(tl.d.messages.MessagesSlice { count: 1, messages: [a_line(110)], topics: [], chats: [], users: [] })
+    }
+    assert feed(d).part == .Topic(100) && feed(d).marked == 110
+    // The group itself shows them without the line.
+    d.s.out.effects.push(.Show { at: at(), peer: data.TALK })
+    d.say(.Woke)
+    assert feed(d).part == .Whole && head_says(d) != "30 comments, Talk" && !feed(d).rows.any({ r => r.is_start })
+} }
+
+test "a post without comments says so until somebody writes" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = thread_of([])
+    defer d.close()
+    d.save(.Main, "thread-empty")
+    assert row_ids(d) == [100] && feed(d).rows[0].is_start && head_says(d) == "Comments, Talk"
+    // What is begun here stays on this Mac: the server has a draft only for a topic.
+    d.say(.Compose(at(), .Field(.Text { text: "First" })))
+    assert d.asked<tl.rpc.messages.SetTyping>() is .Some((_, q)) && q.top_msg_id == .Some(100)
+    d.wait(20000)
+    assert d.asked<tl.rpc.messages.SaveDraft>() is .None
+    d.say(.Compose(at(), .Send))
+    assert d.answer { q: tl.rpc.messages.SendMessage =>
+        assert q.reply_to.get() is .Some(.InputReplyToMessage(r)) && r.reply_to_msg_id == 100 && r.top_msg_id == .Some(100) && r.reply_to_peer_id.get() is .None
+        data.packet([data.named(q.random_id, 101)])
+    }
+    assert row_ids(d) == [100, 101] && head_says(d) == "1 comment, Talk"
+    let s = d.s.accounts[0].data
+    assert s.message(data.TALK, 101) is .Some(m) && m.more.get() is .Some(x) && x.reply_to.get() is .Some(.MessageReplyHeader(h)) && !h.is_forum_topic() && h.reply_to_top_id == .Some(100)
+    // An answer to a comment is not one to another chat.
+    d.say(.Compose(at(), .Reply { to: data.ReplyTo { peer: data.TALK, id: 101 } }))
+    d.say(.Compose(at(), .Field(.Text { text: "Second" })))
+    d.say(.Compose(at(), .Send))
+    assert d.asked<tl.rpc.messages.SendMessage>() is .Some((_, q)) && q.reply_to.get() is .Some(.InputReplyToMessage(r)) && r.reply_to_msg_id == 101 && r.top_msg_id == .Some(100) && r.reply_to_peer_id.get() is .None
+} }
+
+test "comments are read by themselves, and the post knows it" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = thread_of(talk_from(101, 130), 120)
+    let room = data.Room { peer: data.TALK, part: .Topic(100) }
+    assert feed(d).bar == 121 && d.s.accounts[0].data.unread_here(room) == 10
+    d.take(.Seen { win: .Main, active: true, things: [.Read { peer: data.TALK, id: 125 }] })
+    assert d.s.accounts[0].data.unread_here(room) == 5 && d.asked<tl.rpc.channels.ReadHistory>() is .None
+    d.wait(3000)
+    assert d.answer { q: tl.rpc.messages.ReadDiscussion =>
+        assert q.peer is .InputPeerChannel(p) && p.channel_id == 701
+        q.msg_id == 100 && q.read_max_id == 125
+    }
+    assert d.s.accounts[0].data.message(data.POSTS, 9) is .Some(m) && m.more.get() is .Some(x) && x.replies.get() is .Some(r) && r.read_max_id == .Some(125)
+    // One comes, and one that nobody has read goes.
+    d.s.accounts[0].data.add_newest(a_line(131), true)
+    d.say(.Woke)
+    assert d.s.accounts[0].data.unread_here(room) == 6 && row_ids(d).contains(131)
+    d.s.accounts[0].data.drop_message(data.TALK, 128)
+    d.say(.Woke)
+    assert d.s.accounts[0].data.unread_here(room) == 5 && !row_ids(d).contains(128)
+    // Another device has read them all.
+    d.s.accounts[0].data.change(.UpdateReadChannelDiscussionInbox(tl.d.UpdateReadChannelDiscussionInbox { channel_id: 701, top_msg_id: 100, read_max_id: 131 }), mut d.s.out)
+    assert d.s.accounts[0].data.unread_here(room) == 0
+} }
+
+test "a member who has read the group has read the comments" { provide { parts.text.Shaper.Fixed } {
+    let d = data.commented()
+    let i = d.s.accounts[0].data.ensure(data.TALK)
+    d.s.accounts[0].data.chats.items[i].read_till = 110
+    d.s.out.at = at()
+    data.Store.open_comments(data.POSTS, 9, mut d.s.out)
+    d.say(.Woke)
+    assert d.answer { _q: tl.rpc.messages.GetDiscussionMessage => tl.messages.DiscussionMessage { messages: [data.the_copy()], max_id: .Some(120), unread_count: 20, chats: [], users: [] } }
+    feed_talk(mut d, talk_from(101, 120))
+    assert d.s.accounts[0].data.unread_at(feed(d).room()) == 111 && feed(d).bar == 111
+} }
+
+test "the answers to a message of a group open from its menu" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = data.commented()
+    let first: tl.Message = match data.post(701, 200) { .Message(m) => .Message(tl.d.Message { flags: 0, from_id: .Some(app.fake.peer(5)), replies: tl.Opt.of(tl.MessageReplies { replies: 2, replies_pts: 0 }), ..m }), x => x }
+    d.s.accounts[0].data.add_newest(first, false)
+    d.s.out.effects.push(.Show { at: at(), peer: data.TALK })
+    d.say(.Woke)
+    // What nobody has answered has no such entry.
+    d.s.accounts[0].data.add_newest(a_line(202, "", 200), false)
+    for (id, part, has) in [(202i64, data.RoomPart.Whole, false), (200, .Topic(200), false), (200, .Whole, true)] {
+        d.say(.Actions(at(), .Open(actions.Ask { peer: data.TALK, id, part, x: 300.0, y: 300.0 })))
+        let assert .Some(m) = d.s.actions.menu
+        let k = m.all.find_index({ x => x == .Answers(2) })
+        assert k.is_some() == has
+        d.say(.Actions(at(), if k is .Some(k) { .Picked(k) } else { .Away }))
+    }
+    assert d.answer { q: tl.rpc.messages.GetDiscussionMessage =>
+        assert q.peer is .InputPeerChannel(p) && p.channel_id == 701 && q.msg_id == 200
+        tl.messages.DiscussionMessage { messages: [first.clone()], max_id: .Some(202), unread_count: 0, chats: [], users: [] }
+    }
+    d.take(.Seen { win: .Main, active: false, things: [] })
+    while (d.answer { q: tl.rpc.messages.GetReplies => data.answers(q, [a_line(201, "", 200), a_line(202, "", 200)]) }) { d.take(.Seen { win: .Main, active: false, things: [] }) }
+    assert feed(d).part == .Topic(200) && row_ids(d) == [200, 201, 202] && head_says(d) == "2 replies, Talk"
+    // Its first message goes, and the rest stays.
+    d.s.accounts[0].data.drop_message(data.TALK, 200)
+    d.say(.Woke)
+    let _ = d.turn()
+    assert row_ids(d) == [201, 202] && !feed(d).rows.any({ r => r.is_start })
+    assert feed(d).pins.is_shown && feed(d).pins.line is .Some(l) && l.key.text.text == "Deleted message"
+    // The group gets topics, and has no such answers any more.
+    d.s.accounts[0].data.add_people([], [app.fake.group(701, "Talk", tl.d.Channel.MEGAGROUP | tl.d.Channel.FORUM)])
+    d.say(.Woke)
+    assert feed(d).part == .Whole
+} }
+
+test "a long talk in a narrow window" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let long = "Donaudampfschifffahrtselektrizitätenhauptbetriebswerkbauunterbeamtengesellschaft and what comes after it, 😀 مرحبا بالعالم"
+    let d = thread_of([a_line(101, long), a_line(102, "👍"), a_line(103, long)])
+    defer d.close()
+    d.s.accounts[0].data.add_people([], [app.fake.group(701, long)])
+    d.light()
+    d.save(.Main, "thread-worst")
+    assert feed(d).rows[0].is_start && head_says(d).starts_with("3 comments, Donau")
+} }
+
+test "a post with its comments in a wide and in a narrow window" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let words = "Nobody has told me about it. Where can I read the whole of it, and is there a picture, too?"
+    let d = thread_of([a_line(101, "Good news!"), a_line(102, words), a_line(103, "Here: t.me/paper/9"), a_line(104, "👍"), a_line(105, words)])
+    defer d.close()
+    for is_light in [false, true] { for w in [900i32, 420] {
+        d.light(is_light)
+        resize(mut d, w, 600)
+        d.say(.Chat(at(), .First))
+        d.save(.Main, "comments-$w-${if is_light { "light" } else { "dark" }}")
+        assert feed(d).rows[0].is_start && !feed(d).pins.is_shown && head_says(d) == "5 comments, Talk"
+    } }
+} }
+
+test "a discussion that nobody can open leaves the person at the post" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = data.commented()
+    defer d.close()
+    d.s.out.effects.push(.Show { at: at(), peer: data.POSTS })
+    d.say(.Woke)
+    d.s.out.at = at()
+    data.Store.open_comments(data.POSTS, 9, mut d.s.out)
+    d.say(.Woke)
+    assert d.refuse<tl.rpc.messages.GetDiscussionMessage>(400, "CHANNEL_PRIVATE")
+    d.save(.Main, "comments-closed")
+    assert feed(d).peer == data.POSTS && d.s.notes.all.len() == 1
+} }

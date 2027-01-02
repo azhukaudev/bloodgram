@@ -1,0 +1,171 @@
+/// fixtures/resolve.txt holds what the original does with the same answers, see fixtures/resolve.cpp.
+namespace mtp
+
+/// Milliseconds of `now` in web.h.
+fn clock_at(ms: i64) -> Moment { Moment { unixtime: 1_700_000_000, ticks: 24_000_000_000 + ms.to_u64() * 24_000 } }
+
+fn text_list(d: [Vec<u8>]) -> str { if d.is_empty() { "-" } else { std.text.join(d.to_vec().map({ x => show(x) }), ",") } }
+
+fn list_of(s: str) -> Vec<Vec<u8>> fails { std.Malformed } {
+    let r = Vec.new<Vec<u8>>()
+    if s != "-" { for x in s.split(",") { r.push(hex(x)?) } }
+    r
+}
+
+fn from_dash(s: str) -> Vec<u8> fails { std.Malformed } { if s == "-" { [] } else { hex(s)? } }
+
+/// As web.h writes them: the canceled ones come last.
+fn show_ops(mut said: Vec<str>, move ops: Vec<WebOp>) {
+    let canceled = Vec.new<u64>()
+    for op in ops {
+        match op {
+            .Start { id, request } => {
+                said.push("request $id ${request.url}")
+                for h in request.headers { said.push("| ${h.0}: ${h.1}") }
+            },
+            .Cancel { id } => canceled.push(id),
+        }
+    }
+    canceled.sort()
+    for id in canceled { said.push("cancel $id") }
+}
+
+struct NameWorld { r: DomainResolver = DomainResolver {}, last: u64 = 0, said: Vec<str> = [] }
+
+fn NameWorld.settle(mut w: NameWorld) {
+    // The original asks before it tells.
+    let ops = std.mem.replace(mut w.r.ops, Vec.new<WebOp>())
+    show_ops(mut w.said, ops.filter({ op => op is .Start { .. } }))
+    for a in std.mem.replace(mut w.r.answers, Vec.new<NameAnswer>()) { w.said.push("result ${show_name(a.host)} ${a.expire_at} ${text_list(a.ips)}") }
+    show_ops(mut w.said, ops.filter({ op => op is .Cancel { .. } }))
+}
+
+fn show_name(d: [u8]) -> str { if d.is_empty() { "-" } else { show(d) } }
+
+/// Lets the clock go to `end` and stops at each timer. `run` runs the timers that are due and returns the time of the next.
+fn run_until(clock: Shared<Mutex<Moment>>, end: i64, run: () -> i64) {
+    loop {
+        let at = run()
+        if at == 0 || at > end { break }
+        Shared.with_mutex(clock, { mut m => if m.ticks < clock_at(at).ticks { m = clock_at(at) } })
+    }
+    Shared.with_mutex(clock, { mut m => m = clock_at(end) })
+}
+
+struct ConnectionWorld { r: Resolving, children: u64 = 1, said: Vec<str> = [] }
+
+fn ConnectionWorld.settle(mut w: ConnectionWorld) {
+    for op in std.mem.replace(mut w.r.ops, Vec.new<ResolvingOp>()) {
+        match op {
+            .Ask { host } => w.said.push("ask ${show(host)}"),
+            .Child { proxy } => {
+                if proxy.host != w.r.proxy.host {
+                    w.children += 1
+                    w.said.push("child ${w.children} ${show(proxy.host)}")
+                }
+                w.said.push("start ${w.children}")
+            },
+            .ChildTimedOut => w.said.push("timeout ${w.children}"),
+            .Good { host, ip } => w.said.push("good ${show(host)} ${show(ip)}"),
+            .Connected => w.said.push("connected"),
+            .Error { code } => w.said.push("error $code"),
+            .Disconnected => w.said.push("disconnected"),
+            .Flood => w.said.push("flood"),
+        }
+    }
+}
+
+/// The lines of a step up to the next one, and moves `at` behind them.
+fn expected_lines(lines: [str], mut at: u64) -> Vec<str> {
+    let r = Vec.new<str>()
+    while at < lines.len() && !lines[at].starts_with("case ") && !lines[at].starts_with("> ") {
+        r.push(lines[at].clone())
+        at += 1
+    }
+    r
+}
+
+/// Returns the number of cases.
+fn replay_resolve(lines: [str]) -> u64 needs { std.test.Asserts } fails { std.Malformed, std.Overflow, std.NotFound } {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < lines.len() {
+        let f = lines[at].split(" ")
+        assert f[0] == "case"
+        count += 1
+        at += 1
+        let draws = script(std.num.parse_u64(f[3])?, [])
+        defer { Shared.release_mutex(move draws) }
+        let clock = Shared.new_mutex(clock_at(100000))
+        defer { Shared.release_mutex(move clock) }
+        provide { Replay(draws.share()), ScriptClock(clock.share()) } {
+            let names = NameWorld {}
+            let c: Option<ConnectionWorld> = .None
+            while at < lines.len() && !lines[at].starts_with("case ") {
+                let from = at
+                let g = lines[at].split(" ")
+                assert g[0] == ">"
+                at += 1
+                let expected = expected_lines(lines, mut at)
+                let said = if f[1] == "names" {
+                    match g[1] {
+                        "resolve" => names.r.resolve(from_dash(g[2])?, mut names.last),
+                        "wait" => {
+                            let end = now() + std.num.parse_i64(g[2])?
+                            run_until(clock, end, { =>
+                                names.r.run_timers(mut names.last)
+                                names.r.next_timer()
+                            })
+                        },
+                        _ => { let _ = names.r.answered(std.num.parse_u64(g[2])?, WebAnswer { ok: g[3] == "1", body: from_dash(g[4])? }) },
+                    }
+                    names.settle()
+                    std.mem.replace(mut names.said, Vec.new<str>())
+                } else {
+                    if g[1] == "new" {
+                        let host = std.bytes.of_str("proxy.example")
+                        let r = Resolving.new(ProxyData { kind: .Socks5, host: host.clone(), port: 443, resolved_ips: list_of(g[2])?, resolved_expire_at: std.num.parse_i64(g[3])? })
+                        c = .Some(ConnectionWorld { r, said: ["child 1 ${show(host)}"] })
+                    }
+                    let .Some(taken) = std.mem.take(mut c) else { return 0 }
+                    let w = taken
+                    match g[1] {
+                        "new" => {},
+                        "resolved" => w.r.resolved(from_dash(g[2])?, list_of(g[3])?, std.num.parse_i64(g[4])?),
+                        "error" => w.r.failed(std.num.parse_i64(g[2])?.to_i32()),
+                        "connected" => w.r.connected(),
+                        "disconnected" => w.r.disconnected(),
+                        _ => {
+                            let end = now() + std.num.parse_i64(g[2])?
+                            run_until(clock, end, { =>
+                                if w.r.timer.is_active() && w.r.timer.next <= now() { w.r.run_timer() }
+                                if w.r.is_over { 0 } else { w.r.timer.next }
+                            })
+                        },
+                    }
+                    w.settle()
+                    w.said.push("full ${full_connect_timeout(w.r.proxy)}")
+                    let said = std.mem.replace(mut w.said, Vec.new<str>())
+                    c = .Some(move w)
+                    said
+                }
+                same("${f[2]} ${f[3]}, line ${from + 1}: ${lines[from]}", std.text.join(said, "\n"), std.text.join(expected, "\n"))
+            }
+        }
+    }
+    count
+}
+
+test "names: as the original asks for them" {
+    provide { std.sys.SystemFs } { assert replay_resolve(std.sys.Fs.read_text("pkg/mtp/fixtures/resolve.txt")?.lines())? == 25 }
+}
+
+test "names: random answers and connections" {
+    provide { std.sys.SystemFs } { assert replay_resolve(std.sys.Fs.read_text("pkg/mtp/fixtures/resolve_random.txt")?.lines())? > 0 }
+}
+
+test "resolve: a request has the headers that Qt adds" {
+    let r = WebRequest { url: "https://google.com/", headers: [("host", "dns.google.com")] }
+    assert r.as_qt("en-US").headers == [("host", "dns.google.com"), ("accept-encoding", "gzip, deflate"), ("accept-language", "en-US,*")]
+    assert r.as_qt("de-DE").headers[2].1 == "de-DE,en,*"
+}

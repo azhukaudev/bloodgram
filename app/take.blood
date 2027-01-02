@@ -1,0 +1,567 @@
+/// What comes in: messages of the interface, timers and news from outside, and the section that each is for.
+namespace app
+
+/// A message of the interface, or a timer.
+pub fn on(mut s: State, move msg: Msg) needs { parts.text.Shaper } {
+    // Only the person themself asks for another account here. What the program does on its own way goes through `sort`.
+    if !(msg is .Account { index } && s.holds_voice(.Account { index })) { s.sort(move msg) }
+    s.follow()
+    s.come_to_rest()
+}
+
+/// Something from outside. `ui` cannot know that the state changed: call `invalidate_all` behind it.
+pub fn take(mut s: State, move x: Input) needs { parts.text.Shaper } {
+    match move x {
+        .Started => {
+            for i in 0..s.accounts.len() {
+                s.out.at = At { account: i }.of_account()
+                if s.accounts[i].stage != .Gone && !s.accounts[i].is_online { proxies.connected(mut s.accounts[i], false, 0, mut s.out) }
+                if s.accounts[i].stage == .In { s.accounts[i].data.start(mut s.out) }
+            }
+            s.enter(s.active)
+            if s.lost > 0 {
+                s.out.at = At { account: s.active }
+                s.out.note_with(Note { text: lost_words(s.lost), ms: 30_000 })
+            }
+        },
+        .Answer { ticket, answer } => s.answer(ticket, answer),
+        .Updates { account, updates } => if s.accounts[account].stage == .In {
+            s.out.at = At { account }.of_account()
+            s.accounts[account].data.receive(move updates, mut s.out)
+        } else if s.is_new(At { account }) {
+            s.out.at = At { account }
+            intro.heard(mut s.intro, updates, mut s.out)
+        },
+        .NewSession { account } => if s.accounts[account].stage == .In {
+            s.out.at = At { account }.of_account()
+            s.accounts[account].data.new_session(mut s.out)
+        },
+        .Reset { account } => if s.accounts[account].stage == .In {
+            s.out.at = At { account }.of_account()
+            s.accounts[account].data.session_reset(mut s.out)
+        },
+        .Unlocked { account, part } => {
+            s.out.at = At { account }
+            s.accounts[account].transfer.unlocked(move part, mut s.out)
+        },
+        .Delayed { account, ticket } => s.accounts[account].transfer.delayed(ticket),
+        .Moved { account } => if s.accounts[account].stage != .Gone {
+            s.out.at = if s.accounts[account].stage == .In { At { account }.of_account() } else { At { account } }
+            s.accounts[account].data.ask_config_again(mut s.out)
+        },
+        .Restarted { account, dc } => {
+            s.out.at = At { account }
+            s.accounts[account].transfer.restarted(dc, mut s.out)
+        },
+        .Found(x) => {
+            s.out.at = At { account: x.account }
+            match move x.answer {
+                .File { task, file } => if task >= data.OWN_FILES { s.accounts[x.account].data.found_file(task, move file, mut s.out) } else { s.accounts[x.account].transfer.found(task, move file, mut s.out) },
+                .Slice { player, entry, bytes, sizes } => s.accounts[x.account].transfer.found_slice(player, entry, move bytes, move sizes, mut s.out),
+                .Size { bytes, is_cleared } => if x.account == s.active { s.storage.measured(bytes, is_cleared, s.pack, mut s.out) },
+            }
+        },
+        .Fetched(x) => {
+            s.out.at = At { account: x.account }
+            let account = x.account
+            transfer.fetched(mut s.accounts[account], move x, mut s.out)
+        },
+        .Files(.Made { account, ticket, made }) => {
+            s.out.at = At { account }.of_account()
+            s.accounts[account].data.made(ticket, move made, mut s.out)
+        },
+        .Files(.Packing { account, ticket, part }) => {
+            s.out.at = At { account }.of_account()
+            s.accounts[account].data.packing(ticket, part, mut s.out)
+        },
+        .Files(.Packed { account, ticket, end, path, size }) => {
+            s.out.at = At { account }.of_account()
+            s.accounts[account].data.packed(ticket, end, path, size, mut s.out)
+        },
+        .Files(.Looked(x)) => {
+            s.out.at = x.at
+            files.looked(mut s.files, mut s.accounts[x.at.account], s.pack, s.field_at(x.at), move x, mut s.out)
+        },
+        .Files(.Sorted(x)) => files.sorted(mut s.files, x),
+        .Files(.Measured { at, path, width, height }) => {
+            s.out.at = at
+            s.portrait.measured(mut s.accounts[at.account], s.pack, path, width, height, mut s.out)
+        },
+        .Files(.Cut { at, jpeg }) => {
+            s.out.at = at
+            s.portrait.was_cut(mut s.accounts[at.account], s.pack, move jpeg, mut s.out)
+        },
+        .Chosen { at, paths } => {
+            s.out.at = at
+            if s.files.asker() is .None && s.portrait.asker() == .Some(at) { s.portrait.chosen(paths, mut s.out) } else { s.files.chosen(s.accounts[at.account].data, s.field_at(at), paths, mut s.out) }
+        },
+        .FolderChosen { path } => s.storage.chosen(path, mut s.out),
+        // There is one panel at a time, so one account waits for it.
+        .Placed { path } => for i in 0..s.accounts.len() {
+            s.out.at = At { account: i }
+            transfer.placed(mut s.accounts[i], path, mut s.out)
+        },
+        .Programs { at, path, programs } => {
+            s.out.at = at
+            opening.found(mut s.opening, path, move programs, mut s.out)
+        },
+        // Still to come: with a passcode, nothing opens while the program is locked (`passcodeLocked` in `UnsafeShowOpenWith`).
+        .ProgramChosen { path, program, always } => s.out.effects.push(.OpenWith { path, program, always }),
+        .Spoiled { account, what, stage } => {
+            s.accounts[account].transfer.spoil(what, stage)
+            s.portrait.spoiled(mut s.accounts[account], account, s.pack, what, mut s.out)
+        },
+        .Media { id, event } => match move event {
+            .Wish(w) => if s.accounts.find_index({ a => a.transfer.has_player(id) }) is .Some(a) {
+                s.out.at = At { account: a }
+                s.accounts[a].transfer.wished(id, move w, mut s.out)
+            },
+            .Gone => if s.accounts.find_index({ a => a.transfer.has_player(id) }) is .Some(a) {
+                s.out.at = At { account: a }
+                s.accounts[a].transfer.player_gone(id, mut s.out)
+            },
+            e => if s.voice.has_player(id) { s.voice.played(e, mut s.out) } else if s.player.has(id) { player.told(mut s.player, mut s.accounts, id, e, mut s.out) } else if s.accounts.find_index({ a => a.transfer.has_clip(id) }) is .Some(a) {
+                s.out.at = At { account: a }
+                s.accounts[a].transfer.told(id, move e, mut s.out)
+            } else { viewer.played(mut s.viewer, id, e, mut s.out) },
+        },
+        .Voice { id, told } => if s.voice.account() is .Some(a) { s.voice.told(mut s.accounts[a].data, id, move told, s.pack, mut s.out) },
+        .Microphone { is_allowed, was_asked } => s.voice.allowed(is_allowed, was_asked, s.pack, mut s.out),
+        .Online { account, is_online, wait, transport } => {
+            s.out.at = At { account }.of_account()
+            s.accounts[account].transport = transport
+            proxies.connected(mut s.accounts[account], is_online, wait, mut s.out)
+            if s.is_new(At { account }) {
+                s.out.at = At { account }
+                intro.connected(mut s.intro, is_online, mut s.out)
+            }
+        },
+        .Proxies(x) => {
+            let was_over = s.has_proxies_over()
+            s.proxies.heard(x, s.out)
+            if was_over { s.give_keys_back() }
+        },
+        .Config { account, config } => {
+            s.accounts[account].data.config.fill(config)
+            if config.online_update_period_ms > 0 { s.accounts[account].data.status.period = config.online_update_period_ms }
+            s.accounts[account].data.status.cloud_timeout = config.online_cloud_timeout_ms
+            s.accounts[account].data.status.cloud_delay = config.notify_cloud_delay_ms
+            s.accounts[account].data.status.default_delay = config.notify_default_delay_ms
+            if config.call_ring_timeout_ms > 0 { s.accounts[account].data.ring_ms = config.call_ring_timeout_ms }
+            if config.offline_idle_timeout_ms > 0 { s.out.away_after = config.offline_idle_timeout_ms.to_u64() * 1_000_000 }
+            let is_alone = s.shown() == 0
+            s.out.at = At { account: s.active }
+            language.config(mut s.language, s.pack, is_alone, config, mut s.out)
+        },
+        .SignedIn { account, user } => {
+            s.out.at = At { account }.of_account()
+            s.accounts[account].stage = .In
+            if user is .User(u) {
+                s.accounts[account].phone = if u.phone is .Some(p) { intro.digits_of(p.shown()) } else { "" }
+                s.accounts[account].data.me = data.PeerId { raw: u.id.to_u64() }
+            }
+            s.accounts[account].data.add_people([move user], [])
+            if move std.mem.replace(mut s.intro.folders, .None) is .Some(x) { s.accounts[account].data.know_folders(x) }
+            if account == s.active { s.reset() }
+            s.out.at = At { account }.of_account()
+            s.accounts[account].data.start(mut s.out)
+        },
+        .SignedOut { account } => s.lose(account),
+        .Ended { account, what } => {
+            let d = s.accounts[account].data
+            notice.end(mut s.notice, account, if d.knows(d.me) { d.name(d.me).to_owned() } else { "" }, what)
+        },
+        .NotSaved { account, why } => if account == s.active { s.intro.not_saved(why) },
+        .Link { url } => {
+            s.sort(.Shell(.Front))
+            s.links.arrive(move url)
+        },
+        .Pasted { at, text } => if !s.is_new(at) { s.sort(.Search(at, .Begun { text: move text })) } else {
+            s.out.at = at
+            intro.on(mut s.intro, s.accounts, s.countries, .Pasted { text: move text }, mut s.out)
+        },
+        .Taken { at, what, is_plain } => if proxies.takes(at) {
+            s.out.at = At { account: at.account }
+            s.proxies.fit(s.shell.size(.Main, s.out).h)
+            s.proxies.pasted(what.text, s.pack, mut s.out)
+        } else if s.placed(at) is .Some(i) && s.open[i].field.wants_address() {
+            s.open[i].field.offer_address(what.text)
+        } else if s.manage.has_about(at) {
+            s.manage.pasted(s.accounts[at.account].data, what)
+        } else if s.create.has_about(at) {
+            s.create.pasted(s.accounts[at.account].data, what)
+        } else if s.contacts.has_note(at) {
+            s.contacts.pasted(s.accounts[at.account].data, what, is_plain)
+        } else if (s.files.has_caption(at) || !s.choose.has_comment(at)) && s.takes_files(at, what, is_plain) {} else if s.files.has_caption(at) {
+            files.pasted(mut s.files, s.accounts[at.account].data, what, is_plain, at)
+        } else if s.choose.has_comment(at) {
+            s.out.at = at
+            choose.pasted(mut s.choose, s.accounts[at.account].data, what, is_plain, at)
+        } else if s.placed(at) is .Some(i) && !s.is_covered(at) {
+            s.out.at = at
+            compose.pasted(mut s.open[i].field, mut s.accounts[at.account].data, what, is_plain, mut s.out)
+        },
+        .Sleeps => s.voice.sleeps(mut s.out),
+        // `receiveWakeNote`
+        .Slept => {
+            if s.accounts[s.active].stage == .In {
+                s.out.at = At { account: s.active }
+                s.accounts[s.active].data.check_quiet(mut s.out)
+            }
+            s.out.effects.push(.CheckConnections)
+        },
+        .NetworkChanged => s.out.effects.push(.CheckConnections),
+        .MacIsLight(x) => s.mac_is_light = .Some(x),
+        .Locked(is_locked) => s.is_screen_locked = is_locked,
+        .Covered(wins) => s.covered = move wins,
+        .Dragged { win, drag } => s.dragged(win, drag),
+        .Noticed { id, button } => s.noticed(id, button),
+        .Notices(x) => s.notify.allowed = x,
+        .Picked(id) => s.picked(id),
+        .MediaKey(k) => s.media_key(k),
+        // `applicationShouldHandleReopen`: from the Dock only a closed window comes back.
+        .Again { is_dock } => if !is_dock || s.shell.is_hidden { s.come_front() },
+        .Seen { win, active, things } => {
+            for t in things { if t is .Picture { p, is_bare } {
+                s.out.at = At { account: p.account }
+                transfer.show(mut s.accounts[p.account], p.what, is_bare, mut s.out)
+            } else if t is .Mover { m, .. } {
+                s.out.at = At { account: m.p.account }
+                transfer.show(mut s.accounts[m.p.account], m.p.what, true, mut s.out)
+            } else if t is .LastVoter { count } && s.actions.place() is .Some(at) {
+                s.out.at = at
+                actions.more(mut s.actions, s.accounts[at.account].data, count, mut s.out)
+            } }
+            for i in 0..s.accounts.len() {
+                s.out.at = At { account: i }
+                let clips = Vec.new<transfer.Clip>()
+                for t in things { if t is .Film(c) && c.account == i { clips.push(c) } }
+                transfer.watch(mut s.accounts[i], win, active, clips, mut s.out)
+            }
+            if active && s.accounts[s.active].stage == .In {
+                s.out.at = At { account: s.active }
+                s.accounts[s.active].data.check_quiet(mut s.out)
+            }
+            s.panel.seen(win, active, mut s.out)
+            if s.chat_in(win) is .Some(i) {
+                s.out.at = s.open[i].at
+                chat.seen(mut s.open[i], mut s.accounts[s.out.at.account].data, active, things, mut s.out)
+                compose.seen(s.open[i].field, mut s.accounts[s.out.at.account].data, mut s.out)
+            }
+        },
+    }
+    s.follow()
+    s.renumber()
+    s.come_to_rest()
+}
+
+/// Gives an answer to the one who asked.
+fn State.answer(mut s: State, ticket: u64, answer: net.Answer) {
+    // Cancelled: nobody waits.
+    let .Some(w) = move s.out.waiting.remove(ticket) else { return }
+    s.out.at = w.at
+    let a = w.at.account
+    if answer.is_error("FROZEN_METHOD_INVALID") { s.accounts[a].data.heard_frozen(mut s.out) }
+    if answer.is_error("CONNECTION_LANG_CODE_INVALID") { language.unknown(mut s.language, mut s.pack, mut s.out) }
+    let is_alone = s.shown() == 0
+    match w.then {
+        .Data(t) => s.accounts[a].data.got(t, answer, mut s.out),
+        .Transfer(t) => transfer.got(mut s.accounts[a].transfer, t, answer, mut s.out),
+        .Chatlist(t) => chatlist.got(mut s.chatlist, mut s.accounts[a].data, t, answer, s.pack, mut s.out),
+        .Search(t) => search.got(mut s.search, mut s.accounts[a].data, t, answer, mut s.out),
+        .Intro(t) => intro.got(mut s.intro, s.accounts, mut s.countries, t, answer, mut s.out),
+        .Choose(t) => choose.got(mut s.choose, mut s.accounts[a].data, t, answer, mut s.out),
+        .Actions(t) => actions.got(mut s.actions, mut s.accounts[a].data, s.pack, move t, answer, mut s.out),
+        .Links(t) => links.got(mut s.links, mut s.accounts[a].data, s.pack, s.countries, t, answer, mut s.out),
+        .Language(t) => language.got(mut s.language, mut s.pack, is_alone, t, answer, mut s.out),
+        .Folders(t) => folders.got(mut s.folders, mut s.accounts[a].data, s.pack, t, answer, mut s.out),
+        .Packs(t) => packs.got(mut s.packs, mut s.accounts[a].data, s.pack, t, answer, mut s.out),
+        .Strangers(t) => strangers.got(mut s.accounts[a].data, s.pack, t, answer, mut s.out),
+        .Contacts(t) => contacts.got(mut s.contacts, mut s.accounts[a].data, s.pack, t, answer, mut s.out),
+        .Create(t) => create.got(mut s.create, mut s.accounts[a].data, s.pack, t, answer, mut s.out),
+        .Manage(t) => manage.got(mut s.manage, mut s.accounts[a].data, s.pack, t, answer, mut s.out),
+        .Own(t) => own.got(mut s.own, mut s.accounts[a].data, s.pack, t, answer, mut s.out),
+        .Kind(t) => manage.got_kind(mut s.kind, mut s.accounts[a].data, s.pack, t, answer, mut s.out),
+        .Keywords(t) => keywords.got(mut s.keywords, t, answer, mut s.out),
+        .Calendar(t) => calendar.got(mut s.calendar, mut s.accounts[a].data, s.pack, t, answer, mut s.out),
+    }
+}
+
+/// Gives a message to its section.
+fn State.sort(mut s: State, move msg: Msg) {
+    let is_done = panel.is_done(s.panel, msg)
+    if is_done { s.panel.shut(mut s.out) }
+    match move msg {
+        .Woke => {},
+        .Held => if move s.under_hand() is .Some(m) { s.sort(move m) },
+        .Slid(x) => {
+            // The sign that was pressed has the keyboard now, and may be gone. The menu must hear the arrows, and Cmd.
+            if s.out.menu_in is .Some(win) { s.out.focus(win, menu_id()) }
+            s.out.slide = x
+        },
+        .Due(id) => {
+            let .Some(i) = s.out.timers.find_index({ t => t.id == id }) else { return }
+            let .Some(t) = move s.out.timers.try_remove(i) else { return }
+            s.sort(move t.msg)
+        },
+        .Account { index } => if index != s.active {
+            s.reset()
+            let was = s.active
+            s.active = index
+            s.enter(was)
+            s.out.at = At { account: index }
+            let is_alone = s.shown() == 0
+            language.entered(mut s.language, s.pack, is_alone, mut s.out)
+            if s.last_shown() != index { s.out.keep(SHOWN, 1 + s.out.values.get(SHOWN, s.last_shown())) }
+        },
+        .AddAccount => if settings.has_room(s.accounts) {
+            settings.added(s.accounts, mut s.out)
+            // One that nobody finished goes on: `Domain::addActivated`.
+            s.sort(.Account { index: s.accounts.find_index({ a => a.stage == .New }) ?? s.add_account() })
+        },
+        .Data(at, m) => {
+            s.out.at = at
+            data.on(mut s.accounts[at.account].data, m, mut s.out)
+        },
+        .Transfer(at, m) => {
+            s.out.at = at
+            transfer.did(mut s.accounts[at.account], move m, mut s.out)
+        },
+        .Shell(m) => {
+            // The window goes with the next one.
+            if m is .Closed(w) && s.viewer.is_over(w) { return s.sort(.Viewer(.Back)) }
+            // `closeEvent` quits only without an account.
+            if m is .Quit && !s.out.is_over && s.holds_end(.Quit, 0) { return }
+            if m is .Closed(.Chat(n)) { if s.open.find_index({ x => x.at.window == n }) is .Some(i) { s.leave(s.open[i].at) } }
+            if m is .Closed(w) { if w != .Main { s.notes.close(w) } }
+            shell.on(mut s.shell, move m, s.shown() > 0, mut s.out)
+        },
+        .Chatlist(at, m) => {
+            s.out.at = at
+            // `clearSectionStack`: a key or the column opens another list, which nobody would see behind the chat.
+            let is_list = s.chatlist.opens_list(m)
+            // Nor would they behind what was found, or behind the topics of a group: `cancelSearch`, `closeForum`.
+            if is_list {
+                if s.search.is_shown() {
+                    s.search.leave(s.accounts[at.account].data, mut s.out)
+                    search.rest(mut s.search, mut s.out)
+                }
+                s.topics.close()
+            }
+            if is_list && s.hides_list(at) { s.out.effects.push(.Shut { at }) }
+            chatlist.on(mut s.chatlist, mut s.accounts[at.account].data, s.pack, move m, mut s.out)
+        },
+        .Topics(at, m) => {
+            s.out.at = at
+            if m is .Opened(_) && s.hides_list(at) { s.out.effects.push(.Shut { at }) }
+            topics.on(mut s.topics, mut s.accounts[at.account].data, move m, mut s.out)
+        },
+        .Search(at, m) => {
+            s.out.at = at
+            // Nobody would see behind the chat what is found.
+            if m is .Sought { .. } && s.shell.is_narrow(s.out) && (s.placed(at).is_some() || s.is_covered(at)) { s.shut(at) }
+            search.on(mut s.search, mut s.accounts[at.account].data, move m, mut s.out)
+        },
+        .Intro(at, m) => if s.is_new(at) {
+            s.out.at = at
+            let had_news = !s.intro.news.is_empty()
+            intro.on(mut s.intro, s.accounts, s.countries, move m, mut s.out)
+            if had_news && s.intro.news.is_empty() { language.give_keys(s.language, mut s.out) }
+        },
+        .Proxies(at, m) => {
+            s.out.at = at
+            proxies.on_link(mut s.accounts[at.account], m, mut s.out)
+            let was_over = s.has_proxies_over()
+            s.proxies.share(m, s.accounts[at.account], s.pack, mut s.out)
+            s.proxies.fit(s.shell.size(.Main, s.out).h)
+            s.proxies.on(move m, mut s.out)
+            if was_over { s.give_keys_back() }
+        },
+        .Settings(at, m) => if m is .Opened { s.open_settings(at.account) } else if s.hears_settings(at.account, m) {
+            if m is .Leave && s.holds_end(.SignOut, at.account) { return }
+            s.out.at = at
+            let high = settings.list_height(s)
+            s.settings.fit(high)
+            settings.on(mut s.settings, s.accounts, s.pack, move m, mut s.out)
+        },
+        .Sessions(at, m) => {
+            s.out.at = at
+            sessions.on(mut s.sessions, s.accounts[at.account].data, s.pack, s.settings.shows("sessions"), m, mut s.out)
+        },
+        .Storage(at, m) => {
+            s.out.at = at
+            s.storage.on(m, s.accounts[at.account].transfer, mut s.out)
+        },
+        .Look(at, m) => {
+            s.out.at = at
+            look.on(m, mut s.out)
+        },
+        .Privacy(at, m) => {
+            s.out.at = at
+            privacy.on(mut s.privacy, mut s.accounts[at.account].data, s.pack, m, mut s.out)
+        },
+        .Own(at, m) => {
+            s.out.at = at
+            own.on(mut s.own, mut s.accounts[at.account].data, s.pack, m, mut s.out)
+        },
+        .Profile(at, m) => {
+            s.out.at = at
+            let covers = s.is_covered(at)
+            profile.on(mut s.profile, mut s.accounts[at.account].data, s.countries, s.pack, m, covers, mut s.out)
+        },
+        .Lock(at, m) => {
+            s.out.at = at
+            intro.on_lock(mut s.accounts[at.account].lock, mut s.accounts[at.account].data, m, mut s.out)
+        },
+        .Chat(at, m) => {
+            s.out.at = at
+            if s.placed(at) is .Some(i) { chat.on(mut s.open[i], mut s.accounts[at.account].data, s.pack, move m, mut s.out) }
+        },
+        .Actions(at, m) => {
+            s.out.at = at
+            let m: actions.Msg = match move m { .Open(ask) => .Open(actions.Ask { is_saved: s.accounts[at.account].transfer.has_saved(s.accounts[at.account].data, ask.peer, ask.id), is_saving: s.accounts[at.account].transfer.is_saving(s.accounts[at.account].data, ask.peer, ask.id), ..move ask }), m => m }
+            actions.on(mut s.actions, mut s.accounts[at.account].data, s.pack, move m, mut s.out)
+        },
+        .Compose(at, m) => {
+            s.out.at = at
+            // The box for the time lay over the one with the files.
+            if s.files.is_open(at) { match m {
+                .Later(x) => return s.sort(.Files(at, .Later(x))),
+                .Focus => return s.sort(.Files(at, .Focus)),
+                _ => {},
+            } }
+            if s.voice.waits_for_time(at) && m is .Later(x) { return s.sort(.Voice(at, .Later(x))) }
+            // The field is behind the recording.
+            if s.field_at(at) is .Some(f) { if s.voice.is_in(at, f) { match m {
+                .Edit { .. } | .EditLast => return s.out.note(lng.edit_caption_voice.now(s.pack)),
+                .Focus | .Typed { .. } | .Insert { .. } | .Put { .. } | .Send | .Known { .. } | .Step { .. } => return,
+                _ => {},
+            } } }
+            if s.placed(at) is .Some(i) { compose.on(mut s.open[i].field, mut s.accounts[at.account].data, s.pack, move m, mut s.out) }
+        },
+        .Keywords(at, m) => {
+            s.out.at = at
+            keywords.on(mut s.keywords, m, s.pack, s.language.suggested, mut s.out)
+        },
+        .Links(at, m) => {
+            s.out.at = at
+            links.on(mut s.links, s.accounts, s.pack, move m, mut s.out)
+        },
+        .Viewer(m) => viewer.on(mut s.viewer, mut s.accounts, s.shell, m, mut s.out),
+        .Player(at, m) => {
+            s.out.at = at
+            player.on(mut s.player, mut s.accounts, s.pack, m, mut s.out)
+        },
+        .Voice(at, m) => {
+            s.out.at = at
+            if m is .Sure | .Stay { return s.answer_voice(m is .Sure) }
+            let field = s.field_at(at)
+            voice.on(mut s.voice, mut s.accounts[at.account].data, field, s.pack, move m, mut s.out)
+        },
+        .Share(at, m) => {
+            s.out.at = at
+            share.on(mut s.share, mut s.accounts[at.account].data, s.pack, m, mut s.out)
+        },
+        .Packs(at, m) => {
+            s.out.at = at
+            packs.on(mut s.packs, mut s.accounts[at.account].data, s.pack, move m, mut s.out)
+        },
+        .Panel(at, m) => {
+            s.out.at = at
+            let room = s.panel_room(at)
+            panel.on(mut s.panel, mut s.accounts[at.account].data, room, s.pack, move m, mut s.out)
+        },
+        .Choose(at, m) => {
+            s.out.at = at
+            choose.on(mut s.choose, mut s.accounts[at.account].data, s.pack, move m, mut s.out)
+        },
+        .Files(at, m) => {
+            s.out.at = at
+            files.on(mut s.files, mut s.accounts[at.account], s.pack, s.field_at(at), move m, mut s.out)
+        },
+        .Schedule(at, m) => {
+            s.out.at = at
+            schedule.on(mut s.schedule, mut s.accounts[at.account].data, s.pack, move m, mut s.out)
+        },
+        .Opening(at, m) => {
+            s.out.at = at
+            opening.on(mut s.opening, s.pack, m, mut s.out)
+        },
+        .Calendar(at, m) => {
+            s.out.at = at
+            calendar.on(mut s.calendar, s.accounts[at.account].data, s.pack, m, mut s.out)
+        },
+        .Carry(at, m) => {
+            s.out.at = at
+            let (to, was) = (carry.target(s, m), s.hand())
+            carry.on(mut s.carry, mut s.accounts[at.account].data, s.pack, move m, to, mut s.out)
+            s.hold(was)
+        },
+        .Folders(at, m) => {
+            s.out.at = at
+            folders.on(mut s.folders, mut s.accounts[at.account].data, s.pack, move m, mut s.out)
+        },
+        .Create(at, m) => {
+            s.out.at = at
+            create.on(mut s.create, mut s.accounts[at.account].data, s.pack, move m, mut s.out)
+        },
+        .Portrait(at, m) => {
+            s.out.at = at
+            let other = s.asker()
+            manage.on_portrait(mut s.portrait, m, mut s.accounts[at.account], s.pack, other, mut s.out)
+        },
+        .Manage(at, m) => {
+            // The box is in the main window, as that of the settings.
+            let is_far = m.opens() && at.window != 0
+            if is_far {
+                s.sort(.Account { index: at.account })
+                s.come_front()
+            }
+            s.out.at = if is_far { At { account: at.account } } else { at }
+            manage.on(mut s.manage, mut s.accounts[at.account].data, s.pack, move m, mut s.out)
+        },
+        .Kind(at, m) => {
+            s.out.at = at
+            manage.on_kind(mut s.kind, move m, mut s.accounts[at.account].data, s.pack, mut s.out)
+        },
+        .Contacts(at, m) => {
+            s.out.at = at
+            contacts.on(mut s.contacts, mut s.accounts[at.account].data, s.pack, s.countries, move m, mut s.out)
+        },
+        .Strangers(at, m) => {
+            s.out.at = at
+            strangers.on(mut s.strangers, mut s.accounts[at.account].data, s.pack, m, mut s.out)
+        },
+        .Pay(at, m) => {
+            s.out.at = at
+            pay.on(mut s.pay, mut s.accounts[at.account].data, move m, mut s.out)
+        },
+        .Notice(.Frozen(at, m)) => {
+            s.out.at = at
+            notice.on_frozen(mut s.notice, s.accounts[at.account].data, m, mut s.out)
+        },
+        .Notice(m) => {
+            s.out.at = At { account: s.active }
+            notice.on(mut s.notice, s.active, m, mut s.out)
+            // What is behind it gets the keyboard again.
+            if !notice.is_open(s.notice, s.active) { if s.is_new(s.out.at) { s.intro.give_keys(mut s.out) } else { s.out.effects.push(.Say(.Compose(s.out.at, .Focus))) } }
+        },
+        // Every account can hear of new texts. The requests go through the active one.
+        .Language(_, m) => {
+            s.out.at = At { account: s.active }
+            let is_alone = s.shown() == 0
+            let was_open = s.language.is_open()
+            language.on(mut s.language, mut s.pack, is_alone, move m, mut s.out)
+            if was_open && !s.language.is_open() { settings.give_keys(s.settings, "language", mut s.out) }
+        },
+        .Note(m) => s.on_note(m),
+        .Ending(m) => s.on_ending(m),
+        .Discard(m) => s.on_discard(m),
+        // `notify.look` runs behind every message.
+        .Notify(.Due) => {},
+        .Notify(.Page(at, m)) => {
+            s.out.at = at
+            notify.on(mut s.notify, mut s.accounts[at.account].data, s.pack, m, mut s.out)
+        },
+    }
+}

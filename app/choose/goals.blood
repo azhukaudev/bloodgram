@@ -1,0 +1,318 @@
+/// What chats are chosen for. A new user adds one line to `Goal`, and an arm wherever it does not build without.
+namespace choose
+
+pub enum Goal {
+    /// An address with a text, as a draft: `ShareUrl`.
+    Share { url: str, text: str }
+    /// Messages of a chat: `ShowForwardMessagesBox`.
+    Forward { from: data.PeerId, ids: Vec<i64>, how: data.How }
+    /// What is in a folder, or stays out of it.
+    Folder { is_in: bool }
+    /// For whom a rule of privacy does not hold.
+    Except { is_always: bool }
+    /// Who may not write any more: `BlockNewPeer`.
+    Block
+    /// A chat whose notifications differ from those of its kind: `AddExceptionBoxController`.
+    Unlike { kind: data.NotifyKind }
+    /// Chats of a shared folder that go with it.
+    Leave { folder: i32 }
+    /// An invite link to a folder or a chat, sent at once with a comment: `ShareInviteLinkBox`.
+    Invite { url: str }
+    /// Whose messages to look for in this group: `SearchFromController`.
+    Writer { group: data.PeerId }
+    /// Whose chat to open: `PrepareContactsBox`.
+    Contacts
+    /// Who is in a new group: `AddParticipantsBoxController`. The list stays until the server has made it.
+    NewGroup
+    /// Who else is in this chat. `is_new`: it was made just now, and opens then in any case.
+    Add { peer: data.PeerId, is_new: bool }
+    /// Who is to be an admin of this chat: `AddSpecialBoxController`. Those who are in it come first.
+    NewAdmin { group: data.PeerId }
+    /// Who gets the invite link of this chat. `closed`: nobody without Premium may write to them.
+    Link { peer: data.PeerId, closed: Vec<data.PeerId> }
+}
+
+/// Asks where these messages of `from` go. Call it from `on` or `got`, with all parts of an album. The order does not matter.
+pub fn app.Out.forward(mut o: app.Out, from: data.PeerId, ids: Vec<i64>, how: data.How = .Named) { o.choose(Ask { goal: .Forward { from, ids: ids.clone(), how } }) }
+
+/// What the list says at the top, if the one who asks has no word of its own.
+fn Goal.title(g: Goal, p: lng.Pack) -> str { (match g { .Writer { .. } => lng.search_messages_from, .Contacts => lng.contacts_header, .NewGroup | .Add { .. } => lng.profile_add_participant, _ => lng.forward_choose }).now(p).to_owned() }
+/// The group whose members stand there, in place of the chats.
+fn Goal.group(g: Goal) -> Option<data.PeerId> { match g { .Writer { group } | .NewAdmin { group } => .Some(group), _ => .None } }
+
+/// Does not stand in the list at all.
+fn Goal.hides(g: Goal, d: data.Store, peer: data.PeerId) -> bool {
+    match g {
+        // `ChooseRecipientBoxController::createRow`
+        .Share { .. } | .Forward { .. } | .Invite { .. } => match d.about(peer).kind {
+            .Channel => !d.can_write(peer),
+            .Person | .Bot => match d.refusal(peer) { .None | .Some(.Premium) => false, _ => true },
+            _ => false,
+        },
+        // `EditFilterChatsListController::createRow`
+        .Folder { .. } => !is_listed(d, peer),
+        // `PrivacyExceptionsBoxController::createRow`
+        .Except { .. } => peer == d.me || peer.is_replies() || peer == data.VERIFY_CODES || match d.about(peer).kind { .Channel | .Monoforum => true, _ => false },
+        // `AddExceptionBoxController::createRow`
+        .Unlike { kind } => d.notify_kind(peer) != kind || peer == d.me || peer.is_replies() || peer == data.VERIFY_CODES,
+        .Leave { .. } => false,
+        .Writer { group } => peer != group && !peer.is_user(),
+        .Contacts => !peer.is_user(),
+        .NewGroup => !peer.is_user() || peer == d.me,
+        // `isAlreadyIn`
+        .Add { peer: chat, .. } => !peer.is_user() || peer == d.me || d.standing(chat, peer) == .Some(.In),
+        // Nobody can change what the owner may do.
+        .NewAdmin { group } => !peer.is_user() || peer == d.me || d.about(peer).is_deleted || data.role_in(d, group, peer) == .Owner,
+        .Link { .. } => false,
+        // `BlockPeerBoxController::createRow`, `isServiceUser`
+        .Block => !peer.is_user() || peer == d.me || peer.raw % 1000 == 0 || peer.is_replies(),
+    }
+}
+/// Is pale, and a press says why. Who is chosen already can always be taken out.
+fn Goal.refuses(g: Goal, d: data.Store, p: lng.Pack, peer: data.PeerId) -> Option<str> {
+    match g {
+        .Share { .. } | .Invite { .. } => match d.refusal(peer) {
+            .Some(.Premium) => .Some(why(.No(.Text, .Premium), d, p, peer)),
+            // Chats with parts ask for one of them, and nothing shows those yet: `ShowChooseTopicBox`, `ChooseSublistBoxController`.
+            r => if d.has_parts(peer) || r.is_some() { .Some(lng.share_cant.now(p).to_owned()) } else { .None },
+        },
+        .Forward { from, ids, .. } => match d.forward_ban(peer, from, ids, false) {
+            .Some(b) => .Some(why(b, d, p, peer)),
+            .None => if d.has_parts(peer) { .Some(lng.forward_cant.now(p).to_owned()) } else { .None },
+        },
+        .Folder { .. } | .Leave { .. } | .Except { .. } | .Unlike { .. } | .Writer { .. } | .NewAdmin { .. } | .Contacts => .None,
+        // `RecipientRow::ShowLockedError`
+        .NewGroup | .Add { .. } => if d.refusal(peer) is .Some(.Premium) { .Some(why(.No(.Text, .Premium), d, p, peer)) } else { .None },
+        .Link { peer: chat, closed } => if closed.contains(peer) || !d.can_have_link(chat) { .Some(why(.No(.Text, .Premium), d, p, peer)) } else { .None },
+        .Block => if d.is_blocked(peer) == .Some(true) { .Some(lng.blocked_list_already_blocked.now(p).to_owned()) } else { .None },
+    }
+}
+/// Goes out from here. The person may choose more than one chat and write something along.
+fn Goal.sends(g: Goal) -> bool { g is .Forward { .. } | .Invite { .. } }
+/// Whoever asked closes the list, when the server has said yes.
+fn Goal.stays(g: Goal) -> bool { g is .NewGroup }
+/// The button that ends it, where it says how many are chosen.
+fn Goal.done_word(g: Goal, count: u64, p: lng.Pack) -> Option<str> {
+    if !(g is .Leave { .. }) { return .None }
+    // `FilterLinkProcessButton`
+    .Some(if count == 0 { lng.filters_by_link_remove_button.now(p).to_owned() } else { lng.FiltersByLinkAndQuitButton { count: lng.Count.of(count.to_i64()) }.now(p) })
+}
+/// How it was meant to go before the person changed their mind about the chat.
+fn Goal.how(g: Goal) -> data.How { match g { .Forward { how, .. } => how, _ => .Named } }
+/// What can be left out of it.
+fn Goal.hides_parts(g: Goal, d: data.Store) -> data.Hides { match g { .Forward { from, ids, .. } => d.hides(from, ids), _ => data.Hides {} } }
+/// Why nothing goes out yet: one of the chats does not take the comment. The list stays open.
+fn Goal.stops(g: Goal, chosen: Vec<Item>, comment: parts.text.Rich, d: data.Store, p: lng.Pack, now: i32) -> Option<str> {
+    let .Forward { from, ids, .. } = g else { return .None }
+    for x in chosen { if x is .Chat(peer) { if d.send_ban(peer, from, ids, comment, now) is .Some(b) {
+        let text = why(b, d, p, peer)
+        return .Some(if chosen.len() > 1 { "${d.title(p, peer)}: $text" } else { text })
+    } } }
+    .None
+}
+/// `ShareLinkText`
+fn invite_text(url: str, comment: parts.text.Rich) -> parts.text.Rich {
+    let text = comment.clone()
+    text.splice(0, 0, parts.text.plain(if comment.text.trim().is_empty() { url.clone() } else { "$url\n" }))
+    text
+}
+/// `CountMessagesCallback`: how many messages each of these chats gets, for `Store.pay`.
+fn Goal.messages(g: Goal, chosen: Vec<Item>, comment: parts.text.Rich, d: data.Store) -> Vec<(data.PeerId, u64)> {
+    let n = match g {
+        .Invite { url } => d.count_texts(invite_text(url, comment), data.Link {}),
+        .Forward { from, ids, .. } => d.count_texts(comment, data.Link {}) + ids.count({ id => d.can_forward(from, id) }),
+        _ => 0,
+    }
+    [(peer, n) for x in chosen if x is .Chat(peer)]
+}
+/// `ShareBox::DefaultForwardCallback`: to each chat the comment and behind it the messages.
+fn Goal.send(g: Goal, chosen: Vec<Item>, comment: parts.text.Rich, how: data.How, manner: data.Manner, paid: data.Paid, mut d: data.Store, p: lng.Pack, mut out: app.Out) {
+    match g {
+        .Share { .. } | .Folder { .. } | .Leave { .. } | .Except { .. } | .Unlike { .. } | .Block | .Writer { .. } | .NewAdmin { .. } | .Contacts | .NewGroup | .Add { .. } | .Link { .. } => {},
+        .Invite { url } => {
+            let text = invite_text(url, comment)
+            for x in chosen { if x is .Chat(peer) { let _ = d.send_text(data.Room.whole(peer), text, data.Link {}, mut out, .None, false, paid.manner(peer, manner)) } }
+            out.note(lng.share_done.now(p))
+            g.given_up(mut out)
+        },
+        .Forward { from, ids, .. } => {
+            let to: Vec<data.PeerId> = []
+            for x in chosen { if x is .Chat(peer) {
+                let _ = d.send_text(data.Room.whole(peer), comment, data.Link {}, mut out, .None, false, paid.manner(peer, manner))
+                if d.forward(from, ids, data.Room.whole(peer), how, mut out, true, paid.manner(peer, manner)) { to.push(peer) }
+            } }
+            if to.is_empty() { return out.note(lng.forward_cant.now(p)) }
+            deselect(mut out)
+            tell(to, ids.len() == 1, d, p, mut out)
+        },
+    }
+}
+/// What can be copied in place of sending it.
+@derive(Eq, Show) enum Address { Post { peer: data.PeerId, id: i64 }, Game(str), Invite(str) }
+/// `copyCallback`. Of messages that do not belong together there is none.
+fn Goal.address(g: Goal, d: data.Store) -> Option<Address> {
+    match g {
+        .Share { .. } | .Folder { .. } | .Leave { .. } | .Except { .. } | .Unlike { .. } | .Block | .Writer { .. } | .NewAdmin { .. } | .Contacts | .NewGroup | .Add { .. } | .Link { .. } => .None,
+        .Invite { url } => .Some(.Invite(url.clone())),
+        .Forward { from, ids, .. } => {
+            if ids.is_empty() { return .None }
+            // It may be deleted while the window is open.
+            let all = d.album(from, ids[0])
+            if all.is_empty() { return .None }
+            let .Some(m) = d.message(from, all[0]) else { return .None }
+            if !m.is_regular() || !ids.all({ x => all.contains(x) }) { return .None }
+            if from.is_channel() { return .Some(.Post { peer: from, id: if ids.len() == 1 { ids[0] } else { m.id } }) }
+            // `getMessageBot`
+            let .Some(.MessageMediaGame(x)) = m.media() else { return .None }
+            let via: Option<i64> = match m.more.get() { .Some(e) => e.via_bot_id, .None => .None }
+            let bot = if via is .Some(b) { data.PeerId.user(b) } else { m.from }
+            if via.is_none() && d.about(bot).kind != .Bot { return .None }
+            .Some(.Game("${d.config.site}${d.username(bot)}?game=${x.game.short_name.shown()}"))
+        },
+    }
+}
+/// `is_private`: a link that says nothing to strangers. The list stays open.
+fn Goal.take_link(g: Goal, is_private: bool, mut d: data.Store, p: lng.Pack, mut out: app.Out) {
+    let .Some(x) = g.address(d) else { return }
+    match x {
+        .Post { peer, id } => actions.copy_post(data.Room.whole(peer), id, is_private, mut d, p, mut out),
+        .Game(url) => {
+            out.effects.push(.Copy { at: out.at, what: mac.Copied { text: url.clone() } })
+            out.note(lng.share_game_link_copied.now(p))
+        },
+        .Invite(url) => {
+            out.effects.push(.Copy { at: out.at, what: mac.Copied { text: url.clone() } })
+            out.note(lng.group_invite_copied.now(p))
+        },
+    }
+}
+/// `ForwardedMessagePhrase`
+fn tell(to: Vec<data.PeerId>, is_one: bool, d: data.Store, p: lng.Pack, mut out: app.Out) {
+    let chat = d.title(p, to[0])
+    let text = if to.len() > 2 {
+        let count = lng.Count.of(to.len().to_i64())
+        if is_one { lng.ShareMessageToManyChats { count }.now(p) } else { lng.ShareMessagesToManyChats { count }.now(p) }
+    } else if to.len() == 2 {
+        let (user, second) = (chat, d.title(p, to[1]))
+        if is_one { lng.ShareMessageToTwoChats { user, chat: second }.now(p) } else { lng.ShareMessagesToTwoChats { user, chat: second }.now(p) }
+    } else if to[0] == d.me {
+        if is_one { lng.ShareMessageToSaved { chat }.now(p) } else { lng.ShareMessagesToSaved { chat }.now(p) }
+    } else { if is_one { lng.ShareMessageToChat { chat }.now(p) } else { lng.ShareMessagesToChat { chat }.now(p) } }
+    let button: Option<(str, app.Msg)> = if to.len() == 1 && to[0] == d.me { .Some((lng.open_link.now(p).to_owned(), .Chatlist(out.at, .Chosen(d.me)))) } else { .None }
+    out.note_with(app.Note { text: text.replace("**", ""), button })
+}
+/// One more than `Ask.most`. The list stays open.
+fn Goal.too_many(g: Goal, p: lng.Pack, most: u64, mut out: app.Out) {
+    match g {
+        .Share { .. } | .Forward { .. } | .Leave { .. } | .Except { .. } | .Unlike { .. } | .Block | .Invite { .. } | .Writer { .. } | .NewAdmin { .. } | .Contacts | .Link { .. } => {},
+        .Folder { is_in } => out.effects.push(.Say(.Folders(out.at, .TooMany { is_in }))),
+        .NewGroup => out.note(lng.profile_add_more_after_create.now(p)),
+        // `MaxInviteBox`
+        .Add { .. } => out.note(lng.ParticipantInviteSorry { count: lng.Count.of(most.to_i64()) }.now(p)),
+    }
+}
+/// The person wants none of them. What was there before has the keyboard again.
+fn Goal.given_up(g: Goal, mut out: app.Out) {
+    match g {
+        .Share { .. } => {},
+        .Forward { .. } | .Contacts | .Link { .. } => out.effects.push(.Say(.Chat(out.at, .Touch(.Back)))),
+        .Folder { .. } => out.effects.push(.Say(.Folders(out.at, .Back))),
+        .Except { is_always } => out.effects.push(.Say(.Privacy(out.at, .Back { is_always }))),
+        .Block => out.effects.push(.Say(.Privacy(out.at, .Blocked(.Back)))),
+        .Unlike { kind } => out.effects.push(.Say(.Notify(.Page(out.at, .Kind(kind, .Back))))),
+        .Writer { .. } => out.effects.push(.Say(.Search(out.at, .Inside(.Focus)))),
+        .Leave { .. } => out.effects.push(.Say(.Folders(out.at, .Kept))),
+        // One of the two is open.
+        .Invite { .. } => {
+            out.effects.push(.Say(.Folders(out.at, .Link(.Back))))
+            out.effects.push(.Say(.Manage(out.at, .Back)))
+        },
+        .NewGroup => out.effects.push(.Say(.Create(out.at, .Back))),
+        .Add { peer, is_new } => out.effects.push(.Say(if is_new { .Create(out.at, .Add { peer, users: [], is_new }) } else { .Manage(out.at, .Member(.Back)) })),
+        .NewAdmin { .. } => out.effects.push(.Say(.Manage(out.at, .Member(.Back)))),
+    }
+}
+/// The person has chosen, in this order.
+fn Goal.done(g: Goal, chosen: Vec<Item>, mut d: data.Store, p: lng.Pack, mut out: app.Out) {
+    match g {
+        // It goes out with `send`.
+        .Invite { .. } => {},
+        .Contacts => for x in chosen { if x is .Chat(peer) { out.effects.push(.Show { at: out.at, peer }) } },
+        // `MainWidget::shareUrl`: the text waits in the field, and nothing is sent.
+        .Share { url, text } => for x in chosen { if x is .Chat(peer) { return out.effects.push(.Show { at: out.at, peer, spot: app.Spot { text: "$url\n$text", select: .Some(url.len() + 1) } }) } },
+        // `MainWidget::setForwardDraft`: they wait above the field, so that the person can write something along.
+        .Forward { from, ids, how } => for x in chosen { if x is .Chat(peer) {
+            // Where nothing but polls may go there is no field to wait above.
+            if (peer == d.me && from != d.me) || d.closed_in(data.Room.whole(peer)) is .Some(_) {
+                let _ = Hurry { to: data.Room.whole(peer), from, ids: ids.clone(), how, clears: true }.send(mut d, p, mut out)
+                return
+            }
+            deselect(mut out)
+            d.set_forwarding(data.Room.whole(peer), .Some(data.Forward { from, ids: ids.clone(), how }))
+            return out.effects.push(.Show { at: out.at, peer, way: .Step })
+        } },
+        .Folder { is_in } => out.effects.push(.Say(.Folders(out.at, .Chosen { is_in, items: chosen.clone() }))),
+        .Except { is_always } => out.effects.push(.Say(.Privacy(out.at, .Chosen { is_always, items: chosen.clone() }))),
+        .Block => for x in chosen { if x is .Chat(peer) { out.effects.push(.Say(.Privacy(out.at, .Blocked(.Block(peer))))) } },
+        .Unlike { kind } => for x in chosen { if x is .Chat(peer) { out.effects.push(.Say(.Notify(.Page(out.at, .Kind(kind, .Added(peer)))))) } },
+        .Writer { .. } => for x in chosen { if x is .Chat(peer) { out.effects.push(.Say(.Search(out.at, .Inside(.From(.Some(peer)))))) } },
+        .Link { peer, .. } => out.effects.push(.Say(.Create(out.at, .Send { peer, to: [x for y in chosen if y is .Chat(x)] }))),
+        .Add { peer, is_new } => {
+            let users = [x for y in chosen if y is .Chat(x)]
+            out.effects.push(.Say(if is_new { .Create(out.at, .Add { peer, users, is_new }) } else { .Manage(out.at, .Member(.Added { peer, users })) }))
+        },
+        .NewAdmin { group } => for x in chosen { if x is .Chat(id) { out.effects.push(.Say(.Manage(out.at, .Member(.Promote { peer: group, id })))) } },
+        .NewGroup => out.effects.push(.Say(.Create(out.at, .Members([peer for x in chosen if x is .Chat(peer)])))),
+        .Leave { folder } => out.effects.push(.Say(.Folders(out.at, .Leave { folder, peers: [peer for x in chosen if x is .Chat(peer)] }))),
+    }
+}
+/// They were dragged onto this chat: `filesOrForwardDrop`. False: it does not take them, and says why.
+pub fn dropped(room: data.Room, from: data.PeerId, ids: Vec<i64>, mut d: data.Store, p: lng.Pack, mut out: app.Out) -> bool {
+    let peer = room.peer
+    let g: Goal = .Forward { from, ids: ids.clone(), how: .Named }
+    if room.part is .Topic(root) {
+        if d.topic_ban(room, from, ids) is .Some(b) {
+            out.note(why(b, d, p, peer))
+            return false
+        }
+        if d.closed_in(room) is .Some(_) {
+            // Nothing but polls may go there, so there is no field to wait above.
+            return Hurry { to: room, from, ids: ids.clone(), how: .Named, clears: true }.send(mut d, p, mut out)
+        }
+        deselect(mut out)
+        d.set_forwarding(room, .Some(data.Forward { from, ids: ids.clone(), how: .Named }))
+        out.effects.push(.Show { at: out.at, peer, spot: app.Spot { part: room.part }, way: .Step })
+        return true
+    }
+    if g.refuses(d, p, peer) is .Some(why) {
+        out.note(why)
+        return false
+    }
+    g.done([.Chat(peer)], mut d, p, mut out)
+    true
+}
+/// `clearSelected`: what was selected in the chat has gone on its way.
+fn deselect(mut out: app.Out) { out.effects.push(.Say(.Chat(out.at, .Touch(.Clear)))) }
+/// Messages that go to a chat at once, and the person stays where they are: `ForwardToSelf`. `clears`: they were selected.
+pub struct Hurry { to: data.Room, from: data.PeerId, ids: Vec<i64>, how: data.How, clears: bool = false }
+/// False: the chat does not take them, and that was said. While the person is asked for Stars it is true.
+fn Hurry.send(x: Hurry, mut d: data.Store, p: lng.Pack, mut out: app.Out) -> bool {
+    let peer = x.to.peer
+    let .Some(paid) = d.pay([(peer, x.ids.count({ id => d.can_forward(x.from, id) }))], .Choose(out.at, .AtOnce(x.clone())), mut out) else { return true }
+    if !d.forward(x.from, x.ids, x.to, x.how, mut out, false, paid.manner(peer, data.Manner {})) {
+        out.note(lng.forward_cant.now(p))
+        return false
+    }
+    if x.clears { deselect(mut out) }
+    tell([peer], x.ids.len() == 1, d, p, mut out)
+    true
+}
+/// To one chat, and the person stays where they are. False: it does not take them, and says why.
+pub fn send_at_once(to: data.PeerId, from: data.PeerId, ids: Vec<i64>, how: data.How, mut d: data.Store, p: lng.Pack, mut out: app.Out) -> bool {
+    let g: Goal = .Forward { from, ids: ids.clone(), how }
+    if g.refuses(d, p, to) is .Some(why) {
+        out.note(why)
+        return false
+    }
+    Hurry { to: data.Room.whole(to), from, ids: ids.clone(), how }.send(mut d, p, mut out)
+}

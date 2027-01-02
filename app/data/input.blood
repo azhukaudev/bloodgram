@@ -1,0 +1,83 @@
+/// How a request names a person or a chat: `PeerData::input`, `UserData::inputUser`, `ChannelData::inputChannel`. Nobody else writes
+/// an access hash into a request. Of somebody who came only in short (`is_min`) the hash is good for nothing: the server takes a
+/// message that showed them to us instead.
+namespace data
+
+/// `PeerData::input`
+pub fn Store.input(d: Store, id: PeerId) -> tl.InputPeer {
+    if id == d.me { return .InputPeerSelf }
+    let bare = id.bare()
+    if !id.is_user() && !id.is_channel() { return .InputPeerChat(tl.d.InputPeerChat { chat_id: bare }) }
+    if d.shown_in(id) is .Some((peer, msg_id)) {
+        let peer = d.input(peer)
+        return if id.is_user() { .InputPeerUserFromMessage(tl.d.InputPeerUserFromMessage { peer: move peer, msg_id, user_id: bare }) }
+            else { .InputPeerChannelFromMessage(tl.d.InputPeerChannelFromMessage { peer: move peer, msg_id, channel_id: bare }) }
+    }
+    let access_hash = d.hash_of(id) ?? 0
+    if id.is_user() { .InputPeerUser(tl.d.InputPeerUser { user_id: bare, access_hash }) } else { .InputPeerChannel(tl.d.InputPeerChannel { channel_id: bare, access_hash }) }
+}
+/// `UserData::inputUser`
+pub fn Store.input_user(d: Store, id: PeerId) -> tl.InputUser {
+    if id == d.me { return .InputUserSelf }
+    if d.shown_in(id) is .Some((peer, msg_id)) { return .InputUserFromMessage(tl.d.InputUserFromMessage { peer: d.input(peer), msg_id, user_id: id.bare() }) }
+    .InputUser(tl.d.InputUser { user_id: id.bare(), access_hash: d.hash_of(id) ?? 0 })
+}
+/// `ChannelData::inputChannel`
+pub fn Store.input_channel(d: Store, id: PeerId) -> tl.InputChannel {
+    if d.shown_in(id) is .Some((peer, msg_id)) { return .InputChannelFromMessage(tl.d.InputChannelFromMessage { peer: d.input(peer), msg_id, channel_id: id.bare() }) }
+    .InputChannel(tl.d.InputChannel { channel_id: id.bare(), access_hash: d.hash_of(id) ?? 0 })
+}
+/// `MentionNameEntity`. None: we know nothing of them, so the server would not either.
+fn Store.input_mention(d: Store, user: i64) -> Option<tl.InputUser> {
+    let id = PeerId.user(user)
+    if d.peers.get(id) is .None && d.shown_in(id) is .None { .None } else { .Some(d.input_user(id)) }
+}
+
+/// The access hash of somebody we have met, for the disk and for a link in a text.
+pub fn Store.hash_of(d: Store, id: PeerId) -> Option<i64> { match d.peers.get(id) { .Some(p) => .Some(p.access_hash), .None => .None } }
+
+/// `isLoaded`
+fn Store.is_known(d: Store, id: PeerId) -> bool { match d.peers.get(id) { .Some(p) => !p.is_min, .None => false } }
+
+/// `messageWithPeer`: the first message that showed somebody whom we do not know well, if it is still here.
+fn Store.shown_in(d: Store, id: PeerId) -> Option<(PeerId, i32)> {
+    if d.shown_by.is_empty() || d.is_known(id) { return .None }
+    let .Some(all) = d.shown_by.get_view(id) else { return .None }
+    // A chat that is itself known only by a message says nothing: two of them could name each other for ever.
+    for (peer, m) in all { if d.message(peer, m.to_i64()).is_some() && (peer == d.me || !(peer.is_user() || peer.is_channel()) || d.is_known(peer)) { return .Some((peer, m)) } }
+    .None
+}
+
+/// `fillMessagePeers`: everybody whom this message shows. After `add_people`.
+fn Store.note_people(mut d: Store, peer: PeerId, m: tl.Message) {
+    match m {
+        .Message(x) => {
+            if x.from_id is .Some(p) { d.note_person(peer, x.id, PeerId.of(p)) }
+            if x.via_bot_id is .Some(id) { d.note_person(peer, x.id, PeerId.user(id)) }
+            if x.fwd_from.get() is .Some(f) { if f.from_id is .Some(p) { d.note_person(peer, x.id, PeerId.of(p)) } }
+            if x.entities is .Some(all) { for e in all { match e {
+                .MessageEntityMentionName(e) => d.note_person(peer, x.id, PeerId.user(e.user_id)),
+                .InputMessageEntityMentionName(e) => if e.user_id is .InputUser(u) { d.note_person(peer, x.id, PeerId.user(u.user_id)) },
+                _ => {},
+            } } }
+        },
+        .MessageService(x) => {
+            if x.from_id is .Some(p) { d.note_person(peer, x.id, PeerId.of(p)) }
+            match x.action {
+                .MessageActionChatAddUser(a) => for id in a.users { d.note_person(peer, x.id, PeerId.user(id)) },
+                .MessageActionChatJoinedByLink(a) => d.note_person(peer, x.id, PeerId.user(a.inviter_id)),
+                .MessageActionChatJoinedViaCommunity(a) => d.note_person(peer, x.id, PeerId.channel(a.community_id)),
+                .MessageActionChatDeleteUser(a) => d.note_person(peer, x.id, PeerId.user(a.user_id)),
+                _ => {},
+            }
+        },
+        .MessageEmpty(_) => {},
+    }
+}
+/// `fillMessagePeer`
+fn Store.note_person(mut d: Store, peer: PeerId, m: i32, who: PeerId) {
+    if who == peer || who == d.me || d.is_known(who) { return }
+    let all = d.shown_by.remove(who) ?? []
+    if !all.contains((peer, m)) { all.push((peer, m)) }
+    d.shown_by.insert(who, move all)
+}

@@ -1,0 +1,185 @@
+/// What another program drags over a window. macOS asks all the time whether it may be dropped, and `State.drag` is the
+/// answer. What drops goes to the section that takes it, like a click or a paste.
+///
+/// For one more thing to drop, add a `Taker`, say in `taker` when it wants it, and in `State.dropped` where it goes.
+namespace app
+
+/// The place is in the window.
+pub enum Drag {
+    /// `words` has only the files, the text and the link of it.
+    In { x: f32, y: f32, words: mac.Copied, has_picture: bool = false }
+    Move { x: f32, y: f32 }
+    /// It is gone again.
+    Out
+    Drop { x: f32, y: f32, what: mac.Copied }
+}
+/// What is over a window now. Nothing if nobody takes it.
+@derive(Copy) struct Hovers { win: Win, x: f32, y: f32, taker: Taker }
+@derive(Copy, Eq) enum Taker {
+    /// The link of a proxy: `proxies`, by way of `links`.
+    Proxy
+    /// Files or a picture, for the chat.
+    Files
+    /// The @name or the address of a chat that we have, for a folder: `HistoryFromMimeData`.
+    Known(data.PeerId)
+}
+
+fn State.dragged(mut s: State, win: Win, x: Drag) {
+    let was = s.hand()
+    let held = s.drag
+    s.drag = .None
+    // The viewer has no use for it.
+    if s.viewer.is_over(win) { return s.files.goes() }
+    match x {
+        .In { x, y, words, has_picture } => if s.taker(win, words, has_picture) is .Some(t) { s.drag = .Some(Hovers { win, x, y, taker: t }) },
+        .Move { x, y } => if held is .Some(h) && h.win == win { s.drag = .Some(Hovers { x, y, ..h }) },
+        .Out => s.files.goes(),
+        .Drop { x, y, what } => if proxy_of(what).is_some() { s.dropped(Hovers { win, x, y, taker: .Proxy }, what) } else if held is .Some(h) && h.win == win && h.taker != .Proxy { s.dropped(Hovers { x, y, ..h }, what) },
+    }
+    s.hold(was)
+}
+/// `ChoosePeerByDragTimeout`
+const HOLD: u64 = 1000
+/// Where the pointer is in the main window with files, or with messages of ours.
+fn State.hand(s: State) -> Option<(f32, f32)> {
+    if s.drag is .Some(h) { return if h.win == .Main && h.taker == .Files { .Some((h.x, h.y)) } else { .None } }
+    // A chat that has the whole window would close under the messages that are taken out of it.
+    if s.carry.load is .Some(l) && l.at.window == 0 && !s.hides_list(l.at) { .Some((l.x, l.y)) } else { .None }
+}
+/// Whoever holds something still over a folder for a second opens it, with files a chat as well: `FiltersMenu`,
+/// `Dialogs::Widget::dragMoveEvent`. `was`: `hand` before this turn. macOS says the same place again and again.
+fn State.hold(mut s: State, was: Option<(f32, f32)>) {
+    if s.accounts.is_empty() || s.hand() == was { return }
+    s.out.at = At { account: s.active }
+    s.out.never("hold")
+    if s.under_hand() is .Some(_) { s.out.later("hold", HOLD, .Held) }
+}
+/// What opens then.
+fn State.under_hand(s: State) -> Option<Msg> {
+    let at = At { account: s.active }
+    let (x, y) = s.hand()?
+    // The box for files takes whatever comes.
+    if s.files.is_open(at) { return .None }
+    if chatlist.folder_over(s, at, x, y) is .Some(id) { return .Some(.Chatlist(at, .Folder(id))) }
+    let room = carry.over(s, at, x, y)?.room?
+    // Messages open only the topics of a group, for they need one of them.
+    if s.drag is .None && !s.asks_topic(room) { return .None }
+    if s.placed(at) is .Some(i) && s.open[i].s.room() == room { return .None }
+    if s.topics.of == .Some(room.peer) && !s.search.is_shown() { return .Some(.Topics(at, .Chosen(room.part))) }
+    .Some(if s.search.is_shown() { Msg.Search(at, .Chosen(.Own(room.peer))) } else { .Chatlist(at, .Chosen(room.peer)) })
+}
+/// A group that shows its topics: nothing goes to all of it.
+fn State.asks_topic(s: State, room: data.Room) -> bool { room.part == .Whole && s.accounts[s.active].data.shows_topics(room.peer) }
+/// The row of the list where files can be dropped.
+fn State.row_under(s: State, h: Hovers) -> Option<carry.Over> {
+    if h.win != .Main || s.is_over_chat(h) { return .None }
+    let o = carry.over(s, At { account: s.active }, h.x, h.y)?
+    if s.asks_topic(o.room?) { .None } else { .Some(o) }
+}
+/// Who wants it. The files hear here that something comes.
+fn State.taker(mut s: State, win: Win, what: mac.Copied, has_picture: bool) -> Option<Taker> {
+    if proxy_of(what).is_some() { return .Some(.Proxy) }
+    let at = s.under(win)?
+    if s.is_locked(at) || (win == .Main && s.has_frame()) { return .None }
+    s.out.at = at
+    if s.files.comes(what, has_picture, mut s.out) { return .Some(.Files) }
+    if win == .Main && what.files.is_empty() && what.forward.is_empty() { if known_chat(s.accounts[at.account].data, what) is .Some(peer) { return .Some(.Known(peer)) } }
+    .None
+}
+/// The place in a window.
+fn State.under(s: State, win: Win) -> Option<At> {
+    match win {
+        .Chat(n) => match s.open.find_index({ x => x.at.window == n }) { .Some(i) => .Some(s.open[i].at), .None => .None },
+        _ => if s.accounts.is_empty() { .None } else { .Some(At { account: s.active }) },
+    }
+}
+/// The chat in it, and how far from the left it begins.
+fn State.chat_room(s: State, win: Win) -> (f32, ui.Size) {
+    let at = s.under(win) ?? At {}
+    let size = s.chat_size(at)
+    (s.chat_end(at) - size.w, size)
+}
+fn State.is_over_chat(s: State, h: Hovers) -> bool {
+    let (left, size) = s.chat_room(h.win)
+    (h.x >= left && h.x < left + size.w) || (match s.under(h.win) { .Some(at) => s.files.is_open(at), .None => false })
+}
+fn State.dropped(mut s: State, h: Hovers, what: mac.Copied) {
+    let .Some(at) = s.under(h.win) else { return }
+    match h.taker {
+        .Files => {
+            s.out.at = at
+            let (_, size) = s.chat_room(h.win)
+            if s.takes(h) {
+                if s.row_under(h) is .Some(o) && o.room is .Some(room) { s.files.dropped_on(s.accounts[at.account].data, s.pack, room, what, mut s.out) } else { s.files.dropped(s.accounts[at.account].data, s.pack, s.taker_at(at), what, std.num.clamp((h.y - shell.bar(s, at)) / size.h, 0.0, 1.0), mut s.out) }
+            }
+            s.files.goes()
+        },
+        .Known(peer) => if s.folder_for(h) is .Some(id) {
+            s.out.at = at
+            s.chatlist.put_on(mut s.accounts[at.account].data, peer, id, s.pack, mut s.out)
+        },
+        .Proxy => if proxy_of(what) is .Some(url) { s.sort(.Links(at, .Clicked(links.Click { url }))) },
+    }
+}
+/// Whether that window takes what is over it.
+fn State.takes_drag(s: State, win: Win) -> bool { s.drag is .Some(h) && h.win == win && s.takes(h) }
+/// The chat may be another one than when the files came: they can be held over the list.
+fn State.takes(s: State, h: Hovers) -> bool {
+    if h.taker is .Known(_) { return s.folder_for(h).is_some() }
+    h.taker == .Proxy || (s.row_under(h).is_some() && s.files.holds()) || (s.is_over_chat(h) && s.under(h.win) is .Some(at) && s.files.takes(s.accounts[at.account].data, s.taker_at(at)))
+}
+/// The folder under the hand, if it takes the chat that was named.
+fn State.folder_for(s: State, h: Hovers) -> Option<i32> {
+    let .Known(peer) = h.taker else { return .None }
+    chatlist.folder_for(s, At { account: s.active }, h.x, h.y, peer)
+}
+fn known_chat(d: data.Store, c: mac.Copied) -> Option<data.PeerId> {
+    for x in [c.link.clone(), c.text.clone()] {
+        let text = x.trim()
+        let name = if text.starts_with("@") { text[1..text.len()] } else if text.starts_with("https://t.me/") { text[13..text.len()] } else { continue }
+        if d.by_username(name) is .Some(peer) && d.chat(peer).is_some() { return .Some(peer) }
+    }
+    .None
+}
+/// `DetectProxyLink`: the link counts more than its text.
+fn proxy_of(c: mac.Copied) -> Option<str> {
+    for x in [c.link.clone(), c.text.clone()] {
+        let url = x.trim()
+        if parse.address(url) is .Proxy(_) { return .Some(url) }
+    }
+    .None
+}
+
+fn drag_of(e: mac.Event) -> Option<(u64, Drag)> {
+    match e {
+        .DragIn { host, x, y, words, what } => .Some((host, .In { x, y, words: mac.Copied { forward: if what.forward { "ours" } else { "" }, ..words.clone() }, has_picture: what.picture })),
+        .DragMove { host, x, y } => .Some((host, .Move { x, y })),
+        .DragOut { host } => .Some((host, .Out)),
+        .Drop { host, x, y, what } => .Some((host, .Drop { x, y, what: what.clone() })),
+        _ => .None,
+    }
+}
+fn State.win_of(s: State, r: ui.app.Runner<Win, Msg>, host: u64) -> Option<Win> needs { ui.WindowHost } {
+    if r.window_handle(.Main) == host { return .Some(.Main) }
+    for x in s.open { if x.at.window != 0 && r.window_handle(x.at.win()) == host { return .Some(x.at.win()) } }
+    .None
+}
+
+/// `SetupProxyDropArea`, but the whole window takes it.
+fn draw_drag(s: State, h: Hovers, mut v: ui.View<Msg>) {
+    // The folder is lit.
+    if h.taker is .Known(_) { return }
+    if h.taker == .Files {
+        if s.row_under(h) is .Some(o) { return carry.light(s, o, mut v) }
+        let (left, size) = s.chat_room(h.win)
+        if s.under(h.win) is .Some(at) { v.row("drag", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left, top: 0.0, right: 0.0, bottom: 0.0 } }) }) { mut v => files.draw_areas(s.files, s, at, size, h.y, mut v) } }
+        return
+    }
+    let t = s.look.colors()
+    v.col("drag", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(t.bg.with_alpha(0.95)), pad: ui.Insets.all(16.0) }) }) { mut v =>
+        v.col("area", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0, style: v.style(ui.Style { border_w: 2.0, border: .Some(t.accent), radius: 12.0 }) }) { mut v =>
+            v.system_symbol("sign", "link", 32.0, 24.0, ui.FACE_MEDIUM, .Color { color: t.accent })
+            v.text("text", lng.drag_proxy_here.now(s.pack), v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(t.text) }))
+        }
+    }
+}

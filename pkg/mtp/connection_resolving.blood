@@ -1,0 +1,120 @@
+/// mtproto/connection_resolving.cpp: a connection through a proxy that has a name. The first try leaves the name to the
+/// system. Once addresses are known, one after the other gets its turn.
+namespace mtp
+
+const ONE_CONNECTION_TIMEOUT: i64 = 4000
+
+/// `Child` is the connection that does the work: it takes the place of the one before it.
+enum ResolvingOp {
+    /// `resolveProxyDomain`
+    Ask { host: Vec<u8> }
+    Child { proxy: ProxyData }
+    ChildTimedOut
+    /// `setGoodProxyDomain`
+    Good { host: Vec<u8>, ip: Vec<u8> }
+    Connected
+    Error { code: i32 }
+    Disconnected
+    Flood
+}
+
+struct Resolving {
+    proxy: ProxyData
+    /// The place in `proxy.resolved_ips` after the current one: 0 while the system looks for the name.
+    turn: u64 = 0
+    /// Waits for what `Ask` brings.
+    listens: bool = false
+    is_connected: bool = false
+    lookup_failed: bool = false
+    is_over: bool = false
+    child_error: i32 = 0
+    timer: Timer = Timer {}
+    ops: Vec<ResolvingOp> = []
+}
+
+fn Resolving.new(proxy: ProxyData) -> Resolving needs { std.sys.Clock } {
+    let r = Resolving { proxy: proxy.clone(), listens: proxy.resolved_expire_at < now() }
+    if proxy.resolved_ips.is_empty() { r.ops.push(.Child { proxy: proxy.clone() }) } else { let _ = r.next_child() }
+    if r.listens { r.ops.push(.Ask { host: proxy.host.clone() }) }
+    r
+}
+
+/// False if every address had its turn.
+fn Resolving.next_child(mut r: Resolving) -> bool needs { std.sys.Clock } {
+    if r.is_over { return true }
+    r.turn += 1
+    if r.turn > r.proxy.resolved_ips.len() { return false }
+    r.ops.push(.Child { proxy: r.proxy.at_ip(r.turn - 1) })
+    r.timer.once(ONE_CONNECTION_TIMEOUT)
+    true
+}
+
+fn Resolving.fail(mut r: Resolving, code: i32) {
+    r.turn = 0
+    r.is_over = true
+    r.ops.push(.Error { code })
+}
+
+/// `domainResolved`: no `ips` means that nobody knows the name.
+fn Resolving.resolved(mut r: Resolving, host: [u8], ips: [Vec<u8>], expire_at: i64) needs { std.sys.Clock } {
+    if !r.listens || host != r.proxy.host || r.is_over || r.is_connected { return }
+    if ips.is_empty() {
+        r.lookup_failed = true
+        if r.child_error != 0 && r.proxy.resolved_ips.is_empty() { r.fail(r.child_error) }
+        return
+    }
+    r.proxy.resolved_expire_at = expire_at
+    for i in 0..ips.len() {
+        if i >= r.proxy.resolved_ips.len() {
+            r.proxy.resolved_ips.push(ips[i].clone())
+        } else if r.proxy.resolved_ips[i] != ips[i] {
+            r.proxy.resolved_ips[i] = ips[i].clone()
+            // The address in use, or one before it, is another one now.
+            if r.turn > i {
+                r.turn = i
+                let _ = r.next_child()
+            }
+        }
+    }
+    if ips.len() < r.proxy.resolved_ips.len() {
+        while r.proxy.resolved_ips.len() > ips.len() { let _ = r.proxy.resolved_ips.try_pop() }
+        if r.turn > ips.len() { r.fail(ERROR_CODE_OTHER) }
+    }
+    if r.turn == 0 { let _ = r.next_child() }
+}
+
+/// The child failed.
+fn Resolving.failed(mut r: Resolving, code: i32) needs { std.sys.Clock } {
+    if code == -429 { r.ops.push(.Flood) }
+    if r.is_connected {
+        r.fail(code)
+    } else if !r.proxy.resolved_ips.is_empty() {
+        if !r.next_child() { r.fail(code) }
+    } else if r.lookup_failed {
+        r.fail(code)
+    } else if r.child_error == 0 {
+        // Waits for the addresses.
+        r.child_error = code
+    }
+}
+
+fn Resolving.disconnected(mut r: Resolving) needs { std.sys.Clock } {
+    if r.is_connected { r.ops.push(.Disconnected) } else { r.failed(ERROR_CODE_OTHER) }
+}
+
+fn Resolving.connected(mut r: Resolving) {
+    r.is_connected = true
+    r.timer.cancel()
+    r.ops.push(.Connected)
+    if r.turn > 0 { r.ops.push(.Good { host: r.proxy.host.clone(), ip: r.proxy.resolved_ips[r.turn - 1].clone() }) }
+}
+
+fn Resolving.run_timer(mut r: Resolving) needs { std.sys.Clock } {
+    r.timer.cancel()
+    if !r.is_over { r.ops.push(.ChildTimedOut) }
+    r.failed(ERROR_CODE_OTHER)
+}
+
+fn full_connect_timeout(proxy: ProxyData) -> i64 {
+    if proxy.try_custom_resolve() { ONE_CONNECTION_TIMEOUT * std.num.max(proxy.resolved_ips.len(), 1).to_i64() } else { FULL_CONNECTION_TIMEOUT }
+}

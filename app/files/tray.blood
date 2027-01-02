@@ -1,0 +1,532 @@
+/// The box with the files before they go: `SendFilesBox`, and what of them goes together: `GroupRanges`.
+/// A message that is changed has its own rules: `swap.blood`.
+namespace files
+
+/// `PreparedFile::Type`
+@derive(Copy, Eq, Show) pub enum Kind {
+    /// It can go as a photo.
+    Photo
+    /// It can go as a video.
+    Film
+    File
+    Song
+    /// A sound file that goes as a voice message: `sendAsVoice`.
+    Voice
+    /// An animated picture, which the server takes into no album.
+    Alone
+}
+/// `CanBeInAlbumType`: whether both may be in one album.
+fn Kind.goes_with(a: Kind, b: Kind, as_photos: bool) -> bool { !a.is_single() && !b.is_single() && (a == b || (a.is_seen() && b.is_seen()) || (!as_photos && a != .Song && b != .Song)) }
+fn Kind.is_single(k: Kind) -> bool { k == .Alone || k == .Voice }
+fn Kind.is_seen(k: Kind) -> bool { k == .Photo || k == .Film }
+
+/// What a person wants to send: `Ui::PreparedFile`.
+pub struct Item {
+    /// A number of ours, also for its picture in the box.
+    pub id: i64 = 0
+    /// Or only its name, if it has `data`.
+    pub path: str
+    /// A picture or a text that is no file on the disk.
+    pub data: Vec<u8> = []
+    pub name: str
+    pub size: u64
+    pub kind: Kind = .File
+    /// A WebP, which is a sticker when it goes as a file.
+    pub is_sticker: bool = false
+    /// In pixels, or 0 if there is no picture to show.
+    pub w: u32 = 0
+    pub h: u32 = 0
+    /// The first picture of a film, or the cover of a song.
+    still: Vec<u8> = []
+    /// How long a film or a song is, in thousandths of a second.
+    ms: i64 = 0
+    /// Who sings it and what it is called: `FormatSongName`.
+    title: str = ""
+    /// `canSendAsVoice`
+    can_be_voice: bool = false
+    /// `DefaultVideoAsGif`: a short film without sound.
+    is_gif: bool = false
+    /// `isGifv`: the chat has to allow GIFs for it, not videos.
+    is_quiet_h264: bool = false
+    /// Under a spoiler, if it goes as a photo or a video.
+    is_hidden: bool = false
+    /// So many seconds after it is opened it is gone, `ONCE`, or 0: it stays. `PreparedFile::ttlSeconds`
+    ttl: i32 = 0
+    /// Words for this file alone, if it goes as a file: `PreparedFile::caption`.
+    caption: parts.text.Rich = parts.text.Rich {}
+    /// It becomes this ZIP when it goes, and has no `path`: `PreparedFile::archive`.
+    pack: Option<Pack> = .None
+    /// `PreparedFile::selected`. Ask `Tray.picked`.
+    is_picked: bool = false
+}
+/// What the thread found out about files. All of them, or the first that cannot go.
+pub struct Looked { pub at: app.At, pub to: data.Field, pub files: Result<Vec<Item>, Unfit>, photos: Option<bool> = .None, rest: str = "", is_words: bool = false, swaps: i64 = 0, opens: i64 = 0 }
+pub struct Unfit { pub name: str, pub why: Refused }
+
+/// `SendFilesWay`
+@derive(Copy, Eq, Show, std.Json) pub struct Way { pub groups: bool = true, pub photos: bool = true, pub large: bool = false }
+const WAY: disk.Kept<Way> = disk.Kept { name: "files.way", of: .Program, first: Way {} }
+
+/// `kMaxAlbumCount`
+const MOST_IN_ALBUM: u64 = 10
+
+pub struct State {
+    /// At most one for each place.
+    trays: Vec<app.Placed<Tray>> = []
+    over: Option<Over> = .None
+    /// The panel for files is open: which place wants them, and for which chat.
+    asked: Option<(app.At, data.Field)> = .None
+    /// What it chooses takes the place of this file of the box. 0: it is one more.
+    swaps: i64 = 0
+    /// Whether they go as photos, if the person has said it: `overrideSendImagesAsPhotos`.
+    wants_photos: Option<bool> = .None
+    /// The menu of the attach button.
+    attach: Option<Attach> = .None
+}
+struct Tray {
+    /// Where they go: into the chat, or among the messages that go out later.
+    to: data.Field
+    items: Vec<Item> = []
+    /// The message that gets the file, if one is changed.
+    edits: Option<Edits> = .None
+    way: Way
+    /// How it was before the person changed it. Then they can have it so from now on.
+    first: Way
+    remembers: bool = false
+    /// Without a sound.
+    quiet: bool = false
+    /// Goes into the field if the box closes and nothing is sent: `Given`.
+    rest: str = ""
+    caption: parts.writing.State = parts.writing.State {}
+    /// The caption stands above the photos, if it can.
+    is_above: bool = false
+    /// They go without the answer that waits in the field.
+    is_alone: bool = false
+    scroll: f32 = 0.0
+    // From `settle`
+    lines: Vec<Line> = []
+    /// The names of the files that stand in rows, cut to this width for this window.
+    names: Map<i64, parts.text.Short> = Map.new<i64, parts.text.Short>()
+    /// The same for their own words.
+    says: Map<i64, parts.text.Short> = Map.new<i64, parts.text.Short>()
+    gone: Option<Gone> = .None
+    own: Option<Own> = .None
+    /// The photo that is dragged.
+    pull: Option<Pull> = .None
+    menu: Option<Menu> = .None
+    naming: Option<Naming> = .None
+    /// The photo whose seconds are chosen, or 0.
+    timing: i64 = 0
+    /// What they answer.
+    bar: Option<compose.Bar> = .None
+    width: f32 = 0.0
+    host: u64 = 0
+    /// Of all lines, and as much of it as can be seen.
+    size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    room: f32 = 0.0
+}
+
+pub enum Msg {
+    /// Cmd+O. In the box it takes more files, and so does its button.
+    Choose
+    /// The button beside the field.
+    Attach
+    /// This text as a file, instead of the message in the field.
+    Words { text: str }
+    Removed(i64)
+    /// "Undo"
+    Back(i64)
+    Pulled { item: i64, kind: ui.DragKind, x: f32, y: f32 }
+    /// As albums, or one by one.
+    Grouped
+    /// As photos, or as they are.
+    AsFiles
+    Large
+    Remember
+    Hush
+    /// The caption goes above the photos, or below them again.
+    Above
+    /// The name of this file was clicked.
+    Rename(i64)
+    Named(ui.FieldChange)
+    NameDone
+    /// The words of this file are written in the field, until `Written`.
+    Write(i64)
+    Written
+    /// The menu of a file.
+    Offered { item: i64, x: f32, y: f32 }
+    Reached { is_down: bool }
+    Picked(u64)
+    Away
+    Lasts { item: i64, seconds: i32 }
+    /// Cmd+click on a file, or only a click if there is a selection.
+    Pick(i64)
+    /// All of them as one ZIP, or what comes out of each ZIP.
+    Pack
+    Unpack
+    /// The cross at the message that the files answer.
+    Alone
+    Scrolled { by: f32 }
+    Caption(parts.writing.Msg)
+    Send
+    /// Asks when they go out.
+    Wait
+    /// `schedule` knows it.
+    Later(data.Manner)
+    Focus
+    /// Escape, or a click beside the box.
+    Left
+    Closed
+}
+
+fn State.placed(s: State, at: app.At) -> Option<u64> { s.trays.find_index({ x => x.at == at }) }
+/// The box is open: it lies over the whole window.
+pub fn State.is_open(s: State, at: app.At) -> bool { s.placed(at).is_some() }
+pub fn State.has_caption(s: State, at: app.At) -> bool { match s.placed(at) { .Some(i) => s.trays[i].s.has_caption(), .None => false } }
+
+/// `to`: the field at this place.
+pub fn on(mut s: State, mut a: app.Account, p: lng.Pack, to: Option<data.Field>, move msg: Msg, mut out: app.Out) {
+    if msg is .Attach { return s.ask_kind(a.data, p, to, mut out) }
+    if s.on_kinds(a.data, p, to, msg, mut out) { return }
+    if msg is .Choose { return s.choose(a.data, p, to, mut out) }
+    if msg is .Words { text } { return s.take(a.data, p, to, Given.of_words(text), mut out) }
+    let .Some(i) = s.placed(out.at) else { return }
+    let was = s.trays[i].s.way
+    match move msg {
+        .Choose | .Attach | .Words { .. } => {},
+        .Removed(id) => {
+            let .Some(k) = s.trays[i].s.item(id) else { return }
+            if s.trays[i].s.items.len() == 1 { return s.close(mut a, mut out) }
+            a.transfer.disown([id])
+            if (s.trays[i].s.own is .Some(w) && w.item == id) || !s.trays[i].s.written_down(a.data, p, mut out) { s.trays[i].s.give_up() }
+            let is_photo = s.trays[i].s.items[k].kind == .Photo
+            s.trays[i].s.remove(k)
+            // `removeFileWithUndo`
+            out.note_with(app.Note { key: gone_key(out.at), text: (if is_photo { lng.undo_photo_removed } else { lng.undo_file_removed }).now(p).to_owned(), ms: data.UNDO, button: .Some((lng.undo_action.now(p).to_owned(), .Files(out.at, .Back(id)))), has_countdown: true })
+            s.trays[i].s.focus(mut out)
+        },
+        .Back(id) => s.trays[i].s.put_back(mut a, id, p, mut out),
+        .Grouped => s.trays[i].s.turn(a.data, p, Way { groups: !was.groups, ..was }, mut out),
+        .AsFiles => s.trays[i].s.turn(a.data, p, Way { photos: !was.photos, ..was }, mut out),
+        .Large => s.trays[i].s.turn(a.data, p, Way { large: !was.large, ..was }, mut out),
+        .Remember => s.trays[i].s.remembers = !s.trays[i].s.remembers,
+        .Hush => {
+            s.trays[i].s.quiet = !s.trays[i].s.quiet
+            s.trays[i].s.focus(mut out)
+        },
+        .Above => {
+            s.trays[i].s.is_above = !s.trays[i].s.is_above
+            s.trays[i].s.focus(mut out)
+        },
+        .Pulled { item, kind, x, y } => s.trays[i].s.pulled(item, kind, x, y, mut out),
+        .Offered { item, x, y } => s.trays[i].s.offer(a.data, item, x, y, mut out),
+        .Reached { is_down } => s.trays[i].s.reach(a.data, p, is_down),
+        .Picked(n) => if s.trays[i].s.act(mut a, p, n, mut out) is .Some(id) {
+            s.choose(a.data, p, to, mut out)
+            if s.asked is .Some((at, _)) && at == out.at { s.swaps = id }
+        },
+        // The click that has selected it comes here, too.
+        .Rename(id) => if !s.trays[i].s.has_picked() { s.trays[i].s.ask_name(id, mut out) },
+        .Write(id) => if !s.trays[i].s.has_picked() { s.trays[i].s.write(a.data, p, id, mut out) },
+        .Written => if s.trays[i].s.written_down(a.data, p, mut out) { s.trays[i].s.focus(mut out) },
+        .Named(x) => s.trays[i].s.type_name(x),
+        .NameDone => { let _ = s.trays[i].s.name_done(mut out) },
+        .Away => {
+            s.trays[i].s.menu = .None
+            s.trays[i].s.focus(mut out)
+        },
+        .Lasts { item, seconds } => s.trays[i].s.lasts(item, seconds),
+        .Pick(id) => s.trays[i].s.pick(id),
+        .Pack => s.trays[i].s.pack_up(mut a, p, false, mut out),
+        .Unpack => s.trays[i].s.unpack(a.data, mut out),
+        .Alone => {
+            s.trays[i].s.is_alone = true
+            s.trays[i].s.focus(mut out)
+        },
+        .Scrolled { by } => s.trays[i].s.scroll += by,
+        .Caption(m) => {
+            let asks = Vec.new<parts.writing.Ask>()
+            s.trays[i].s.caption.on(m, mut asks)
+            for x in move asks { match move x {
+                .Copy { text } => out.effects.push(.Copy { at: out.at, what: parts.text.copied(text, a.data.me.raw.to_i64(), { id => a.data.hash_of(data.PeerId.user(id)) }) }),
+                .Paste { plain } => out.effects.push(.Take { at: out.at, is_plain: plain }),
+                .Send => if s.trays[i].s.own is .Some(_) { let _ = s.trays[i].s.written_down(a.data, p, mut out) } else { return s.send(i, mut a, p, mut out) },
+                .Link { .. } | .Language { .. } | .Date { .. } | .Menu { .. } | .Suggest { .. } => {},
+            } }
+        },
+        .Send => s.send(i, mut a, p, mut out),
+        .Wait => if s.trays[i].s.can_wait() && !s.trays[i].s.is_fleeting(a.data) { out.schedule(s.trays[i].s.to.room.peer) },
+        .Later(manner) => if s.trays[i].s.can_wait() { s.send(i, mut a, p, mut out, manner) },
+        .Focus => s.trays[i].s.focus(mut out),
+        .Left => if s.trays[i].s.naming is .Some(_) {
+            s.trays[i].s.naming = .None
+            s.trays[i].s.focus(mut out)
+        } else if s.trays[i].s.own is .Some(_) {
+            s.trays[i].s.give_up()
+            s.trays[i].s.focus(mut out)
+        } else if s.trays[i].s.has_picked() { s.trays[i].s.unpick() } else { s.close(mut a, mut out) },
+        .Closed => s.close(mut a, mut out),
+    }
+}
+
+/// `showSlowmodeError`. Nothing that goes out later waits for the pause.
+fn held(d: data.Store, to: data.Field, now: i32) -> Option<data.Ban> { if to.desk == .Chat { d.pause(to.room.peer, now) } else { .None } }
+/// `HistoryWidget::chooseAttach`
+fn State.choose(mut s: State, d: data.Store, p: lng.Pack, to: Option<data.Field>, mut out: app.Out, photos: Option<bool> = .None) {
+    let .Some(to) = to else { return }
+    // One panel at a time. It may hang on another window.
+    if s.asked is .Some((at, _)) { return out.effects.push(.Front { win: at.win(), activate: false }) }
+    if s.placed(out.at) is .None {
+        if d.edited(to) != 0 { if edits_in(d, to) is .None { return out.note(lng.edit_caption_attach.now(p)) } } else {
+            if nothing_goes(d, to.room) is .Some(r) { return out.note(choose.why(.No(.File, r), d, p, to.room.peer)) }
+            if held(d, to, out.date) is .Some(b) { return out.note(choose.why(b, d, p, to.room.peer)) }
+        }
+    }
+    s.asked = .Some((out.at, to))
+    s.swaps = 0
+    s.wants_photos = photos
+    let is_seen = photos == .Some(true) || (d.edited(to) != 0 && d.fits(to) == .Some(.Seen))
+    out.effects.push(.OpenFiles { at: out.at, is_seen })
+}
+
+/// Who waits for files.
+pub fn State.asker(s: State) -> Option<app.At> { match s.asked { .Some((at, _)) => .Some(at), .None => .None } }
+/// No panel came.
+pub fn State.unasked(mut s: State) { s.asked = .None }
+/// The person has chosen these files on the disk, or none.
+pub fn State.chosen(mut s: State, d: data.Store, to: Option<data.Field>, paths: Vec<str>, mut out: app.Out) {
+    let .Some((_, wanted)) = std.mem.replace(mut s.asked, .None) else { return }
+    let .Some(to) = to else { return }
+    if to == wanted && !paths.is_empty() { out.effects.push(.Files(.Look { at: out.at, to, given: Given { paths: if s.swaps == 0 { paths.clone() } else { [paths[0].clone()] }, swaps: s.swaps, photos: s.wants_photos }, has_premium: d.about(d.me).is_premium })) }
+}
+
+/// `confirmSendingFiles`, and `addFiles` if the box is open.
+pub fn looked(mut s: State, mut a: app.Account, p: lng.Pack, to: Option<data.Field>, move x: Looked, mut out: app.Out) {
+    // Another chat stands there now.
+    if to != .Some(x.to) { return }
+    let (to, room) = (x.to, x.to.room)
+    let all = match move x.files {
+        .Ok(all) => all,
+        .Err(e) => return out.note(if x.opens == 0 { why_not(p, e.name, e.why) } else { lng.send_media_invalid_files.now(p).to_owned() }),
+    }
+    // An empty folder. The original says nothing if it was dropped.
+    if all.is_empty() { return out.note(lng.send_media_invalid_files.now(p)) }
+    for i in 0..all.len() { all[i].id = out.random() }
+    if a.data.edited(to) != 0 {
+        if edits_in(a.data, to) is .Some(e) { s.put_in(mut a, p, to, e, all, x.photos, mut out) }
+        return
+    }
+    if x.swaps != 0 {
+        if s.placed(out.at) is .Some(i) { s.swap(i, mut a, p, x.swaps, move all, mut out) }
+        return
+    }
+    if x.opens != 0 {
+        if s.placed(out.at) is .Some(i) { s.trays[i].s.unpacked(mut a, p, x.opens, move all, mut out) }
+        return
+    }
+    let old = match s.placed(out.at) { .Some(i) => s.trays[i].s.items.clone(), .None => [] }
+    let whole = old.clone()
+    whole.append_move(all.clone())
+    // `applySendImagesAsPhotosOverride`
+    if s.placed(out.at) is .Some(i) && x.photos is .Some(photos) && ban(a.data, room, all, .Some(photos)).is_none() { s.trays[i].s.way.photos = photos }
+    let way: Option<Way> = match s.placed(out.at) { .Some(i) => .Some(s.trays[i].s.way), .None => .None }
+    if ban(a.data, room, whole, match way { .Some(w) => .Some(w.photos), .None => .None }) is .Some(b) { return out.note(choose.why(b, a.data, p, room.peer)) }
+    if held(a.data, to, out.date) is .Some(b) { return out.note(choose.why(b, a.data, p, room.peer)) }
+    for x in all { if x.w != 0 { a.transfer.own(x.id, x.path, x.picture()) } }
+    if s.placed(out.at) is .Some(i) {
+        s.trays[i].s.items = move whole
+        return s.trays[i].s.focus(mut out)
+    }
+    let first = out.kept(WAY)
+    // `initSendWay`: what does not go as a photo may go as a file, and the other way.
+    let photos = x.photos ?? first.photos
+    let way = Way { photos: if x.photos != .Some(false) && ban(a.data, room, whole, .Some(photos)).is_some() { !photos } else { photos }, ..first }
+    let t = Tray { to, items: move whole, way, first: Way { photos: if x.photos == .Some(way.photos) { first.photos } else { way.photos }, ..way }, rest: x.rest.clone() }
+    if !x.is_words && a.data.draft(to) is .Some(x) { t.caption.set(x.text) }
+    if t.reply(a.data) is .Some(r) { a.data.want(r.peer, r.id, mut out) }
+    t.focus(mut out)
+    // `ui` does not tell what lies under a dialog that the keyboard is gone.
+    out.effects.push(.Say(.Compose(out.at, .Field(.Blur))))
+    s.trays.push(app.Placed { at: out.at, s: move t })
+}
+/// After `Effect.Take`, for the caption.
+pub fn pasted(mut s: State, d: data.Store, what: mac.Copied, is_plain: bool, at: app.At) {
+    let .Some(i) = s.placed(at) else { return }
+    let t = parts.text.pasted(what, d.me.raw.to_i64(), is_plain)
+    if !t.text.is_empty() { s.trays[i].s.caption.paste(t) }
+}
+
+/// One note for each box: another window can have its own.
+fn gone_key(at: app.At) -> str { "file gone ${at.account} ${at.window}" }
+fn Tray.put_back(mut t: Tray, mut a: app.Account, id: i64, p: lng.Pack, mut out: app.Out) {
+    let .Some(g) = t.gone.clone() else { return }
+    if g.item.id != id { return }
+    t.gone = .None
+    let x = g.item.clone()
+    let all = t.items.clone()
+    let _ = try all.insert(std.num.min(g.at, all.len()), x.clone())
+    t.focus(mut out)
+    // Others came meanwhile, and all of them together may not go.
+    if ban(a.data, t.to.room, all, .Some(t.way.photos)) is .Some(b) { return out.note(choose.why(b, a.data, p, t.to.room.peer)) }
+    if x.w != 0 { a.transfer.own(x.id, x.path, x.picture()) }
+    if t.own is .None { t.unmove(g) }
+    let _ = try t.items.insert(std.num.min(g.at, t.items.len()), move x)
+}
+
+/// `checkWithWay`
+fn Tray.turn(mut t: Tray, d: data.Store, p: lng.Pack, way: Way, mut out: app.Out) {
+    t.focus(mut out)
+    if !t.written_down(d, p, mut out) { return }
+    if ban(d, t.to.room, t.items, .Some(way.photos)) is .Some(b) { return out.note(choose.why(b, d, p, t.to.room.peer)) }
+    t.way = way
+}
+fn Tray.focus(mut t: Tray, mut out: app.Out) {
+    if !t.has_caption() { return }
+    out.focus(out.at.win(), caption_id())
+    t.caption.focus = true
+}
+
+/// The box goes, and the field has the keyboard. It still has its text.
+fn State.close(mut s: State, mut a: app.Account, mut out: app.Out) {
+    let rest = match s.placed(out.at) { .Some(i) => s.trays[i].s.rest.clone(), .None => "" }
+    s.leave(out.at, mut a)
+    out.unnote(gone_key(out.at))
+    out.effects.push(.Say(.Compose(out.at, .Focus)))
+    if !rest.is_empty() { out.effects.push(.Say(.Compose(out.at, .Put { text: move rest }))) }
+}
+/// The place is gone.
+pub fn State.leave(mut s: State, at: app.At, mut a: app.Account) {
+    let .Some(i) = s.placed(at) else { return }
+    a.transfer.disown([x.id for x in s.trays[i].s.items])
+    let _ = s.trays.try_remove(i)
+}
+/// The person has signed out.
+pub fn State.forget(mut s: State, account: u64) {
+    s.trays.retain({ x => x.at.account != account })
+    // The panel is still open, but what it gives is for nobody.
+    if s.asked is .Some((at, _)) && at.account == account { s.asked = .Some((at, data.Room.whole(data.PeerId { raw: 0 }).field())) }
+}
+
+/// As for words: topics have no list of what goes out later.
+fn Tray.can_wait(t: Tray) -> bool { t.to.room.part == .Whole && !t.is_edit() }
+/// `SendFilesBox::send`, `HistoryWidget::sendingFilesConfirmed`
+fn State.send(mut s: State, i: u64, mut a: app.Account, p: lng.Pack, mut out: app.Out, manner: data.Manner = data.Manner {}) {
+    if s.trays[i].s.edits is .Some(e) { return s.save(i, e, mut a, p, mut out) }
+    // A name that is still being typed counts.
+    if !s.trays[i].s.name_done(mut out) || !s.trays[i].s.written_down(a.data, p, mut out) { return }
+    let t = s.trays[i].s.clone()
+    if ban(a.data, t.to.room, t.items, .Some(t.way.photos)) is .Some(b) { return out.note(choose.why(b, a.data, p, t.to.room.peer)) }
+    if manner.at == 0 { if held(a.data, t.to, out.date) is .Some(b) { return out.note(choose.why(b, a.data, p, t.to.room.peer)) } }
+    let caption = if t.has_caption() { parts.text.typed(t.caption.text) } else { parts.text.Rich {} }
+    if manner.at != 0 && t.is_fleeting(a.data) { return out.note(lng.ttl_no_schedule.now(p)) }
+    let over = a.data.caption_over(caption)
+    if over > 0 { return out.note(lng.CaptionLimitReached { count: lng.Count.of(over) }.now(p)) }
+    // The box stays until the time is known.
+    if t.to.desk == .Plans && manner.at == 0 { return out.schedule(t.to.room.peer) }
+    t.keep_way(a.data, mut out)
+
+    let is_slow = a.data.about(t.to.room.peer).rights.is_slow
+    // The server takes what destroys itself into no album.
+    let all = ranges(t.items, Way { groups: t.way.groups && !t.is_fleeting(a.data), ..t.way }, is_slow)
+    // `ShowSendError`: photos and files at once are two messages.
+    if is_slow && all.len() > 1 { return out.note(choose.why(.Slow, a.data, p, t.to.room.peer)) }
+    let groups = Vec.new<Vec<data.Attached>>()
+    for (from, till, _) in all { groups.push([data.Attached { order: t.order(x, a.data, out.date), text: if t.can_name(x) { x.caption.clone() } else { parts.text.Rich {} } } for x in t.items[from..till]]) }
+    let to = t.to.room.peer
+    let messages: u64 = 0
+    for g in groups { messages += g.len() }
+    // The box stays until the person has said yes.
+    let .Some(paid) = a.data.pay([(to, messages)], .Files(out.at, if manner.at == 0 { .Send } else { .Later(manner) }), mut out) else { return }
+    let last = groups.len() - 1
+    // Below an album of photos it says something about all of them, and below files it stands at the end.
+    let k = if all[last].2 { 0 } else { groups[last].len() - 1 }
+    let is_above = t.stands_above() && !caption.text.is_empty()
+    if !caption.text.is_empty() { groups[last][k].text = move caption }
+    let reply = t.reply(a.data)
+    s.leave(out.at, mut a)
+    out.unnote(gone_key(out.at))
+    let _ = data.send_files(mut a.data, t.to.room, groups, reply, mut out, paid.manner(to, data.Manner { quiet: if t.quiet { .Some(true) } else { manner.quiet }, send_as: a.data.names(t.to.room), ..manner }), is_above)
+    out.effects.push(.Say(.Compose(out.at, .Gone)))
+    out.effects.push(.Say(.Chat(out.at, if manner.at == 0 { .Bottom } else { .Plans {} })))
+}
+fn Tray.order(t: Tray, x: Item, d: data.Store, date: i32) -> Order {
+    Order { id: x.id, name: x.name.clone(), path: x.path.clone(), data: x.data.clone(), is_photo: t.way.photos, is_voice: x.kind == .Voice, pack: x.pack.clone(), is_large: t.way.large, is_hidden: x.is_hidden, ttl: if t.can_fade(d, x) { x.ttl } else { 0 }, date, has_premium: d.about(d.me).is_premium }
+}
+/// `ReplyPillHeader`: nobody can answer a message that is deleted. A bot that asks for an answer gets one with files, too.
+fn Tray.reply(t: Tray, d: data.Store) -> Option<data.ReplyTo> {
+    if t.is_alone || t.is_edit() { return .None }
+    if d.draft(t.to) is .Some(x) { if x.reply is .Some(r) { return if d.is_missing(r.peer, r.id) { .None } else { .Some(r.clone()) } } }
+    if t.to.desk == .Chat { d.asked_answer(t.to.room) } else { .None }
+}
+/// `saveSendWaySettings`: only what the person could see, and the rest only if they said so.
+fn Tray.keep_way(t: Tray, d: data.Store, mut out: app.Out) {
+    let was = out.kept(WAY)
+    let now = Way { large: t.way.large, ..was }
+    if t.remembers && t.has_changed() {
+        if t.can_group(d) { now.groups = t.way.groups }
+        if t.can_be_photos(d) { now.photos = t.way.photos }
+    }
+    if now != was { out.keep(WAY, now) }
+}
+fn Tray.has_changed(t: Tray) -> bool { !t.is_edit() && (t.way.groups != t.first.groups || (t.way.photos != t.first.photos && t.items.any({ x => x.kind.is_seen() }))) }
+
+/// `hasGroupOption`
+fn Tray.can_group(t: Tray, d: data.Store) -> bool {
+    if d.about(t.to.room.peer).rights.is_slow { return false }
+    for i in 1..t.items.len() {
+        let (a, b) = (t.items[i - 1].kind, t.items[i].kind)
+        // A film and a file go together only if both go as files, and that is no reason to ask.
+        if a.goes_with(b, true) || (a.goes_with(b, false) && (a == .Photo || b == .Photo)) { return true }
+    }
+    false
+}
+/// `hasSendImagesAsPhotosOption`
+fn Tray.can_be_photos(t: Tray, d: data.Store) -> bool { (t.edits is .None || (t.edits is .Some(e) && e.fits == .Any)) && t.items.any({ x => x.kind.is_seen() }) && (t.items.len() == 1 || !d.about(t.to.room.peer).rights.is_slow) }
+/// `hasSendLargePhotosOption`
+fn Tray.can_be_large(t: Tray) -> bool { t.way.photos && t.items.any({ x => x.kind == .Photo && !x.is_sticker && std.num.max(x.w, x.h) > SIDE }) }
+/// `canMoveCaptionInCurrentSendWay`: one photo or video, or one album of them.
+fn Tray.can_move(t: Tray) -> bool { t.way.photos && t.has_caption() && t.items.len() <= MOST_IN_ALBUM && (t.items.len() == 1 || t.way.groups) && t.items.all({ x => x.kind.is_seen() }) }
+fn Tray.stands_above(t: Tray) -> bool { t.is_above && t.can_move() }
+/// `canAddCaption`
+fn Tray.has_caption(t: Tray) -> bool {
+    if t.items.is_empty() { return false }
+    if t.own is .Some(_) { return true }
+    let x = t.items[t.items.len() - 1]
+    !(std.text.ascii_lower_str(x.name).ends_with(".tgs") || (x.is_sticker && !t.way.photos))
+}
+
+/// What goes together, from and till, and whether as photos: `GroupRanges`. What is no album goes alone. `is_slow`: a chat that takes one message at a time.
+fn ranges(items: Vec<Item>, way: Way, is_slow: bool) -> Vec<(u64, u64, bool)> {
+    let out = Vec.new<(u64, u64, bool)>()
+    let from: u64 = 0
+    for i in 1..=items.len() {
+        if i < items.len() && (way.groups || is_slow) && i - from < MOST_IN_ALBUM && items[from].kind.goes_with(items[i].kind, way.photos) { continue }
+        out.push((from, i, items[from].kind.is_seen() && way.photos))
+        from = i
+    }
+    out
+}
+
+/// `FileRestrictionError`. `as_photos`: nobody has said it yet.
+fn ban(d: data.Store, room: data.Room, items: Vec<Item>, as_photos: Option<bool>) -> Option<data.Ban> {
+    let as_photos = as_photos
+    if d.about(room.peer).rights.is_slow && items.len() > 1 {
+        // `canBeSentInSlowmodeWith`
+        let has_film = items.any({ x => x.kind == .Film })
+        if items.len() > MOST_IN_ALBUM || items.any({ x => !items[0].kind.goes_with(x.kind, false) || (has_film && !x.kind.is_seen()) }) { return .Some(.Slow) }
+        if items.any({ x => x.is_sticker }) {
+            if as_photos == .Some(false) { return .Some(.Slow) }
+            as_photos = .Some(true)
+        }
+    }
+    let photos = d.refusal_in(room, .Photo)
+    for x in items {
+        if x.kind == .Alone { continue }
+        let sort = if x.is_sticker { data.Sort.Sticker } else if x.kind == .Voice { data.Sort.Voice } else if x.kind == .Song { data.Sort.Music } else if x.kind == .Film { if x.is_quiet_h264 { data.Sort.Gif } else { data.Sort.Video } } else { data.Sort.File }
+        let other = d.refusal_in(room, sort)
+        if x.kind != .Photo { if other is .Some(r) { return .Some(.No(sort, r)) } } else if as_photos == .Some(true) { if photos is .Some(r) { return .Some(.No(.Photo, r)) } } else if other is .Some(r) {
+            if as_photos == .Some(false) || photos.is_some() { return .Some(if x.is_sticker || photos.is_none() { .No(sort, r) } else { match photos { .Some(r) => .No(.Photo, r), .None => .No(sort, r) } }) }
+        }
+    }
+    .None
+}

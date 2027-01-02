@@ -1,0 +1,130 @@
+/// Lays the field out and draws it.
+namespace parts.writing
+
+const PAD_X: f32 = 12.0
+const PAD_Y: f32 = 9.0
+const SIZE: f32 = 14.0
+/// The side of a custom emoji.
+const EMOJI: f32 = 20.0
+
+/// Lays the text out for a width and keeps the caret in sight. The field grows with its text up to `most`. Runs after
+/// every change. `host` is the `host_handle()` of the window.
+pub fn State.settle(mut s: State, host: u64, w: f32, most: f32 = 200.0) needs { parts.text.Shaper } {
+    let shown = s.text.clone()
+    if s.half.len() > 0 {
+        let h = parts.text.plain(s.half)
+        h.mark(0, s.half.len(), .Underline)
+        let _ = put(mut shown, s.to, s.to, h, true)
+    }
+    // Another window measures anew: before the first one there are no fonts.
+    let same = s.host == host && s.shown == shown && s.laid.lines.len() > 0
+    s.host = host
+    if !same {
+        // The whole text each time: 4,096 letters take about a millisecond.
+        s.laid = parts.text.Laid { shaped: parts.text.shape(host, shown, SIZE, EMOJI), editing: true }
+        s.shown = move shown
+    }
+    let open = s.near()
+    if !same || w != s.size.w || open != s.open {
+        s.laid.fit(s.shown, w - PAD_X * 2.0, ui.Size { w: 0.0, h: 0.0 }, open)
+        s.open = move open
+    }
+    s.size = ui.Size { w, h: std.num.min(s.laid.h + PAD_Y * 2.0, most) }
+    let room = s.size.h - PAD_Y * 2.0
+    if s.follow {
+        let c = s.laid.caret(s.caret()).1
+        if c.y < s.scroll { s.scroll = c.y }
+        if c.y + c.h > s.scroll + room { s.scroll = c.y + c.h - room }
+        s.follow = false
+    }
+    s.scroll = std.num.clamp(s.scroll, 0.0, s.way())
+}
+/// How far the text can go up.
+fn State.way(s: State) -> f32 { std.num.max(0.0, s.laid.h - s.size.h + PAD_Y * 2.0) }
+/// Whether the wheel moves the text.
+fn State.rolls(s: State, dy: f32) -> bool { std.num.clamp(s.scroll + dy, 0.0, s.way()) != s.scroll }
+
+/// The folded quotes that the caret or the selection touches. They are shown open.
+priv fn State.near(s: State) -> Vec<u32> {
+    let (a, b) = if s.half.len() > 0 { (s.caret(), s.caret()) } else { s.span() }
+    let out: Vec<u32> = []
+    for k in 0..s.shown.marks.len() {
+        let m = s.shown.marks[k]
+        if m.kind is .Quote { folded: true } && m.from <= b && a <= m.to { out.push(k.to_u32()) }
+    }
+    out
+}
+
+/// The caret in the shown text, which has the unfinished word in it.
+priv fn State.caret(s: State) -> u64 { if s.half.len() > 0 { s.to + s.half_caret } else { s.to } }
+
+/// Where the caret is in the field.
+pub fn State.caret_rect(s: State) -> ui.Rect {
+    let c = s.laid.caret(s.caret()).1
+    ui.Rect.new(c.x + PAD_X, c.y + PAD_Y - s.scroll, c.w, c.h)
+}
+
+/// For `Window.set_ime_cursor` after each turn, with the place of the field in the window. `ui` does this for its own
+/// fields only, and without it the system sends no composition.
+pub fn State.ime(s: State, x: f32, y: f32) -> ui.ImeCursor {
+    if !s.focus { return ui.ImeCursor.inactive() }
+    let c = s.caret_rect()
+    let (a, b) = s.span()
+    let n = s.text.text.len()
+    ui.ImeCursor.at(ui.Rect.new(x + c.x, y + c.y, c.w, c.h), ui.edit_utf16(s.text.text, 0, n, a), ui.edit_utf16(s.text.text, 0, n, b))
+}
+
+@derive(Copy)
+pub struct Colors { pub ink: parts.text.Ink, pub hint: ui.Color, pub caret: ui.Color }
+
+/// Draws the text and the caret, not the box around them. `hint` stands in the empty field. `picture` draws a custom
+/// emoji into a box of its size.
+pub fn draw(s: State, colors: Colors, hint: str, mut v: ui.View<Msg>, picture: |parts.text.Spot, mut ui.View<Msg>| -> ()) {
+    v.stack("field", ui.Box { w: .Fixed { pt: s.size.w }, h: .Fixed { pt: s.size.h }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.stack("in", ui.Box.fixed(s.size.w, s.size.h)) { mut v =>
+            let (a, b) = if s.half.len() > 0 { (0u64, 0u64) } else { s.span() }
+            let y = PAD_Y - s.scroll
+            parts.text.paint(mut v, s.shown, s.laid, colors.ink, parts.text.Look { x: PAD_X, y, from: a, to: b, shown: true, veil: true })
+            if s.shown.text.is_empty() {
+                let _ = v.paint_text(hint, ui.PaintText { at: ui.Rect.new(PAD_X, y, s.size.w - PAD_X * 2.0, SIZE * 1.5), color: colors.hint, font: ui.Font { size_pt: SIZE } })
+            }
+            let spots = s.laid.emoji(s.shown)
+            for k in 0..spots.len() {
+                let p = spots[k]
+                let (x, top) = (p.at.x + PAD_X, p.at.y + y)
+                if top + p.at.h < 0.0 || top > s.size.h { continue }
+                place(mut v, "e$k", ui.Rect.new(x, top, p.at.w, p.at.h)) { mut v => picture(p, mut v) }
+            }
+            if s.focus && a == b {
+                let c = s.caret_rect()
+                place(mut v, "caret", ui.Rect.new(c.x, c.y, 2.0, c.h)) { mut v =>
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 2.0, 1.5, c.h - 3.0), fill: colors.caret })
+                }
+            }
+        }
+    }
+    v.describe_label(hint)
+    v.describe(0, s.shown.text)
+    v.on_input(  ) { move e =>
+        match move e.kind {
+            .Down { button, clicks } => if button is .Left { .Send(.Down { x: e.x, y: e.y, clicks, extend: e.mods.shift }) } else { .Send(.Right { x: e.x, y: e.y }) }
+            .Move => .Send(.Move { x: e.x, y: e.y })
+            .Up { .. } => .Send(.Up)
+            // What is around it scrolls when the text cannot.
+            .Wheel { dy, .. } => if s.rolls(dy) { .Send(.Wheel { dy }) } else { .Pass }
+            .Key { key, .. } => if s.wants(key, e.mods) { .Send(.Key { key, mods: e.mods }) } else { .Pass }
+            .Text { text } => .Send(.Text { text: move text })
+            .Composing { text, caret } => .Send(.Half { text: move text, caret })
+            .Focus => .Send(.Focus)
+            .Blur => .Send(.Blur)
+            _ => .Pass
+        }
+    }
+}
+
+/// A box at a place in the open one. A box may not lie outside, so what is above the field is cut by its padding.
+priv fn place(mut v: ui.View<Msg>, id: str, at: ui.Rect, inside: |mut ui.View<Msg>| -> ()) {
+    v.stack(id, ui.Box { w: .Fixed { pt: at.x + at.w }, h: .Fixed { pt: at.y + at.h }, pad: ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.stack("in", ui.Box.fixed(at.w, at.h)) { mut v => inside(mut v) }
+    }
+}

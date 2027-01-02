@@ -1,0 +1,275 @@
+/// One's own page in the settings: settings/sections/settings_information.cpp.
+/// Still to come: removing the photo, the birthday and the channel.
+namespace own
+
+pub struct State {
+    /// The box for the name.
+    naming: Option<Naming> = .None
+    link: Option<Link> = .None
+    /// Of the page that is seen.
+    bio: Option<Bio> = .None
+    saving: Vec<Saving> = []
+}
+struct Naming { at: app.At, first: ui.TextField, last: ui.TextField, wrong: Option<contacts.Part> = .None, ticket: u64 = 0 }
+struct Bio {
+    account: u64
+    field: ui.TextField = ui.TextField {}
+    /// As the server has it.
+    was: str = ""
+    /// Something was typed, and the server has not heard of it yet.
+    is_new: bool = false
+}
+/// A bio on its way.
+struct Saving { account: u64, ticket: u64, text: str }
+
+pub enum Msg {
+    /// The box for the name, and what happens in it.
+    Name
+    First(ui.FieldChange)
+    Last(ui.FieldChange)
+    Entered(contacts.Part)
+    Save
+    Closed
+    Link(LinkMsg)
+    Bio(ui.FieldChange)
+    /// The person has typed nothing for a while, or has pressed Enter.
+    Rested
+    /// The big face.
+    Face
+    /// The box for the photo is gone.
+    Back
+    /// Asks for the bio that the server has refused.
+    Again
+}
+pub enum Then {
+    Named(net.For<tl.User>, app.At, (str, str))
+    Told(net.For<tl.User>, str)
+    Link(LinkThen)
+}
+
+fn panel() -> ui.Id { ui.Id.root().child("window").child("own-name").child("center").child("middle").child("panel") }
+fn field_id(x: contacts.Part) -> ui.Id { panel().child(if x == .Last { "last" } else { "first" }).child("field") }
+fn page_id() -> ui.Id { settings.page_id("own").child("all") }
+fn photo_id() -> ui.Id { page_id().child("who").child("photo").child("corner").child("set").child("action") }
+fn name_id() -> ui.Id { page_id().child("name").child("choose") }
+
+pub fn on(mut s: State, mut d: data.Store, p: lng.Pack, move m: Msg, mut out: app.Out) {
+    match move m {
+        .Name => {
+            if out.is_frozen(d) { return }
+            let a = d.about(d.me)
+            s.naming = .Some(Naming { at: out.at, first: contacts.filled(a.short), last: contacts.filled(a.last) })
+            out.focus(out.at.win(), field_id(contacts.parts_of(p)[0]))
+        },
+        .Bio(k) => {
+            let .Some(b) = move std.mem.replace(mut s.bio, .None) else { return }
+            let was = b.field.clone()
+            if b.field.apply_change(k) is .Changed {
+                let n = folders.letters(b.field.value).to_i64()
+                if n > d.longest_bio() * 2 && n > folders.letters(was.value).to_i64() { b.field = move was }
+                b.is_new = b.field.value != b.was
+                // `kSaveBioTimeout`
+                if b.is_new { out.later("bio", 1000, .Own(out.at, .Rested)) }
+            }
+            s.bio = .Some(move b)
+        },
+        .Rested => s.tell(mut out),
+        .Again => d.want_full(d.me, mut out),
+        // The same box is there for groups, when this page is not.
+        .Back => if s.bio is .Some(b) && b.account == out.at.account && out.at.win() == .Main { out.focus(.Main, photo_id()) },
+        .Face => transfer.show_face(d, d.me, mut out),
+        .Link(x) => s.on_link(move x, d, mut out),
+        m => s.on_naming(move m, mut d, p, mut out),
+    }
+}
+/// `ApiWrap::saveSelfBio`. The newest text wins.
+fn State.tell(mut s: State, mut out: app.Out) {
+    let .Some(b) = move std.mem.replace(mut s.bio, .None) else { return }
+    if b.is_new {
+        b.is_new = false
+        s.send(b.account, clean(b.field), mut out)
+    }
+    s.bio = .Some(move b)
+}
+fn State.send(mut s: State, account: u64, text: str, mut out: app.Out) {
+    if s.saving.find_index({ x => x.account == account }) is .Some(i) {
+        if s.saving[i].text == text { return }
+        out.cancel(s.saving[i].ticket)
+        let _ = s.saving.try_remove(i)
+    }
+    let ticket = out.ask(tl.rpc.account.UpdateProfile { about: .Some(tl.Str.of(text)) }) { f => .Own(.Told(f, text.clone())) }
+    s.saving.push(Saving { account, ticket, text: text.clone() })
+}
+/// `TextUtilities::PrepareForSending`
+fn clean(f: ui.TextField) -> str { parts.text.outgoing(parts.text.plain(f.value)).text }
+
+fn State.on_naming(mut s: State, move m: Msg, mut d: data.Store, p: lng.Pack, mut out: app.Out) {
+    let .Some(x) = move std.mem.replace(mut s.naming, .None) else { return }
+    match move m {
+        .First(k) => if contacts.typed(mut x.first, k) { x.wrong = .None },
+        .Last(k) => if contacts.typed(mut x.last, k) { x.wrong = .None },
+        .Entered(part) => {
+            let order = contacts.parts_of(p)
+            if part == order[0] { out.focus(x.at.win(), field_id(order[1])) } else { x.save(p, mut out) }
+        },
+        .Save => x.save(p, mut out),
+        .Closed => return out.focus(.Main, name_id()),
+        _ => {},
+    }
+    s.naming = .Some(move x)
+}
+/// `EditNameBox::save`
+fn Naming.save(mut x: Naming, p: lng.Pack, mut out: app.Out) {
+    if x.ticket != 0 { return }
+    let (first, last) = (clean(x.first), clean(x.last))
+    if first.is_empty() && last.is_empty() { return x.refuse(contacts.parts_of(p)[0], mut out) }
+    if first.is_empty() { first = std.mem.replace(mut last, "") }
+    let at = x.at
+    x.ticket = out.try_ask(tl.rpc.account.UpdateProfile { first_name: .Some(tl.Str.of(first)), last_name: .Some(tl.Str.of(last)) }) { f => .Own(.Named(f, at, (first.clone(), last.clone()))) }
+}
+fn Naming.refuse(mut x: Naming, part: contacts.Part, mut out: app.Out) {
+    x.wrong = .Some(part)
+    out.focus(x.at.win(), field_id(part))
+}
+
+pub fn got(mut s: State, mut d: data.Store, p: lng.Pack, then: Then, a: net.Answer, mut out: app.Out) { match then {
+    .Link(x) => s.got_link(mut d, p, x, a, mut out),
+    .Told(f, text) => {
+        let _ = s.saving.retain({ x => x.ticket != f.id })
+        // `fail`: the field keeps what was typed, and nobody is told.
+        if move (try a.read(f)).ok() is .Some(user) { d.saved_bio(move user, text) }
+    },
+    .Named(f, at, name) => {
+        let answer = try a.read(f)
+        let is_open = s.naming is .Some(x) && x.ticket == f.id
+        let error: Option<str> = match move answer {
+            .Ok(user) => {
+                d.add_people([move user], [])
+                .None
+            },
+            .Err(e) => .Some(e.what.clone()),
+        }
+        if error == .Some("NAME_NOT_MODIFIED") {
+            d.has_own_name(name.0, name.1)
+            error = .None
+        }
+        if !is_open { return }
+        let .Some(why) = error else {
+            s.naming = .None
+            return out.focus(at.win(), name_id())
+        }
+        if move std.mem.replace(mut s.naming, .None) is .Some(x) {
+            x.ticket = 0
+            match why {
+                "FIRSTNAME_INVALID" => x.refuse(.First, mut out),
+                "LASTNAME_INVALID" => x.refuse(.Last, mut out),
+                _ => {
+                    if why.starts_with("FLOOD_WAIT_") { out.note(lng.flood_error.now(p)) }
+                    out.focus(at.win(), field_id(.First))
+                },
+            }
+            s.naming = .Some(move x)
+        }
+    },
+} }
+
+/// `seen`: the account whose page is on the screen.
+pub fn settle(mut s: State, seen: Option<u64>, mut all: Vec<app.Account>, mut out: app.Out) {
+    let here = out.at
+    if s.naming is .Some(x) && seen != .Some(x.at.account) { s.naming = .None }
+    if s.link is .Some(x) && seen != .Some(x.at.account) { s.link = .None }
+    if s.bio is .Some(b) && seen != .Some(b.account) {
+        // What was typed is not lost with the page.
+        out.at = app.At { account: b.account }
+        s.tell(mut out)
+        s.bio = .None
+    }
+    if seen is .Some(i) {
+        out.at = app.At { account: i }
+        if s.bio is .None {
+            let me = all[i].data.me
+            all[i].data.want_full(me, mut out)
+            s.bio = .Some(Bio { account: i })
+        }
+        let me = all[i].data.me
+        all[i].data.want_face(me, mut out)
+        let now = all[i].data.own_bio() ?? ""
+        if move std.mem.replace(mut s.bio, .None) is .Some(b) {
+            if b.was != now {
+                // Another device has changed it, or it is here only now. Words that the person is typing stay.
+                if b.field.value == b.was { b.field.set(now) }
+                b.was = move now
+            }
+            s.bio = .Some(move b)
+        }
+    }
+    out.at = here
+}
+pub fn State.forget(mut s: State, account: u64) {
+    if s.naming is .Some(x) && x.at.account == account { s.naming = .None }
+    if s.link is .Some(x) && x.at.account == account { s.link = .None }
+    if s.bio is .Some(b) && b.account == account { s.bio = .None }
+    s.saving.retain({ x => x.account != account })
+}
+
+/// The page.
+pub fn draw(a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let (d, t) = (a.data(at), a.look.colors())
+    v.scroll("own", ui.Box { h: .Hug, max_h: settings.room(a) }) { mut v => v.col("all", ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+        v.col("who", ui.Box { h: .Hug, align: .Center, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 16.0 } }) { mut v => v.stack("photo", ui.Box.fixed(FACE + 2.0 * BESIDE, FACE)) { mut v =>
+            v.row("middle", ui.Box { h: .Fill, justify: .Center }) { mut v => transfer.big_face(a, at, d.me, "face", FACE, .Own(at, .Face), mut v, mut seen) }
+            v.col("corner", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End }) { mut v => ui.kit.icon_button(mut v, "set", lng.profile_set_photo_for.now(a.pack), "camera", .Md, .Secondary, a.look.kit(), .Portrait(at, .Pick(.Of(d.me)))) }
+        } }
+        settings.valued("name", lng.settings_name_label, .Some(d.name(d.me).to_owned()), .Own(at, .Name), a, mut v)
+        let link = d.username(d.me)
+        settings.valued("username", lng.settings_username_label, if d.own_phone() is .None { .None } else if link.is_empty() { .Some(lng.settings_username_add.now(a.pack).to_owned()) } else { .Some("@$link") }, .Own(at, .Link(.Open)), a, mut v)
+        // Nobody writes over a bio that is not here yet.
+        if d.own_bio() is .None {
+            v.row("wait", ui.Box { h: .Fixed(FIELD + 16.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                if d.lacks_own_bio() { ui.kit.button(mut v, "again", lng.bot_download_retry.now(a.pack), ui.kit.ButtonStyle {}, a.look.kit(), .Own(at, .Again)) } else { ui.kit.skeleton(mut v, "line", .Fixed(160.0), .Fixed(10.0), 5.0, a.look.kit()) }
+            }
+        } else if a.own.bio is .Some(b) {
+            let left = d.bio_limit() - folders.letters(b.field.value).to_i64()
+            v.stack("bio", ui.Box { h: .Fixed(FIELD + 16.0), pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+                let id = v.scope_id().child("field")
+                let look = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets { left: 10.0, top: 6.0, right: 44.0, bottom: 6.0 }, radius: 6.0, focus_for: id, bg: .Some(t.bg), border_w: 1.0, border: .Some(if left < 0 { a.look.tint(.Danger) } else { t.border }) })
+                v.text_field("field", lng.bio_placeholder.now(a.pack), b.field, ui.FieldSpec { w: .Fill, h: .Fixed(FIELD), style: look }) { move k => .Own(at, .Bio(move k)) }
+                v.on_key(.Enter, ui.Mods {}, .Own(at, .Rested))
+                v.row("room", ui.Box { h: .Fixed(FIELD), align: .Center, justify: .End, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    v.decorative()
+                    v.text("left", "$left", v.style(ui.Style { font: ui.Font { size_pt: 11.5, face: ui.FACE_REGULAR, tabular_digits: true }, color: .Some(if left < 0 { a.look.tint(.Danger) } else { t.muted }) }))
+                }
+            }
+        }
+    } }
+}
+const FIELD: f32 = 32.0
+const FACE: f32 = 96.0
+/// The button for the photo stands out from it by this, so that it leaves the letters free.
+const BESIDE: f32 = 10.0
+
+/// Over the window.
+pub fn draw_over(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    draw_link(s, a, at, mut v)
+    let .Some(x) = s.naming else { return }
+    if x.at != at { return }
+    let p = a.pack
+    let kit = a.look.kit()
+    ui.kit.dialog(mut v, "own-name", true, lng.edit_self_title.now(p), kit, .Own(at, .Closed)) { mut v =>
+        let order = contacts.parts_of(p)
+        for i in 0..2 {
+            let part = order[i]
+            let (key, name) = if part == .Last { ("last", lng.signup_lastname) } else { ("first", lng.signup_firstname) }
+            v.stack(key, ui.Box { h: .Fixed(FIELD) }) { mut v =>
+                let look = contacts.field_look(field_id(part), x.wrong == .Some(part), false, a, mut v)
+                v.text_field("field", name.now(p), if part == .Last { x.last } else { x.first }, ui.FieldSpec { w: .Fill, h: .Fixed(FIELD), style: look }) { move k => .Own(at, if part == .Last { .Last(move k) } else { .First(move k) }) }
+                v.on_key(.Enter, ui.Mods {}, .Own(at, .Entered(part)))
+                v.on_key(.Escape, ui.Mods {}, .Own(at, .Closed))
+            }
+        }
+        v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "cancel", lng.cancel.now(p), ui.kit.ButtonStyle {}, kit, .Own(at, .Closed))
+            ui.kit.button(mut v, "save", lng.settings_save.now(p), ui.kit.ButtonStyle { kind: .Primary, disabled: x.ticket != 0 }, kit, .Own(at, .Save))
+        }
+    }
+}

@@ -1,0 +1,430 @@
+/// Asks for what is missing: the state of the account, its difference, and that of each channel (`api/api_updates.cpp`).
+/// Still to come: the hint about the newest message that `updateChannelTooLong` can have.
+namespace data
+
+struct Progress {
+    qts: i32 = 0
+    seq: i32 = 0
+    date: i32 = 0
+    /// Whole packets that came too early, by `seq`.
+    early: Vec<(i32, tl.Updates)> = []
+    /// When to ask for the difference because a packet is missing, or because somebody wrote in a channel we do not know. 0: not.
+    seq_at: u64 = 0
+    unknown_at: u64 = 0
+    /// When to see if the server is still there.
+    quiet_at: u64 = 0
+    /// When it last said something, by the date: that also counts the time asleep.
+    heard_date: i32 = 0
+    /// The timer that runs.
+    timer_at: u64 = 0
+    /// Messages that came before the first state, with their points. Later there is no such list.
+    dropped: Option<Vec<(PeerId, i32)>> = .Some([])
+    /// `getState` failed.
+    is_refused: bool = false
+    /// Load the chats once more behind the difference: `_repeatStartPending`.
+    is_repeating: bool = false
+    /// The request for the SIM check, and whether one was passed.
+    sim: u64 = 0
+    is_sim_clear: bool = false
+}
+
+/// The place of the account in `counters`. All others are channels.
+const ACCOUNT: PeerId = PeerId { raw: 0 }
+
+/// `kChannelGetDifferenceLimit`
+const DIFFERENCE: i32 = 100
+/// `kWaitForChannelGetDifference`
+const POLL: u64 = 1000
+/// `kNoUpdatesTimeout`
+const QUIET: u64 = 60_000
+
+/// `ChannelDifferenceRequest`
+@derive(Copy, Eq) enum Why { Unknown, GapOrPoll, AfterFail }
+
+fn Store.counter(mut d: Store, who: PeerId) -> u64 {
+    if d.counters.find(who) is .Some(i) { return i }
+    d.counters.put(who, Points {})
+}
+fn Store.is_asking(d: Store, who: PeerId) -> bool { match d.counters.get(who) { .Some(p) => p.is_asking, .None => false } }
+
+/// The account is signed in and there is a connection to come: `Updates::Updates`.
+pub fn Store.start(mut d: Store, mut out: app.Out) {
+    d.ask_config(mut out)
+    d.ask_offered(mut out)
+    d.read_stickers(mut out)
+    d.ask_moving(mut out)
+    let i = d.counter(ACCOUNT)
+    d.counters.items[i].set_asking(true)
+    d.ask_state(mut out)
+    d.ask_sim(mut out)
+    d.ask_defaults(mut out)
+    d.load_drafts(out)
+    d.load_hidden_pins(out)
+    // `Dialogs::Widget` asks as soon as it is there.
+    d.load_chats(mut out)
+    if !d.folders.is_loaded { d.load_folders(false, mut out) }
+    d.ask_terms(mut out)
+    d.read_unsure(mut out)
+}
+
+/// `mtpNewSessionCreated`: the server forgot what it had to tell us.
+pub fn Store.new_session(mut d: Store, mut out: app.Out) {
+    d.tried.clear()
+    d.progress.seq = 0
+    d.ask_difference(ACCOUNT, .Unknown, mut out)
+    d.ask_sim(mut out)
+}
+/// Our own side began again.
+pub fn Store.session_reset(mut d: Store, mut out: app.Out) { d.ask_difference(ACCOUNT, .Unknown, mut out) }
+
+/// A chat is shown in a window: `addActiveChat`. Call it once for each window, and `unwatch` when it is gone.
+pub fn Store.watch(mut d: Store, peer: PeerId, mut out: app.Out) {
+    d.watched.push(peer)
+    d.emojis.lost.clear()
+    // What the full info said while nobody looked.
+    if d.full.get(peer) is .Some(f) && f.pinned != 0 { d.ask_pin(peer, f.pinned, mut out) }
+    d.keep_open(peer)
+    if peer.is_channel() { d.poll(peer, .Some(POLL), mut out) }
+}
+pub fn Store.unwatch(mut d: Store, peer: PeerId, mut out: app.Out) {
+    if d.watched.find_index({ x => x == peer }) is .Some(i) { let _ = d.watched.try_remove(i) }
+    if !d.watched.contains(peer) { d.folders.open.retain({ p => p != peer }) }
+    if peer.is_channel() && !d.watched.contains(peer) { d.poll(peer, .None, mut out) }
+}
+fn Store.poll(mut d: Store, who: PeerId, ms: Option<u64>, mut out: app.Out) {
+    let i = d.counter(who)
+    d.counters.items[i].poll(ms, out.now)
+    d.wind(who, mut out)
+}
+
+/// Counts points and applies what they set free.
+fn Store.arrived(mut d: Store, who: PeerId, pts: i32, count: i32, move a: Arrival, mut out: app.Out) {
+    let i = d.counter(who)
+    let free = d.counters.items[i].arrived(pts, count, move a, out.now)
+    if !d.counters.items[i].is_waiting { d.gap_over(who, false, mut out) }
+    d.wind(who, mut out)
+    for u in free { d.change(u, mut out) }
+}
+
+// -- Time
+
+/// Sees to it that `on_time` is called for this one.
+fn Store.wind(mut d: Store, who: PeerId, mut out: app.Out) {
+    let p = d.counters.items[d.counter(who)]
+    if (p.late_at != 0 || p.again_at != 0) && !d.timed.contains(who) { d.timed.push(who) }
+    d.set_timer(mut out)
+}
+
+/// One timer for everything here. It may ring for nothing, but never too late.
+fn Store.set_timer(mut d: Store, mut out: app.Out) {
+    let next: u64 = 0
+    let all: Vec<u64> = [d.progress.seq_at, d.progress.unknown_at, d.progress.quiet_at]
+    for who in d.timed { if d.counters.get(who) is .Some(p) {
+        all.push(p.late_at)
+        all.push(p.again_at)
+    } }
+    for t in all { if t != 0 && (next == 0 || t < next) { next = t } }
+    if next == 0 || (d.progress.timer_at != 0 && d.progress.timer_at <= next) { return }
+    d.progress.timer_at = next
+    out.later("difference", if next > out.now { (next - out.now + MS - 1) / MS } else { 0 }, .Data(out.at, .Difference))
+}
+
+fn is_due(at: u64, now: u64) -> bool { at != 0 && at <= now }
+
+fn Store.on_time(mut d: Store, mut out: app.Out) {
+    d.progress.timer_at = 0
+    if is_due(d.progress.seq_at, out.now) || is_due(d.progress.unknown_at, out.now) {
+        d.progress.seq_at = 0
+        if is_due(d.progress.unknown_at, out.now) { d.progress.unknown_at = 0 }
+        d.ask_difference(ACCOUNT, .Unknown, mut out)
+    }
+    if is_due(d.progress.quiet_at, out.now) {
+        d.progress.quiet_at = 0
+        out.effects.push(.Ping { account: out.at.account })
+    }
+    for who in std.mem.replace(mut d.timed, []) {
+        let i = d.counter(who)
+        if is_due(d.counters.items[i].again_at, out.now) {
+            d.counters.items[i].again_at = 0
+            d.counters.items[i].set_asking(false)
+            d.ask_difference(who, .AfterFail, mut out)
+        }
+        if is_due(d.counters.items[i].late_at, out.now) { d.ask_difference(who, .GapOrPoll, mut out) }
+        d.wind(who, mut out)
+    }
+    d.set_timer(mut out)
+}
+
+/// Something came from the server.
+fn Store.heard(mut d: Store, mut out: app.Out) {
+    d.progress.quiet_at = out.now + QUIET * MS
+    d.progress.heard_date = out.date
+    d.set_timer(mut out)
+}
+
+/// `checkLastUpdate`: a person came back, maybe after the computer slept. Asks at once if the server is still there.
+pub fn Store.check_quiet(mut d: Store, mut out: app.Out) {
+    if d.progress.heard_date == 0 || out.date.to_i64() <= d.progress.heard_date.to_i64() + (QUIET / 1000).to_i64() { return }
+    d.progress.heard_date = out.date
+    out.effects.push(.Ping { account: out.at.account })
+}
+
+// -- Requests
+
+fn Store.ask_state(mut d: Store, mut out: app.Out) {
+    let is_second = std.mem.replace(mut d.progress.is_refused, false)
+    let _ = out.ask(tl.rpc.updates.GetState {}) { f => .Data(.State(f, is_second)) }
+}
+
+/// Tells the journal how long something was missing.
+fn Store.gap_over(mut d: Store, who: PeerId, is_asked: bool, mut out: app.Out) {
+    let since = std.mem.replace(mut d.counters.items[d.counter(who)].missing, 0)
+    if since != 0 { out.journal.push(.Gap { ms: (out.now - std.num.min(since, out.now)) / MS, is_asked, is_channel: who != ACCOUNT }) }
+}
+/// Tells the journal how long the difference took. Those of channels come all the time, so only the slow ones.
+fn Store.difference_over(mut d: Store, who: PeerId, has_failed: bool, mut out: app.Out) {
+    let since = std.mem.replace(mut d.counters.items[d.counter(who)].asked, 0)
+    if since == 0 { return }
+    let ms = (out.now - std.num.min(since, out.now)) / MS
+    if who == ACCOUNT || has_failed || ms.to_i64() >= journal.SLOW { out.journal.push(.Ended { ms, is_channel: who != ACCOUNT, has_failed }) }
+}
+
+/// `getDifference` and `getChannelDifference`. Does nothing while an answer is on its way.
+fn Store.ask_difference(mut d: Store, who: PeerId, why: Why, mut out: app.Out) {
+    let i = d.counter(who)
+    d.counters.items[i].late_at = 0
+    if d.counters.items[i].is_asking { return }
+    let pts = d.counters.items[i].current()
+    d.gap_over(who, true, mut out)
+    if who == ACCOUNT {
+        d.counters.items[i].asked = out.now
+        out.journal.push(.Began)
+        d.progress.early = []
+        d.progress.seq_at = 0
+        d.progress.quiet_at = 0
+        d.counters.items[i].again_at = 0
+        d.counters.items[i].set_asking(true)
+        let _ = out.ask(tl.rpc.updates.GetDifference { pts, date: d.progress.date, qts: d.progress.qts }) { f => .Data(.Difference(f)) }
+        return
+    }
+    if pts <= 0 { return }
+    d.counters.items[i].again_at = 0
+    d.counters.items[i].set_asking(true)
+    d.counters.items[i].asked = out.now
+    let flags = if why == .GapOrPoll || d.counters.items[i].is_waiting { tl.rpc.updates.GetChannelDifference.FORCE } else { 0 }
+    let _ = out.ask(tl.rpc.updates.GetChannelDifference { flags, channel: d.input_channel(who), filter: .ChannelMessagesFilterEmpty, pts, limit: DIFFERENCE }) { f => .Data(.ChannelDifference(f, who)) }
+}
+
+/// `channelRangeDifferenceSend`: what happened to the messages that are here. They may have been changed or deleted.
+fn Store.ask_range(mut d: Store, who: PeerId, r: Range, pts: i32, mut out: app.Out) {
+    let i = d.ensure(who)
+    let only = tl.d.ChannelMessagesFilter { ranges: [tl.MessageRange { min_id: r.from.to_i32(), max_id: r.till.to_i32() }] }
+    let ticket = out.ask(tl.rpc.updates.GetChannelDifference {
+        flags: tl.rpc.updates.GetChannelDifference.FORCE, channel: d.input_channel(who), filter: .ChannelMessagesFilter(only), pts, limit: (r.till + 1 - r.from).to_i32()
+    }) { f => .Data(.Range(f, who, r)) }
+    d.chats.items[i].checking.push(ticket)
+}
+
+// -- Answers for the account
+
+/// `Updates::setState`
+fn Store.set_state(mut d: Store, pts: i32, date: i32, qts: i32, seq: i32, mut out: app.Out) {
+    if pts != 0 {
+        let i = d.counter(ACCOUNT)
+        d.counters.items[i].init(pts)
+    }
+    // The missing message is older than this date.
+    if d.progress.unknown_at == 0 { d.progress.date = std.num.max(d.progress.date, date) }
+    d.progress.qts = std.num.max(d.progress.qts, qts)
+    if seq == 0 || seq == d.progress.seq { return }
+    d.progress.seq = seq
+    d.progress.seq_at = 0
+    while !d.progress.early.is_empty() {
+        let first = d.progress.early[0].0
+        if first > seq + 1 {
+            d.progress.seq_at = out.now + SKIPPED * MS
+            return d.set_timer(mut out)
+        }
+        let next = d.progress.early.try_remove(0)
+        if first == seq + 1 { if move next is .Some(e) { return d.apply(move e.1, mut out) } }
+    }
+}
+
+/// `stateDone`
+fn Store.state_done(mut d: Store, x: tl.updates.State, mut out: app.Out) {
+    d.set_state(x.pts, x.date, x.qts, x.seq, mut out)
+    d.heard(mut out)
+    let i = d.counter(ACCOUNT)
+    d.counters.items[i].set_asking(false)
+    if d.progress.is_repeating && !d.is_paused { d.repeat_start(mut out) } else { d.load_chats(mut out) }
+    // Nobody would tell us of these again.
+    for (peer, pts) in std.mem.replace(mut d.progress.dropped, .None) ?? [] {
+        let is_listed = match d.chats.get(peer) { .Some(c) => c.sort != 0, .None => false }
+        if !is_listed || !d.knows(peer) { continue }
+        if !peer.is_channel() { if pts <= x.pts { d.refresh(peer) } }
+        else if d.counters.items[d.counter(peer)].current() < pts { d.ask_difference(peer, .Unknown, mut out) }
+    }
+}
+fn Store.state_failed(mut d: Store, is_second: bool, mut out: app.Out) {
+    d.progress.is_refused = true
+    if !is_second && d.progress.is_repeating && !d.is_paused { d.repeat_start(mut out) }
+}
+
+fn Store.difference_done(mut d: Store, x: tl.updates.Difference, mut out: app.Out) {
+    d.difference_over(ACCOUNT, false, mut out)
+    let i = d.counter(ACCOUNT)
+    d.counters.items[i].patience = 1
+    match x {
+        .DifferenceEmpty(e) => {
+            d.set_state(d.counters.items[i].current(), e.date, d.progress.qts, e.seq, mut out)
+            d.heard(mut out)
+            d.counters.items[i].set_asking(false)
+            if d.progress.is_repeating && !d.is_paused { d.repeat_start(mut out) }
+        },
+        .DifferenceSlice(e) => {
+            d.feed_difference(e.users, e.chats, e.new_messages, e.other_updates, mut out)
+            let s = e.intermediate_state
+            d.set_state(s.pts, s.date, s.qts, s.seq, mut out)
+            d.counters.items[i].set_asking(false)
+            d.ask_difference(ACCOUNT, .Unknown, mut out)
+        },
+        .Difference(e) => {
+            d.feed_difference(e.users, e.chats, e.new_messages, e.other_updates, mut out)
+            d.state_done(e.state, mut out)
+        },
+        .DifferenceTooLong(e) => d.begin_again(e.pts, mut out),
+    }
+}
+
+/// Too much has happened for the server to tell it: the state, the list and the open chats are loaded as at the start. The original
+/// only writes this into its log, and hears nothing more until the next start.
+fn Store.begin_again(mut d: Store, pts: i32, mut out: app.Out) {
+    let i = d.counter(ACCOUNT)
+    d.counters.items[i].init(pts)
+    d.progress.dropped = .Some([])
+    for ticket in [d.list.ticket, d.list.pins, d.archived.list.ticket, d.archived.list.pins] { out.cancel(ticket) }
+    d.list = ListState {}
+    d.archived.list = ListState {}
+    for k in 0..d.chats.items.len() {
+        let peer = d.chats.items[k].id
+        // A channel has its own points, and the list says if they are old. In a group that goes on elsewhere nothing happens.
+        if peer.is_channel() || d.about(peer).moved_to is .Some(_) || d.chats.items[k].known.is_empty() { continue }
+        d.chats.items[k].cut_end()
+        if d.watched.contains(peer) { d.ask_page(k, .Older(0), mut out) } else {
+            d.chats.items[k].known = []
+            d.chats.items[k].is_cut = true
+        }
+    }
+    d.load_folders(true, mut out)
+    d.progress.is_repeating = true
+    d.ask_state(mut out)
+}
+
+fn Store.feed_difference(mut d: Store, users: Vec<tl.User>, chats: Vec<tl.Chat>, messages: Vec<tl.Message>, others: Vec<tl.Update>, mut out: app.Out) {
+    d.add_people(users, chats)
+    d.turn_to_plans(others)
+    // `feedMessageIds`: a sent message has its real id before it comes again.
+    for u in others { if u is .UpdateMessageID(_) { d.feed(u, mut out) } }
+    for m in messages { d.add_newest(m, true) }
+    for u in others { if !(u is .UpdateMessageID(_)) { d.feed(u, mut out) } }
+}
+
+fn Store.difference_failed(mut d: Store, who: PeerId, mut out: app.Out) {
+    d.difference_over(who, true, mut out)
+    let i = d.counter(who)
+    d.counters.items[i].failed(out.now)
+    d.wind(who, mut out)
+}
+
+// -- Answers for a channel
+
+fn Store.channel_done(mut d: Store, who: PeerId, x: tl.updates.ChannelDifference, mut out: app.Out) {
+    d.difference_over(who, false, mut out)
+    let i = d.counter(who)
+    d.counters.items[i].patience = 1
+    let (is_final, timeout) = match x {
+        .ChannelDifferenceEmpty(e) => (e.is_final(), e.timeout),
+        .ChannelDifferenceTooLong(e) => (e.is_final(), e.timeout),
+        .ChannelDifference(e) => (e.is_final(), e.timeout),
+    }
+    match x {
+        .ChannelDifferenceEmpty(e) => d.counters.items[i].init(e.pts),
+        .ChannelDifferenceTooLong(e) => {
+            d.add_people(e.users, e.chats)
+            if d.chats.find(who) is .Some(k) {
+                d.chats.items[k].cut_end()
+                d.check_range(who, k, mut out)
+            }
+            if e.dialog is .Dialog(g) { if g.pts is .Some(pts) { d.counters.items[i].init(pts) } }
+            d.add_dialogs([e.dialog.clone()], e.messages, [], [], false, mut out)
+            d.reload_topics(who, mut out)
+            d.doubt_who(who)
+        },
+        .ChannelDifference(e) => {
+            d.feed_channel(e, mut out)
+            d.counters.items[i].init(e.pts)
+        },
+    }
+    d.counters.items[i].set_asking(false)
+    if !is_final { return d.ask_difference(who, .Unknown, mut out) }
+    d.poll(who, if !d.watched.contains(who) { .None } else if timeout is .Some(s) && s > 0 { .Some(s.to_u64() * 1000) } else { .Some(POLL) }, mut out)
+}
+
+fn Store.feed_channel(mut d: Store, e: tl.d.updates.ChannelDifference, mut out: app.Out) {
+    d.is_in_channel = true
+    d.feed_difference(e.users, e.chats, e.new_messages, e.other_updates, mut out)
+    d.is_in_channel = false
+}
+
+/// `requestChannelRangeDifference`
+fn Store.check_range(mut d: Store, who: PeerId, k: u64, mut out: app.Out) {
+    for ticket in std.mem.replace(mut d.chats.items[k].checking, []) { out.cancel(ticket) }
+    let pts = d.counters.items[d.counter(who)].current()
+    d.chats.items[k].doubt(pts)
+    let c = d.chats.items[k]
+    if (match c.last() { .Some(r) => c.loaded(r), .None => Option<Range>.None }) is .Some(r) { if pts > 0 { d.ask_range(who, r, pts, mut out) } }
+}
+
+fn Store.range_done(mut d: Store, who: PeerId, r: Range, x: tl.updates.ChannelDifference, mut out: app.Out) {
+    let (is_final, pts) = match x {
+        .ChannelDifferenceEmpty(e) => (e.is_final(), e.pts),
+        .ChannelDifferenceTooLong(e) => {
+            d.add_people(e.users, e.chats)
+            (e.is_final(), match e.dialog { .Dialog(g) => g.pts ?? 0, _ => 0 })
+        },
+        .ChannelDifference(e) => {
+            d.feed_channel(e, mut out)
+            (e.is_final(), e.pts)
+        },
+    }
+    if !is_final && pts != 0 { d.ask_range(who, r, pts, mut out) }
+}
+
+// -- The SIM check
+
+fn Store.ask_sim(mut d: Store, mut out: app.Out) {
+    if d.progress.sim == 0 { d.progress.sim = out.ask(tl.rpc.account.GetSimBindState {}) { f => .Data(.Sim(f)) } }
+}
+fn Store.sim_changed(mut d: Store, is_paused: bool, mut out: app.Out) {
+    out.cancel(d.progress.sim)
+    d.progress.sim = 0
+    if !is_paused {
+        let began_paused = !std.mem.replace(mut d.progress.is_sim_clear, true) && d.is_paused
+        if began_paused || d.progress.is_refused || d.progress.is_repeating { d.repeat_start(mut out) }
+    }
+    d.is_paused = is_paused
+}
+
+/// `repeatStart`: the server refused what an account needs at the start, and now it does not.
+fn Store.repeat_start(mut d: Store, mut out: app.Out) {
+    d.progress.is_repeating = d.is_asking(ACCOUNT)
+    if d.progress.is_repeating {
+        if d.progress.is_refused { d.ask_state(mut out) }
+        return
+    }
+    d.load_chats(mut out)
+    d.retry_archive()
+    if d.list.is_refused { d.ask_pins_of(.List, mut out) }
+    if !d.folders.is_loaded { d.load_folders(false, mut out) }
+    d.ask_defaults(mut out)
+}

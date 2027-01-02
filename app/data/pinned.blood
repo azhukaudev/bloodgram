@@ -1,0 +1,162 @@
+/// The pinned messages of a chat, for the bar above it: `HistoryView::PinnedTracker`, `Data::SetTopPinnedMessageId`. Their ids are in
+/// `Store.shared`. Nobody asks for them before we have heard of one.
+/// Still to come: the group that this one was before.
+namespace data
+
+/// A pinned message, its place from the oldest one on, from 0, and how many there are.
+@derive(Copy, Eq, Show) pub struct Pin { pub id: i64, pub index: i64, pub count: i64 }
+
+/// `_hiddenPinnedMessages`: which one was the newest when the person hid the bar.
+@derive(std.Json) struct HiddenPin { peer: u64, id: i64 }
+const HIDDEN_PINS: disk.Kept<Vec<HiddenPin>> = disk.Kept { name: "hidden_pins", of: .Account, first: [] }
+
+/// `ServerMaxMsgId - 1`: whoever looks here looks at the end.
+pub const LAST: i64 = END - 1
+
+// -- For the chat
+
+/// `hasPinnedMessages`: some are pinned, or we are finding out.
+fn Store.has_pins(d: Store, room: Room) -> bool {
+    if d.unpinning_all.contains(room.peer) || d.chats.get(room.peer) is .Some(c) && c.is_cleared { return false }
+    match d.shared.get(room, .Pinned) { .Some(g) => g.count != .Some(0), .None => false }
+}
+/// Sees to it that those around `id` are known. It may be called on every turn.
+pub fn Store.look_pins(mut d: Store, room: Room, id: i64, mut out: app.Out) { if d.has_pins(room) { d.look_in(room, id, mut out, false, .Pinned) } }
+/// `refreshCurrentFromSlice`: the last one before `around`, or else the oldest. While nobody knows, `was` stays.
+pub fn Store.pin_at(d: Store, room: Room, around: i64, was: Option<Pin>) -> Option<Pin> {
+    if !d.has_pins(room) { return .None }
+    let still: Option<Pin> = match was { .Some(p) => if d.message(room.peer, p.id) is .Some(m) && !m.is_pinned() { .None } else { was }, .None => .None }
+    let .Some(g) = d.shared.get(room, .Pinned) else { return .None }
+    let .Some(i) = g.part(around) else { return still }
+    let (before, after) = g.skipped(i)
+    let n = g.parts[i].ids.len()
+    let k = seek_id(g.parts[i].ids, around)
+    if (k == 0 && before != .Some(0)) || (k == n && after != .Some(0)) { return still }
+    if n == 0 { return .None }
+    let count = std.num.max(g.count ?? 1, n.to_i64())
+    if k == 0 { return .Some(Pin { id: g.parts[i].ids[0], index: 0, count }) }
+    let index = match before { .Some(b) => b + k.to_i64(), .None => match after { .Some(a) => count - a - (n - k).to_i64(), .None => 1 } }
+    .Some(Pin { id: g.parts[i].ids[k - 1], index: index - 1, count })
+}
+/// `ResolveTopPinnedId`, or 0.
+fn Store.top_pin(d: Store, room: Room) -> i64 {
+    let .Some(g) = d.shared.get(room, .Pinned) else { return 0 }
+    match g.part(LAST) { .Some(i) => if g.parts[i].ids.is_empty() { 0 } else { g.parts[i].ids[g.parts[i].ids.len() - 1] }, .None => 0 }
+}
+/// A message behind this one is pinned, as far as we have heard. It need not be the newest.
+pub fn Store.has_later_pin(d: Store, peer: PeerId, id: i64) -> bool {
+    match d.shared.get(Room.whole(peer), .Pinned) { .Some(g) => g.parts.any({ x => !x.ids.is_empty() && x.ids[x.ids.len() - 1] > id }), .None => false }
+}
+/// `ResolveMinPinnedId`, or 0.
+pub fn Store.first_pin(d: Store, room: Room) -> i64 {
+    let .Some(g) = d.shared.get(room, .Pinned) else { return 0 }
+    match g.part(1) { .Some(i) => g.parts[i].ids.get_cloned(0) ?? 0, .None => 0 }
+}
+/// `nextPinnedId`: the next newer one, and behind the newest the oldest again. 0: nobody knows.
+pub fn Store.pin_after(d: Store, room: Room, id: i64) -> i64 {
+    let top = d.top_pin(room)
+    if top != 0 && id >= top { return d.first_pin(room) }
+    let .Some(g) = d.shared.get(room, .Pinned) else { return 0 }
+    match g.part(id) { .Some(i) => g.parts[i].ids.get_cloned(seek_id(g.parts[i].ids, id + 1)) ?? 0, .None => 0 }
+}
+/// `checkPinnedBarState`. While the newest one is not known, it stays as it `was`.
+pub fn Store.shows_pins(d: Store, room: Room, was: bool) -> bool {
+    if !d.has_pins(room) { return false }
+    match d.top_pin(room) { 0 => was, top => d.can_pin_in(room.peer) || d.hidden_pin(room) != top }
+}
+
+/// Those that are known together with `id`, from old to new, and whether the newest one is among them.
+pub fn Store.pins_around(d: Store, room: Room, id: i64) -> (Vec<i64>, bool) {
+    let .Some(g) = d.shared.get(room, .Pinned) else { return ([], false) }
+    match g.part(id) { .Some(i) => (g.parts[i].ids.clone(), g.skipped(i).1 == .Some(0)), .None => ([], false) }
+}
+/// `SparseIdsMergedSlice::nearest`: `id` itself, or the next newer one, or else the newest. `.None`: nobody knows yet.
+pub fn Store.pin_near(d: Store, room: Room, id: i64) -> Option<i64> {
+    let g = d.shared.get(room, .Pinned)?
+    let i = g.part(id)?
+    let k = seek_id(g.parts[i].ids, id)
+    if k == g.parts[i].ids.len() { return if g.skipped(i).1 == .Some(0) { g.parts[i].ids.get_cloned(k - std.num.min(k, 1)) } else { .None } }
+    .Some(g.parts[i].ids[k])
+}
+/// How many there are, as far as we know.
+pub fn Store.pin_count(d: Store, room: Room) -> i64 { match d.shared.get(room, .Pinned) {
+    .Some(g) => {
+        let n: u64 = 1
+        for p in g.parts { n = std.num.max(n, p.ids.len()) }
+        std.num.max(g.count ?? 1, n.to_i64())
+    },
+    .None => 1,
+} }
+/// `unpinMessagesFor`
+fn Store.lose_pins(mut d: Store, peer: PeerId) {
+    let ids = [m.id for m in d.between(peer, 0, END) if m.is_regular() && m.is_pinned()]
+    for id in ids { d.set_pinned(peer, id, false) }
+    let rooms = [Room { peer, part } for part in d.shared.parts.lookup(peer) ?? []]
+    rooms.push(Room.whole(peer))
+    for room in rooms { if d.shared.find(room, .Pinned) is .Some(i) { d.shared.items[i] = Gallery { count: .Some(0), parts: [Stretch { ids: [], range: Range { from: 0, till: END } }], cuts: d.cuts_of(peer) } } }
+}
+
+// -- Hiding
+
+/// Nobody can hide the bar of a topic yet.
+fn Store.hidden_pin(d: Store, room: Room) -> i64 { match d.hidden_pins.find_index({ x => room.part == .Whole && x.peer == room.peer.raw }) { .Some(i) => d.hidden_pins[i].id, .None => 0 } }
+fn Store.set_hidden_pin(mut d: Store, peer: PeerId, id: i64, mut out: app.Out) {
+    d.hidden_pins.retain({ x => x.peer != peer.raw })
+    if id != 0 { d.hidden_pins.push(HiddenPin { peer: peer.raw, id }) }
+    out.keep(HIDDEN_PINS, d.hidden_pins.clone())
+}
+fn Store.load_hidden_pins(mut d: Store, out: app.Out) { d.hidden_pins = out.kept(HIDDEN_PINS) }
+/// `HidePinnedWithUndo`: until another one is pinned.
+pub fn Store.hide_pins(mut d: Store, peer: PeerId, pack: lng.Pack, mut out: app.Out) {
+    let id = d.top_pin(Room.whole(peer))
+    if id == 0 { return d.ask_full(peer, mut out) }
+    d.hold(.Pins { peer, id, was: d.hidden_pin(Room.whole(peer)) }, lng.undo_pinned_hidden.now(pack), pack, mut out)
+}
+
+// -- What makes them known
+
+/// `SetTopPinnedMessageId`: the newest one, by the full info of the chat.
+fn Store.pin_hint(mut d: Store, peer: PeerId, id: i64, mut out: app.Out) {
+    let hidden = d.hidden_pin(Room.whole(peer))
+    if hidden != 0 && hidden != id { d.set_hidden_pin(peer, 0, mut out) }
+    if d.full.find(peer) is .Some(i) { d.full.items[i].pinned = id }
+    d.apply_pin(peer, id, mut out)
+}
+/// `ApplyPinnedMessageId`: nothing newer is pinned.
+fn Store.apply_pin(mut d: Store, peer: PeerId, id: i64, mut out: app.Out) {
+    if d.message(peer, id).is_none() { return d.ask_pin(peer, id, mut out) }
+    d.set_pinned(peer, id, true)
+    let i = d.gallery(Room.whole(peer), .Pinned)
+    d.shared.items[i].add(if d.has_shared(Room.whole(peer), .Pinned, id) { [id] } else { [] }, Range { from: id, till: END })
+}
+/// `requestPinnedMessagesIfNeeded`. The original asks only when it knows how many there are, so that its bar stays away until the
+/// message itself is loaded. In a chat that is open we ask always.
+fn Store.ask_pin(mut d: Store, peer: PeerId, id: i64, mut out: app.Out) {
+    if id <= 0 || id >= END { return }
+    let has_count = d.shared.get(Room.whole(peer), .Pinned) is .Some(g) && g.count.is_some()
+    if !has_count && !d.watched.contains(peer) { return }
+    let i = d.gallery(Room.whole(peer), .Pinned)
+    if !d.shared.items[i].has(id) { d.search_shared(i, Room.whole(peer), .Pinned, id, .Around, mut out) }
+}
+/// Of what came without a request: a message that says that another one was pinned, and updates about messages that are not here.
+fn Store.ask_pins(mut d: Store, mut out: app.Out) {
+    for (peer, id, is_top) in std.mem.take(mut d.pinned_now) { if is_top { d.apply_pin(peer, id, mut out) } else { d.ask_pin(peer, id, mut out) } }
+}
+/// These news have a pinned message, and it is the first one of the chat.
+fn Store.brings_pin(d: Store, peer: PeerId, n: News) -> bool {
+    match n {
+        .Older { from, till, .. } | .Newer { from, till, .. } => {
+            let .Some(c) = d.chats.get(peer) else { return false }
+            for m in d.between(peer, from, till) { if m.is_shared(.Pinned) && !c.hides(m.id) { return true } }
+            false
+        },
+        .New { id, .. } | .Changed { id, .. } | .Renamed { id, .. } => d.has_shared(Room.whole(peer), .Pinned, id),
+        _ => false,
+    }
+}
+fn Gallery.has(s: Gallery, id: i64) -> bool { match s.part(id) { .Some(i) => s.parts[i].ids.contains(id), .None => false } }
+/// No longer pinned. It counts also where the ids are not known.
+fn Gallery.lose(mut s: Gallery, id: i64) {
+    if s.part(id) is .Some(_) { return s.remove(id) }
+    if s.count is .Some(c) { s.count = .Some(std.num.max(c - 1, 0)) }
+}

@@ -1,0 +1,217 @@
+/// A person among the contacts gets another name or a note, or becomes one by it: `EditContactBox`. And one is deleted:
+/// `PeerMenuDeleteContact`. The number does not change here.
+namespace contacts
+
+struct Editing {
+    at: app.At
+    peer: data.PeerId
+    first: ui.TextField
+    last: ui.TextField
+    note: parts.writing.State
+    /// The note as it was. It goes to the server only if it is another now.
+    was: parts.text.Rich
+    /// Ours goes along, if the server asks for that.
+    shares: bool = true
+    is_wrong: bool = false
+    ticket: u64 = 0
+}
+/// The question before one is deleted.
+struct Leaving { at: app.At, peer: data.PeerId }
+
+fn edit_panel() -> ui.Id { ui.Id.root().child("window").child("edit-contact").child("center").child("middle").child("panel") }
+fn name_id(x: Part) -> ui.Id { edit_panel().child(if x == .Last { "last" } else { "first" }).child("field") }
+pub fn note_id() -> ui.Id { edit_panel().child("note").child("in").child("field") }
+fn keep_id() -> ui.Id { ui.Id.root().child("window").child("delete-contact").child("center").child("middle").child("panel").child("buttons").child("cancel") }
+
+fn State.edit(mut s: State, peer: data.PeerId, on_note: bool, mut d: data.Store, p: lng.Pack, mut out: app.Out) {
+    if out.is_frozen(d) || !can_edit(d, peer) { return }
+    // The note stands there, and whether they see our number.
+    d.want_full(peer, mut out)
+    let a = d.about(peer)
+    let was = d.note(peer)
+    let note = parts.writing.State {}
+    note.set(was)
+    s.adding = .None
+    s.leaving = .None
+    let x = Editing { at: out.at, peer, first: filled(a.short), last: filled(a.last), note: move note, was: move was }
+    out.focus(out.at.win(), if on_note { note_id() } else { name_id(x.start(p)) })
+    s.editing = .Some(move x)
+}
+/// Whoever is a contact, and who can become one: not oneself, no bot, and nobody who is gone. Telegram itself writes from some, too.
+pub fn can_edit(d: data.Store, peer: data.PeerId) -> bool {
+    let a = d.about(peer)
+    if !peer.is_user() || peer == d.me { return false }
+    a.is_contact || (a.kind == .Person && !a.is_deleted && !peer.is_replies() && peer != data.VERIFY_CODES && peer != data.NOTIFICATIONS)
+}
+fn Editing.is_empty(x: Editing) -> bool { x.first.value.trim().is_empty() && x.last.value.trim().is_empty() }
+/// `_focus`: who has a name most often gets another last one.
+fn Editing.start(x: Editing, p: lng.Pack) -> Part { if p.first_name_goes_second() != x.is_empty() { .First } else { .Last } }
+
+fn State.on_editing(mut s: State, move m: Msg, mut d: data.Store, p: lng.Pack, mut out: app.Out) {
+    let .Some(x) = move std.mem.replace(mut s.editing, .None) else { return }
+    match move m {
+        .First(k) => if typed(mut x.first, k) { x.is_wrong = false },
+        .Last(k) => if typed(mut x.last, k) { x.is_wrong = false },
+        .Entered(part) => {
+            let order = parts_of(p)
+            if part == order[0] { out.focus(out.at.win(), name_id(order[1])) } else { x.save(mut d, p, mut out) }
+        },
+        .Note(m) => {
+            let asks = Vec.new<parts.writing.Ask>()
+            x.note.on(m, mut asks)
+            for a in move asks { match move a {
+                .Copy { text } => out.effects.push(.Copy { at: out.at, what: parts.text.copied(text, d.me.raw.to_i64(), { id => d.hash_of(data.PeerId.user(id)) }) }),
+                .Paste { plain } => out.effects.push(.Take { at: out.at, is_plain: plain }),
+                .Send => x.save(mut d, p, mut out),
+                .Link { .. } | .Language { .. } | .Date { .. } | .Menu { .. } | .Suggest { .. } => {},
+            } }
+        },
+        .Share => x.shares = !x.shares,
+        .Save => x.save(mut d, p, mut out),
+        .Closed => return back(mut out),
+        _ => {},
+    }
+    s.editing = .Some(move x)
+}
+/// `kMaxUserFirstLastName`
+const LONGEST: u64 = 64
+/// Whether the text is another now. One that gets too long stays as it was.
+fn typed(mut f: ui.TextField, k: ui.FieldChange) -> bool {
+    let was = f.clone()
+    if !(f.apply_change(k) is .Changed) { return false }
+    if folders.letters(f.value) > LONGEST && folders.letters(f.value) > folders.letters(was.value) { f = move was }
+    true
+}
+/// The keyboard goes where the box came from: the page, or the chat.
+fn back(mut out: app.Out) {
+    out.effects.push(.Say(.Chat(out.at, .Touch(.Back))))
+    out.effects.push(.Say(.Profile(out.at, .Focus)))
+}
+fn Editing.save(mut x: Editing, mut d: data.Store, p: lng.Pack, mut out: app.Out) {
+    if x.ticket != 0 { return }
+    if x.is_empty() {
+        x.is_wrong = true
+        return out.focus(out.at.win(), name_id(parts_of(p)[0]))
+    }
+    let over = d.note_over(x.note.text)
+    if over > 0 {
+        out.focus(out.at.win(), note_id())
+        return out.note(lng.ContactNotesLimitReached { count: lng.Count.of(over) }.now(p))
+    }
+    let note = parts.text.typed(x.note.text)
+    let is_contact = d.about(x.peer).is_contact
+    let told: Option<parts.text.Rich> = if x.note.text != x.was || (!is_contact && !note.text.is_empty()) { .Some(move note) } else { .None }
+    let (first, last, peer) = (x.first.value.trim().clone(), x.last.value.trim().clone(), x.peer)
+    let flags: u32 = if x.shares && d.wants_number(peer) { tl.rpc.contacts.AddContact.ADD_PHONE_PRIVACY_EXCEPTION } else { 0 }
+    let words: tl.Opt<tl.TextWithEntities> = match told { .Some(t) => tl.Opt.of(tl.TextWithEntities { text: tl.Str.of(t.text), entities: d.entities(t) }), .None => .None }
+    let saved = Saved { peer, first: first.clone(), last: last.clone(), note: move told, is_new: !is_contact }
+    x.ticket = out.ask(tl.rpc.contacts.AddContact { flags, id: d.input_user(peer), first_name: tl.Str.of(first), last_name: tl.Str.of(last), phone: tl.Str.of(d.phone(peer)), note: words }) { f => .Contacts(.Saved(f, saved.clone())) }
+}
+/// What was in the request.
+pub struct Saved { peer: data.PeerId, first: str, last: str, note: Option<parts.text.Rich>, is_new: bool }
+
+fn State.got_saved(mut s: State, f: net.For<tl.Updates>, x: Saved, mut d: data.Store, p: lng.Pack, a: net.Answer, mut out: app.Out) {
+    let is_flood = false
+    let answer: Option<tl.Updates> = match move try a.read(f) {
+        .Ok(u) => .Some(move u),
+        .Err(e) => {
+            is_flood = intro.is_flood(e)
+            .None
+        },
+    }
+    let is_open = s.editing is .Some(e) && e.ticket == f.id
+    let .Some(u) = move answer else {
+        if !is_open { return }
+        // The box stays, for another try.
+        if move std.mem.replace(mut s.editing, .None) is .Some(e) { s.editing = .Some(Editing { ticket: 0, ..e }) }
+        if is_flood { out.note(lng.flood_error.now(p)) }
+        return
+    }
+    d.saved_contact(x.peer, x.first, x.last, x.note, move u, mut out)
+    if !is_open { return }
+    s.editing = .None
+    if x.is_new { out.note(lng.NewContactAddDone { user: if x.first.is_empty() { x.last.clone() } else { x.first.clone() } }.now(p)) }
+    back(mut out)
+}
+
+fn State.ask_delete(mut s: State, peer: data.PeerId, d: data.Store, mut out: app.Out) {
+    if out.is_frozen(d) || !d.about(peer).is_contact || peer == d.me { return }
+    s.leaving = .Some(Leaving { at: out.at, peer })
+    out.focus(out.at.win(), keep_id())
+}
+fn State.on_leaving(mut s: State, is_sure: bool, d: data.Store, p: lng.Pack, mut out: app.Out) {
+    let .Some(x) = move std.mem.replace(mut s.leaving, .None) else { return }
+    if is_sure {
+        s.editing = .None
+        let _ = out.ask(tl.rpc.contacts.DeleteContacts { id: [d.input_user(x.peer)] }) { f => .Contacts(.Deleted(f)) }
+    }
+    if s.editing is .Some(e) { out.focus(out.at.win(), name_id(e.start(p))) } else { back(mut out) }
+}
+
+/// The note grows up to this.
+const NOTE: f32 = 120.0
+pub fn settle(mut s: State, windows: shell.State, host: u64, out: app.Out) needs { parts.text.Shaper } {
+    let .Some(x) = move std.mem.replace(mut s.editing, .None) else { return }
+    x.note.settle(host, std.num.min(WIDTH, windows.size(x.at.win(), out).w - 40.0), NOTE)
+    s.editing = .Some(move x)
+}
+/// After `Effect.Take`, for the note.
+pub fn State.pasted(mut s: State, d: data.Store, what: mac.Copied, is_plain: bool) {
+    let .Some(x) = move std.mem.replace(mut s.editing, .None) else { return }
+    let t = parts.text.pasted(what, d.me.raw.to_i64(), is_plain)
+    if !t.text.is_empty() { x.note.paste(t) }
+    s.editing = .Some(move x)
+}
+/// Whether the note in this window has the keyboard.
+pub fn State.note_in(s: State, w: app.Win) -> Option<(app.At, bool)> { match s.editing { .Some(x) if x.at.win() == w => .Some((x.at, x.note.focus)), _ => .None } }
+pub fn State.note_ime(s: State, x: f32, y: f32) -> Option<ui.ImeCursor> { match s.editing { .Some(e) => .Some(e.note.ime(x, y)), .None => .None } }
+pub fn State.has_note(s: State, at: app.At) -> bool { s.editing is .Some(x) && x.at == at && s.leaving is .None }
+
+fn State.draw_editing(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    if s.leaving is .Some(x) && x.at == at { return draw_leaving(x.peer, a, at, mut v) }
+    let .Some(x) = s.editing else { return }
+    if x.at != at { return }
+    let p = a.pack
+    let d = a.data(at)
+    let (t, kit) = (a.look.colors(), a.look.kit())
+    let is_contact = d.about(x.peer).is_contact
+    let phone = d.phone(x.peer)
+    ui.kit.dialog(mut v, "edit-contact", true, (if is_contact { lng.edit_contact_title } else { lng.enter_contact_data }).now(p), kit, .Contacts(at, .Closed)) { mut v =>
+        v.row("who", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            transfer.face(a, at, x.peer, "face", 48.0, mut v, mut seen)
+            v.text_box("phone", if phone.is_empty() { lng.contact_mobile_hidden.now(p).to_owned() } else { a.countries.phone(phone) }, .Fill, .Hug, v.style(ui.Style { color: .Some(if phone.is_empty() { t.muted } else { t.text }) }))
+        }
+        let order = parts_of(p)
+        for i in 0..2 {
+            let part = order[i]
+            draw_name(part, if part == .First { x.first } else { x.last }, name_id(part), x.is_wrong && i == 0, a, at, mut v)
+        }
+        v.stack("note", ui.Box { w: .Fixed(x.note.size.w), h: .Fixed(x.note.size.h), style: v.style(ui.Style { bg: .Some(t.bg), radius: 6.0, border_w: 1.0, border: .Some(t.border) }) }) { mut v =>
+            seen.within(v)
+            v.scope("in", { move m: parts.writing.Msg => app.Msg.Contacts(at, .Note(move m)) }) { mut v =>
+                parts.writing.draw(x.note, parts.writing.Colors { ink: a.look.ink(), hint: t.muted, caret: t.text }, lng.contact_add_notes_about.now(p), mut v, { spot, mut v =>
+                    transfer.in_field(a, at, spot, mut v, mut seen)
+                })
+            }
+        }
+        if !is_contact && phone.is_empty() { v.text_box("after", lng.ContactPhoneAfter { user: d.short_name(x.peer).to_owned() }.now(p), .Fill, .Hug, v.style(ui.Style { color: .Some(t.muted) })) }
+        if d.wants_number(x.peer) { ui.kit.checkbox(mut v, "share", lng.contact_share_phone.now(p), if x.shares { .Checked } else { .Unchecked }, .Contacts(at, .Share), kit) }
+        app.answers(if is_contact { [lng.info_delete_contact.now(p).to_owned()] } else { [] }, [lng.cancel.now(p).to_owned(), lng.box_done.now(p).to_owned()], mut v, { mut v =>
+            if is_contact { ui.kit.button(mut v, "delete", lng.info_delete_contact.now(p), ui.kit.ButtonStyle { kind: .Danger }, kit, .Contacts(at, .Delete(x.peer))) }
+        }) { mut v =>
+            ui.kit.button(mut v, "cancel", lng.cancel.now(p), ui.kit.ButtonStyle {}, kit, .Contacts(at, .Closed))
+            ui.kit.button(mut v, "save", lng.box_done.now(p), ui.kit.ButtonStyle { kind: .Primary, disabled: x.ticket != 0 }, kit, .Contacts(at, .Save))
+        }
+    }
+}
+fn draw_leaving(peer: data.PeerId, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let p = a.pack
+    let kit = a.look.kit()
+    ui.kit.dialog(mut v, "delete-contact", true, lng.info_delete_contact.now(p), kit, .Contacts(at, .Leave(false))) { mut v =>
+        v.text_box("text", lng.SureDeleteContact { contact: a.data(at).name(peer).to_owned() }.now(p), .Fill, .Hug, v.style(ui.Style { color: .Some(a.look.colors().text) }))
+        v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "cancel", lng.cancel.now(p), ui.kit.ButtonStyle {}, kit, .Contacts(at, .Leave(false)))
+            ui.kit.button(mut v, "ok", lng.box_delete.now(p), ui.kit.ButtonStyle { kind: .Danger }, kit, .Contacts(at, .Leave(true)))
+        }
+    }
+}

@@ -1,0 +1,207 @@
+/// The folders above the list: a tab for each, with the number of chats in it that have something to read. In the column at the
+/// side they are the same tabs, one below the other: `column.blood`.
+namespace chatlist
+
+const STRIP: f32 = 36.0
+/// The longest name. The server allows 12 letters.
+const NAME: f32 = 160.0
+const ICON: f32 = 18.0
+
+/// `span`: how much it takes of the line that the tabs stand in, from left to right or from top to bottom.
+/// `is_fixed`: it does not leave its place, because it is locked, or because only Premium moves the one with all chats.
+/// Without an icon `symbol` is empty.
+struct Tab { id: i32, symbol: str, has_name: bool, title: parts.text.Rich, waits: data.Badges, is_locked: bool, is_fixed: bool, host: u64, name: parts.text.Short, span: f32 }
+
+/// `kChatFilterRows`: so many stand in the place of the folders until they are here.
+const COMING: u64 = 3
+/// There are tabs only when there is something to choose.
+fn State.strip_height(s: State) -> f32 { if s.is_at_side || (s.tabs.is_empty() && !s.expects_folders) { 0.0 } else { STRIP } }
+
+/// `setActiveChatsFilter`. A press on the one that is shown goes to its top.
+fn State.show_folder(mut s: State, mut d: data.Store, id: i32) {
+    s.is_sought = true
+    if s.is_archive {
+        s.show_archive(mut d, false)
+        if s.folder == id { return }
+    }
+    s.scroll = 0.0
+    if s.folder == id { return }
+    s.folder = id
+    s.marked = .None
+    s.held = []
+    d.let_go()
+}
+
+fn State.settle_tabs(mut s: State, mut d: data.Store, pack: lng.Pack, host: u64, room: f32, labels: folders.Labels, counts_muted: bool) needs { parts.text.Shaper } {
+    let order = d.folder_order()
+    if !s.has_folders && d.folders.is_loaded {
+        s.has_folders = true
+        if !s.is_archive && s.folder != order[0] { s.show_folder(mut d, order[0]) }
+    }
+    // Another device has removed it.
+    if !order.contains(s.folder) { s.show_folder(mut d, 0) }
+    if s.pull is .Some(p) && p.order != order { s.pull = .None }
+    let old = std.mem.replace(mut s.tabs, [])
+    if s.were_at_side != s.is_at_side {
+        s.were_at_side = s.is_at_side
+        old = []
+        s.pull = .None
+        s.is_sought = true
+    }
+    if order.len() < 2 {
+        s.edit = .None
+        return
+    }
+    for i in 0..order.len() {
+        let id = order[i]
+        let .Some(f) = d.folder(id) else { continue }
+        let title = if id == 0 { parts.text.plain(words(pack, if s.is_at_side { lng.filters_all } else { lng.filters_all_short })) } else { f.title.clone() }
+        let (symbol, has_name) = (if labels.has_icons(s.is_at_side) { folders.symbol(f) } else { "" }, labels.has_names())
+        let waits = d.folder_waits(id, counts_muted)
+        let is_locked = i > d.folder_limit()
+        let is_fixed = is_locked || (id == 0 && !d.about(d.me).is_premium)
+        if old.find_index({ t => t.id == id && t.host == host && t.is_locked == is_locked && t.is_fixed == is_fixed && t.waits == waits && t.symbol == symbol && t.has_name == has_name && t.title == title }) is .Some(k) {
+            if move old.try_remove(k) is .Some(t) { s.tabs.push(move t) }
+            continue
+        }
+        if s.is_at_side {
+            let name = cell_name(host, title)
+            if id == 0 && name.laid.lines.len() > 1 { name = cell_name(host, parts.text.plain(words(pack, lng.filters_all_short))) }
+            let span = cell_span(!symbol.is_empty(), has_name, name, is_locked || waits.count > 0)
+            s.tabs.push(Tab { id, span, symbol, has_name, title: move title, waits, is_locked, is_fixed, host, name: move name })
+            continue
+        }
+        let name = parts.text.short(host, title, 13.0, NAME)
+        let more = if is_locked { SIGN + GAP } else if waits.count > 0 { count_width(host, waits.count) + GAP } else { 0.0 }
+        let said = (if has_name { name.laid.w } else { 0.0 }) + (if symbol.is_empty() { 0.0 } else { ICON }) + if has_name && !symbol.is_empty() { GAP } else { 0.0f32 }
+        s.tabs.push(Tab { id, span: said + more + PAD * 2.0, symbol, has_name, title: move title, waits, is_locked, is_fixed, host, name: move name })
+    }
+    if s.is_at_side { s.settle_edit(pack, host, labels) } else { s.edit = .None }
+    if s.is_sought {
+        s.is_sought = false
+        let left: f32 = 0.0
+        for t in s.tabs {
+            // With a part of the ones beside it, so that everybody sees that there are more.
+            if t.id == s.folder { s.slid = std.num.max(std.num.min(s.slid, left - PAD * 3.0), left + t.span + PAD * 3.0 - room) }
+            left += t.span
+        }
+    }
+    s.slid = std.num.clamp(s.slid, 0.0, std.num.max(s.line_span() - room, 0.0))
+}
+/// With what stands below the folders.
+fn State.line_span(s: State) -> f32 { s.tabs_span() + match s.edit { .Some(x) => x.span, .None => 0.0 } }
+fn State.tabs_span(s: State) -> f32 {
+    let all: f32 = 0.0
+    for t in s.tabs { all += t.span }
+    all
+}
+
+fn draw_tabs(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    if s.tabs.is_empty() {
+        if s.strip_height() > 0.0 { if a.data(at).folders.has_failed { draw_again(STRIP, a, at, mut v) } else { draw_coming(a, mut v) } }
+        return
+    }
+    if s.is_at_side { return tab_keys(s, at, mut v) }
+    let t = a.look.colors()
+    let (all, width, slid) = (s.tabs_span(), a.shell.side_size(a.out).w, s.slid)
+    v.stack("folders", ui.Box { h: .Fixed(STRIP), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        seen.within(v)
+        v.col("line", ui.Box { h: .Fill, justify: .End }) { mut v => v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.border) }) }) }
+        // `ui` has no offset. A child lies over the middle of its box, and room on one side moves it from there.
+        let pad = ui.Insets { left: std.num.max(all - width - slid * 2.0, 0.0f32), right: std.num.max(slid * 2.0 + width - all, 0.0f32), top: 0.0, bottom: 0.0, specified: true }
+        v.row("room", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.row("tabs", ui.Box { w: .Fixed(all + pad.left + pad.right), h: .Fill, pad }) { mut v =>
+                v.stack("all", ui.Box { w: .Fixed(all), h: .Fill }) { mut v => draw_all(s, width, a, at, mut v, mut seen) }
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind {
+            // An ordinary wheel turns only up and down.
+            .Wheel { dx, dy, .. } => .Send(.Chatlist(at, .Slid { by: if dx.abs() > dy.abs() { dx } else { dy } })),
+            _ => .Pass,
+        } }
+    }
+    tab_keys(s, at, mut v)
+}
+/// In place of the folders that the server has refused.
+fn draw_again(height: f32, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    v.row("refused", ui.Box { w: .Fill, h: .Fixed(height), align: .Center, justify: .Center }) { mut v => ui.kit.icon_button(mut v, "again", lng.bot_download_retry.now(a.pack), "arrow.clockwise", .Sm, .Ghost, a.look.kit(), .Data(at, .Again)) }
+}
+/// `SetupFiltersLoadingSkeleton`, above the list.
+fn draw_coming(a: app.State, mut v: ui.View<app.Msg>) {
+    v.row("coming", ui.Box { h: .Fixed(STRIP), gap: PAD * 2.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        for i in 0..COMING { v.row_ix(i, ui.Box {}) { mut v => ui.kit.skeleton(mut v, "name", .Fixed(40.0 + i.to_f32() * 8.0), .Fixed(10.0), 5.0, a.look.kit()) } }
+    }
+}
+/// Each stands in a layer of its own, so that one can go over the others. `room`: how much of them can be seen.
+fn draw_all(s: State, room: f32, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let goal: Option<i32> = if s.lift is .Some(l) { l.to } else if a.hand() is .Some((x, y)) { folder_over(a, at, x, y) } else if a.drag is .Some(h) { a.folder_for(h) } else { .None }
+    let held: Option<(u64, u64)> = if s.pull is .Some(p) && p.is_on { match s.place_of(p.id) { .Some(i) => .Some((i, s.goal(i))), .None => .None } } else { .None }
+    let order = [i for i in 0..s.tabs.len() if !(held is .Some(h) && h.0 == i)]
+    if held is .Some((i, _)) { order.push(i) }
+    for k in order {
+        let x = s.tabs[k]
+        let left = match held {
+            .None => s.left_of(k),
+            .Some((i, to)) => if k == i { s.left_of(i) + s.shift(i) } else {
+                let by = if i < k && k <= to { -s.tabs[i].span } else if to <= k && k < i { s.tabs[i].span } else { 0.0f32 }
+                v.spring("tab${x.id}", s.left_of(k) + by, motion.REFLOW)
+            },
+        }
+        let is_held: Option<bool> = match held { .Some((i, _)) => .Some(i == k), .None => .None }
+        let is_goal = goal == .Some(x.id)
+        if s.is_at_side {
+            v.col_ix(x.id.to_u64(), ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: left, specified: true } }) { mut v => draw_cell(x, x.id == s.folder, is_held, is_goal, room, a, at, mut v, mut seen) }
+        } else {
+            v.row_ix(x.id.to_u64(), ui.Box { h: .Fill, pad: ui.Insets { left, specified: true } }) { mut v => draw_tab(x, x.id == s.folder, is_held, is_goal, room, a, at, mut v, mut seen) }
+        }
+    }
+}
+/// `is_held`: while one of them is. `is_goal`: a chat over it would go there, or it opens under what is held.
+fn draw_tab(x: Tab, is_shown: bool, is_held: Option<bool>, is_goal: bool, room: f32, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let t = a.look.colors()
+    let clear = t.bg.with_alpha(0.0)
+    let ink = if x.is_locked { t.subtle } else if is_shown { t.text } else { t.muted }
+    v.stack_ix(x.id.to_u64(), ui.Box { w: .Fixed(x.span), h: .Fill, style: v.style(ui.Style { bg: if is_goal { .Some(t.border) } else if is_held == .Some(true) { .Some(t.surface) } else { .None }, hover_bg: if is_shown || x.is_locked || is_held.is_some() { .None } else { .Some(t.surface) } }) }) { mut v =>
+        if !x.is_locked {
+            v.on_click(.Chatlist(at, .Folder(x.id)))
+            v.on_drag { e => .Some(.Chatlist(at, .Pulled { id: x.id, kind: e.kind, by: e.dx, room })) }
+        }
+        v.row("says", ui.Box { h: .Fill, gap: GAP, align: .Center, justify: .Center }) { mut v =>
+            if !x.symbol.is_empty() { v.system_symbol("icon", x.symbol, ICON, 13.0, ui.FACE_REGULAR, .Color { color: ink }) }
+            if x.has_name { transfer.folder(a, at, x.id, "name", x.name, parts.text.Ink { text: ink, link: ink, code: clear, quote: clear, selected: clear, cover: t.muted }, mut v, mut seen) }
+            if x.is_locked { sign(mut v, "lock", "lock.fill", t.subtle) } else if x.waits.count > 0 { unread(t, x.waits, .None, mut v) }
+        }
+        if is_shown { v.col("bar", ui.Box { h: .Fill, justify: .End, pad: ui.Insets.xy(PAD, 0.0) }) { mut v => v.rect("bar", ui.Box { h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(t.accent), radius: 1.0 }) }) } }
+        x.describe(is_shown, mut v)
+    }
+    x.asks(at, mut v)
+}
+fn Tab.describe(x: Tab, is_shown: bool, mut v: ui.View<app.Msg>) {
+    v.describe(if is_shown { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, if x.waits.count > 0 { "${x.waits.count}" } else { "" })
+    v.describe_label(x.title.text)
+}
+/// Its menu.
+fn Tab.asks(x: Tab, at: app.At, mut v: ui.View<app.Msg>) {
+    let id = x.id
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e => match e.kind {
+        .Down { button, .. } => if button is .Right || (button is .Left && e.mods.ctrl) { .Send(.Chatlist(at, .AskedTab { id, x: e.rect.x + e.x, y: e.rect.y + e.y })) } else { .Pass },
+        _ => .Pass,
+    } }
+}
+
+/// `kShowFolder`, `CheckAndJumpToNearChatsFilter`
+fn tab_keys(s: State, at: app.At, mut v: ui.View<app.Msg>) {
+    let last = s.tabs.len() - 1
+    for i in 0u64..8 {
+        let x = s.tabs[if i == 7 { last } else { std.num.min(i, last) }]
+        if !x.is_locked { v.key(.Char { ch: '1' + i.to_u32() }, ui.Mods { ctrl: true }, .Chatlist(at, .Folder(x.id))) }
+    }
+    let .Some(i) = s.tabs.find_index({ x => x.id == s.folder }) else { return }
+    if i < last { if !s.tabs[i + 1].is_locked { v.key(.Down, ui.Mods { ctrl: true, shift: true }, .Chatlist(at, .Folder(s.tabs[i + 1].id))) } }
+    if i > 0 { v.key(.Up, ui.Mods { ctrl: true, shift: true }, .Chatlist(at, .Folder(s.tabs[i - 1].id))) }
+}
+/// The last step back: to the first folder.
+fn State.way_out(s: State, d: data.Store, at: app.At, mut v: ui.View<app.Msg>) {
+    let first = d.folder_order()[0]
+    if !s.is_archive && s.folder != first { v.key(.Escape, ui.Mods {}, .Chatlist(at, .Folder(first))) }
+}

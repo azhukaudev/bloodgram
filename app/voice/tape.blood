@@ -1,0 +1,100 @@
+/// The file of a voice message while it is recorded: Opus in Ogg, in memory. `Instance::Inner` of the original's `Media::Capture`.
+namespace voice
+
+/// A voice message that can go to the server.
+pub struct Take {
+    pub bytes: Vec<u8>
+    /// 100 values from 0 to 31, or none.
+    pub bars: Vec<u8>
+    pub ms: i64
+}
+
+/// The sound does not fit into a file, or the coder does not open.
+@derive(Copy) struct NoTape {}
+
+struct Tape {
+    output: native.media.Output
+    coder: native.media.Encoder
+    /// What does not fill a frame yet.
+    rest: Vec<i16> = []
+    /// So many samples are in the file.
+    count: u64 = 0
+    peaks: Peaks = Peaks {}
+}
+
+/// `initializeFFmpeg`
+fn Tape.open() -> Tape needs { native.media.Sys } fails { NoTape } {
+    let output = native.media.Output.memory("opus") catch { native.media.MediaError { .. } => fail NoTape {} }
+    let o = native.media.EncoderOptions.none()
+    o.sample_format = native.media.FLTP
+    o.bit_rate = 32_000
+    o.rate = RATE.to_i32()
+    o.channels = 1
+    o.global_header = 1
+    let .Ok(coder) = try native.media.Encoder.new(output, "libopus", "", o) else {
+        output.free()
+        fail NoTape {}
+    }
+    let t = Tape { output, coder }
+    if (try output.header("")).is_err() || coder.info.frame_size <= 0 {
+        t.free()
+        fail NoTape {}
+    }
+    t
+}
+fn Tape.free(t: Tape) needs { native.media.Sys } {
+    t.coder.free()
+    t.output.free()
+}
+
+/// All samples that it has heard, also those that are not in the file yet.
+fn Tape.heard(t: Tape) -> u64 { t.count + t.rest.len() }
+
+/// `process`: writes what fills a frame.
+fn Tape.add(mut t: Tape, samples: Vec<i16>) needs { native.media.Sys } fails { NoTape } {
+    t.rest.append_copy(samples)
+    let frame = t.coder.info.frame_size.to_u64()
+    let from: u64 = 0
+    while t.rest.len() - from >= frame {
+        t.write(from, frame)?
+        from += frame
+    }
+    if from > 0 { t.rest = t.rest.slice(from, t.rest.len()) }
+}
+/// `processFrame`
+fn Tape.write(mut t: Tape, from: u64, frame: u64) needs { native.media.Sys } fails { NoTape } {
+    let data = std.bytes.Bytes.with_capacity(frame * 4)
+    for x in t.rest[from..from + frame] { data.push_u32_le((x.to_f32() / 32768.0).to_bits()) }
+    t.peaks.add(t.rest[from..from + frame])
+    let f = native.media.Frame.sound(native.media.FLTP, RATE.to_i32(), 1, data.view_of()) catch { native.media.MediaError { .. } => fail NoTape {} }
+    f.set_pts(t.count.to_i64())
+    let sent = try t.coder.send(f)
+    f.free()
+    if sent.is_err() { fail NoTape {} }
+    t.count += frame
+    t.write_packets()?
+}
+/// `writePackets`
+fn Tape.write_packets(t: Tape) needs { native.media.Sys } fails { NoTape } {
+    loop {
+        let packet = match try t.coder.receive() { .Ok(p) => p, .Err(e) => if e.code == native.media.AGAIN || e.code == native.media.END { return } else { fail NoTape {} } }
+        if (try t.output.write(packet)).is_err() { fail NoTape {} }
+    }
+}
+
+/// `pause`: what is there until now. It plays, and it can go on.
+fn Tape.held(t: Tape) -> Take needs { native.media.Sys } fails { NoTape } {
+    if (try t.output.flush()).is_err() { fail NoTape {} }
+    t.take()
+}
+/// `stop`: the end. None for less than a second.
+fn Tape.end(mut t: Tape) -> Option<Take> needs { native.media.Sys } fails { NoTape } {
+    if t.heard() < RATE { return .None }
+    let frame = t.coder.info.frame_size.to_u64()
+    if t.rest.len() > 0 { t.add(Vec.filled(frame - t.rest.len(), 0i16))? }
+    if (try t.coder.finish()).is_err() { fail NoTape {} }
+    t.write_packets()?
+    if (try t.output.trailer()).is_err() { fail NoTape {} }
+    .Some(t.take())
+}
+fn Tape.take(t: Tape) -> Take needs { native.media.Sys } { Take { bytes: if t.count == 0 { [] } else { t.output.bytes() }, bars: t.peaks.bars(), ms: (t.count * 1000 / RATE).to_i64() } }

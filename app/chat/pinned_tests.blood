@@ -1,0 +1,314 @@
+namespace chat
+
+/// What the server has: the ids of a chat with Eve, from old to new, and those that are pinned.
+struct Server { ids: Vec<i32>, pins: Vec<i32>, pts: i32 = 1 }
+fn Server.message(s: Server, id: i32) -> tl.Message {
+    .Message(tl.d.Message { flags: if s.pins.contains(id) { tl.d.Message.PINNED } else { 0 }, id, from_id: .Some(app.fake.peer(5)), peer_id: app.fake.peer(5), date: 1_699_900_000 + id, message: tl.Str.of("Message $id") })
+}
+/// The page that an offset names, the newest first.
+fn Server.page(s: Server, ids: Vec<i32>, offset: i32, add: i32, limit: i32) -> tl.messages.Messages {
+    let newer: i64 = 0
+    if offset != 0 { for id in ids { if id >= offset { newer += 1 } } }
+    let n = ids.len().to_i64()
+    let from = newer + add.to_i64()
+    let messages = [s.message(ids[(n - 1 - i).to_u64()]) for i in std.num.max(from, 0)..std.num.max(std.num.min(from + limit.to_i64(), n), 0)]
+    .MessagesSlice(tl.d.messages.MessagesSlice { count: n.to_i32(), messages, topics: [], chats: [], users: [] })
+}
+/// Answers all that is asked, and lets the person look in between. How often it was asked for pinned messages.
+fn Server.serve(s: Server, mut d: app.Drive) -> u64 needs { parts.text.Shaper } {
+    let n: u64 = 0
+    for _ in 0..100 {
+        look(mut d)
+        let has_page = d.answer { q: tl.rpc.messages.GetHistory => s.page(s.ids, q.offset_id, q.add_offset, q.limit) }
+        if has_page { continue }
+        let has_pins = d.answer { q: tl.rpc.messages.Search =>
+            assert q.filter is .InputMessagesFilterPinned && q.peer is .InputPeerUser(p) && p.user_id == 5 && q.q.text == "" && q.hash == 0
+            s.page(s.pins, q.offset_id, q.add_offset, q.limit)
+        }
+        if !has_pins { return n }
+        n += 1
+    }
+    assert false
+    n
+}
+fn Server.pin(mut s: Server, mut d: app.Drive, ids: Vec<i32>, is_on: bool) needs { parts.text.Shaper } {
+    s.pins.retain({ x => !ids.contains(x) })
+    if is_on { for id in ids { s.pins.push(id) } }
+    s.pins.sort()
+    s.pts += 1
+    let update = tl.Update.UpdatePinnedMessages(tl.d.UpdatePinnedMessages { flags: if is_on { 1 } else { 0 }, peer: app.fake.peer(5), messages: ids.clone(), pts: s.pts, pts_count: 1 })
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update, date: 0 }) })
+}
+/// The chat with Eve, open at its end. `pin`: the one that her full info names, or 0.
+fn Server.open(s: Server, pin: i32 = 0) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(1)
+    d.s.accounts[0].data.add_people([app.fake.user(5, "Eve"), app.fake.me(9, "Me")], [])
+    d.say(.Chatlist(at(), .Chosen(EVE)))
+    let x = app.fake.full(5)
+    if pin != 0 { x.full_user.pinned_msg_id = .Some(pin) }
+    assert d.answer { _q: tl.rpc.users.GetFullUser => x.clone() }
+    d
+}
+fn count_to(n: i32) -> Vec<i32> { [i for i in 1..=n] }
+
+/// The bar as a person reads it, or "".
+fn pinned(d: app.Drive) -> str { match feed(d).pins.line { .Some(l) => "${l.key.title}: ${l.key.text.text}", .None => "" } }
+fn pin(d: app.Drive) -> i64 { match feed(d).pins.at { .Some(p) => p.id, .None => 0 } }
+fn to_pinned(mut d: app.Drive, is_newer: bool = false) needs { parts.text.Shaper } { d.say(.Chat(at(), .Pinned { is_newer })) }
+/// How far below the top of the window a message stands.
+fn stands(d: app.Drive, id: i64) -> f32 {
+    let s = feed(d)
+    let i = s.row(id) ?? 0
+    row_top(s, i) + if s.pins.is_shown { PIN_BAR } else { 0.0 }
+}
+fn asks(mut d: app.Drive, id: i64, peer: data.PeerId = EVE) needs { parts.text.Shaper } { d.say(.Actions(at(), .Unpin { peer, id })) }
+
+test "each click on the bar goes to an earlier pinned message, and a right click to a newer one" { provide { parts.text.Shaper.Fixed } {
+    let server = Server { ids: count_to(60), pins: [10, 30, 50] }
+    let d = server.open()
+    // All of them came with the page.
+    assert server.serve(mut d) <= 2
+    assert pinned(d) == "Pinned message: Message 50"
+    for (id, then) in [(50i64, "Pinned message #2: Message 30"), (30, "Pinned message #1: Message 10"), (10, "Pinned message: Message 50"), (50, "Pinned message #2: Message 30")] {
+        to_pinned(mut d)
+        assert feed(d).marked == id
+        assert pinned(d) == then
+    }
+    // From the one that was clicked, which is the newest, to the oldest, and then up.
+    for id in [10i64, 30, 50, 10] {
+        to_pinned(mut d, true)
+        assert feed(d).marked == id
+    }
+    // Whoever goes down sees the last one before the lower edge.
+    d.say(.Chat(at(), .Bottom))
+    assert pin(d) == 50
+    d.say(.Chat(at(), .Scrolled { by: -700.0 }))
+    let s = feed(d)
+    let last = s.rows[s.end - 1].id
+    assert pin(d) == if last >= 50 { 50 } else if last >= 30 { 30 } else { 10 }
+    to_pinned(mut d)
+    d.say(.Chat(at(), .Scrolled { by: 1.0 }))
+    assert feed(d).pins.clicked == 0
+} }
+
+test "titles and marks" {
+    let en = lng.Pack.english()
+    let said = [title(data.Pin { id: 1, index: i, count: n }, en) for (i, n) in [(0i64, 1i64), (0, 2), (1, 2), (0, 3), (1234566, 1234568)]]
+    assert said == ["Pinned message", "Previous message", "Pinned message", "Pinned message #1", "Pinned message #1234567"]
+    let lit = [marks(data.Pin { id: 1, index: i, count: n }) for (i, n) in [(0i64, 1i64), (1, 2), (0, 4), (3, 4), (0, 9), (1, 9), (4, 9), (7, 9), (8, 9)]]
+    assert lit == [(1i64, 0i64), (2, 1), (4, 0), (4, 3), (4, 0), (4, 1), (4, 2), (4, 2), (4, 3)]
+}
+
+test "the messages stay where they are when the bar comes and goes" { provide { parts.text.Shaper.Fixed } {
+    let server = Server { ids: count_to(60), pins: [] }
+    let d = server.open()
+    assert server.serve(mut d) == 0 && pinned(d) == ""
+    for by in [0.0f32, -400.0, -9000.0] {
+        d.say(.Chat(at(), .Scrolled { by }))
+        let s = feed(d)
+        let id = s.rows[(s.first + s.end) / 2].id
+        let was = stands(d, id)
+        server.pin(mut d, [20], true)
+        let _ = server.serve(mut d)
+        assert pinned(d) == "Pinned message: Message 20" && stands(d, id) == was
+        server.pin(mut d, [20], false)
+        let _ = server.serve(mut d)
+        assert pinned(d) == "" && stands(d, id) == was
+    }
+} }
+
+test "the only pinned message goes after a question, and comes back" { provide { parts.text.Shaper.Fixed } {
+    let server = Server { ids: count_to(20), pins: [7] }
+    let d = server.open()
+    let _ = server.serve(mut d)
+    assert pin(d) == 7
+    asks(mut d, 7)
+    assert pinned(d) != ""
+    d.say(.Actions(at(), .Yes))
+    assert pinned(d) == "" && says(d, "Message unpinned")
+    brings_back(mut d)
+    assert pinned(d) == "Pinned message: Message 7"
+    asks(mut d, 7)
+    d.say(.Actions(at(), .Yes))
+    d.wait(5000)
+    assert d.asked<tl.rpc.messages.UpdatePinnedMessage>() is .Some((_, q)) && q.id == 7 && q.flags == tl.rpc.messages.UpdatePinnedMessage.UNPIN
+} }
+
+/// A message of the group.
+fn post(id: i32, is_pinned: bool = false, pins: i32 = 0) -> tl.Message {
+    if pins != 0 { return .MessageService(tl.d.MessageService { id, from_id: .Some(app.fake.peer(1)), peer_id: channel(77), date: 1_699_900_000 + id, action: .MessageActionPinMessage, reply_to: tl.Opt.of(tl.MessageReplyHeader.MessageReplyHeader(tl.d.MessageReplyHeader { reply_to_msg_id: .Some(pins) })) }) }
+    .Message(tl.d.Message { flags: if is_pinned { tl.d.Message.PINNED } else { 0 }, id, from_id: .Some(app.fake.peer(1)), peer_id: channel(77), date: 1_699_900_000 + id, message: tl.Str.of("Post $id") })
+}
+/// The full info of the group, which names the newest pinned message.
+fn full(id: i32, min: i32 = 0) -> tl.messages.ChatFull {
+    tl.messages.ChatFull { chats: [], users: [], full_chat: .ChannelFull(tl.d.ChannelFull {
+        id: 77, about: tl.Str.of(""), read_inbox_max_id: 0, read_outbox_max_id: 0, unread_count: 0, chat_photo: .PhotoEmpty(tl.d.PhotoEmpty { id: 0 }), notify_settings: tl.PeerNotifySettings {}, bot_info: [], pts: 1
+        pinned_msg_id: .Some(id), available_min_id: if min == 0 { .None } else { .Some(min) }
+    }) }
+}
+fn told(mut d: app.Drive, m: tl.Message, pts: i32) needs { parts.text.Shaper } {
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateNewChannelMessage(tl.d.UpdateNewChannelMessage { message: m.clone(), pts, pts_count: 1 }), date: 0 }) })
+}
+fn pages(all: Vec<tl.Message>, n: i32) -> tl.messages.Messages { .ChannelMessages(tl.d.messages.ChannelMessages { pts: 1, count: n, messages: all.clone(), topics: [], chats: [], users: [] }) }
+
+test "the full info names a pinned message that is not loaded" { provide { parts.text.Shaper.Fixed } {
+    let d = talk([post(i.to_i32()) for i in 500..540])
+    assert pinned(d) == ""
+    assert d.answer { _q: tl.rpc.channels.GetFullChannel => full(90) }
+    assert d.answer { q: tl.rpc.messages.Search =>
+        assert q.filter is .InputMessagesFilterPinned && q.offset_id == 90 && q.add_offset == -50 && q.limit == 100
+        pages([post(90, true)], 1)
+    }
+    // It may not be the newest: nobody knows what lies between it and what is loaded.
+    look(mut d)
+    assert pinned(d) == ""
+    assert d.answer { q: tl.rpc.messages.Search =>
+        assert q.offset_id == 540 && q.add_offset == -50 && q.limit == 100
+        pages([post(90, true)], 1)
+    }
+    look(mut d)
+    assert pinned(d) == "Pinned message: Post 90" && d.asked<tl.rpc.messages.Search>().is_none()
+} }
+
+test "the full info of a person names a pinned message that is not loaded" { provide { parts.text.Shaper.Fixed } {
+    let server = Server { ids: count_to(400), pins: [7] }
+    let d = server.open()
+    let _ = server.serve(mut d)
+    assert pinned(d) == ""
+    let e = server.open(7)
+    let _ = server.serve(mut e)
+    assert pinned(e) == "Pinned message: Message 7"
+} }
+
+test "what lies before our time in the group is not named" { provide { parts.text.Shaper.Fixed } {
+    let d = talk([post(i.to_i32()) for i in 500..540])
+    assert d.answer { _q: tl.rpc.channels.GetFullChannel => full(90, 90) }
+    look(mut d)
+    assert d.asked<tl.rpc.messages.Search>().is_none() && pinned(d) == ""
+} }
+
+test "who may not unpin hides the bar until another message is pinned" { provide { parts.text.Shaper.Fixed } {
+    let d = talk([post(i.to_i32(), i == 3) for i in 1..20], tl.d.Channel.BROADCAST)
+    assert pinned(d) == "Pinned message: Post 3"
+    asks(mut d, 3, GROUP)
+    d.say(.Actions(at(), .Yes))
+    assert pinned(d) == "" && says(d, "Pinned messages hidden")
+    brings_back(mut d)
+    assert pinned(d) == "Pinned message: Post 3"
+    asks(mut d, 3, GROUP)
+    d.say(.Actions(at(), .Yes))
+    d.wait(6000)
+    // Nobody but us knows.
+    assert pinned(d) == "" && d.asked<tl.rpc.messages.UpdatePinnedMessage>().is_none()
+    // It is the same after the next start.
+    let kept = d.s.accounts[0].data.hidden_pins.len()
+    d.s.out.at = at()
+    d.s.accounts[0].data.hidden_pins = []
+    d.s.accounts[0].data.load_hidden_pins(d.s.out)
+    assert kept == 1 && d.s.accounts[0].data.hidden_pin(data.Room.whole(GROUP)) == 3
+    assert d.answer { _q: tl.rpc.channels.GetFullChannel => full(3) }
+    assert pinned(d) == ""
+    told(mut d, post(20), 2)
+    told(mut d, post(21, false, 20), 3)
+    assert pinned(d) == "Pinned message: Post 20" && d.s.accounts[0].data.message(GROUP, 20) is .Some(m) && m.is_pinned()
+} }
+
+/// Messages are pinned, unpinned, written and deleted, also those that are not loaded, while the person scrolls and clicks. In the end
+/// the bar says what the server has.
+test "the bar knows what is pinned" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let r = std.rand.seeded(seed)
+    let n = 30 + r.below(400).to_i32()
+    let server = Server { ids: count_to(n), pins: [i for i in 1..=n if r.below(20) == 0] }
+    let d = server.open()
+    if r.below(2) == 0 { let _ = server.serve(mut d) }
+    for _ in 0..40 {
+        match r.below(8) {
+            0 | 1 => {
+                let ids: Vec<i32> = []
+                for _ in 0..1 + r.below(3) {
+                    let id = server.ids[r.below(server.ids.len())]
+                    if !ids.contains(id) { ids.push(id) }
+                }
+                let is_on = r.below(2) == 0
+                // The server tells only what changes.
+                ids.retain({ id => server.pins.contains(id) != is_on })
+                if !ids.is_empty() { server.pin(mut d, ids, is_on) }
+            },
+            2 => {
+                let id = server.ids[server.ids.len() - 1] + 1
+                server.ids.push(id)
+                server.pts += 1
+                d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateNewMessage(tl.d.UpdateNewMessage { message: server.message(id), pts: server.pts, pts_count: 1 }), date: 0 }) })
+            },
+            3 => if server.ids.len() > 10 {
+                // One that is loaded: of others the server names no chat, and nobody can know that a pinned one went.
+                let s = feed(d)
+                if s.rows.is_empty() { continue }
+                let id = s.rows[r.below(s.rows.len())].id.to_i32()
+                server.ids.retain({ x => x != id })
+                server.pins.retain({ x => x != id })
+                goes(mut d, mut server.pts, id)
+            },
+            4 => d.say(.Chat(at(), .Scrolled { by: r.below(1600).to_i64().to_f32() - 1000.0 })),
+            5 => to_pinned(mut d, r.below(3) == 0),
+            6 => d.say(.Chat(at(), .Bottom)),
+            _ => { let _ = server.serve(mut d) },
+        }
+    }
+    d.say(.Chat(at(), .Bottom))
+    let _ = server.serve(mut d)
+    d.say(.Woke)
+    // Without a word about a pin nobody has looked.
+    if d.s.accounts[0].data.shared.find(data.Room.whole(EVE), .Pinned).is_none() { return assert pin(d) == 0 }
+    let count = server.pins.len()
+    if count == 0 {
+        assert pinned(d) == ""
+        return
+    }
+    // Every click shows the one before, and behind the first one comes the last again.
+    for k in 0..std.num.min(count, 12) + 1 {
+        let i = (count * 20 - 1 - k) % count
+        assert feed(d).pins.at == .Some(data.Pin { id: server.pins[i].to_i64(), index: i.to_i64(), count: count.to_i64() })
+        to_pinned(mut d)
+        let _ = server.serve(mut d)
+        assert feed(d).marked == server.pins[i].to_i64()
+    }
+} }
+
+/// The gallery with other messages pinned.
+fn board(pins: Vec<i32>) -> Vec<tl.Message> {
+    let all: Vec<tl.Message> = [match m { .Message(x) => .Message(tl.d.Message { flags: x.flags & ~(tl.d.Message.PINNED) | if pins.contains(x.id) { tl.d.Message.PINNED } else { 0 }, ..x.clone() }), x => x.clone() } for m in gallery()]
+    all.reverse()
+    all
+}
+
+test "pictures of the pinned bar" { provide { std.sys.Clock.Live, ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    for (name, pins) in [("one", [26i32].to_vec()), ("two", [18i32, 26].to_vec()), ("many", [1i32, 3, 4, 5, 7, 11, 12, 18].to_vec()), ("arabic", [19i32].to_vec())] {
+        let d = talk(board(pins))
+        defer d.close()
+        let _ = d.turn()
+        assert feed(d).pins.is_shown
+        d.save(.Main, "pinned-$name")
+        if name == "many" {
+            for _ in 0..3 { to_pinned(mut d) }
+            let _ = d.turn()
+            d.save(.Main, "pinned-clicked")
+            d.light()
+            d.save(.Main, "pinned-light")
+            // The word without an end.
+            d.say(.Chat(at(), .Bottom))
+            for _ in 0..7 { to_pinned(mut d) }
+            resize(mut d, 380, 480)
+            d.save(.Main, "pinned-narrow")
+        }
+    }
+} }
+
+test "a click on the marks of the bar counts, too" { provide { std.sys.Clock.Live, ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = talk(board([18i32, 26].to_vec()))
+    defer d.close()
+    let _ = d.turn()
+    let before = feed(d).marked
+    assert d.press(.Main, app.root().child("chat").child("pinned").child("bar").child("to").child("marks"))
+    assert feed(d).marked != before
+} }

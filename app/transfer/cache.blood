@@ -1,0 +1,362 @@
+/// Files that were loaded once, so that the server is not asked again: `Storage::Cache::Database`. Each account has a folder
+/// `N/cache/NAME`, closed by `disk.Key.seal`. Without the key NAME says nothing about the file. The date of a file is when it
+/// was used last. There is no list of the files, so nothing can say something else after a crash. Nothing is synced: a file that
+/// is lost or damaged is loaded again. Parts of videos lie in `N/cache/video/NAME`.
+namespace transfer
+
+/// `totalSizeLimit`, `totalTimeLimit`. With 0 seconds nothing gets too old.
+@derive(Copy) struct Limits { bytes: u64 = 1073741824, seconds: u64 = 2678400 }
+/// How much of the disk an account may take, as the person wants it: the limits of `files` and of `videos`.
+@derive(Copy, Eq, Show, std.Json) pub struct Room { pub files: u64 = 1073741824, pub videos: u64 = 1073741824, pub seconds: u64 = 2678400 }
+pub const CACHE_ROOM: disk.Kept<Room> = disk.Kept { name: "cache_room", of: .Account, first: Room {} }
+
+/// `kMaxFileInMemory`
+const MOST_KEPT: u64 = 10 << 20
+/// `staleRemoveChunk`
+const CHUNK: u64 = 256
+/// In seconds: `pruneTimeout`, `maxPruneCheckTimeout`
+const TIDY_AFTER: u64 = 5
+const TIDY_EVERY: u64 = 3600
+/// A file that is used all the time gets a new date once in so many seconds.
+const DATE_EVERY: u64 = 3600
+
+const NAME: u64 = 16
+
+@derive(Copy) struct Kept { size: u64, used: u64, date: u64 }
+
+/// The files of one account. Times are seconds since 1970.
+struct Store {
+    path: str
+    key: disk.Key
+    names: disk.Key
+    limits: Limits = Limits {}
+    files: Map<str, Kept> = Map.new<str, Kept>()
+    total: u64 = 0
+    is_read: bool = false
+    /// When to look for files that go.
+    tidy_at: u64 = 0
+    /// Files of a cache that is being cleared. For everybody else they are gone already.
+    doomed: Set<str> = Set.new<str>()
+}
+
+priv fn store(path: str, key: disk.Key) -> Store needs { native.crypto.Sys } { Store { path: path.clone(), key: key.sub("files"), names: key.sub("names") } }
+
+fn Store.name_of(s: Store, what: str) -> str needs { native.crypto.Sys } { std.enc.hex_str(s.names.sub(what).bytes[0..NAME]) }
+
+/// Finds out what is there.
+fn Store.read(mut s: Store, now: u64) needs { std.sys.Fs, native.crypto.Sys } fails { std.sys.IoError } {
+    if s.is_read { return }
+    if std.sys.Fs.exists(s.path)? {
+        for e in std.sys.Fs.list(s.path)? {
+            let path = "${s.path}/${e.name}"
+            if e.name.contains(".blood-tmp-") {
+                let _ = try std.sys.Fs.remove(path)
+                continue
+            }
+            if e.kind != .File || e.name.len() != NAME * 2 || !std.enc.is_lower_hex(e.name) { continue }
+            let .Some(x) = (try std.sys.Fs.stat(path)).ok() else { continue }
+            let date = std.num.min(std.num.max(x.modified.ns / 1_000_000_000, 0).to_u64(), now)
+            s.note(e.name, Kept { size: x.len, used: date, date })
+        }
+    }
+    s.is_read = true
+    s.tidy_at = now + TIDY_AFTER
+}
+
+fn Store.note(mut s: Store, name: str, x: Kept) {
+    s.forget(name)
+    s.files.insert(name.clone(), x)
+    s.total += x.size
+}
+fn Store.forget(mut s: Store, name: str) { if s.files.remove(name) is .Some(x) { s.total -= x.size } }
+
+/// The file is gone, or it is not known here any more and the next start finds it.
+fn Store.remove(mut s: Store, name: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove("${s.path}/$name")
+    s.forget(name)
+}
+
+/// None if it is not there. A damaged file goes.
+fn Store.get(mut s: Store, what: str, now: u64) -> Option<Found> needs { std.sys.Fs, std.os.Libc, native.crypto.Sys } {
+    let _ = try s.read(now)
+    let name = s.name_of(what)
+    let .Some(x) = s.files.lookup(name) else { return .None }
+    let text: Option<Vec<u8>> = .None
+    if move (try std.sys.Fs.read("${s.path}/$name")).ok() is .Some(file) { text = s.key.open(name, file) }
+    // The last byte says whether that is all of it.
+    if move text is .Some(bytes) { if (try bytes.pop()).ok() is .Some(end) {
+        let date = x.date
+        if date + DATE_EVERY <= now {
+            let t = std.os.Timespec { sec: now.to_i64(), nsec: 0 }
+            if (try std.os.utimens("${s.path}/$name", std.os.FileTimes { access: t, modified: t }, 0)).is_ok() { date = now }
+        }
+        s.files.insert(name, Kept { size: x.size, used: now, date })
+        return .Some(Found { bytes: move bytes, is_whole: end == 1 })
+    } }
+    s.remove(name)
+    .None
+}
+
+/// The bytes of a file that is there, or 0. It does not count as used.
+fn Store.size_of(s: Store, what: str) -> u64 needs { native.crypto.Sys } { match s.files.lookup(s.name_of(what)) { .Some(x) => x.size - std.num.min(x.size, EXTRA), .None => 0 } }
+/// So much longer is a file on the disk: `disk.Key.seal`, and the last byte.
+const EXTRA: u64 = 53
+
+/// Never the folder above it: that one goes when somebody signs out.
+fn make_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path, disk.PRIVATE_DIR)? } }
+
+fn Store.put(mut s: Store, what: str, bytes: [u8], is_whole: bool, now: u64) needs { std.sys.Fs, std.sys.Random, native.crypto.Sys } fails { std.sys.IoError } {
+    s.read(now)?
+    let name = s.name_of(what)
+    let text = std.bytes.Bytes.with_capacity(bytes.len + 1)
+    text.push_bytes(bytes)
+    text.push_byte(if is_whole { 1 } else { 0 })
+    let file = s.key.seal(name, text.view_of())?
+    make_folder(s.path)?
+    std.sys.Fs.write_atomic("${s.path}/$name", file)?
+    s.doomed.remove(name)
+    s.note(name, Kept { size: file.len(), used: now, date: now })
+    s.tidy_at = std.num.min(s.tidy_at, now + TIDY_AFTER)
+}
+
+/// `Database::clear`: all that is there now. `tidy` takes the files away.
+fn Store.clear(mut s: Store, now: u64) needs { std.sys.Fs, native.crypto.Sys } {
+    let _ = try s.read(now)
+    for name in s.files.keys_view() { s.doomed.insert(name.clone()) }
+    s.files.clear()
+    s.total = 0
+    s.tidy_at = now
+}
+fn Store.limit(mut s: Store, x: Limits, now: u64) needs { std.sys.Fs, native.crypto.Sys } {
+    let _ = try s.read(now)
+    s.limits = x
+    // The person may still be looking for the right one.
+    s.tidy_at = now + TIDY_AFTER
+}
+
+/// `prune`: what was not used for too long goes, and then what was not used for the longest time until the rest is small
+/// enough. Not more than `CHUNK` files at once, since others wait.
+fn Store.tidy(mut s: Store, now: u64) needs { std.sys.Fs } {
+    if !s.is_read || s.tidy_at > now { return }
+    let gone: u64 = 0
+    while !s.doomed.is_empty() {
+        if gone == CHUNK { return }
+        let name = s.doomed.items_view()[s.doomed.len() - 1].clone()
+        let _ = try std.sys.Fs.remove("${s.path}/$name")
+        s.doomed.remove(name)
+        gone += 1
+    }
+    let old = Vec.new<(u64, str)>()
+    s.files.for_each { name, x => old.push((x.used, name.clone())) }
+    old.sort_by { a, b => a.cmp(b) }
+    for (used, name) in old {
+        if (s.limits.seconds == 0 || used + s.limits.seconds > now) && s.total <= s.limits.bytes { break }
+        if gone == CHUNK {
+            s.tidy_at = now
+            return
+        }
+        s.remove(name)
+        gone += 1
+    }
+    s.tidy_at = now + TIDY_EVERY
+}
+
+/// What the state wants of the cache.
+pub enum Wish {
+    /// Answered with `app.Input.Found`.
+    Find { task: u64, what: str }
+    Keep { what: str, bytes: Vec<u8>, is_whole: bool }
+    /// A part of a video for this player, and how long its parts 1 to `sizes` are: `parts.video.Wish.Read`.
+    FindSlice { player: u64, what: str, entry: u64, sizes: u64 }
+    KeepSlice { what: str, entry: u64, bytes: Vec<u8> }
+    Limit(Room)
+    /// How much is there? Answered with `Size`.
+    Measure
+    /// Everything goes. Answered with `Size` when it has gone.
+    Clear
+}
+/// With `is_whole == false` it is only the start of the file.
+pub struct Found { bytes: Vec<u8>, is_whole: bool }
+/// Nothing if only the start is there.
+pub fn Found.whole(move f: Found) -> Vec<u8> { if f.is_whole { move f.bytes } else { [] } }
+pub struct Reply { pub account: u64, pub answer: Answer }
+pub enum Answer {
+    /// Nothing was there if `file` is none.
+    File { task: u64, file: Option<Found> }
+    /// Nothing was there if it has no bytes.
+    Slice { player: u64, entry: u64, bytes: Vec<u8>, sizes: Vec<u64> }
+    Size { bytes: u64, is_cleared: bool }
+}
+/// What to say when there is no cache.
+fn Wish.none(w: Wish) -> Option<Answer> {
+    match w {
+        .Find { task, .. } => .Some(.File { task, file: .None }),
+        .FindSlice { player, entry, sizes, .. } => .Some(.Slice { player, entry, bytes: [], sizes: Vec.filled(sizes, 0) }),
+        .Measure => .Some(.Size { bytes: 0, is_cleared: false }),
+        .Clear => .Some(.Size { bytes: 0, is_cleared: true }),
+        .Keep { .. } | .KeepSlice { .. } | .Limit(_) => .None,
+    }
+}
+
+/// The files of one account. Videos have a folder and limits of their own, else one long video would push out all pictures:
+/// `cacheBigFile`.
+struct Shelves { files: Store, videos: Store, is_clearing: bool = false }
+fn shelves(path: str, key: disk.Key) -> Shelves needs { native.crypto.Sys } { Shelves { files: store(path, key), videos: store("$path/video", key.sub("video")) } }
+
+fn Shelves.serve(mut s: Shelves, move w: Wish, now: u64) -> Option<Answer> needs { std.sys.Fs, std.os.Libc, std.sys.Random, native.crypto.Sys } {
+    match move w {
+        .Find { task, what } => .Some(.File { task, file: s.files.get(what, now) }),
+        // A full disk costs the picture only a second way.
+        .Keep { what, bytes, is_whole } => {
+            let _ = try s.files.put(what, bytes, is_whole, now)
+            .None
+        },
+        .FindSlice { player, what, entry, sizes } => {
+            let bytes: Vec<u8> = match move s.videos.get("$what $entry", now) { .Some(f) => move f.bytes, .None => [] }
+            .Some(.Slice { player, entry, bytes: move bytes, sizes: [s.videos.size_of("$what $i") for i in 1..=sizes] })
+        },
+        .KeepSlice { what, entry, bytes } => {
+            let _ = try make_folder(s.files.path)
+            let _ = try s.videos.put("$what $entry", bytes, true, now)
+            .None
+        },
+        .Limit(x) => {
+            s.files.limit(Limits { bytes: x.files, seconds: x.seconds }, now)
+            s.videos.limit(Limits { bytes: x.videos, seconds: x.seconds }, now)
+            .None
+        },
+        .Measure => .Some(s.size(false, now)),
+        .Clear => {
+            s.files.clear(now)
+            s.videos.clear(now)
+            s.is_clearing = true
+            .None
+        },
+    }
+}
+
+fn Shelves.size(mut s: Shelves, is_cleared: bool, now: u64) -> Answer needs { std.sys.Fs, native.crypto.Sys } {
+    let _ = try s.files.read(now)
+    let _ = try s.videos.read(now)
+    .Size { bytes: s.files.total + s.videos.total, is_cleared }
+}
+/// The answer when a part of the work is over that somebody waits for.
+fn Shelves.tidy(mut s: Shelves, now: u64) -> Option<Answer> needs { std.sys.Fs, native.crypto.Sys } {
+    s.files.tidy(now)
+    s.videos.tidy(now)
+    if !s.is_clearing || !s.files.doomed.is_empty() || !s.videos.doomed.is_empty() { return .None }
+    s.is_clearing = false
+    .Some(s.size(true, now))
+}
+
+struct Order { account: u64, wish: Wish }
+
+/// The files of all accounts, and the thread that reads and writes them.
+pub linear struct Cache {
+    orders: std.sync.Channel<Order>
+    sink: std.sync.Sink<Order>
+    done: std.sync.Channel<Reply>
+    back: std.sync.Sink<Reply>
+    /// The thread holds this while it does one thing, so nothing happens in a folder after `close`.
+    stores: std.sync.Shared<std.sync.Mutex<Vec<(u64, Shelves)>>>
+    /// Empty if the system gave none: then nothing is ever there.
+    thread: Vec<std.sys.Thread<()>>
+    bell: u64
+    /// The accounts of `stores`, for the main thread, which must not wait for a file.
+    has: Vec<u64> = []
+}
+
+linear struct Keeper { orders: std.sync.Receiver<Order>, back: std.sync.Sink<Reply>, stores: std.sync.Shared<std.sync.Mutex<Vec<(u64, Shelves)>>>, bell: u64 }
+
+/// `bell` is `Wire.number`: it wakes the loop, which calls `take` then.
+pub fn Cache.start(bell: u64) -> Cache needs { std.sys.Threads, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, native.crypto.Sys, mtp.MainThread } {
+    let (orders, done) = (std.sync.Channel.unbounded<Order>(), std.sync.Channel.unbounded<Reply>())
+    let back = done.sink()
+    let stores = std.sync.Shared.new_mutex(Vec.new<(u64, Shelves)>())
+    let thread = Vec.new_linear<std.sys.Thread<()>>()
+    orders.with_receiver { r =>
+        match std.sys.Thread.spawn(Keeper { orders: r.share(), back: back.share(), stores: stores.share(), bell }, { move k => keep(move k) }) {
+            .Ok(t) => thread.push_linear(move t),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                Keeper.release(move arg)
+            },
+        }
+    }
+    let sink = orders.sink()
+    Cache { orders: move orders, sink: move sink, done: move done, back: move back, stores: move stores, thread: move thread, bell }
+}
+
+/// The time on the wall, in seconds.
+fn seconds() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns / 1_000_000_000, 0).to_u64() }
+
+fn keep(move k: Keeper) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, native.crypto.Sys, mtp.MainThread } {
+    let pause = TIDY_EVERY
+    loop {
+        match move k.orders.recv_timeout(pause * 1_000_000_000) {
+            .Ok(Order { account, wish }) => {
+                let now = seconds()
+                let answer = std.sync.Shared.with_mutex(k.stores, { mut all => match all.find_index({ x => x.0 == account }) { .Some(i) => all[i].1.serve(move wish, now), .None => wish.none() } })
+                if move answer is .Some(a) { if k.back.try_send(Reply { account, answer: move a }).is_ok() { mtp.MainThread.notify(k.bell) } }
+            },
+            .Err(.Timeout) => {},
+            .Err(.Closed) => break,
+        }
+        let (rest, said) = std.sync.Shared.with_mutex(k.stores, { mut all => tidy(mut all, seconds()) })
+        pause = rest
+        for r in move said { if k.back.try_send(move r).is_ok() { mtp.MainThread.notify(k.bell) } }
+    }
+    Keeper.release(move k)
+}
+/// Returns the seconds until there is something to do again, and what to say.
+fn tidy(mut all: Vec<(u64, Shelves)>, now: u64) -> (u64, Vec<Reply>) needs { std.sys.Fs, native.crypto.Sys } {
+    let (next, said) = (now + TIDY_EVERY, Vec.new<Reply>())
+    for i in 0..all.len() {
+        if move all[i].1.tidy(now) is .Some(answer) { said.push(Reply { account: all[i].0, answer: move answer }) }
+        if all[i].1.files.is_read { next = std.num.min(next, all[i].1.files.tidy_at) }
+        if all[i].1.videos.is_read { next = std.num.min(next, all[i].1.videos.tidy_at) }
+    }
+    (if next > now { next - now } else { 0 }, move said)
+}
+fn Keeper.release(move k: Keeper) {
+    let Keeper { orders, back, stores, .. } = move k
+    std.sync.Receiver.release(move orders)
+    std.sync.Sink.release(move back)
+    std.sync.Shared.release_mutex(move stores)
+}
+
+/// From now on the account has a cache in this folder, and one for videos in it. The folder does not have to be there.
+pub fn open_folder(mut c: Cache, account: u64, path: str, key: disk.Key, room: Room) needs { native.crypto.Sys } {
+    c.has.push(account)
+    let s = shelves(path, key)
+    s.files.limits = Limits { bytes: room.files, seconds: room.seconds }
+    s.videos.limits = Limits { bytes: room.videos, seconds: room.seconds }
+    std.sync.Shared.with_mutex(c.stores, { mut all => all.push((account, move s)) })
+}
+/// After this nobody writes there. It waits for one file at most.
+pub fn close_folder(mut c: Cache, account: u64) {
+    c.has.retain { x => x != account }
+    std.sync.Shared.with_mutex(c.stores, { mut all => all.retain({ x => x.0 != account }) })
+}
+pub fn Cache.has(c: Cache, account: u64) -> bool { c.has.contains(account) }
+
+pub fn Cache.ask(c: Cache, account: u64, move wish: Wish) needs { mtp.MainThread } {
+    let none = wish.none()
+    if c.thread.len_linear() > 0 { if c.sink.try_send(Order { account, wish: move wish }).is_ok() { return } }
+    if move none is .Some(a) { if c.back.try_send(Reply { account, answer: move a }).is_ok() { mtp.MainThread.notify(c.bell) } }
+}
+pub fn Cache.take(c: Cache) -> Option<Reply> { (move c.done.try_recv()).ok() }
+
+/// Waits only for what is being done now.
+pub fn Cache.stop(move c: Cache) {
+    let Cache { orders, sink, done, back, stores, thread, .. } = move c
+    orders.close()
+    let undone = Vec.new<Order>()
+    let _ = orders.drain(mut undone)
+    std.sync.Sink.release(move sink)
+    Vec.drain_with(move thread, { move t => std.sys.Thread.join(move t) })
+    std.sync.Sink.release(move back)
+    std.sync.Channel.close_drain(move orders) { move _o => {} }
+    std.sync.Channel.close_drain(move done) { move _r => {} }
+    std.sync.Shared.release_mutex(move stores)
+}

@@ -1,0 +1,222 @@
+namespace data
+
+const ADA: PeerId = PeerId { raw: 1 }
+
+fn shared_photo(id: i32) -> tl.Message {
+    .Message(tl.d.Message { id, from_id: .Some(app.fake.peer(1)), peer_id: app.fake.peer(1), date: 1_700_000_000 + id, message: tl.Str.of(""), media: tl.Opt.of(tl.MessageMedia.MessageMediaPhoto(tl.d.MessageMediaPhoto { photo: tl.Opt.of(tl.Photo.Photo(tl.d.Photo { id: id.to_i64(), access_hash: 1, file_reference: [], date: 1, sizes: [], dc_id: 2 })) })) })
+}
+/// What a server says that has photos with these ids, from old to new.
+fn found(q: tl.rpc.messages.Search, ids: Vec<i64>) -> tl.messages.Messages {
+    let newer = if q.offset_id == 0 { 0 } else { (ids.len() - seek_id(ids, q.offset_id.to_i64())).to_i64() }
+    let from = newer + q.add_offset.to_i64()
+    let messages = [shared_photo(ids[ids.len() - 1 - i.to_u64()].to_i32()) for i in std.num.max(from, 0)..std.num.max(std.num.min(from + q.limit.to_i64(), ids.len().to_i64()), 0)]
+    .MessagesSlice(tl.d.messages.MessagesSlice { count: ids.len().to_i32(), messages, topics: [], chats: [], users: [] })
+}
+fn look(mut d: app.Drive, id: i64, again: bool = false) {
+    d.s.out.at = app.At {}.of_account()
+    d.s.accounts[0].data.look_shared(ADA, id, mut d.s.out, again)
+}
+fn near(d: app.Drive, id: i64, by: i64) -> Option<i64> { d.s.accounts[0].data.shared_near(ADA, id, by) }
+fn number(d: app.Drive, id: i64) -> Option<(i64, i64)> { d.s.accounts[0].data.shared_number(ADA, id) }
+
+test "what is asked for around a photo" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(2)
+    // The chat knows message 1000 and nothing before it.
+    let ids: Vec<i64> = [i.to_i64() * 3 for i in 1..=300]
+    look(mut d, 450)
+    look(mut d, 450)
+    assert d.waits() == 1 && number(d, 450).is_none() && near(d, 450, 1).is_none()
+    assert d.answer { q: tl.rpc.messages.Search =>
+        assert q.flags == 0 && q.q.text == "" && q.from_id is .None && q.saved_reaction.is_none() && q.top_msg_id.is_none() && q.filter is .InputMessagesFilterPhotoVideo
+        assert q.peer is .InputPeerUser(p) && p.user_id == 1
+        assert q.offset_id == 450 && q.add_offset == -50 && q.limit == 100
+        assert q.min_date == 0 && q.max_date == 0 && q.max_id == 0 && q.min_id == 0 && q.hash == 0
+        found(q, ids)
+    }
+    // 50 from 450 on, and 50 before it. That is enough.
+    look(mut d, 450)
+    assert d.waits() == 0
+    assert near(d, 450, 0) == .Some(450) && near(d, 450, 49) == .Some(597) && near(d, 450, 50).is_none() && near(d, 450, -50) == .Some(300) && near(d, 450, -51).is_none()
+    // The list has a gap on both sides, so nobody knows the number.
+    assert number(d, 450).is_none() && !d.s.accounts[0].data.is_shared_whole(ADA, 450, true)
+    look(mut d, 480)
+    assert d.answer { q: tl.rpc.messages.Search =>
+        assert q.offset_id == 598 && q.add_offset == -100 && q.limit == 100
+        found(q, ids)
+    }
+    assert near(d, 597, 1) == .Some(600) && near(d, 597, 100) == .Some(897)
+    look(mut d, 320)
+    assert d.answer { q: tl.rpc.messages.Search =>
+        assert q.offset_id == 300 && q.add_offset == 0 && q.limit == 100
+        found(q, ids)
+    }
+    look(mut d, 320)
+    assert d.waits() == 0
+    // The start: nothing older comes, and then the numbers are known.
+    look(mut d, 9)
+    assert d.answer { q: tl.rpc.messages.Search => found(q, ids) }
+    assert number(d, 450) == .Some((150, 300)) && d.s.accounts[0].data.is_shared_whole(ADA, 450, false)
+    // It keeps the place while a person is near, and goes along after that.
+    assert d.s.accounts[0].data.shared_key(ADA, 450, 450 + 27 * 3) == 450 && d.s.accounts[0].data.shared_key(ADA, 450, 450 - 28 * 3) == 366
+} }
+
+test "a refusal is not asked for again until something changes or the person does more" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(2)
+    look(mut d, 450)
+    assert d.refuse<tl.rpc.messages.Search>(400, "CHAT_ADMIN_REQUIRED")
+    for _ in 0..5 { look(mut d, 450) }
+    assert d.waits() == 0
+    look(mut d, 450, true)
+    assert d.refuse<tl.rpc.messages.Search>(400, "CHAT_ADMIN_REQUIRED")
+    d.take(.Updates { account: 0, updates: app.fake.update(1, 1001, 2, "more") })
+    look(mut d, 450)
+    assert d.asked<tl.rpc.messages.Search>().is_some()
+    // Nothing for a message that is not sent yet.
+    let n = d.waits()
+    look(mut d, -4)
+    assert d.waits() == n
+} }
+
+test "an answer without anything further ends the search" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(2)
+    look(mut d, 450)
+    assert d.answer { q: tl.rpc.messages.Search => found(q, [450, 460]) }
+    // The server counts more than it gives.
+    for _ in 0..10 {
+        look(mut d, 450)
+        let _ = d.answer { _q: tl.rpc.messages.Search => tl.messages.Messages.MessagesSlice(tl.d.messages.MessagesSlice { count: 9, messages: [shared_photo(450)], topics: [], chats: [], users: [] }) }
+    }
+    look(mut d, 450)
+    assert d.waits() == 0
+} }
+
+test "a photo that waits to be deleted is not there, and back when the person takes it back" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(2)
+    let pairs: Vec<(i32, i32)> = [(2, 1001), (3, 1002)]
+    for (pts, id) in pairs { d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateNewMessage(tl.d.UpdateNewMessage { message: shared_photo(id), pts, pts_count: 1 }), date: 1_700_002_000 }) }) }
+    look(mut d, 1001)
+    assert near(d, 1001, 1) == .Some(1002)
+    d.s.accounts[0].data.delete_messages(ADA, [1002], false, d.s.pack, mut d.s.out)
+    d.say(.Woke)
+    assert near(d, 1001, 0) == .Some(1001) && near(d, 1001, 1).is_none()
+    // Neither with an edit.
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateEditMessage(tl.d.UpdateEditMessage { message: shared_photo(1002), pts: 4, pts_count: 1 }), date: 1_700_002_000 }) })
+    assert near(d, 1001, 1).is_none()
+    d.say(.Data(app.At {}, .Leave(.Back(d.s.accounts[0].data.undos))))
+    assert near(d, 1001, 1) == .Some(1002)
+} }
+
+fn is(m: tl.MessageMedia) -> bool {
+    match Message.of(.Message(tl.d.Message { id: 1, peer_id: app.fake.peer(1), date: 1, message: tl.Str.of(""), media: tl.Opt.of(m.clone()) })) { .Some(x) => x.is_shared(), .None => false }
+}
+test "photos and videos count, and nothing else" {
+    let video = tl.DocumentAttribute.DocumentAttributeVideo(tl.d.DocumentAttributeVideo { duration: 1.0, w: 1, h: 1 })
+    let round = tl.DocumentAttribute.DocumentAttributeVideo(tl.d.DocumentAttributeVideo { flags: tl.d.DocumentAttributeVideo.ROUND_MESSAGE, duration: 1.0, w: 1, h: 1 })
+    assert is(app.fake.document("video/mp4", [video.clone()]))
+    assert !is(app.fake.document("video/mp4", [round])) && !is(app.fake.document("video/mp4", [video, .DocumentAttributeAnimated])) && !is(app.fake.document("video/mp4", []))
+    let p = tl.d.MessageMediaPhoto { photo: tl.Opt.of(tl.Photo.Photo(tl.d.Photo { id: 1, access_hash: 1, file_reference: [], date: 1, sizes: [], dc_id: 2 })) }
+    assert is(.MessageMediaPhoto(p.clone())) && !is(.MessageMediaPhoto(tl.d.MessageMediaPhoto { ttl_seconds: .Some(5), ..p })) && !is(app.fake.photo())
+}
+
+fn kinds_of(m: tl.MessageMedia, entities: Vec<tl.MessageEntity> = []) -> Vec<SharedKind> {
+    let assert .Some(x) = Message.of(.Message(tl.d.Message { id: 1, peer_id: app.fake.peer(1), date: 1, message: tl.Str.of("telegram.org"), entities: if entities.is_empty() { .None } else { .Some(entities.clone()) }, media: tl.Opt.of(m.clone()) }))
+    [k for k in [SharedKind.Photo, .Video, .File, .Link, .Song, .Voice] if x.is_shared(k)]
+}
+test "which message belongs to which kind" {
+    let video = tl.DocumentAttribute.DocumentAttributeVideo(tl.d.DocumentAttributeVideo { duration: 1.0, w: 1, h: 1 })
+    let audio = tl.DocumentAttribute.DocumentAttributeAudio(tl.d.DocumentAttributeAudio { duration: 1 })
+    assert kinds_of(app.fake.picture(1, 9, 9)) == [.Photo] && kinds_of(app.fake.document("video/mp4", [video.clone()])) == [.Video]
+    assert kinds_of(app.fake.document("application/pdf", [])) == [.File] && kinds_of(app.fake.document("audio/mpeg", [audio])) == [.Song]
+    // Without the attribute it is no song.
+    assert kinds_of(app.fake.document("audio/mpeg", [])) == [.File]
+    // A GIF has a kind of its own, but one that is no film is a file.
+    assert kinds_of(app.fake.document("video/mp4", [video, .DocumentAttributeAnimated])).is_empty() && kinds_of(app.fake.document("image/gif", [.DocumentAttributeAnimated])) == [.File]
+    // A photo with a link in its caption is in both.
+    assert kinds_of(app.fake.picture(1, 9, 9), [.MessageEntityUrl(tl.d.MessageEntityUrl { offset: 0, length: 12 })]) == [.Photo, .Link]
+    assert kinds_of(.MessageMediaWebPage(tl.d.MessageMediaWebPage { webpage: .WebPagePending(tl.d.WebPagePending { id: 1, date: 1 }) })) == [.Link]
+    assert kinds_of(.MessageMediaEmpty, [.MessageEntityMention(tl.d.MessageEntityMention { offset: 0, length: 3 })]).is_empty()
+}
+
+fn song(id: i32) -> tl.Message { .Message(tl.d.Message { id, from_id: .Some(app.fake.peer(1)), peer_id: app.fake.peer(1), date: 1_700_000_000 + id, message: tl.Str.of(""), media: tl.Opt.of(app.fake.document("audio/mpeg", [.DocumentAttributeAudio(tl.d.DocumentAttributeAudio { duration: 1 })])) }) }
+fn look_songs(mut d: app.Drive) {
+    d.s.out.at = app.At {}.of_account()
+    d.s.accounts[0].data.look_in(Room.whole(ADA), 6, mut d.s.out, false, .Song)
+}
+fn next_song(d: app.Drive, id: i64, by: i64) -> Option<i64> { d.s.accounts[0].data.near_in(Room.whole(ADA), id, by, .Song) }
+fn tell_of(mut d: app.Drive, m: tl.Message, pts: i32) needs { parts.text.Shaper } { d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateNewMessage(tl.d.UpdateNewMessage { message: m.clone(), pts, pts_count: 1 }), date: 1_700_002_000 }) }) }
+test "songs are asked for with their filter, and come and go like photos" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(2)
+    look_songs(mut d)
+    look_songs(mut d)
+    assert d.waits() == 1 && d.answer { q: tl.rpc.messages.Search =>
+        assert q.filter is .InputMessagesFilterMusic && q.offset_id == 6 && q.add_offset == -50 && q.limit == 100
+        tl.messages.Messages.MessagesSlice(tl.d.messages.MessagesSlice { count: 3, messages: [song(9), song(6), song(3)], topics: [], chats: [], users: [] })
+    }
+    assert next_song(d, 6, 1) == .Some(9) && next_song(d, 6, -1) == .Some(3) && next_song(d, 9, 1).is_none()
+    // Nobody knows yet whether these are all.
+    look_songs(mut d)
+    for from in [3i32, 10] { assert d.answer { q: tl.rpc.messages.Search =>
+        assert q.filter is .InputMessagesFilterMusic && q.offset_id == from
+        tl.messages.Messages.MessagesSlice(tl.d.messages.MessagesSlice { count: 3, messages: [], topics: [], chats: [], users: [] })
+    } }
+    look_songs(mut d)
+    assert d.asked<tl.rpc.messages.Search>() is .None
+    tell_of(mut d, shared_photo(1500), 2)
+    assert next_song(d, 9, 1).is_none()
+    tell_of(mut d, song(1501), 3)
+    look_songs(mut d)
+    assert next_song(d, 9, 1) == .Some(1501)
+    assert d.asked<tl.rpc.messages.Search>() is .None
+} }
+
+/// Whatever happens, what is known around a photo is what the server has.
+test "photos come, go and get lost while somebody looks at them"(seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let r = std.rand.seeded(seed)
+    let d = app.Drive.with_chats(2)
+    let ids = Vec.new<i64>()
+    for i in 1..990 { if r.below(4) == 0 { ids.push(i.to_i64()) } }
+    let (last, pts): (i64, i32) = (1000, 1)
+    let asked: u64 = 0
+    for _ in 0..40 {
+        match r.below(6) {
+            0 => {
+                last += 1 + r.below(3).to_i64()
+                ids.push(last)
+                pts += 1
+                d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateNewMessage(tl.d.UpdateNewMessage { message: shared_photo(last.to_i32()), pts, pts_count: 1 }), date: 1_700_002_000 }) })
+            },
+            1 => {
+                // One that we have heard of.
+                let k = r.below(ids.len())
+                if d.s.accounts[0].data.message(ADA, ids[k]).is_none() { continue }
+                pts += 1
+                d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateDeleteMessages(tl.d.UpdateDeleteMessages { messages: [ids[k].to_i32()], pts, pts_count: 1 }), date: 1_700_002_000 }) })
+                let _ = ids.try_remove(k)
+            },
+            2 => if r.below(3) == 0 {
+                // More came than we were told.
+                for _ in 0..1 + r.below(150) {
+                    last += 1
+                    ids.push(last)
+                }
+                let i = d.s.accounts[0].data.ensure(ADA)
+                d.s.accounts[0].data.chats.items[i].cut_end()
+            },
+            _ => {},
+        }
+        let id = ids[r.below(ids.len())]
+        look(mut d, id)
+        while d.answer({ q: tl.rpc.messages.Search => found(q, ids) }) {
+            asked += 1
+            look(mut d, id)
+        }
+        let at = seek_id(ids, id).to_i64()
+        for k in 0..=96 {
+            let by: i64 = k.to_i64() - 48
+            assert near(d, id, by) == (if at + by < 0 { .None } else { ids.get_cloned((at + by).to_u64()) })
+        }
+        if number(d, id) is .Some((n, count)) { assert n == at + 1 && count == ids.len().to_i64() }
+        if at < 48 || at + 49 > ids.len().to_i64() { assert number(d, id).is_some() }
+    }
+    assert asked < 160
+} }

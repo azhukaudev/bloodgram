@@ -1,0 +1,575 @@
+/// Containers, decoders and frames of FFmpeg, one call for one step of the original, so that a port can follow
+/// the original's code line by line. `sound.blood` has the loaders of the audio player, `write.blood` the encoders.
+///
+/// Every value here is a handle: it lives until `free`, any thread may use it, and a freed one gives an error.
+namespace native.media
+
+/// A code of FFmpeg.
+@derive(Copy, Eq)
+pub struct MediaError { pub code: i32 }
+
+/// `AVERROR_EOF`
+pub const END: i32 = -541478725
+/// `AVERROR(EAGAIN)`
+pub const AGAIN: i32 = -35
+/// `AVERROR_INVALIDDATA`
+pub const INVALID_DATA: i32 = -1094995529
+/// `AVERROR_EXTERNAL`
+pub const EXTERNAL: i32 = -542398533
+/// `AV_NOPTS_VALUE`
+pub const NO_PTS: i64 = std.i64.MIN
+
+/// `AVMediaType`
+pub const VIDEO: i32 = 0
+pub const AUDIO: i32 = 1
+
+/// `AVPixelFormat`
+pub const YUV420P: i32 = 0
+pub const YUVJ420P: i32 = 12
+pub const NV12: i32 = 23
+pub const BGRA: i32 = 28
+pub const YUVA420P: i32 = 33
+pub const BGR0: i32 = 121
+pub const VIDEOTOOLBOX: i32 = 157
+
+/// `AVSampleFormat`
+pub const U8: i32 = 0
+pub const S16: i32 = 1
+pub const S16P: i32 = 6
+pub const FLTP: i32 = 8
+
+/// `AVCodecID`
+pub const H264: i32 = 27
+pub const VP9: i32 = 167
+pub const HEVC: i32 = 173
+pub const AV1: i32 = 225
+pub const MP3: i32 = 86017
+pub const AAC: i32 = 86018
+pub const OPUS: i32 = 86076
+
+/// `AVSEEK_FLAG_*`
+pub const SEEK_BACKWARD: i32 = 1
+pub const SEEK_ANY: i32 = 4
+
+@repr(C) @derive(Copy)
+pub struct Ratio { pub num: i32, pub den: i32 }
+
+@repr(C)
+pub struct StreamInfo {
+    pub kind: i32
+    pub codec: i32
+    pub width: i32
+    pub height: i32
+    pub rate: i32
+    pub channels: i32
+    /// Pixel or sample format.
+    pub format: i32
+    pub attached_picture: i32
+    /// `ReadRotationFromMetadata`: 0, 90, 180 or 270.
+    pub rotation: i32
+    pub initial_padding: i32
+    pub video_delay: i32
+    /// Whether the first entry of the index is a key frame.
+    pub first_is_key: i32
+    /// Range, primaries, transfer, space.
+    pub color: [i32; 4]
+    pub time_base: Ratio
+    pub aspect: Ratio
+    pub frame_rate: Ratio
+    pub duration: i64
+    pub start: i64
+    pub bit_rate: i64
+    pub first_index: i64
+}
+
+@repr(C) @derive(Copy)
+pub struct PacketInfo {
+    pub stream: i32
+    /// 1 for a key frame: `AV_PKT_FLAG_*`.
+    pub flags: i32
+    pub pts: i64
+    pub dts: i64
+    pub duration: i64
+    pub size: i64
+}
+
+@repr(C) @derive(Copy)
+pub struct FrameInfo {
+    pub width: i32
+    pub height: i32
+    pub format: i32
+    pub samples: i32
+    pub rate: i32
+    pub channels: i32
+    /// 1 while the picture is on the graphics card: `transfer` brings it into memory.
+    pub hw: i32
+    pub key: i32
+    pub pts: i64
+    pub best_effort: i64
+    pub packet_dts: i64
+    pub duration: i64
+}
+
+@repr(C) @derive(Copy)
+struct RawDecoderOptions { hw: i32, threads: i32, max_area: i64 }
+
+@repr(C) @derive(Copy)
+pub struct DecoderInfo {
+    pub codec: i32
+    pub pixel_format: i32
+    pub sample_format: i32
+    pub rate: i32
+    pub channels: i32
+    /// 1 if a codec without hardware can take over.
+    pub software_fallback: i32
+}
+
+pub shareable extern service Sys {
+    priv fn c_log(keep: i32) = "rg_media_log"
+    priv fn c_log_next(mut out: [u8]) -> i64 = "rg_media_log_next"
+    priv fn c_error(code: i32, mut out: [u8]) -> i64 = "rg_media_error"
+    priv fn c_rescale(value: i64, b: i64, c: i64, rounding: i32) -> i64 = "rg_media_rescale"
+
+    priv fn c_source_bytes(data: [u8]) -> u64 = "rg_source_bytes"
+    priv fn c_source_file(path: [u8]) -> u64 = "rg_source_file"
+    priv fn c_source_later(path: [u8]) -> u64 = "rg_source_later"
+    /// Bytes that Blood owns and may still be loading. When FFmpeg needs some, it calls `want(token, offset, amount)`
+    /// on the reading thread, which then waits for `Source.give` with exactly that amount, or for `Source.stop`.
+    /// A callback holds no services, so `want` only passes the wish on, and another thread answers (see the tests).
+    /// Give the result to `Source.remote`.
+    pub fn remote(size: i64, seekable: i32, token: u64, want: fn(u64, i64, i32)) -> u64 = "rg_source_remote"
+    priv fn c_source_give(id: u64, data: [u8]) -> i32 = "rg_source_give"
+    priv fn c_source_stop(id: u64) = "rg_source_stop"
+    priv fn c_source_share(id: u64) -> u64 = "rg_source_share"
+    priv fn c_source_free(id: u64) = "rg_source_free"
+
+    priv fn c_input_open(source: u64, plain: i32, ignore_edit_list: i32, seekable: i32, mut code: i32) -> u64 = "rg_input_open"
+    priv fn c_input_find_info(id: u64) -> i32 = "rg_input_find_info"
+    priv fn c_input_free(id: u64) = "rg_input_free"
+    priv fn c_input_info(id: u64, mut streams: u32, mut duration: i64) -> i32 = "rg_input_info"
+    priv fn c_input_name(id: u64, mut out: [u8]) -> i64 = "rg_input_name"
+    priv fn c_input_best(id: u64, kind: i32) -> i32 = "rg_input_best"
+    priv fn c_input_stream(id: u64, index: i32, mut info: StreamInfo) -> i32 = "rg_input_stream"
+    priv fn c_input_tag(id: u64, index: i32, key: [u8], mut out: [u8]) -> i64 = "rg_input_tag"
+    priv fn c_input_picture(id: u64, index: i32, mut out: [u8]) -> i64 = "rg_input_picture"
+    priv fn c_input_read(id: u64, mut info: PacketInfo, mut code: i32) -> u64 = "rg_input_read"
+    priv fn c_input_seek(id: u64, stream: i32, timestamp: i64, flags: i32) -> i32 = "rg_input_seek"
+    priv fn c_input_rewind(id: u64, stream: i32) -> i32 = "rg_input_rewind"
+
+    priv fn c_packet_bytes(id: u64, mut out: [u8]) -> i64 = "rg_packet_bytes"
+    priv fn c_packet_set(id: u64, info: PacketInfo) -> i32 = "rg_packet_set"
+    priv fn c_packet_free(id: u64) = "rg_packet_free"
+
+    priv fn c_decoder_new(input: u64, index: i32, options: RawDecoderOptions, mut info: DecoderInfo, mut code: i32) -> u64 = "rg_decoder_new"
+    priv fn c_decoder_send(id: u64, packet: u64) -> i32 = "rg_decoder_send"
+    priv fn c_decoder_receive(id: u64, mut info: FrameInfo, mut code: i32) -> u64 = "rg_decoder_receive"
+    priv fn c_decoder_flush(id: u64) = "rg_decoder_flush"
+    priv fn c_decoder_free(id: u64) = "rg_decoder_free"
+
+    priv fn c_frame_plane(id: u64, plane: i32, mut row_bytes: u64, mut rows: u64) -> i32 = "rg_frame_plane"
+    priv fn c_frame_copy(id: u64, plane: i32, stride: u64, mut out: [u8]) -> i32 = "rg_frame_copy"
+    priv fn c_frame_transfer(id: u64, mut info: FrameInfo, mut code: i32) -> u64 = "rg_frame_transfer"
+    priv fn c_frame_pixel_buffer(id: u64) -> u64 = "rg_frame_pixel_buffer"
+    priv fn c_frame_picture(width: u32, height: u32, pixels: [u32], mut info: FrameInfo) -> u64 = "rg_frame_picture"
+    priv fn c_frame_sound(format: i32, rate: i32, channels: i32, data: [u8], mut info: FrameInfo) -> u64 = "rg_frame_sound"
+    priv fn c_frame_set_pts(id: u64, pts: i64) -> i32 = "rg_frame_set_pts"
+    priv fn c_frame_free(id: u64) = "rg_frame_free"
+
+    priv fn c_scaler_new() -> u64 = "rg_scaler_new"
+    priv fn c_scaler_run(id: u64, frame: u64, width: i32, height: i32, format: i32, mut info: FrameInfo) -> u64 = "rg_scaler_run"
+    priv fn c_scaler_free(id: u64) = "rg_scaler_free"
+    priv fn c_presenter_new() -> u64 = "rg_presenter_new"
+    priv fn c_presenter_run(id: u64, frame: u64, width: i32, height: i32, rotation: i32) -> u64 = "rg_presenter_run"
+    priv fn c_presenter_free(id: u64) = "rg_presenter_free"
+    priv fn c_surface_pixel_buffer(id: u64) -> u64 = "rg_surface_pixel_buffer"
+    priv fn c_surface_copy(id: u64, mut out: [u32]) -> i32 = "rg_surface_copy"
+    priv fn c_surface_free(id: u64) = "rg_surface_free"
+    priv fn c_resampler_new(format: i32, rate: i32, channels: i32) -> u64 = "rg_resampler_new"
+    priv fn c_resampler_run(id: u64, frame: u64, mut info: FrameInfo, mut code: i32) -> u64 = "rg_resampler_run"
+    priv fn c_resampler_free(id: u64) = "rg_resampler_free"
+
+    priv fn c_sound_open(source: u64, rate: i32, position_ms: i64, speed: f64, mut info: SoundInfo) -> u64 = "rg_sound_open"
+    priv fn c_sound_child(decoder: u64, first: u64, rate: i32, duration_ms: i64, position_ms: i64, speed: f64, mut info: SoundInfo) -> u64 = "rg_sound_child"
+    priv fn c_sound_feed(id: u64, packet: u64) -> i32 = "rg_sound_feed"
+    priv fn c_sound_read(id: u64, mut size: u64) -> i32 = "rg_sound_read"
+    priv fn c_sound_take(id: u64, mut out: [u8]) -> i32 = "rg_sound_take"
+    priv fn c_sound_eof_reached(id: u64) -> i32 = "rg_sound_eof_reached"
+    priv fn c_sound_drop_till(id: u64, samples: i64) = "rg_sound_drop_till"
+    priv fn c_sound_restart(id: u64, speed: f64) -> i64 = "rg_sound_restart"
+    priv fn c_sound_free(id: u64) = "rg_sound_free"
+
+    priv fn c_output_new(format: [u8], path: [u8], mut code: i32) -> u64 = "rg_output_new"
+    priv fn c_output_copy_stream(id: u64, input: u64, index: i32) -> i32 = "rg_output_copy_stream"
+    priv fn c_output_copy_matrix(id: u64, stream: i32, input: u64, index: i32) -> i32 = "rg_output_copy_matrix"
+    priv fn c_output_header(id: u64, options: [u8]) -> i32 = "rg_output_header"
+    priv fn c_output_time_base(id: u64, stream: i32, mut num: i32, mut den: i32) -> i32 = "rg_output_time_base"
+    priv fn c_output_write(id: u64, packet: u64, interleaved: i32) -> i32 = "rg_output_write"
+    priv fn c_output_trailer(id: u64) -> i32 = "rg_output_trailer"
+    priv fn c_output_bytes(id: u64, mut out: [u8]) -> i64 = "rg_output_bytes"
+    priv fn c_output_free(id: u64) = "rg_output_free"
+    priv fn c_encoder_new(output: u64, name: [u8], options: [u8], setup: EncoderOptions, mut info: EncoderInfo, mut code: i32) -> u64 = "rg_encoder_new"
+    priv fn c_encoder_send(id: u64, frame: u64) -> i32 = "rg_encoder_send"
+    priv fn c_encoder_receive(id: u64, mut info: PacketInfo, mut code: i32) -> u64 = "rg_encoder_receive"
+    priv fn c_encoder_free(id: u64) = "rg_encoder_free"
+}
+
+priv fn ok(code: i32) fails { MediaError } {
+    if code < 0 { fail MediaError { code } }
+}
+
+/// `initFFmpegMessageLogging`: FFmpeg prints warnings and errors only, and only in a terminal. With `keep`, `logged` gives them too: the
+/// original writes them to its log while debug logs are on.
+pub fn start_log(keep: bool) needs { Sys } { Sys.c_log(flag(keep)) }
+
+/// The messages since the last call, at most 1000.
+pub fn logged() -> Vec<str> needs { Sys } {
+    let out: Vec<str> = []
+    let part = Vec.filled(2048, 0u8)
+    loop {
+        let len = Sys.c_log_next(mut part)
+        if len < 0 { return out }
+        if len.to_u64() > part.len() {
+            part = Vec.filled(len.to_u64(), 0u8)
+            continue
+        }
+        let text = std.text.from_utf8_slice(part[0..len.to_u64()]) ?? ""
+        out.push(text.trim())
+    }
+}
+
+/// `av_make_error_string`
+pub fn MediaError.text(e: MediaError) -> str needs { Sys } {
+    let out = Vec.filled(64, 0u8)
+    let len = Sys.c_error(e.code, mut out).to_u64()
+    std.text.from_utf8_slice(out[0..len]) ?? ""
+}
+
+/// `AVRounding`
+@derive(Copy, Eq)
+pub enum Rounding { Zero, Away, Down, Up, Nearest }
+
+/// `av_rescale_rnd`: `value * b / c` without overflow in between.
+pub fn rescale(value: i64, b: i64, c: i64, rounding: Rounding) -> i64 needs { Sys } {
+    let code: i32 = match rounding { .Zero => 0, .Away => 1, .Down => 2, .Up => 3, .Nearest => 5 }
+    Sys.c_rescale(value, b, c, code)
+}
+
+/// Where the bytes of a container come from.
+@derive(Copy)
+pub struct Source { priv id: u64 }
+
+pub fn Source.bytes(data: [u8]) -> Source needs { Sys } { Source { id: Sys.c_source_bytes(data) } }
+
+pub fn Source.file(path: str) -> Source needs { Sys } fails { std.NotFound } {
+    let id = Sys.c_source_file(std.bytes.of_str(path))
+    if id == 0 { fail std.NotFound {} }
+    Source { id }
+}
+
+/// For a thread that must not wait for the disk: the one that reads first opens the file. One that cannot be opened is empty.
+pub fn Source.later(path: str) -> Source needs { Sys } { Source { id: Sys.c_source_later(std.bytes.of_str(path)) } }
+
+/// `Source.remote(Sys.remote(size, 1, token, want))`: Blood passes a C callback only by its name, at the call itself.
+pub fn Source.remote(id: u64) -> Source { Source { id } }
+
+/// False if nothing waits for this amount.
+pub fn Source.give(s: Source, data: [u8]) -> bool needs { Sys } { Sys.c_source_give(s.id, data) == 0 }
+
+/// The same bytes for one more reader. Each of the two is stopped and freed alone.
+pub fn Source.share(s: Source) -> Source needs { Sys } { Source { id: Sys.c_source_share(s.id) } }
+
+/// Every read from now on fails with `EXTERNAL`, also one that has begun.
+pub fn Source.stop(s: Source) needs { Sys } { Sys.c_source_stop(s.id) }
+
+/// Inputs opened from it go on.
+pub fn Source.free(s: Source) needs { Sys } { Sys.c_source_free(s.id) }
+
+fn flag(on: bool) -> i32 { if on { 1 } else { 0 } }
+
+/// `plain` is how the audio loaders and the clip reader open: without options, and a file may be read past its end.
+@derive(Copy)
+pub struct OpenOptions { pub plain: bool, pub ignore_edit_list: bool, pub seekable: bool }
+
+/// An open container: `AVFormatContext`. One that reads far more than its file holds and finds nothing new fails with `EXTERNAL`
+/// from then on.
+@derive(Copy)
+pub struct Input {
+    priv id: u64
+    pub streams: u32
+    /// In microseconds, or `NO_PTS`.
+    pub duration: i64
+}
+
+/// `MakeFormatPointer`. The original asks for the stream info next, except for round videos and live streams.
+pub fn Input.open(source: Source, options: OpenOptions) -> Input needs { Sys } fails { MediaError } {
+    let code: i32 = 0
+    let id = Sys.c_input_open(source.id, flag(options.plain), flag(options.ignore_edit_list), flag(options.seekable), mut code)
+    if id == 0 { fail MediaError { code } }
+    let input = Input { id, streams: 0, duration: 0 }
+    input.refresh()
+    input
+}
+
+/// `avformat_find_stream_info`: reads some packets to learn more about the streams, and may find new ones.
+pub fn Input.find_info(mut i: Input) needs { Sys } fails { MediaError } {
+    ok(Sys.c_input_find_info(i.id))?
+    i.refresh()
+}
+
+fn Input.refresh(mut i: Input) needs { Sys } { let _ = Sys.c_input_info(i.id, mut i.streams, mut i.duration) }
+
+/// `iformat->name`
+pub fn Input.name(i: Input) -> Vec<u8> needs { Sys } {
+    let out = Vec.filled(256, 0u8)
+    let len = Sys.c_input_name(i.id, mut out)
+    if len < 0 { [] } else { out.slice(0, len.to_u64()) }
+}
+
+/// `av_find_best_stream` for `VIDEO` or `AUDIO`.
+pub fn Input.best(i: Input, kind: i32) -> Option<i32> needs { Sys } {
+    let index = Sys.c_input_best(i.id, kind)
+    if index < 0 { .None } else { .Some(index) }
+}
+
+pub fn Input.stream(i: Input, index: i32) -> Option<StreamInfo> needs { Sys } {
+    let zero = Ratio { num: 0, den: 0 }
+    let info = StreamInfo {
+        kind: 0, codec: 0, width: 0, height: 0, rate: 0, channels: 0, format: 0, attached_picture: 0, rotation: 0,
+        initial_padding: 0, video_delay: 0, first_is_key: 0, color: [0i32; 4], time_base: zero, aspect: zero,
+        frame_rate: zero, duration: 0, start: 0, bit_rate: 0, first_index: 0,
+    }
+    if Sys.c_input_stream(i.id, index, mut info) != 0 { return .None }
+    .Some(info)
+}
+
+/// A tag of the file, as it is there: the bytes may be broken UTF-8. The name is compared without case.
+pub fn Input.tag(i: Input, key: str) -> Option<Vec<u8>> needs { Sys } { i.stream_tag(-1, key) }
+
+/// A tag of one stream.
+pub fn Input.stream_tag(i: Input, index: i32, key: str) -> Option<Vec<u8>> needs { Sys } {
+    let name = std.bytes.of_str(key)
+    let out = Vec.filled(256, 0u8)
+    let len = Sys.c_input_tag(i.id, index, name, mut out)
+    if len < 0 { return .None }
+    if len.to_u64() > out.len() {
+        out = Vec.filled(len.to_u64(), 0u8)
+        let _ = Sys.c_input_tag(i.id, index, name, mut out)
+    }
+    .Some(out.slice(0, len.to_u64()))
+}
+
+/// The cover of a song, as it is in the file.
+pub fn Input.picture(i: Input, index: i32) -> Vec<u8> needs { Sys } {
+    let none: Vec<u8> = []
+    let len = Sys.c_input_picture(i.id, index, mut none)
+    if len <= 0 { return none }
+    let out = Vec.filled(len.to_u64(), 0u8)
+    let _ = Sys.c_input_picture(i.id, index, mut out)
+    out
+}
+
+/// `av_read_frame`. Fails with `END` after the last packet.
+pub fn Input.read(i: Input) -> Packet needs { Sys } fails { MediaError } {
+    let code: i32 = 0
+    let info = PacketInfo { stream: 0, flags: 0, pts: 0, dts: 0, duration: 0, size: 0 }
+    let id = Sys.c_input_read(i.id, mut info, mut code)
+    if id == 0 { fail MediaError { code } }
+    Packet { id, info }
+}
+
+/// `av_seek_frame`
+pub fn Input.seek(i: Input, stream: i32, timestamp: i64, flags: i32) needs { Sys } fails { MediaError } {
+    ok(Sys.c_input_seek(i.id, stream, timestamp, flags))?
+}
+
+/// Back to the start, by each of the four ways the clip reader tries.
+pub fn Input.rewind(i: Input, stream: i32) needs { Sys } fails { MediaError } { ok(Sys.c_input_rewind(i.id, stream))? }
+
+pub fn Input.free(i: Input) needs { Sys } { Sys.c_input_free(i.id) }
+
+@derive(Copy)
+pub struct Packet { priv id: u64, pub info: PacketInfo }
+
+pub fn Packet.bytes(p: Packet) -> Vec<u8> needs { Sys } {
+    let out = Vec.filled(p.info.size.to_u64(), 0u8)
+    let _ = Sys.c_packet_bytes(p.id, mut out)
+    out
+}
+
+/// Changes stream and times, not the flags or the size.
+pub fn Packet.set(mut p: Packet, info: PacketInfo) needs { Sys } {
+    if Sys.c_packet_set(p.id, info) == 0 {
+        p.info = PacketInfo { stream: info.stream, flags: p.info.flags, pts: info.pts, dts: info.dts, duration: info.duration, size: p.info.size }
+    }
+}
+
+pub fn Packet.free(p: Packet) needs { Sys } { Sys.c_packet_free(p.id) }
+
+@derive(Copy)
+pub struct DecoderOptions {
+    /// Try VideoToolbox first.
+    pub hw: bool
+    /// `threads` of FFmpeg, 0 for one per core. `.None` leaves FFmpeg's default of 1.
+    pub threads: Option<i32>
+    /// `videoMaxArea`, or 0.
+    pub max_area: i64
+}
+
+/// `MakeCodecPointer`
+@derive(Copy)
+pub struct Decoder { priv id: u64, pub info: DecoderInfo }
+
+pub fn Decoder.new(input: Input, stream: i32, options: DecoderOptions) -> Decoder needs { Sys } fails { MediaError } {
+    let raw = RawDecoderOptions { hw: flag(options.hw), threads: options.threads ?? -1, max_area: options.max_area }
+    let info = DecoderInfo { codec: 0, pixel_format: 0, sample_format: 0, rate: 0, channels: 0, software_fallback: 0 }
+    let code: i32 = 0
+    let id = Sys.c_decoder_new(input.id, stream, raw, mut info, mut code)
+    if id == 0 { fail MediaError { code } }
+    Decoder { id, info }
+}
+
+/// `avcodec_send_packet`. A decoder that finds no hardware goes on in software, as in `ProcessPacket`.
+pub fn Decoder.send(d: Decoder, packet: Packet) needs { Sys } fails { MediaError } { ok(Sys.c_decoder_send(d.id, packet.id))? }
+
+/// No more packets: `receive` gives what is left.
+pub fn Decoder.finish(d: Decoder) needs { Sys } fails { MediaError } { ok(Sys.c_decoder_send(d.id, 0))? }
+
+/// `avcodec_receive_frame`. Fails with `AGAIN` when it needs a packet, with `END` after the last frame.
+pub fn Decoder.receive(d: Decoder) -> Frame needs { Sys } fails { MediaError } {
+    let info = no_frame()
+    let code: i32 = 0
+    frame(Sys.c_decoder_receive(d.id, mut info, mut code), info, code)?
+}
+
+/// For a seek.
+pub fn Decoder.flush(d: Decoder) needs { Sys } { Sys.c_decoder_flush(d.id) }
+
+pub fn Decoder.free(d: Decoder) needs { Sys } { Sys.c_decoder_free(d.id) }
+
+/// A picture or a piece of sound: `AVFrame`.
+@derive(Copy)
+pub struct Frame { priv id: u64, pub info: FrameInfo }
+
+@derive(Copy)
+pub struct Plane { pub row_bytes: u64, pub rows: u64 }
+
+priv fn no_frame() -> FrameInfo {
+    FrameInfo { width: 0, height: 0, format: -1, samples: 0, rate: 0, channels: 0, hw: 0, key: 0, pts: 0, best_effort: 0, packet_dts: 0, duration: 0 }
+}
+
+priv fn frame(id: u64, info: FrameInfo, code: i32) -> Frame fails { MediaError } {
+    if id == 0 { fail MediaError { code } }
+    Frame { id, info }
+}
+
+/// The size of a plane without padding. Sound has one row, and a plane for each channel if its format is planar.
+pub fn Frame.plane(f: Frame, plane: i32) -> Option<Plane> needs { Sys } {
+    let row_bytes: u64 = 0
+    let rows: u64 = 0
+    if Sys.c_frame_plane(f.id, plane, mut row_bytes, mut rows) != 0 { return .None }
+    .Some(Plane { row_bytes, rows })
+}
+
+/// Copies a plane into rows of `stride` bytes. False if it does not fit.
+pub fn Frame.copy_plane(f: Frame, plane: i32, stride: u64, mut out: [u8]) -> bool needs { Sys } {
+    Sys.c_frame_copy(f.id, plane, stride, mut out) == 0
+}
+
+/// `TransferFrame`: a hardware picture as one in memory.
+pub fn Frame.transfer(f: Frame) -> Frame needs { Sys } fails { MediaError } {
+    let info = no_frame()
+    let code: i32 = 0
+    frame(Sys.c_frame_transfer(f.id, mut info, mut code), info, code)?
+}
+
+/// The `CVPixelBufferRef` of a hardware picture, or 0. It lives as long as the frame.
+pub fn Frame.pixel_buffer(f: Frame) -> u64 needs { Sys } { Sys.c_frame_pixel_buffer(f.id) }
+
+/// Rows of 0xAARRGGBB pixels without padding.
+pub fn Frame.picture(width: u32, height: u32, pixels: [u32]) -> Frame needs { Sys } fails { MediaError } {
+    let info = no_frame()
+    frame(Sys.c_frame_picture(width, height, pixels, mut info), info, EXTERNAL)?
+}
+
+/// Samples in a format of FFmpeg. Planar ones come one channel after the other.
+pub fn Frame.sound(format: i32, rate: i32, channels: i32, data: [u8]) -> Frame needs { Sys } fails { MediaError } {
+    let info = no_frame()
+    frame(Sys.c_frame_sound(format, rate, channels, data, mut info), info, EXTERNAL)?
+}
+
+pub fn Frame.set_pts(mut f: Frame, pts: i64) needs { Sys } {
+    if Sys.c_frame_set_pts(f.id, pts) == 0 { f.info.pts = pts }
+}
+
+pub fn Frame.free(f: Frame) needs { Sys } { Sys.c_frame_free(f.id) }
+
+/// `sws_scale` with the context of `MakeSwscalePointer`, which it keeps while the sizes and formats stay.
+@derive(Copy)
+pub struct Scaler { priv id: u64 }
+
+pub fn Scaler.new() -> Scaler needs { Sys } { Scaler { id: Sys.c_scaler_new() } }
+
+pub fn Scaler.run(s: Scaler, from: Frame, width: i32, height: i32, format: i32) -> Frame needs { Sys } fails { MediaError } {
+    let info = no_frame()
+    frame(Sys.c_scaler_run(s.id, from.id, width, height, format, mut info), info, EXTERNAL)?
+}
+
+pub fn Scaler.free(s: Scaler) needs { Sys } { Sys.c_scaler_free(s.id) }
+
+/// Turns decoded video into pictures for the window: BGRA, at the size shown, the right way up and without
+/// see-through parts. The graphics card does it for a hardware frame. Do it on the thread of the decoder.
+/// HDR in PQ stays pale, as in the original.
+@derive(Copy)
+pub struct Presenter { priv id: u64 }
+
+pub fn Presenter.new() -> Presenter needs { Sys } { Presenter { id: Sys.c_presenter_new() } }
+
+/// `width` and `height` in pixels of the screen, after the turn. `rotation` is the one of `StreamInfo`.
+pub fn Presenter.run(p: Presenter, from: Frame, width: i32, height: i32, rotation: i32) -> Surface needs { Sys } fails { MediaError } {
+    let id = Sys.c_presenter_run(p.id, from.id, width, height, rotation)
+    if id == 0 { fail MediaError { code: EXTERNAL } }
+    Surface { id, width, height }
+}
+
+pub fn Presenter.free(p: Presenter) needs { Sys } { Sys.c_presenter_free(p.id) }
+
+/// A picture on the graphics card. A presenter uses its memory again after `free`.
+@derive(Copy)
+pub struct Surface { priv id: u64, pub width: i32, pub height: i32 }
+
+/// The `CVPixelBufferRef` for `Window.bind_external`, or 0. It lives as long as the surface; a window that shows it
+/// keeps it alive by itself.
+pub fn Surface.pixel_buffer(s: Surface) -> u64 needs { Sys } { Sys.c_surface_pixel_buffer(s.id) }
+
+/// Rows of 0xAARRGGBB pixels without padding, or nothing after `free`.
+pub fn Surface.pixels(s: Surface) -> Vec<u32> needs { Sys } {
+    let out = Vec.filled((s.width * s.height).to_u64(), 0u32)
+    if Sys.c_surface_copy(s.id, mut out) != 0 { return [] }
+    out
+}
+
+pub fn Surface.free(s: Surface) needs { Sys } { Sys.c_surface_free(s.id) }
+
+/// `swr_convert` with the context of `MakeSwresamplePointer`. Rate 0 keeps the rate of what comes in.
+@derive(Copy)
+pub struct Resampler { priv id: u64 }
+
+pub fn Resampler.new(format: i32, rate: i32, channels: i32) -> Resampler needs { Sys } {
+    Resampler { id: Sys.c_resampler_new(format, rate, channels) }
+}
+
+/// `.None`: nothing came out yet.
+pub fn Resampler.run(r: Resampler, from: Frame) -> Option<Frame> needs { Sys } fails { MediaError } { r.convert(from.id)? }
+
+/// What is still inside.
+pub fn Resampler.rest(r: Resampler) -> Option<Frame> needs { Sys } fails { MediaError } { r.convert(0)? }
+
+fn Resampler.convert(r: Resampler, from: u64) -> Option<Frame> needs { Sys } fails { MediaError } {
+    let info = no_frame()
+    let code: i32 = 0
+    let id = Sys.c_resampler_run(r.id, from, mut info, mut code)
+    ok(code)?
+    if id == 0 { .None } else { .Some(Frame { id, info }) }
+}
+
+pub fn Resampler.free(r: Resampler) needs { Sys } { Sys.c_resampler_free(r.id) }

@@ -1,0 +1,349 @@
+/// What the row of a chat says, how much of it fits, and how it looks.
+namespace chatlist
+
+/// Beside the name: `PeerBadge`
+@derive(Copy, Eq, Show) pub enum Badge { None, Spam, Scam, Fake, Direct, Verified, Premium }
+
+@derive(Eq, Show) pub struct Row {
+    pub name: str
+    /// The symbol that tells groups, channels, bots and forums from people.
+    pub kind: str
+    pub badge: Badge
+    pub time: str
+    /// `sendStateIcon`
+    pub sent: message.Sent
+    pub last: Preview
+    /// `last` is what was begun here and not sent.
+    pub is_draft: bool
+    pub waits: data.Badges
+    pub is_pinned: bool
+    pub is_online: bool
+    /// What somebody does there just now.
+    pub doing: Option<data.Action>
+    pub has_call: bool
+    pub is_speaking: bool
+    /// It stands for the one who wrote `last`: then I am a person and not "Saved Messages".
+    pub is_author: bool = false
+    /// The bell. A group with topics can have muted ones and none itself.
+    pub is_muted: bool = false
+    /// A topic in which nobody writes any more.
+    pub is_closed: bool = false
+    pub jump: Option<Jump> = .None
+    /// After what time messages delete themselves, for the mark on the picture: "2w".
+    pub timer: str = ""
+}
+/// The newest topic of a group has something to read: a click on its name, the first bytes of `last`, opens it.
+@derive(Copy, Eq, Show) pub struct Jump { root: i64, size: u64 }
+
+/// `now` is the server's time. `is_whole`: a group with topics as one chat, with its newest message.
+pub fn row(d: data.Store, pack: lng.Pack, peer: data.PeerId, now: i32, is_whole: bool = false) -> Row {
+    let a = d.about(peer)
+    let out = Row { name: d.title(pack, peer), kind: kind_of(peer, a), badge: badge_of(a), time: "", sent: .None, last: Preview {}, is_draft: false, waits: d.badges(peer, now), is_pinned: false, is_online: d.is_online(peer, now), doing: .None, has_call: a.has_call, is_speaking: a.has_call && d.is_speaking(peer), is_muted: d.is_muted(peer, now) }
+    let .Some(c) = d.chat(peer) else { return out }
+    if c.entry.is_spam { out.badge = .Spam }
+    out.is_pinned = c.pin != 0
+    if d.timer(peer) > 0 { out.timer = pack.ttl_badge(d.timer(peer).to_i64()) }
+    let last: Option<u64> = c.newest_shown()
+    // What waits to be read goes before what waits to be written.
+    if !d.has_parts(peer) && (last is .None || !out.waits.is_unread) { if d.cloud_draft(data.Room.whole(peer)) is .Some(x) {
+        out.is_draft = true
+        let from = match last { .Some(i) => c.messages[i].date, .None => 0i32 }
+        out.time = pack.format_dialogs_date(std.num.max(from, x.date).to_i64(), now.to_i64())
+        out.last = begun(pack, x)
+    } }
+    let .Some(i) = last else { return out }
+    let m = c.messages[i]
+    if !out.is_draft {
+        out.time = pack.format_dialogs_date(m.date.to_i64(), now.to_i64())
+        if !is_whole && d.shows_topics(peer) { out.jump = topic_names(d, pack, peer, now, mut out.last.text) } else { out.last = preview(d, pack, peer, m, Options {}, now) }
+    }
+    if out.is_draft {
+        // A message fails only while something else is begun, so the draft must not hide it.
+        out.sent = if m.has_failed() { .Failed } else if d.is_saving(data.Room.whole(peer)) { .Sending } else { .None }
+    } else if a.kind == .Channel && m.is_out() && !m.is_local() && !m.is_service() {
+        out.sent = .Read
+    } else { out.sent = message.sent(d, peer, m) }
+    // `ShowSendActionInDialogs`: not of those who hide when they were here, and that is also every bot.
+    let is_told = if a.kind == .Person || a.kind == .Bot { a.seen is .Till(_) } else { !d.has_parts(peer) }
+    if !is_told { return out }
+    if d.doing_text(pack, peer) is .Some((action, text)) {
+        out.doing = .Some(action)
+        out.last = Preview { text: parts.text.plain(text) }
+        out.is_draft = false
+    }
+    out
+}
+
+/// `TopicsView::prepare`
+fn topic_names(d: data.Store, pack: lng.Pack, peer: data.PeerId, now: i32, mut out: parts.text.Rich) -> Option<Jump> {
+    let ids = d.newest_topics(peer)
+    if ids.is_empty() {
+        out = parts.text.plain((if d.has_all_topics(peer) { lng.filters_no_chats } else { lng.contacts_loading }).now(pack).to_owned())
+        return .None
+    }
+    let all: Vec<(str, bool)> = []
+    for id in ids { if d.topic(peer, id) is .Some(t) { all.push((t.title.clone(), d.topic_badges(peer, id, now).is_unread)) } }
+    out = in_line(pack, all)
+    let first = message.wrapped(all[0].0)
+    if all[0].1 && out.text.starts_with(first) { .Some(Jump { root: ids[0], size: first.len() }) } else { .None }
+}
+
+/// Only who it is: for a row that is not about the chat as it stands now.
+fn Row.bare(r: Row) -> Row {
+    Row { name: r.name.clone(), kind: r.kind.clone(), badge: r.badge, time: "", sent: .None, last: Preview {}, is_draft: false, waits: data.Badges {}, is_pinned: false, is_online: r.is_online, doing: .None, has_call: r.has_call, is_speaking: r.is_speaking }
+}
+
+/// `ChatTypeIcon`
+fn kind_of(peer: data.PeerId, a: data.About) -> str {
+    if a.is_forum { return "bubble.left.and.bubble.right.fill" }
+    match a.kind {
+        .Person | .Monoforum => "",
+        .Bot => if a.is_support || peer.is_replies() || peer == data.VERIFY_CODES { "" } else { "cpu.fill" },
+        .Group | .Supergroup => "person.2.fill",
+        .Channel => "megaphone.fill",
+    }
+}
+/// `PeerBadge::drawGetWidth`
+fn badge_of(a: data.About) -> Badge {
+    if a.is_scam { return .Scam }
+    if a.is_fake { return .Fake }
+    if a.kind == .Monoforum { return .Direct }
+    if a.is_verified { return .Verified }
+    if a.is_premium { .Premium } else { .None }
+}
+
+/// A row for the width of the list.
+pub struct Shown { pub peer: data.PeerId, pub row: Row, width: f32, host: u64, name: parts.text.Short, time: parts.text.Short, jump: parts.text.Short, last: parts.text.Short }
+pub fn Shown.is_same(s: Shown, peer: data.PeerId, r: Row, host: u64, width: f32) -> bool { s.peer == peer && s.width == width && s.host == host && s.row == r }
+
+const ROW: f32 = 56.0
+const PAD: f32 = 12.0
+const FACE: f32 = 40.0
+const GAP: f32 = 4.0
+const LINE: f32 = 18.0
+const SIGN: f32 = 14.0
+const SMALL: f32 = 11.5
+
+fn fitted(peer: data.PeerId, move r: Row, pack: lng.Pack, host: u64, width: f32) -> Shown needs { parts.text.Shaper } {
+    let room = width - PAD * 3.0 - FACE
+    let time = parts.text.short(host, parts.text.plain(r.time), SMALL, room)
+    let left = room - time.laid.w - GAP * 2.0
+    if r.sent != .None || r.is_closed { left -= SIGN + GAP }
+    if !r.kind.is_empty() { left -= SIGN + GAP }
+    if r.badge.word(pack) is .Some(w) { left -= parts.text.short(host, parts.text.plain(w), 11.0, room).laid.w + 14.0 + GAP } else if r.badge != .None { left -= SIGN + GAP }
+    let name = parts.text.plain(r.name)
+    name.mark(0, name.text.len(), .Bold)
+    if r.is_muted { left -= SIGN + GAP }
+    let below = room - (if r.doing.is_some() { 1.0 } else { r.last.signs.len().to_f32() }) * (SIGN + GAP)
+    for x in [r.waits.mention, r.waits.reaction, r.waits.votes] { if x { below -= LINE + GAP } }
+    if r.waits.count > 0 { below -= count_width(host, r.waits.count) + GAP * 2.0 } else if r.waits.is_unread || r.is_pinned { below -= SIGN + GAP * 2.0 }
+    let from = match r.jump { .Some(j) => j.size, .None => 0 }
+    let jump = if from == 0 { parts.text.Short {} } else { parts.text.short(host, r.last.text.slice(0, from), 13.0, below) }
+    let last = parts.text.short(host, r.last.text.slice(from, r.last.text.text.len()), 13.0, below - jump.laid.w)
+    Shown { name: parts.text.short(host, name, 13.0, left), jump: move jump, last: move last, time: move time, peer, row: move r, width, host }
+}
+
+/// What `unread` takes for a number.
+fn count_width(host: u64, n: i32) -> f32 needs { parts.text.Shaper } { std.num.max(parts.text.short(host, parts.text.plain(lng.shorten(n.to_i64()).text), SMALL, 100.0).laid.w + 12.0, LINE) }
+
+fn Badge.word(b: Badge, pack: lng.Pack) -> Option<str> {
+    match b {
+        .Spam => .Some(words(pack, lng.spam_badge)),
+        .Scam => .Some(words(pack, lng.scam_badge)),
+        .Fake => .Some(words(pack, lng.fake_badge)),
+        .Direct => .Some(words(pack, lng.direct_badge)),
+        _ => .None,
+    }
+}
+
+fn Badge.draw(b: Badge, a: app.State, mut v: ui.View<app.Msg>) {
+    match b {
+        .Spam | .Scam | .Fake => if b.word(a.pack) is .Some(w) { ui.kit.badge(mut v, "badge", w, .Danger, a.look.kit()) },
+        .Direct => if b.word(a.pack) is .Some(w) { ui.kit.badge(mut v, "badge", w, .Neutral, a.look.kit()) },
+        .Verified => sign(mut v, "badge", "checkmark.seal.fill", a.look.tint(.Link)),
+        .Premium => sign(mut v, "badge", "star.fill", a.look.tint(.Link)),
+        .None => {},
+    }
+}
+/// What stands beside the name of a person or a chat, wherever that is.
+pub fn badge(x: data.About, a: app.State, mut v: ui.View<app.Msg>) { badge_of(x).draw(a, mut v) }
+
+/// What a screen reader says: `RowAccessibilityName`.
+fn Row.spoken(r: Row, pack: lng.Pack) -> str {
+    let said: Vec<str> = []
+    if r.sort(pack) is .Some(w) { said.push(w) }
+    said.push(r.name.clone())
+    let badge: Option<str> = match r.badge { .Verified => .Some(words(pack, lng.sr_chat_verified)), .Premium => .Some(words(pack, lng.premium)), x => x.word(pack) }
+    if badge is .Some(w) { said.push(w) }
+    for (is_so, key) in [(r.is_online, lng.sr_chat_online), (r.is_muted || r.waits.is_muted, lng.notification_exceptions_muted), (r.is_pinned, lng.sr_chat_pinned), (r.is_draft, lng.from_draft)] { if is_so { said.push(words(pack, key)) } }
+    if r.waits.count > 0 { said.push(lng.SrChatUnread { count: lng.Count.of(r.waits.count.to_i64()) }.now(pack)) } else if r.waits.is_unread { said.push(words(pack, lng.settings_quick_dialog_action_unread)) }
+    if r.waits.mention { said.push(words(pack, lng.sr_chat_mention)) }
+    let sent: Option<lng.Key> = match r.sent { .None => .None, .Sending => .Some(lng.sr_chat_sending), .Failed => .Some(lng.sr_chat_failed), .Sent => .Some(lng.sr_message_not_seen), .Read => .Some(lng.sr_message_seen) }
+    if sent is .Some(key) { said.push(words(pack, key)) }
+    if !r.last.text.text.is_empty() { said.push(parts.text.spoken(r.last.text, "…", false)) }
+    if !r.time.is_empty() { said.push(r.time.clone()) }
+    if !r.timer.is_empty() { said.push(words(pack, lng.sr_chat_autodelete)) }
+    std.text.join(said, ", ")
+}
+/// `ChatTypeString`, from the sign that is shown.
+fn Row.sort(r: Row, pack: lng.Pack) -> Option<str> {
+    match r.kind {
+        "megaphone.fill" => .Some(words(pack, lng.sr_chat_channel)),
+        "person.2.fill" | "bubble.left.and.bubble.right.fill" => .Some(words(pack, lng.sr_chat_group)),
+        "cpu.fill" => .Some(words(pack, lng.sr_chat_bot)),
+        _ => .None,
+    }
+}
+
+fn draw_row(s: Shown, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let t = a.look.colors()
+    let r = s.row
+    s.describe(a, mut v)
+    v.stack("face", ui.Box.fixed(FACE, FACE)) { mut v =>
+        if r.is_author && s.peer == a.data(at).me { transfer.face(a, at, s.peer, "photo", FACE, mut v, mut seen) } else { face(a, at, s.peer, r.name, mut v, mut seen) }
+        if r.is_online { v.col("at", ui.Box { h: .Fill, align: .End, justify: .End }) { mut v =>
+            online_dot(a, mut v)
+        } } else if r.has_call { v.col("at", ui.Box { h: .Fill, align: .End, justify: .End }) { mut v =>
+            let dot = v.style(ui.Style { corners: .Circle, bg: .Some(a.look.tint(.Ok)), border_w: 2.0, border: .Some(t.bg) })
+            v.row("call", ui.Box { w: .Fixed(LINE), h: .Fixed(LINE), align: .Center, justify: .Center, style: dot }) { mut v => voices(mut v, r.is_speaking, t.bg) }
+        } } else if !r.timer.is_empty() { v.col("at", ui.Box { h: .Fill, align: .End, justify: .End }) { mut v =>
+            let pill = v.style(ui.Style { corners: .Capsule, bg: .Some(t.subtle), pad: ui.Insets.xy(4.0, 0.0), border_w: 2.0, border: .Some(t.bg) })
+            v.row("timer", ui.Box { w: .Hug, h: .Fixed(LINE), min_w: LINE, align: .Center, justify: .Center, style: pill }) { mut v =>
+                v.text("n", r.timer, v.style(ui.Style { color: .Some(ui.Color.srgb(255, 255, 255, 1.0)), font: ui.Font { size_pt: 10.0, face: ui.FACE_MEDIUM } }))
+            }
+        } }
+    }
+    draw_said(s, a, at, mut v, mut seen)
+}
+/// Right after the box of the row is open: behind a child these would be the words of that child.
+pub fn Shown.describe(s: Shown, a: app.State, mut v: ui.View<app.Msg>) { v.describe_label(s.row.spoken(a.pack)) }
+/// All of a row but the picture.
+pub fn draw_said(s: Shown, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let t = a.look.colors()
+    let r = s.row
+    let clear = t.bg.with_alpha(0.0)
+    let strong = parts.text.Ink { text: t.text, link: t.text, code: clear, quote: clear, selected: clear, cover: t.muted }
+    let quiet = parts.text.Ink { text: t.muted, ..strong }
+    v.col("text", ui.Box { gap: 2.0 }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(LINE), gap: GAP, align: .Center }) { mut v =>
+            if !r.kind.is_empty() { sign(mut v, "kind", r.kind, t.muted) }
+            s.name.draw(mut v, "name", strong)
+            r.badge.draw(a, mut v)
+            if r.is_muted { sign(mut v, "muted", "bell.slash.fill", t.muted) }
+            v.space()
+            if r.is_closed { sign(mut v, "closed", "lock.fill", t.muted) } else { match r.sent {
+                .None => {},
+                .Sending => sign(mut v, "sent", "clock", t.muted),
+                .Failed => sign(mut v, "sent", "exclamationmark.circle.fill", a.look.tint(.Danger)),
+                .Sent => sign(mut v, "sent", "checkmark", t.muted),
+                .Read => v.stack("sent", ui.Box.fixed(SIGN, SIGN)) { mut v => for i in 0..2 {
+                    v.row_ix(i, ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: i.to_f32() * 4.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => sign(mut v, "s", "checkmark", a.look.tint(.Ok)) }
+                } },
+            } }
+            s.time.draw(mut v, "time", quiet)
+        }
+        v.row("below", ui.Box { h: .Fixed(LINE), gap: GAP, align: .Center }) { mut v =>
+            if r.doing is .Some(x) {
+                let ink = a.look.tint(.Link)
+                moving(mut v, x, ink)
+                transfer.line(a, at, s.peer, "last", s.last, parts.text.Ink { text: ink, ..quiet }, mut v, mut seen)
+            } else {
+                for i in 0..r.last.signs.len() { sign(mut v, "s$i", r.last.signs[i], t.muted) }
+                if r.jump is .Some(j) { v.row("jump", ui.Box { w: .Hug, h: .Fixed(LINE), align: .Center, style: v.style(ui.Style { radius: 4.0, hover_bg: .Some(t.border) }) }) { mut v =>
+                    v.on_click(.Topics(at, .Jumped { peer: s.peer, root: j.root }))
+                    s.jump.draw(mut v, "name", strong)
+                } }
+                transfer.line(a, at, s.peer, "last", s.last, parts.text.Ink { link: if r.is_draft { a.look.tint(.Danger) } else { t.text }, ..quiet }, mut v, mut seen)
+            }
+            v.space()
+            draw_counts(r.waits, r.is_pinned, a, mut v)
+        }
+    }
+}
+
+/// What waits in a chat, or in the archive.
+fn draw_counts(waits: data.Badges, is_pinned: bool, a: app.State, mut v: ui.View<app.Msg>) {
+    let t = a.look.colors()
+    let on = ui.Color.srgb(255, 255, 255, 1.0)
+    let bg: Option<ui.Color> = .Some(if waits.is_muted { t.subtle } else { t.accent })
+    let circle = v.style(ui.Style { corners: .Circle, bg })
+    let things: [(bool, str, str, bool); 3] = [(waits.mention, "mention", "at", false), (waits.reaction, "reaction", "heart.fill", true), (waits.votes, "votes", "chart.bar.fill", true)]
+    for (is_there, key, symbol, is_quiet) in things { if is_there {
+        // Whoever names us wants to be heard, muted or not.
+        v.row(key, ui.Box { w: .Fixed(LINE), h: .Fixed(LINE), align: .Center, justify: .Center, style: if is_quiet { circle } else { v.style(ui.Style { corners: .Circle, bg: .Some(t.accent) }) } }) { mut v => sign(mut v, "s", symbol, on) }
+    } }
+    if waits.count > 0 || waits.is_unread { unread(t, waits, .None, mut v) } else if is_pinned { sign(mut v, "pin", "pin.fill", t.muted) }
+}
+
+/// What somebody does: three dots with a light running over them, a dot that breathes for a recording, an arrow going up.
+pub fn moving(mut v: ui.View<app.Msg>, x: data.Action, ink: ui.Color) {
+    v.canvas("doing", ui.Size { w: SIGN, h: SIGN }) { mut c, _ =>
+        let mid = SIGN / 2.0
+        let line = ui.canvas.StrokeStyle { width: 3.0, ink, caps: ui.CAP_ROUND }
+        match x {
+            .RecordVideo | .RecordVoice | .RecordRound => c.line(ui.canvas.Pt.new(mid, mid), ui.canvas.Pt.new(mid + 0.1, mid), ui.canvas.StrokeStyle { width: 8.0, drift: .Breathe { period_ns: 1_200_000_000, low: 0.3 }, ..line }),
+            .UploadVideo | .UploadVoice | .UploadRound | .UploadPhoto | .UploadFile => {
+                let thin = ui.canvas.StrokeStyle { width: 1.5, ..line }
+                c.line(ui.canvas.Pt.new(mid, 3.0), ui.canvas.Pt.new(mid - 3.0, 6.0), thin)
+                c.line(ui.canvas.Pt.new(mid, 3.0), ui.canvas.Pt.new(mid + 3.0, 6.0), thin)
+                c.line(ui.canvas.Pt.new(mid, 11.0), ui.canvas.Pt.new(mid, 3.0), ui.canvas.StrokeStyle { drift: .Fill { period_ns: 1_000_000_000 }, ..thin })
+            },
+            _ => for i in 0..3 {
+                let at = 2.0 + i.to_f32() * 5.0
+                c.line(ui.canvas.Pt.new(at, mid + 1.0), ui.canvas.Pt.new(at + 0.1, mid + 1.0), ui.canvas.StrokeStyle { drift: .Breathe { period_ns: 900_000_000 + i * 150_000_000, low: 0.25 }, ..line })
+            },
+        }
+    }
+    v.decorative()
+}
+/// Three bars, which move while somebody speaks.
+fn voices(mut v: ui.View<app.Msg>, is_loud: bool, ink: ui.Color) {
+    v.canvas("voices", ui.Size { w: 10.0, h: 10.0 }) { mut c, _ => for i in 0..3 {
+        let at = 2.0 + i.to_f32() * 3.0
+        let half: f32 = if i == 1 { 3.5 } else { 2.0 }
+        let drift: ui.canvas.Drift = if is_loud { .Breathe { period_ns: 500_000_000 + i * 170_000_000, low: 0.45 } } else { .Still }
+        c.line(ui.canvas.Pt.new(at, 5.0 - half), ui.canvas.Pt.new(at, 5.0 + half), ui.canvas.StrokeStyle { width: 1.5, ink, caps: ui.CAP_ROUND, drift })
+    } }
+    v.decorative()
+}
+
+fn sign(mut v: ui.View<app.Msg>, key: str, symbol: str, color: ui.Color) {
+    v.icon(key, symbol, ui.Size { w: SIGN, h: SIGN }, ui.IconSpec { weight: 1, pt_size: 11.0, tint: .Color { color } })
+    v.decorative()
+}
+
+/// The picture alone, with what the row would say beside it.
+pub fn draw_face(a: app.State, at: app.At, peer: data.PeerId, name: str, is_online: bool, waits: data.Badges, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let t = a.look.colors()
+    v.stack("face", ui.Box.fixed(FACE, FACE)) { mut v =>
+        face(a, at, peer, name, mut v, mut seen)
+        if is_online { v.col("at", ui.Box { h: .Fill, align: .End, justify: .End }) { mut v => online_dot(a, mut v) } }
+        if waits.count > 0 || waits.is_unread { v.col("waits", ui.Box { h: .Fill, align: .End, justify: .Start }) { mut v => unread(t, waits, .Some(t.bg), mut v) } }
+    }
+}
+fn online_dot(a: app.State, mut v: ui.View<app.Msg>) {
+    let dot = v.style(ui.Style { corners: .Circle, bg: .Some(a.look.tint(.Ok)), border_w: 2.0, border: .Some(a.look.colors().bg) })
+    v.rect("online", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: dot })
+}
+/// How much waits, or only that something does. `ring` parts it from a picture below.
+fn unread(t: ui.Theme, waits: data.Badges, ring: Option<ui.Color>, mut v: ui.View<app.Msg>) {
+    let (bg, border_w): (Option<ui.Color>, f32) = (.Some(if waits.is_muted { t.subtle } else { t.accent }), if ring.is_some() { 2.0 } else { 0.0 })
+    if waits.count > 0 {
+        let pill = v.style(ui.Style { corners: .Capsule, bg, pad: ui.Insets.xy(6.0, 0.0), border_w, border: ring })
+        v.row("unread", ui.Box { w: .Hug, h: .Fixed(LINE), min_w: LINE, align: .Center, justify: .Center, style: pill }) { mut v =>
+            v.text("n", lng.shorten(waits.count.to_i64()).text, v.style(ui.Style { color: .Some(ui.Color.srgb(255, 255, 255, 1.0)), font: ui.Font { size_pt: SMALL, face: ui.FACE_MEDIUM, tabular_digits: true } }))
+        }
+    } else { v.rect("unread", ui.Box { w: .Fixed(SIGN), h: .Fixed(SIGN), style: v.style(ui.Style { corners: .Circle, bg, border_w, border: ring }) }) }
+}
+
+/// The picture of a chat. Three chats and the archive have a symbol of their own: `EmptyUserpic::PaintSavedMessages` and what is beside it.
+fn face(a: app.State, at: app.At, peer: data.PeerId, name: str, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let d = a.data(at)
+    let symbol = if peer == d.me { "bookmark.fill" } else if peer.is_replies() { "arrowshape.turn.up.left.fill" } else if peer == data.VERIFY_CODES { "key.fill" } else if peer == data.ARCHIVE { "archivebox.fill" } else { "" }
+    // Somebody without a photo can have another name here than in the store.
+    if symbol.is_empty() { return if d.photo(peer).is_some() { transfer.face(a, at, peer, "photo", FACE, mut v, mut seen) } else { parts.pictures.avatar(mut v, "photo", FACE, name, d.about(peer).color, .None) } }
+    let circle = v.style(ui.Style { corners: .Circle, bg: .Some(parts.pictures.avatar_color(5)) })
+    v.row("photo", ui.Box { w: .Fixed(FACE), h: .Fixed(FACE), align: .Center, justify: .Center, style: circle }) { mut v =>
+        v.icon("s", symbol, ui.Size { w: 20.0, h: 20.0 }, ui.IconSpec { weight: 1, pt_size: 17.0, tint: .Color { color: ui.Color.srgb(255, 255, 255, 1.0) } })
+    }
+}

@@ -1,0 +1,225 @@
+/// mtproto/special_config_request.cpp: when the data centres cannot be reached, well-known servers may know other
+/// addresses. The answer is signed by Telegram. Their HTTP headers also tell the time.
+namespace mtp
+
+const SPECIAL_KEY: str = "-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEAyr+18Rex2ohtVy8sroGPBwXD3DOoKCSpjDqYoXgCqB7ioln4eDCF\nfOBUlfXUEvM/fnKCpF46VkAftlb4VuPDeQSS/ZxZYEGqHaywlroVnXHIjgqoxiAd\n192xRGreuXIaUKmkwlM9JID9WS2jUsTpzQ91L8MEPLJ/4zrBwZua8W5fECwCCh2c\n9G5IzzBm+otMS/YKwmR1olzRCyEkyAEjXWqBI9Ftv5eG8m0VkBzOG655WIYdyV0H\nfDK/NWcvGqa0w/nriMD6mDjKOryamw0OP9QuYgMN0C9xMW9y8SmP4h92OAWodTYg\nY1hZCxdv6cs5UnW9+PWvS+WIbkh+GaWYxwIDAQAB\n-----END RSA PUBLIC KEY-----"
+const FIRE_STORE: str = "firestore.googleapis.com"
+const FIRE_STORE_PATH: str = "/v1/projects/reserve-5a846/databases/(default)/documents/ipconfig/v3"
+
+/// `ConfigFields::txtDomainString`
+fn txt_domain(is_test_mode: bool) -> str { if is_test_mode { "tapv3.stel.com" } else { "apv3.stel.com" } }
+
+/// Where a data centre can be reached for now.
+struct SpecialEndpoint { dc: i32, ip: str, port: i32, secret: Vec<u8> }
+
+fn SpecialEndpoint.same(a: SpecialEndpoint, b: SpecialEndpoint) -> bool { a.dc == b.dc && a.ip == b.ip && a.port == b.port }
+
+enum SpecialAttempt {
+    Names(DnsAttempt)
+    /// FireStore, through `domain` if there is one.
+    Store { domain: str }
+}
+
+struct SpecialConfig {
+    /// Only the time is wanted.
+    is_time_only: bool
+    phone: str
+    domain: str
+    key: str = SPECIAL_KEY
+    /// The next one last.
+    attempts: Vec<SpecialAttempt> = []
+    timer: Timer = Timer {}
+    /// With the attempt that each belongs to.
+    requests: Vec<(u64, SpecialAttempt)> = []
+    found: Vec<SpecialEndpoint> = []
+    /// Nothing more is wanted from it.
+    is_done: bool = false
+    ops: Vec<WebOp> = []
+}
+
+fn SpecialConfig.new(is_time_only: bool, is_test_mode: bool, phone: str, mut last_id: u64) -> SpecialConfig needs { std.sys.Clock, std.sys.Random } {
+    let list: Vec<SpecialAttempt> = [.Names(DnsAttempt { server: .Google, domain: DNS_GOOGLE }), .Names(DnsAttempt { server: .Mozilla, domain: DNS_MOZILLA })]
+    if !is_time_only {
+        list.push(.Store { domain: "" })
+        for d in front_domains() { list.push(.Store { domain: d.clone() }) }
+    }
+    shuffle(mut list, 0, 2)
+    if !is_time_only { shuffle(mut list, 2, list.len()) }
+    if is_test_mode { list.truncate(2) }
+    list.reverse()
+    let c = SpecialConfig { is_time_only, phone: phone.clone(), domain: txt_domain(is_test_mode), attempts: move list }
+    c.send_next(mut last_id)
+    c
+}
+
+/// Also when `timer` is due.
+fn SpecialConfig.send_next(mut c: SpecialConfig, mut last_id: u64) needs { std.sys.Clock, std.sys.Random } {
+    c.timer.cancel()
+    let .Some(a) = c.attempts.try_pop() else { return }
+    if !c.attempts.is_empty() { c.timer.once(SEND_NEXT_TIMEOUT) }
+    last_id += 1
+    let request = match a {
+        .Names(d) => d.request(std.bytes.of_str(c.domain), if d.server == .Google { "ANY" } else { "16" }),
+        .Store { domain } => {
+            let headers = Vec.new<(str, str)>()
+            if !domain.is_empty() { headers.push(("host", FIRE_STORE)) }
+            headers.push(("user-agent", USER_AGENT))
+            WebRequest { url: "https://${if domain.is_empty() { FIRE_STORE } else { domain }}$FIRE_STORE_PATH", headers: move headers }
+        },
+    }
+    c.requests.push((last_id, a.clone()))
+    c.ops.push(.Start { id: last_id, request: move request })
+}
+
+/// Drops the requests that are on their way. Its `ops` go out once more.
+fn SpecialConfig.close(mut c: SpecialConfig) {
+    c.timer.cancel()
+    c.attempts.clear()
+    for r in c.requests { c.ops.push(.Cancel { id: r.0 }) }
+    c.requests.clear()
+}
+
+/// False if the request was for somebody else.
+fn SpecialConfig.answered(mut c: SpecialConfig, id: u64, a: WebAnswer, u: UnixTime) -> bool needs { std.sys.Clock, native.crypto.Sys } {
+    let .Some(i) = c.requests.find_index({ r => r.0 == id }) else { return false }
+    let .Some((_, attempt)) = c.requests.try_remove(i) else { return false }
+    if a.ok {
+        if parse_http_date(a.date) is .Some(t) {
+            u.http_update(t)
+            if c.is_time_only { c.is_done = true }
+        }
+    }
+    if c.is_time_only {
+        if c.attempts.is_empty() && c.requests.is_empty() { c.is_done = true }
+        return true
+    }
+    // The original reads the text of an error page too.
+    let text = match attempt { .Names(_) => join_txt(parse_dns_answer(a.body, .Some(16))), .Store { .. } => parse_store(a.body) }
+    let .Some(config) = open_simple_config(text, c.key) else { return true }
+    if u.http_now() > config.expires || config.rules.is_empty() { return true }
+    for rule in config.rules {
+        if !allows_phone(rule.phone_prefix_rules.text, c.phone) { continue }
+        for x in rule.ips {
+            c.found.push(SpecialEndpoint {
+                dc: rule.dc_id, ip: ipv4_text(x.ipv4()), port: x.port(), secret: match x { .IpPortSecret(d) => d.secret.clone(), .IpPort(_) => [] },
+            })
+        }
+    }
+    c.is_done = true
+    true
+}
+
+fn ipv4_text(ip: i32) -> str {
+    let n = ip.to_u32()
+    "${n >> 24}.${(n >> 16) & 255}.${(n >> 8) & 255}.${n & 255}"
+}
+
+/// `CheckPhoneByPrefixesRules`: `rules` are like `+7,-79`, and an empty one is for everybody.
+fn allows_phone(rules: str, phone: str) -> bool {
+    let digits = std.bytes.of_str(phone).filter({ c => is_digit(c) })
+    let r = false
+    for rule in rules.split(",") {
+        if rule.is_empty() {
+            r = true
+        } else if rule.byte(0) == '+' && std.bytes.starts_with(digits, std.bytes.of_str(rule[1..])) {
+            r = true
+        } else if rule.byte(0) == '-' && std.bytes.starts_with(digits, std.bytes.of_str(rule[1..])) {
+            return false
+        }
+    }
+    r
+}
+
+/// `ConcatenateDnsTxtFields`: the longest part first, of two equal ones the later.
+fn join_txt(parts: [DnsEntry]) -> Vec<u8> {
+    let left = parts.to_vec().map({ x => x.data.clone() })
+    left.reverse()
+    left.sort_by({ a, b => utf16_len(b).cmp(utf16_len(a)) })
+    let r = Vec.new<u8>()
+    for x in left { r.push_bytes(x) }
+    r
+}
+
+/// `QString::size`
+fn utf16_len(d: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in d { n += if c & 0xc0 == 0x80 { 0 } else if c >= 0xf0 { 2 } else { 1 } }
+    n
+}
+
+/// `ParseFireStoreResponse`
+fn parse_store(body: [u8]) -> Vec<u8> {
+    let .Some(doc) = (try std.json.decode_value_bytes(body, 64)).ok() else { return [] }
+    let .Some(fields) = (try doc.get("fields")).ok() else { return [] }
+    let .Some(data) = (try fields.get("data")).ok() else { return [] }
+    let .Some(.Str { value }) = (try data.get("stringValue")).ok() else { return [] }
+    std.bytes.of_str(value)
+}
+
+/// `decryptSimpleConfig`: 256 bytes in base64 between any other characters.
+fn open_simple_config(text: [u8], pem: str) -> Option<tl.help.ConfigSimple> needs { native.crypto.Sys } {
+    let clean = text.to_vec().filter({ c => is_letter(c) || is_digit(c) || c is '+' | '/' | '=' })
+    if clean.len() != 344 { return .None }
+    let .Some(sealed) = (try std.enc.base64_decode_vec(clean, .Standard)).ok() else { return .None }
+    if sealed.len() != 256 { return .None }
+    let .Some(key) = (try native.crypto.RsaKey.from_pem(pem)).ok() else { return .None }
+    let .Some(plain) = (try key.decrypt(sealed)).ok() else { return .None }
+    let data = plain[32..256].to_vec()
+    if (try native.crypto.cbc_decrypt(plain[0..32], plain[16..32], mut data)).is_err() { return .None }
+    if native.crypto.sha256(data[0..208])[0..16] != data[208..224] { return .None }
+    let size = std.bytes.load_u32_le(data, 0).to_i32()
+    if size <= 0 || size > 208 || size % 4 != 0 { return .None }
+    let from = tl.In.new(data[4..208].to_vec())
+    let .Some(config) = (try tl.help.ConfigSimple.read(mut from)).ok() else { return .None }
+    if from.left() != 208 - size.to_u64() { return .None }
+    .Some(config)
+}
+
+const MONTHS: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+/// `ParseHttpDate`: seconds of `Wed, 10 Jul 2019 14:33:38 GMT`, with anything around it.
+fn parse_http_date(s: str) -> Option<i32> {
+    let i: u64 = 0
+    while i + 29 <= s.len() {
+        if has_date_shape(s, i) { return date_seconds(s, i) }
+        i += 1
+    }
+    .None
+}
+
+/// `\w\w\w, \d\d \w\w\w \d\d\d\d \d\d:\d\d:\d\d GMT` at `from`.
+fn has_date_shape(s: str, from: u64) -> bool {
+    let shape = "www, dd www dddd dd:dd:dd GMT"
+    for i in 0..shape.len() {
+        let c = s.byte(from + i)
+        let ok = match shape.byte(i) {
+            'w' => is_letter(c) || is_digit(c) || c == '_',
+            'd' => is_digit(c),
+            x => c == x,
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+fn digits_at(s: str, from: u64, count: u64) -> i32 {
+    let r: i32 = 0
+    for i in from..from + count { r = r * 10 + (s.byte(i) - '0').to_i32() }
+    r
+}
+
+fn date_seconds(s: str, from: u64) -> Option<i32> {
+    let month: u8 = 0
+    for m in 0..12u64 { if s[from + 8..from + 11] == MONTHS[m * 3..m * 3 + 3] { month = m.to_u8() + 1 } }
+    let (day, year, hour, minute, second) = (
+        digits_at(s, from + 5, 2), digits_at(s, from + 12, 4), digits_at(s, from + 17, 2), digits_at(s, from + 20, 2), digits_at(s, from + 23, 2)
+    )
+    let (.Some(m), .Some(d)) = (std.time.Month.check(month), std.time.Day.check(day.to_u8())) else { return .None }
+    if year == 0 { return .None }
+    let .Some(date) = (try std.time.date(year, m, d)).ok() else { return .None }
+    // `QDateTime` takes midnight instead of a time that there is not.
+    let time = if hour > 23 || minute > 59 || second > 59 { 0 } else { hour * 3600 + minute * 60 + second }
+    let seconds = std.time.days_from_civil(date) * 86400 + time.to_i64()
+    // `TimeId` has 32 bits.
+    .Some(seconds.to_u64().to_u32().to_i32())
+}

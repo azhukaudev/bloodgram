@@ -1,0 +1,419 @@
+/// An own group or channel, in a box over the chats: `EditPeerInfoBox`. Its name, its description, its main invite link, and its end.
+/// The box for a new photo is in `portrait.blood`. Its admins are in `admins.blood`, who was removed in `removed.blood`, and what one does with its people in `members.blood`.
+namespace manage
+
+pub struct State {
+    page: Option<Page> = .None
+    /// Over the page, or without it.
+    admins: Option<Admins> = .None
+    removed: Option<Removed> = .None
+    job: Option<JobBox> = .None
+    menu: Option<MemberMenu> = .None
+    sure: Option<Sure> = .None
+    /// Of those who are in it, before others are added.
+    knowing: u64 = 0
+    /// Somebody is to be an admin, and the server says first whether they are in it.
+    promoting: Option<(app.At, data.PeerId, data.PeerId)> = .None
+}
+struct Page {
+    at: app.At
+    peer: data.PeerId
+    title: ui.TextField
+    about: parts.writing.State = parts.writing.State {}
+    /// The description stands in its field. Until the server has said it, nothing of the field goes out.
+    has_about: bool = false
+    wrong: Wrong = .Nothing
+    /// Of what is being saved: first the name, then the description.
+    ticket: u64 = 0
+    /// The link as it was when another was asked for.
+    old_link: Option<str> = .None
+    asks: Question = .Nothing
+    /// What opened the box over the page, for `Msg.Back`.
+    pressed: Option<ui.Id> = .None
+}
+@derive(Copy, Eq, Show) enum Wrong { Nothing, Title, About }
+@derive(Copy, Eq, Show) pub enum Question {
+    Nothing
+    /// Whether the link shall lead here no longer.
+    Renew
+    End
+}
+pub enum Msg {
+    Opened(data.PeerId)
+    Title(ui.FieldChange)
+    /// Enter in the name.
+    Entered
+    About(parts.writing.Msg)
+    Save
+    Closed
+    /// The link: to the clipboard, or a first one.
+    Copy
+    Share
+    Ask(Question)
+    /// Another photo: `portrait.blood`. While one goes up, this stops it: `choosePhotoLocally`.
+    Photo
+    /// Who can find it: `kind.blood`.
+    Type
+    Answer { is_sure: bool }
+    /// What was over the page is gone.
+    Back
+    Member(MemberMsg)
+}
+/// Shows something that stands in the main window only.
+pub fn Msg.opens(m: Msg) -> bool { match m { .Opened(_) => true, .Member(x) => x.opens(), _ => false } }
+/// With what was sent.
+pub enum Then { Titled(net.For<tl.Updates>, data.PeerId, str), Described(net.For<bool>, data.PeerId, str), Member(MemberThen) }
+
+/// `kMaxGroupChannelTitle`
+const TITLE: u64 = 128
+/// `kMaxChannelDescription`
+const ABOUT: u64 = 255
+/// The description grows up to this.
+const ABOUT_HEIGHT: f32 = 120.0
+const SIDE: f32 = 36.0
+const ROW: f32 = 44.0
+const FACE: f32 = 56.0
+/// The camera on the face.
+const SIGN: f32 = 20.0
+const PAD: f32 = 16.0
+/// Inside of `settings.frame`.
+const WIDTH: f32 = 418.0
+/// The buttons at the lower edge. The box leaves some more free below.
+const FOOT: f32 = 44.0
+
+fn body_id() -> ui.Id { settings.frame_id("manage").child("all").child("in") }
+fn title_id() -> ui.Id { body_id().child("who").child("name").child("field") }
+pub fn about_id() -> ui.Id { body_id().child("about").child("in").child("field") }
+fn photo_id() -> ui.Id { body_id().child("who").child("photo").child("pick") }
+fn kind_id() -> ui.Id { body_id().child("kind").child("open") }
+fn copy_id() -> ui.Id { body_id().child("link").child("text").child("copy") }
+fn end_id() -> ui.Id { body_id().child("end").child("ask") }
+fn keep_id() -> ui.Id { ui.Id.root().child("window").child("manage-sure").child("center").child("middle").child("panel").child("buttons").child("cancel") }
+
+pub fn State.is_open(s: State) -> bool { s.page is .Some(_) || s.admins is .Some(_) || s.removed is .Some(_) || s.job is .Some(_) }
+
+pub fn on(mut s: State, mut d: data.Store, p: lng.Pack, move msg: Msg, mut out: app.Out) {
+    if msg is .Opened(peer) {
+        if out.is_frozen(d) || !d.can_manage(peer) { return }
+        // `updateFull`
+        d.want_full(peer, mut out)
+        let title = ui.TextField {}
+        title.set(d.name(peer))
+        let x = Page { at: out.at, peer, title: move title }
+        x.take_about(d)
+        x.give_keys(d, mut out)
+        s.page = .Some(move x)
+        return
+    }
+    if msg is .Member(_) {
+        if move msg is .Member(m) { s.on_member(move m, mut d, p, mut out) }
+        return
+    }
+    let .Some(x) = move std.mem.replace(mut s.page, .None) else { return }
+    if x.at != out.at {
+        s.page = .Some(move x)
+        return
+    }
+    let is_over = false
+    match move msg {
+        .Opened(_) | .Member(_) => {},
+        .Title(k) => {
+            let was = x.title.value.clone()
+            parts.fields.type_within(mut x.title, k, TITLE)
+            if x.title.value != was && x.wrong == .Title { x.wrong = .Nothing }
+        },
+        // `submitTitle`
+        .Entered => if x.name().is_empty() { x.deny(.Title, mut out) } else { out.focus(out.at.win(), about_id()) },
+        .About(m) => is_over = x.on_about(m, mut d, p, mut out),
+        .Save => is_over = x.save(mut d, p, mut out),
+        .Closed => is_over = true,
+        .Copy => if d.link(x.peer).is_empty() {
+            x.old_link = .Some("")
+            d.make_link(x.peer, false, mut out)
+        } else {
+            out.effects.push(.Copy { at: out.at, what: mac.Copied { text: d.link(x.peer) } })
+            out.note(lng.group_invite_copied.now(p))
+        },
+        // `ShareInviteLinkBox`
+        .Share => if !d.link(x.peer).is_empty() { out.choose(choose.Ask { title: lng.share_title.now(p).to_owned(), goal: .Invite { url: d.link(x.peer) }, many: true }) },
+        .Photo => if !d.stop_portrait(x.peer, mut out) && d.can_change_info(x.peer) {
+            x.pressed = .Some(photo_id())
+            out.effects.push(.Say(.Portrait(out.at, .Pick(.Of(x.peer)))))
+        },
+        .Type => {
+            x.pressed = .Some(kind_id())
+            out.effects.push(.Say(.Kind(out.at, .Open(x.peer))))
+        },
+        .Ask(q) => {
+            x.asks = q
+            out.focus(out.at.win(), keep_id())
+        },
+        .Answer { is_sure } => {
+            let q = x.asks
+            x.asks = .Nothing
+            if is_sure && q == .End && d.can_end(x.peer) {
+                // `DeleteManagedChatWithUndo`
+                chatlist.goodbye(mut d, data.Leaving { peer: x.peer, for_all: true }, p, mut out)
+                is_over = true
+            } else {
+                if is_sure && q == .Renew {
+                    x.old_link = .Some(d.link(x.peer))
+                    d.renew_link(x.peer, mut out)
+                }
+                out.focus(out.at.win(), if q == .End { end_id() } else { copy_id() })
+            }
+        },
+        .Back => out.focus(out.at.win(), x.pressed ?? copy_id()),
+    }
+    if is_over { x.close(mut out) } else { s.page = .Some(move x) }
+}
+/// `setInnerFocus`: the name, or the first thing that can be pressed.
+fn Page.give_keys(x: Page, d: data.Store, mut out: app.Out) { out.focus(out.at.win(), if d.can_change_info(x.peer) { title_id() } else { copy_id() }) }
+/// The keyboard goes back to where the page was opened: the profile, or the chat. What is on its way is given up, as the original does.
+fn Page.close(x: Page, mut out: app.Out) {
+    if x.ticket != 0 { out.cancel(x.ticket) }
+    out.effects.push(.Say(.Chat(x.at, .Touch(.Back))))
+    out.effects.push(.Say(.Profile(x.at, .Focus)))
+}
+fn Page.name(x: Page) -> str { x.title.value.trim().clone() }
+fn Page.deny(mut x: Page, what: Wrong, mut out: app.Out) {
+    x.wrong = what
+    out.focus(x.at.win(), if what == .About { about_id() } else { title_id() })
+}
+fn Page.take_about(mut x: Page, d: data.Store) {
+    if x.has_about { return }
+    let .Some(text) = d.description(x.peer) else { return }
+    x.has_about = true
+    // The person was faster than the server.
+    if x.about.text.text.is_empty() { x.about.set(parts.text.plain(text)) }
+}
+/// True: saved, and all is over.
+fn Page.on_about(mut x: Page, m: parts.writing.Msg, mut d: data.Store, p: lng.Pack, mut out: app.Out) -> bool {
+    let asks = Vec.new<parts.writing.Ask>()
+    let was = x.about.text.text.clone()
+    x.about.on(m, mut asks)
+    if x.about.text.text != was && x.wrong == .About { x.wrong = .Nothing }
+    let is_over = false
+    for a in move asks { match move a {
+        .Copy { text } => out.effects.push(.Copy { at: out.at, what: mac.Copied { text: text.text } }),
+        .Paste { .. } => out.effects.push(.Take { at: out.at, is_plain: true }),
+        .Send => is_over = x.save(mut d, p, mut out),
+        .Link { .. } | .Language { .. } | .Date { .. } | .Menu { .. } | .Suggest { .. } => {},
+    } }
+    is_over
+}
+
+/// `Controller::save`: what is another now, one after the other. True: there is nothing to wait for.
+fn Page.save(mut x: Page, mut d: data.Store, p: lng.Pack, mut out: app.Out) -> bool {
+    if x.ticket != 0 || !d.can_change_info(x.peer) { return false }
+    let (peer, title) = (x.peer, x.name())
+    if title.is_empty() {
+        x.deny(.Title, mut out)
+        return false
+    }
+    let over = folders.letters(x.description())
+    if over > ABOUT {
+        x.deny(.About, mut out)
+        out.note(lng.EditLimitReached { count: lng.Count.of((over - ABOUT).to_i64()) }.now(p))
+        return false
+    }
+    if title == d.name(peer) { return x.save_about(d, mut out) }
+    x.ticket = if peer.is_channel() { out.ask(tl.rpc.channels.EditTitle { channel: d.input_channel(peer), title: tl.Str.of(title) }) { f => .Manage(.Titled(f, peer, title.clone())) } }
+        else { out.ask(tl.rpc.messages.EditChatTitle { chat_id: peer.bare(), title: tl.Str.of(title) }) { f => .Manage(.Titled(f, peer, title.clone())) } }
+    false
+}
+fn Page.description(x: Page) -> str { x.about.text.text.trim().clone() }
+/// `saveDescription`
+fn Page.save_about(mut x: Page, d: data.Store, mut out: app.Out) -> bool {
+    let (peer, about) = (x.peer, x.description())
+    if !x.has_about || d.description(peer) == .Some(about.clone()) { return true }
+    x.ticket = out.ask(tl.rpc.messages.EditChatAbout { peer: d.input(peer), about: tl.Str.of(about) }) { f => .Manage(.Described(f, peer, about.clone())) }
+    false
+}
+
+pub fn got(mut s: State, mut d: data.Store, p: lng.Pack, then: Then, a: net.Answer, mut out: app.Out) {
+    let (ticket, wrong) = match then { .Titled(f, _, _) => (f.id, Wrong.Title), .Described(f, _, _) => (f.id, Wrong.About), .Member(t) => return s.got_member(mut d, p, t, a, mut out) }
+    let error: Option<net.Error> = match then {
+        .Titled(f, peer, title) => match move try a.read(f) {
+            .Ok(u) => {
+                d.apply(move u, mut out)
+                .None
+            },
+            .Err(e) => if e.what == "CHAT_NOT_MODIFIED" || e.what == "CHAT_TITLE_NOT_MODIFIED" {
+                d.has_title(peer, title)
+                .None
+            } else { .Some(move e) },
+        },
+        .Described(f, peer, about) => match move try a.read(f) {
+            .Err(e) if e.what != "CHAT_ABOUT_NOT_MODIFIED" => .Some(move e),
+            _ => {
+                d.has_about(peer, about)
+                .None
+            },
+        },
+        .Member(_) => .None,
+    }
+    let .Some(x) = move std.mem.replace(mut s.page, .None) else { return }
+    if x.ticket != ticket {
+        s.page = .Some(move x)
+        return
+    }
+    x.ticket = 0
+    if error is .Some(e) {
+        x.deny(wrong, mut out)
+        if intro.is_flood(e) { out.note(lng.flood_error.now(p)) } else if e.what != "NO_CHAT_TITLE" { out.note(lng.unconfirmed_auth_review_failed.now(p)) }
+    } else if wrong == .About || x.save_about(d, mut out) { return x.close(mut out) }
+    s.page = .Some(move x)
+}
+
+pub fn State.leave(mut s: State, at: app.At) { s.drop({ x => x == at }) }
+pub fn State.forget(mut s: State, account: u64) { s.drop({ x => x.account == account }) }
+fn State.drop(mut s: State, goes: |app.At| -> bool) {
+    if s.page is .Some(x) && goes(x.at) { s.page = .None }
+    if s.admins is .Some(x) && goes(x.at) { s.admins = .None }
+    if s.removed is .Some(x) && goes(x.at) { s.removed = .None }
+    if s.job is .Some(x) && goes(x.at) { s.job = .None }
+    if s.menu is .Some(x) && goes(x.at) { s.menu = .None }
+    if s.sure is .Some(x) && goes(x.at) { s.sure = .None }
+    if s.promoting is .Some((at, _, _)) && goes(at) { s.promoting = .None }
+}
+
+/// What the server has changed.
+pub fn follow(mut s: State, all: Vec<app.Account>, p: lng.Pack, mut out: app.Out) {
+    s.follow_members(all, mut out)
+    let .Some(x) = move std.mem.replace(mut s.page, .None) else { return }
+    let d: view data.Store = all[x.at.account].data
+    out.at = x.at
+    // `migrate`: the group goes on there.
+    if d.about(x.peer).moved_to is .Some(new) && d.can_manage(new) { x.peer = new }
+    // It is gone, or we may no longer.
+    if !d.can_manage(x.peer) { return x.close(mut out) }
+    x.take_about(d)
+    if !d.is_making_link(x.peer) { if move std.mem.replace(mut x.old_link, .None) is .Some(old) { if d.link(x.peer) == old { out.note(lng.unconfirmed_auth_review_failed.now(p)) } } }
+    s.page = .Some(move x)
+}
+pub fn settle(mut s: State, windows: shell.State, host: u64, out: app.Out) needs { parts.text.Shaper } {
+    if move std.mem.replace(mut s.page, .None) is .Some(x) {
+        x.about.settle(host, std.num.min(WIDTH, windows.size(x.at.win(), out).w) - PAD * 2.0, ABOUT_HEIGHT)
+        s.page = .Some(move x)
+    }
+}
+/// After `Effect.Take`, for the description.
+pub fn State.pasted(mut s: State, d: data.Store, what: mac.Copied) {
+    let .Some(x) = move std.mem.replace(mut s.page, .None) else { return }
+    let t = parts.text.pasted(what, d.me.raw.to_i64(), true)
+    if !t.text.is_empty() { x.about.paste(t) }
+    s.page = .Some(move x)
+}
+/// Whether the description in this window has the keyboard.
+pub fn State.about_in(s: State, w: app.Win) -> Option<(app.At, bool)> { match s.page { .Some(x) if x.at.win() == w => .Some((x.at, x.about.focus)), _ => .None } }
+pub fn State.about_ime(s: State, x: f32, y: f32) -> Option<ui.ImeCursor> { match s.page { .Some(e) => .Some(e.about.ime(x, y)), .None => .None } }
+pub fn State.has_about(s: State, at: app.At) -> bool { s.page is .Some(x) && x.at == at && x.about.focus }
+
+pub fn draw(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    if s.draw_members(a, at, mut v, mut seen) { return }
+    let .Some(x) = s.page else { return }
+    if x.at != at { return }
+    let title = if a.data(at).about(x.peer).is_group() { lng.manage_group_title } else { lng.manage_channel_title }
+    settings.frame("manage", title.now(a.pack).to_owned(), .None, .Manage(at, .Closed), 0.0, a, mut v) { mut v => x.draw_all(a, at, mut v, mut seen) }
+    if x.asks != .Nothing { x.draw_question(a, at, mut v) }
+}
+fn Page.draw_all(x: Page, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let p = a.pack
+    let d = a.data(at)
+    let kit = a.look.kit()
+    let t = a.look.colors()
+    let (peer, edits) = (x.peer, d.can_change_info(x.peer))
+    v.scroll("all", ui.Box { h: .Hug, max_h: settings.room(a) - if edits { FOOT } else { 0.0 } }) { mut v => v.col("in", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets { left: PAD, top: 4.0, right: PAD, bottom: 12.0 } }) { mut v =>
+        v.row("who", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            if edits { draw_photo(peer, a, at, mut v, mut seen) } else { transfer.face(a, at, peer, "face", FACE, mut v, mut seen) }
+            if !edits { return v.text_box("text", d.title(p, peer), .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })) }
+            v.stack("name", ui.Box { w: .Fill, h: .Fixed(SIDE) }) { mut v =>
+                let look = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, focus_for: title_id(), bg: .Some(t.bg), border_w: 1.0, border: .Some(if x.wrong == .Title { a.look.tint(.Danger) } else { t.border }) })
+                v.text_field("field", (if d.about(peer).is_group() { lng.dlg_new_group_name } else { lng.dlg_new_channel_name }).now(p), x.title, ui.FieldSpec { w: .Fill, h: .Fixed(SIDE), style: look }) { move k => .Manage(at, .Title(move k)) }
+                v.on_key(.Enter, ui.Mods {}, .Manage(at, .Entered))
+                v.on_key(.Escape, ui.Mods {}, .Manage(at, .Closed))
+            }
+        }
+        if edits { v.stack("about", ui.Box { w: .Fixed(x.about.size.w), h: .Fixed(x.about.size.h), style: v.style(ui.Style { bg: .Some(t.bg), radius: 6.0, border_w: 1.0, border: .Some(if x.wrong == .About { a.look.tint(.Danger) } else { t.border }) }) }) { mut v =>
+            seen.within(v)
+            v.scope("in", { move m: parts.writing.Msg => app.Msg.Manage(at, .About(move m)) }) { mut v =>
+                parts.writing.draw(x.about, parts.writing.Colors { ink: a.look.ink(), hint: t.muted, caret: t.text }, lng.create_group_description.now(p), mut v, { spot, mut v => transfer.in_field(a, at, spot, mut v, mut seen) })
+            }
+        } }
+        if d.can_have_link(peer) && d.is_full(peer) { draw_link(d.link(peer), d.is_making_link(peer), a, at, mut v) }
+        if d.can_set_name(peer) {
+            let (is_group, is_public) = (d.about(peer).is_group(), d.has_username(peer))
+            row("kind", "open", if is_public { "globe" } else { "lock" }, (if is_group { lng.manage_peer_group_type } else { lng.manage_peer_channel_type }).now(p), t.text, .Type, a, at, mut v, (if is_public { lng.manage_public_peer_title } else { lng.manage_private_peer_title }).now(p))
+        }
+        if d.sees_admins(peer) { row("admins", "open", "star", lng.manage_peer_administrators.now(p), t.text, .Member(.Admins(peer)), a, at, mut v, if d.admin_count(peer) > 0 { "${d.admin_count(peer)}" } else { "" }) }
+        if d.sees_removed(peer) { row("removed", "open", "person.slash", lng.manage_peer_removed_users.now(p), t.text, .Member(.Gone(.Open(peer))), a, at, mut v, if d.removed_count(peer) > 0 { "${d.removed_count(peer)}" } else { "" }) }
+        if d.can_end(peer) { row("end", "ask", "trash", (if d.about(peer).is_group() { lng.profile_delete_group } else { lng.profile_delete_channel }).now(p), a.look.tint(.Danger), .Ask(.End), a, at, mut v) }
+    } }
+    if edits { v.row("buttons", ui.Box { h: .Fixed(FOOT), justify: .End, gap: 8.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        ui.kit.button(mut v, "cancel", lng.cancel.now(p), ui.kit.ButtonStyle {}, kit, .Manage(at, .Closed))
+        ui.kit.button(mut v, "save", lng.settings_save.now(p), ui.kit.ButtonStyle { kind: .Primary, disabled: x.ticket != 0 }, kit, .Manage(at, .Save))
+    } }
+}
+/// The face is a button for another one: `createPhotoEdit`, `showUploadProgress`.
+fn draw_photo(peer: data.PeerId, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let t = a.look.colors()
+    let going = transfer.portrait_going(a, at, peer)
+    let says = if going is .Some(_) { lng.context_cancel_upload } else if a.data(at).about(peer).is_group() { lng.profile_set_photo_for_group } else { lng.profile_set_photo_for_channel }
+    v.stack("photo", ui.Box.fixed(FACE, FACE)) { mut v =>
+        transfer.face(a, at, peer, "face", FACE, mut v, mut seen)
+        if going is .Some(done) { parts.pictures.disc(mut v, "going", FACE, .Busy { done }, parts.pictures.PLATE, ui.Color.srgb(255, 255, 255, 1.0), "", 0.34) } else {
+            v.col("at", ui.Box { h: .Fill, align: .End, justify: .End }) { mut v =>
+                v.decorative()
+                v.row("sign", ui.Box { w: .Fixed(SIGN), h: .Fixed(SIGN), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(t.bg), border_w: 1.0, border: .Some(t.border), corners: .Circle }) }) { mut v =>
+                    v.system_symbol("symbol", "camera.fill", 14.0, 9.0, ui.FACE_REGULAR, .Color { color: t.text })
+                }
+            }
+        }
+        // Over all of it, so that every point of the face can be pressed.
+        v.button_box("pick", "", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.srgb(0, 0, 0, 0.15)), corners: .Circle, focus_for: photo_id() }), .Manage(at, .Photo))
+        v.describe_label(says.now(a.pack))
+    }
+}
+/// A click copies it. Without a link the row makes one.
+fn draw_link(link: str, waits: bool, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let p = a.pack
+    let kit = a.look.kit()
+    let t = a.look.colors()
+    v.row("link", ui.Box { h: .Fixed(ROW), align: .Center, gap: 4.0 }) { mut v =>
+        if link.is_empty() { return row("text", "copy", "link", lng.group_invite_create.now(p), if waits { t.subtle } else { t.text }, .Copy, a, at, mut v) }
+        row("text", "copy", "link", if link.starts_with("https://") { link[8..].clone() } else { link }, if waits { t.subtle } else { t.text }, .Copy, a, at, mut v)
+        ui.kit.icon_button(mut v, "share", lng.group_invite_share.now(p), "square.and.arrow.up", .Md, .Ghost, kit, .Manage(at, .Share))
+        ui.kit.icon_button(mut v, "renew", lng.group_invite_context_revoke.now(p), "arrow.triangle.2.circlepath", .Md, .Ghost, kit, .Manage(at, .Ask(.Renew)))
+    }
+}
+/// Its sign begins where the fields do, and what lies under the pointer a little before.
+fn row(key: str, press: str, symbol: str, says: str, ink: ui.Color, move msg: Msg, a: app.State, at: app.At, mut v: ui.View<app.Msg>, value: str = "") {
+    let t = a.look.colors()
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed(ROW) }) { mut v =>
+        let id = v.scope_id().child(press)
+        v.button_box(press, "", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.border), radius: 6.0, focus_for: id }), .Manage(at, move msg))
+        v.describe_label(says)
+        v.row("line", ui.Box { h: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            v.decorative()
+            v.system_symbol("symbol", symbol, 20.0, 15.0, ui.FACE_REGULAR, .Color { color: ink })
+            v.text_box("text", says, .Fill, .Fixed(18.0), v.style(ui.Style { color: .Some(ink) }))
+            if !value.is_empty() { v.text_box("value", value, .Hug, .Fixed(18.0), v.style(ui.Style { color: .Some(t.muted) })) }
+        }
+    }
+}
+fn Page.draw_question(x: Page, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let p = a.pack
+    let kit = a.look.kit()
+    let is_group = a.data(at).about(x.peer).is_group()
+    let (title, text, word) = if x.asks == .End {
+        (if is_group { lng.profile_delete_group } else { lng.profile_delete_channel }, if is_group { lng.sure_delete_group } else { lng.sure_delete_channel }, lng.box_delete)
+    } else { (lng.group_invite_context_revoke, lng.group_invite_about_new, lng.group_invite_context_revoke) }
+    ui.kit.dialog(mut v, "manage-sure", true, title.now(p), kit, .Manage(at, .Answer { is_sure: false })) { mut v =>
+        v.text_box("text", text.now(p), .Fill, .Hug, v.style(ui.Style { color: .Some(a.look.colors().text) }))
+        v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "cancel", lng.cancel.now(p), ui.kit.ButtonStyle {}, kit, .Manage(at, .Answer { is_sure: false }))
+            ui.kit.button(mut v, "ok", word.now(p), ui.kit.ButtonStyle { kind: .Danger }, kit, .Manage(at, .Answer { is_sure: true }))
+        }
+    }
+}

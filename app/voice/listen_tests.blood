@@ -1,0 +1,57 @@
+/// The real player plays what the recorder holds. The file has no end yet, and nobody hears it: the speaker is a pretended one.
+namespace voice
+
+/// A tone of 480 Hz.
+fn tone(samples: u64, piece: u64) -> Vec<Vec<i16>> { [[if i / 50 % 2 == 0 { 4000i16 } else { -4000i16 } for i in 0..piece] for _ in 0..samples / piece] }
+
+/// Plays it to the end: where it was first and last, and how loud the loudest sample was.
+fn heard_from(bytes: Vec<u8>, from_ms: i64) -> (i64, i64, i32) needs { std.sys.Threads, std.sys.Clock, native.media.Sys, native.audio.Sys, mtp.MainThread, std.test.Asserts } {
+    let p = media.Players.open(0, false)
+    defer p.close()
+    p.hear(5, .OpenBytes { bytes: bytes.clone() })
+    p.hear(5, .Play(media.Options { from_ms }))
+    let (first, last, loud) = (-1i64, 0i64, 0i32)
+    let out = Vec.filled(9600, 0i16)
+    let (begun, played) = (std.perf.now_ns(), 0u64)
+    for _ in 0..8000 {
+        let owed = std.num.min((std.perf.now_ns() - begun) * 48 / 1_000_000 - played, 4800)
+        if owed > 0 {
+            let _ = native.audio.render(mut out.items.slice_mut(0, owed * 2))
+            for i in 0..owed * 2 { loud = std.num.max(loud, out[i].to_i32()) }
+            played += owed
+        }
+        while move p.take() is .Some((_, e)) { match e {
+            .Told(.At { ms, .. }) => {
+                if first < 0 { first = ms }
+                last = ms
+            },
+            .Told(.Over) => return (first, last, loud),
+            .Told(.Broken) | .Trouble(_) => {
+                std.test.fail_msg("it cannot be played")
+                return (first, last, loud)
+            },
+            _ => {},
+        } }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    std.test.fail_msg("it does not end")
+    (first, last, loud)
+}
+
+test "what stands still can be heard, from the start and from the middle" { provide { std.sys.Threads.Live, std.sys.Clock.Live, native.media.Sys, native.audio.Sys, Silent } {
+    let _ = native.audio.open_loopback(48000, 2)?
+    defer native.audio.close()
+    let desk = std.sync.Shared.new_mutex(Desk { pieces: tone(144_000, 48_000) })
+    defer { std.sync.Shared.release_mutex(move desk) }
+    provide { Pretend(desk.share()) } {
+        let .Some(r) = Recording.open(1) else { return std.test.fail_msg("no recording") }
+        defer r.free()
+        for _ in 0..3 { let _ = r.listen()? }
+        let .Held { take, .. } = move r.pause()? else { return std.test.fail_msg("it does not stand still") }
+        std.test.assert_eq("length", take.ms, 3000)
+        let (first, last, loud) = heard_from(take.bytes, 0)
+        assert first >= 0 && first < 500 && last >= 2800 && last <= 3100 && loud > 1000
+        let (first, last, loud) = heard_from(take.bytes, 2000)
+        assert first >= 1900 && first < 2500 && last >= 2800 && last <= 3100 && loud > 1000
+    }
+} }

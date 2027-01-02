@@ -1,0 +1,149 @@
+/// The preview of a link that somebody writes: what a draft says about it (`WebPageDraft`), and the pages behind links
+/// (`Session::webpage`, `WebpageResolver`). Which link of a text has it is worked out in `app/compose/link.blood`.
+/// The pages of messages: `previews.blood`.
+namespace data
+
+/// The link of a text that has a preview, and how that looks. Without an address the server chooses.
+@derive(Eq) pub struct Link {
+    pub url: str = ""
+    /// Its page, if it is known here. The server never hears of it.
+    page: i64 = 0
+    is_large: bool = false
+    is_small: bool = false
+    /// `invert`: above the text.
+    is_above: bool = false
+    /// The person has chosen it, or how it looks.
+    is_manual: bool = false
+    /// There is to be none.
+    is_removed: bool = false
+    cloud: Cloud = .None
+}
+/// `CloudLink`: another device had a preview for this one of several links. `.Selected`: it is here, too, and not the first.
+@derive(Copy, Eq) enum Cloud { None, Pending, Selected }
+
+pub struct Page {
+    pub id: i64
+    pub url: str = ""
+    /// `pendingTill`: until then the server looks at it. 0: it has.
+    pub till: i32 = 0
+    has_failed: bool = false
+    pub what: tl.Opt<tl.d.WebPage> = .None
+}
+
+/// To the server both are the same.
+fn Link.says(a: Link, b: Link) -> bool {
+    a.url == b.url && a.is_removed == b.is_removed && a.is_large == b.is_large && a.is_small == b.is_small && a.is_above == b.is_above
+}
+
+/// `kDefaultPendingTimeout`, in seconds
+const PENDING: i32 = 60
+
+pub fn Store.page(d: Store, id: i64) -> Option<view Page> { d.pages.get_view(id) }
+
+/// `processWebpage`. Gives the number of the page.
+fn Store.hear_page(mut d: Store, w: tl.WebPage, now: i32) -> i64 {
+    let id = match w { .WebPage(x) => x.id, .WebPagePending(x) => x.id, .WebPageEmpty(x) => x.id, .WebPageNotModified(_) => return 0 }
+    let (url, till, has_failed): (str, i32, bool) = match d.page(id) { .Some(p) => (p.url.clone(), p.till, p.has_failed), .None => ("", 0, false) }
+    let new = match w {
+        .WebPage(x) => Page { id, url: x.url.shown(), what: tl.Opt.of(x.clone()) },
+        .WebPagePending(x) => {
+            let next = if x.date != 0 { x.date } else { now + PENDING }
+            if (!url.is_empty() || has_failed) && (till == 0 || till == next) { return id }
+            Page { id, till: next, has_failed }
+        },
+        _ => {
+            if till == 0 && d.page(id) is .Some(_) { return id }
+            Page { id, has_failed: till > 0 }
+        },
+    }
+    d.pages.insert(id, move new)
+    d.news.push(.Page { id })
+    id
+}
+/// The server says more about a page than it did.
+fn Store.page_changed(mut d: Store, w: tl.WebPage, now: i32) {
+    let id = match w { .WebPage(x) => x.id, .WebPagePending(x) => x.id, .WebPageEmpty(x) => x.id, .WebPageNotModified(_) => return }
+    if d.pages.contains(id) { let _ = d.hear_page(w, now) }
+    d.show_page(w, id)
+}
+
+/// `WebpageResolver::request`. The answer is `News.Linked`.
+pub fn Store.ask_link(d: Store, link: str, mut out: app.Out) -> u64 { out.ask(tl.rpc.messages.GetWebPagePreview { message: tl.Str.of(link) }) { f => .Data(.Linked(f, link.clone())) } }
+fn Store.got_link(mut d: Store, f: net.For<tl.messages.WebPagePreview>, link: str, a: net.Answer, now: i32) {
+    let page: i64 = 0
+    if move (try a.read(f)).ok() is .Some(x) {
+        d.add_people(x.users, [])
+        if x.media is .MessageMediaWebPage(m) {
+            let id = d.hear_page(m.webpage, now)
+            let is_late = match d.page(id) { .Some(p) => p.till > 0 && p.till < now, .None => false }
+            if is_late { d.pages.insert(id, Page { id, has_failed: true }) }
+            if !is_late && !(m.webpage is .WebPageEmpty(_)) { page = id }
+        }
+    }
+    d.news.push(.Linked { link: link.clone(), page })
+}
+
+/// `amRestricted(ChatRestriction::EmbedLinks)`
+pub fn Store.bans_links(d: Store, peer: PeerId) -> bool {
+    let r = d.about(peer).rights
+    !peer.is_user() && !r.is_admin && r.holds(tl.ChatBannedRights.EMBED_LINKS)
+}
+
+/// The draft of this field has another link now. The person has not written anything, so the server is told when it hears of the
+/// draft for another reason, or when they leave the chat.
+pub fn Store.set_link(mut d: Store, field: Field, is_edit: bool, link: Link, mut out: app.Out) {
+    let was = if is_edit { d.edit_draft(field) } else { d.draft(field) }
+    if match was { .Some(x) => x.link == link, .None => true } { return }
+    if is_edit {
+        if d.edits.remove(field) is .Some(x) { d.edits.insert(field, Draft { link: link.clone(), ..move x }) }
+        d.store_edits(mut out, field.desk)
+    } else {
+        if d.drafts.remove(field) is .Some(x) { d.drafts.insert(field, Draft { link: link.clone(), ..move x }) }
+        d.store_drafts(mut out, field.desk)
+    }
+}
+
+/// `WebPageForMTP`
+fn Link.media(l: Link) -> tl.InputMedia {
+    let size = (if l.is_large { tl.d.InputMediaWebPage.FORCE_LARGE_MEDIA } else { 0 }) | if l.is_small { tl.d.InputMediaWebPage.FORCE_SMALL_MEDIA } else { 0 }
+    .InputMediaWebPage(tl.d.InputMediaWebPage { flags: tl.d.InputMediaWebPage.OPTIONAL | size, url: tl.Str.of(l.url) })
+}
+/// It names a page, and there is to be one.
+fn Link.is_named(l: Link) -> bool { !l.is_removed && !l.url.is_empty() }
+
+/// `ApplyPeerCloudDraft`
+fn link_of_draft(x: tl.d.DraftMessage) -> Link {
+    let l = Link { is_above: x.is_invert_media(), is_removed: x.is_no_webpage() }
+    if x.rich_message.is_some() || l.is_removed { return l }
+    if x.media.get() is .Some(.InputMediaWebPage(m)) {
+        l.url = m.url.shown()
+        if l.url.is_empty() && !l.is_above { return l }
+        l.is_large = m.is_force_large_media()
+        l.is_small = m.is_force_small_media()
+        l.is_manual = !l.url.is_empty() && (l.is_above || l.is_large || l.is_small)
+        if !l.url.is_empty() && !l.is_manual { l.cloud = .Pending }
+    }
+    l
+}
+/// `WebPageDraft::FromItem`. Below a picture there is no preview, and nothing to say about one.
+fn link_of_message(m: Message) -> Link {
+    let .Some(x) = m.media() else { return Link { is_removed: has_link(m.text) } }
+    let .MessageMediaWebPage(p) = x else { return Link {} }
+    let (page, url) = match p.webpage { .WebPage(w) => (w.id, w.url.shown()), .WebPagePending(w) => (w.id, ""), .WebPageEmpty(w) => (w.id, ""), .WebPageNotModified(_) => (0i64, "") }
+    Link { page, url, is_large: p.is_force_large_media(), is_small: p.is_force_small_media(), is_above: m.flags.to_u64() & tl.d.Message.INVERT_MEDIA != 0, is_manual: p.is_manual() }
+}
+
+/// What the message number `i` of `n` says, when a text needs so many: the preview stands in the last one.
+fn Link.part(l: Link, i: u64, n: u64) -> Link {
+    let is_exact = !l.url.is_empty() && l.cloud != .Pending
+    if l.is_removed || (is_exact && i + 1 < n) { return Link { is_removed: true } }
+    if !is_exact { return Link {} }
+    Link { is_manual: l.is_manual || l.cloud == .Selected || i > 0, ..l.clone() }
+}
+/// How a message of ours has it until the server says more.
+fn Store.stands(d: Store, l: Link) -> tl.Opt<tl.MessageMedia> {
+    if !l.is_named() { return .None }
+    let flags = (if l.is_manual { tl.d.MessageMediaWebPage.MANUAL } else { 0 }) | (if l.is_large { tl.d.MessageMediaWebPage.FORCE_LARGE_MEDIA } else { 0 }) | if l.is_small { tl.d.MessageMediaWebPage.FORCE_SMALL_MEDIA } else { 0 }
+    let date = match d.page(l.page) { .Some(p) => p.till, .None => 0 }
+    tl.Opt.of(tl.MessageMedia.MessageMediaWebPage(tl.d.MessageMediaWebPage { flags, webpage: .WebPagePending(tl.d.WebPagePending { id: l.page, url: .Some(tl.Str.of(l.url)), date }) }))
+}

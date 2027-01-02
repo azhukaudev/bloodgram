@@ -1,0 +1,307 @@
+/// Most tests are the worker themselves, so they decide when a frame is ready. `PICTURE=/tmp/movers.png blood test
+/// pkg/parts -k stickers` keeps the picture.
+namespace parts.pictures
+
+/// A studio without threads.
+fn by_hand() -> Studio {
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let sink = jobs.sink()
+    Studio { jobs: move jobs, sink: move sink, threads: Vec.new_linear<std.sys.Thread<()>>() }
+}
+
+/// Does up to `most` jobs that wait.
+fn pump(s: Studio, most: u64 = 1000) needs { native.rust.Sys, native.media.Sys } {
+    for _ in 0..most {
+        let .Ok(job) = s.jobs.try_recv() else { return }
+        do_job(move job)
+    }
+}
+
+fn file(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("$HERE/$name")? }
+
+test "every frame of a file comes, and then the first again" {
+    provide { std.sys.SystemFs, native.rust.Sys, native.media.Sys } {
+        for x in [("pin.tgs", 60u32, 33333333u64), ("cocoon.tgs", 90, 33333333), ("alpha.webm", 0, 100000000)] {
+            let .Some(r) = Reel.open(file(x.0)?, 48, .None) else { assert false; return }
+            let first = r.rgba.clone()
+            let differ: u64 = 0
+            let clear: u64 = 0
+            for i in 0..first.len() / 4 { if first[i * 4 + 3] == 0 { clear += 1 } }
+            let count: u32 = 1
+            while !r.is_last {
+                assert r.index + 1 == count && r.stay_ns == x.2
+                assert r.next(false)
+                if r.rgba != first { differ += 1 }
+                count += 1
+            }
+            assert (x.1 == 0 || count == x.1) && count > 1 && differ > 0 && clear > 0
+            assert r.next(false) && r.index == 0 && r.rgba == first
+            assert r.next(false) && r.index == 1 && r.next(true) && r.index == 0 && r.rgba == first
+            assert r.rgba.len() == r.width.to_u64() * r.height.to_u64() * 4
+            r.free()
+        }
+    }
+}
+
+test "a video much larger than its place is made smaller" {
+    provide { std.sys.SystemFs, native.rust.Sys, native.media.Sys } {
+        for x in [(33u32, 66u32, 48u32), (22, 22, 16), (1, 1, 1)] {
+            let .Some(r) = Reel.open(file("alpha.webm")?, x.0, .None) else { assert false; return }
+            assert r.width == x.1 && r.height == x.2
+            r.free()
+        }
+    }
+}
+
+test "an animation without an end gives nothing" {
+    provide { std.sys.SystemFs, native.rust.Sys, native.media.Sys } {
+        for name in ["endless.mp4", "circle.mp4", "empty.webm"] { assert Reel.open(std.sys.Fs.read("pkg/native/media/fixtures/$name")?, 48, .None).is_none() }
+    }
+}
+
+test "a damaged animation gives frames or nothing" (seed: u64) {
+    provide { std.sys.SystemFs, native.rust.Sys, native.media.Sys } {
+        let random = std.rand.seeded(seed)
+        for name in ["pin.tgs", "alpha.webm"] {
+            let whole = file(name)?
+            for _ in 0..10 {
+                let bytes = if random.below(2) == 0 { whole.clone() } else { whole[0..random.below(whole.len())].to_vec() }
+                for _ in 0..random.below(4) { if bytes.len() > 0 { bytes[random.below(bytes.len())] = random.below(256).to_u8() } }
+                let .Some(r) = Reel.open(bytes, 32, .None) else { continue }
+                for _ in 0..12 {
+                    assert r.rgba.len() == r.width.to_u64() * r.height.to_u64() * 4 && r.stay_ns >= SHORTEST_NS && r.stay_ns <= LONGEST_NS
+                    if !r.next(false) { break }
+                }
+                r.free()
+            }
+        }
+    }
+}
+
+test "the window goes on while no frame is ready" {
+    provide { std.sys.SystemFs, ui.WindowHost, native.rust.Sys, native.media.Sys } {
+        let pin = file("pin.tgs")?
+        let studio = by_hand()
+        in_window { mut w =>
+            let m = Movers.new<u64>(studio, 1 << 26)
+            assert m.get(1) is .None
+            m.add(1, pin.clone(), 32, .Always)
+            for t in 0..5u64 {
+                assert m.turn(mut w, [1u64], t * TICK_NS) == Turned { has_changed: false, again_ns: .Some((t + 1) * TICK_NS) }
+                assert m.get(1) is .Some(x) && x.image == ui.ImageId.none() && !x.is_broken
+            }
+            pump(studio)
+            assert m.turn(mut w, [1u64], 5 * TICK_NS).has_changed
+            let .Some(first) = m.get(1) else { assert false; return }
+            assert first.image != ui.ImageId.none() && first.width == 32 && first.height == 32
+            // The worker sleeps: the first frame stays.
+            for t in 6..20u64 {
+                assert !m.turn(mut w, [1u64], t * TICK_NS).has_changed
+                assert m.get(1) is .Some(x) && x.image == first.image
+            }
+            m.close()
+        }
+        studio.close()
+    }
+}
+
+/// The frames that are shown until nothing moves or `most` are there.
+fn shown(mut m: Movers<u64>, mut w: ui.Window, studio: Studio, mut now: u64, most: u64) -> Vec<u32> needs { ui.WindowHost, native.rust.Sys, native.media.Sys } {
+    let out = Vec.new<u32>()
+    while out.len() < most {
+        let t = m.turn(mut w, [1u64], now)
+        if t.has_changed { if m.movers.index_of_opt(1) is .Some(i) { out.push(m.movers.values_view()[i].index) } }
+        pump(studio)
+        let .Some(at) = t.again_ns else { break }
+        assert at > now
+        now = at
+    }
+    out
+}
+
+test "how often an animation plays" {
+    provide { std.sys.SystemFs, ui.WindowHost, native.rust.Sys, native.media.Sys } {
+        let pin = file("pin.tgs")?
+        let studio = by_hand()
+        in_window { mut w =>
+            let m = Movers.new<u64>(studio, 1 << 26)
+            let now: u64 = 1000000000000
+            let round: Vec<u32> = [i.to_u32() for i in 0..60u64]
+            m.add(1, pin.clone(), 16, .Still)
+            assert shown(mut m, mut w, studio, mut now, 999) == [0u32]
+            m.play(1, .Once)
+            let once = shown(mut m, mut w, studio, mut now, 999)
+            assert once.len() == 60 && once[0] == 1 && once[58] == 59 && once[59] == 0
+            assert shown(mut m, mut w, studio, mut now, 999).is_empty()
+            m.again(1)
+            let more = shown(mut m, mut w, studio, mut now, 999)
+            assert more.len() == 61 && more[0..60] == round[..] && more[60] == 0
+            m.again(1)
+            assert shown(mut m, mut w, studio, mut now, 10).len() == 10
+            m.again(1)
+            m.play(1, .ToEnd)
+            assert shown(mut m, mut w, studio, mut now, 999) == round
+            // From the last frame, and for one that stands still.
+            m.again(1)
+            assert shown(mut m, mut w, studio, mut now, 999) == round
+            m.play(1, .Once)
+            m.again(1)
+            assert shown(mut m, mut w, studio, mut now, 999) == more
+            assert shown(mut m, mut w, studio, mut now, 999).is_empty()
+            m.play(1, .Always)
+            assert shown(mut m, mut w, studio, mut now, 7).len() == 7
+            m.play(1, .Still)
+            m.again(1)
+            assert shown(mut m, mut w, studio, mut now, 999) == [0u32]
+            m.again(1)
+            m.play(1, .Always)
+            let long = shown(mut m, mut w, studio, mut now, 150)
+            for i in 0..150u64 { assert long[i] == (i % 60).to_u32() }
+            m.close()
+        }
+        studio.close()
+    }
+}
+
+test "frames keep their time and their order, whatever the workers do" (seed: u64) {
+    provide { std.sys.SystemFs, ui.WindowHost, native.rust.Sys, native.media.Sys } {
+        let files = [file("pin.tgs")?, file("cocoon.tgs")?, file("alpha.webm")?]
+        let studio = by_hand()
+        in_window { mut w =>
+            let random = std.rand.seeded(seed)
+            let m = Movers.new<u64>(studio, 60000)
+            let now: u64 = random.below(1 << 50)
+            for _ in 0..400 {
+                if random.below(20) == 0 { m.remove(mut w, random.below(12)) }
+                let first = random.below(10)
+                let seen: Vec<u64> = [k for k in first..first + random.below(5)]
+                for k in seen { if m.get(k) is .None { m.add(k, files[k % 3].clone(), 16 + (k % 4).to_u32() * 8, .Always) } }
+                let before = [(x.number, x.index, x.is_last, x.since_ns, x.stay_ns) for x in m.movers.values_view()]
+                let t = m.turn(mut w, seen, now)
+                assert t.again_ns.is_some() == !seen.is_empty()
+                if t.again_ns is .Some(at) { assert at > now }
+                let sum: u64 = 0
+                for x in m.movers.values_view() {
+                    sum += x.bytes
+                    for b in before { if b.0 == x.number && x.since_ns != b.3 {
+                        assert x.seen == m.turn && now >= b.3 + b.4 && x.since_ns <= now
+                        if b.4 > 0 { assert x.index == if b.2 { 0 } else { b.1 + 1 } }
+                    } }
+                }
+                assert sum == m.bytes
+                let there = 0u64
+                for k in seen { if m.get(k) is .Some(_) { there += 1 } }
+                assert there == seen.len() && (m.bytes <= 60000 || m.len() == there)
+                pump(studio, random.below(6))
+                now += random.below(3) * 10000000
+            }
+            m.close()
+        }
+        studio.close()
+    }
+}
+
+test "a file that is no animation is broken" {
+    provide { ui.WindowHost, native.rust.Sys, native.media.Sys } {
+        let studio = by_hand()
+        let broken: u64 = 0
+        let last = Turned { has_changed: true, again_ns: .None }
+        in_window { mut w =>
+            let m = Movers.new<u64>(studio, 1 << 26)
+            m.add(1, [], 32, .Always)
+            m.add(2, std.bytes.of_str("hello, this is no file"), 32, .Always)
+            pump(studio)
+            // The window hears of it once.
+            assert m.turn(mut w, [1u64, 2], 0).has_changed
+            last = m.turn(mut w, [1u64, 2], 0)
+            for x in m.movers.values_view() { if x.shown.is_broken { broken += 1 } }
+            m.close()
+        }
+        studio.close()
+        assert broken == 2 && last == Turned { has_changed: false, again_ns: .None }
+    }
+}
+
+test "with an ink only the shape of the frames stays" {
+    provide { std.sys.SystemFs, native.rust.Sys, native.media.Sys } {
+        for name in ["pin.tgs", "alpha.webm"] {
+            let (.Some(own), .Some(dyed)) = (Reel.open(file(name)?, 48, .None), Reel.open(file(name)?, 48, .None, 0x1112233)) else { assert false; return }
+            for _ in 0..3 {
+                assert own.rgba != dyed.rgba && own.rgba.len() == dyed.rgba.len()
+                for i in 0..own.rgba.len() / 4 { assert dyed.rgba[i * 4..i * 4 + 4].to_vec() == [0x11u8, 0x22, 0x33, own.rgba[i * 4 + 3]] }
+                assert own.next(false) && dyed.next(false)
+            }
+            own.free()
+            dyed.free()
+        }
+    }
+}
+
+test "threads make the frames, and end when a window closes in the middle" {
+    provide { std.sys.SystemFs, std.sys.Threads.Live, ui.WindowHost, native.rust.Sys, native.media.Sys } {
+        let files = [file("pin.tgs")?, file("cocoon.tgs")?, file("alpha.webm")?]
+        let studio = Studio.open(3)
+        in_window { mut w =>
+            for round in 0..4u64 {
+                let m = Movers.new<u64>(studio, 1 << 26)
+                let keys: Vec<u64> = [k for k in 0..12u64]
+                for k in keys { m.add(k, files[k % 3].clone(), 64, .Always) }
+                let changes: u64 = 0
+                let end = std.perf.now_ns() + 10000000000
+                while changes < round * 10 && std.perf.now_ns() < end {
+                    if m.turn(mut w, keys, std.perf.now_ns()).has_changed { changes += 1 }
+                }
+                assert changes == round * 10
+                m.close()
+            }
+        }
+        studio.close()
+    }
+}
+
+
+test "stickers on a page" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ui.WindowHost, native.rust.Sys, native.media.Sys } {
+        let files = [file("pin.tgs")?, file("cocoon.tgs")?, file("alpha.webm")?]
+        let studio = by_hand()
+        let r = ui.app.Runner.open_headless<Win, Msg>()
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        let m = Movers.new<u64>(studio, 1 << 26)
+        for k in 0..3u64 { m.add(k, files[k].clone(), 320, .Always) }
+        let now: u64 = 0
+        let moved: Vec<Option<Moving>> = []
+        let draw = 0u64
+        for _ in 0..3u64 { let _ = r.next(mut draw, { _s, mut sh => { sh.window(.Page, "Page", 560.0, 200.0) } }, { _w, _s, mut _v => {} }, { mut _s, move _m, mut _c => {} }) }
+        for _ in 0..60u64 {
+            pump(studio)
+            let _ = r.with_window(.Page) { mut w => now = m.turn(mut w, [0u64, 1, 2], now).again_ns ?? now }
+        }
+        for k in 0..4u64 { moved.push(m.get(k)) }
+        for _ in 0..3u64 {
+            r.invalidate(.Page)
+            r.wake_now()
+            let _ = r.next(mut draw, { _s, mut sh => { sh.window(.Page, "Page", 560.0, 200.0) } }, { _w, _s, mut v =>
+                let root = v.style(ui.Style { bg: .Some(ui.Color.srgb(24, 27, 32, 1.0)), pad: ui.Insets.all(20.0) })
+                v.row("page", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
+                    for k in 0..3u64 { moving(mut v, "m$k", ui.Size { w: 160.0, h: 160.0 }, moved[k]) }
+                }
+            }, { mut _s, move _m, mut _c => {} })
+        }
+        let px = Vec.filled(1120 * 400 * 4, 0u8)
+        let _ = r.with_window(.Page) { mut w =>
+            let _ = w.read_pixels(mut px)
+            if std.sys.Env.var("PICTURE") is .Some(path) { let _ = w.screenshot(path) }
+        }
+        // Each place has something, and its corner shows the page.
+        for k in 0..3u64 {
+            let inked: u64 = 0
+            for y in 0..320u64 { for x in 0..320u64 { if px[((y + 40) * 1120 + 40 + k * 352 + x) * 4 + 1] != 27 { inked += 1 } } }
+            assert inked > 2000
+            assert px[(41 * 1120 + 41 + k * 352) * 4 + 1] == 27
+        }
+        m.close()
+        studio.close()
+        r.close()
+    }
+}

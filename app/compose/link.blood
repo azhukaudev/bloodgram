@@ -1,0 +1,296 @@
+/// Which link of the text has a preview (`WebpageProcessor`, `MessageLinksParser`). The first one with something to show counts, and
+/// the server is asked about one after the other until there is one. What it says is in `data/links.blood`.
+/// What a person can choose about it is in `preview.blood`.
+namespace compose
+
+struct Links {
+    /// The text of the field as `follow` saw it last, and how many characters it had: `_lastLength`.
+    text: parts.text.Rich = parts.text.Rich {}
+    size: u64 = 0
+    /// It will be looked at soon, and now.
+    waits: bool = false
+    is_due: bool = false
+    is_late: bool = false
+    /// The links in the text, those that a preview is looked for, and those for which that is done: `_list`, `_parsedLinks`, `_links`.
+    found: Vec<str> = []
+    parsed: Vec<str> = []
+    checked: Vec<str> = []
+    /// The one that counts, and its page, or 0.
+    link: str = ""
+    page: i64 = 0
+    /// What the draft says of it.
+    about: data.Link = data.Link {}
+    /// `_cache`: the page of each link that was asked for. 0: nothing to show.
+    known: Map<str, i64> = Map.new<str, i64>()
+    asked: str = ""
+    ticket: u64 = 0
+    /// What the server said since the last `follow`.
+    news: Vec<data.News> = []
+    /// Another draft has come into the field.
+    begins: bool = true
+    /// A picture is changed, whose words have no preview.
+    is_off: bool = false
+    /// The person wants this one, and the server has not said yet what it is.
+    wanted: str = ""
+    is_wanted_late: bool = false
+}
+
+/// `kParseLinksTimeout`
+const LOOK_MS: u64 = 1000
+
+/// The page that the bar shows.
+fn State.linked(s: State, d: data.Store) -> Option<view data.Page> {
+    if s.links.page == 0 { return .None }
+    let p = d.page(s.links.page)?
+    if p.has_failed { .None } else { .Some(p) }
+}
+
+/// After every event.
+pub fn follow(mut s: State, mut d: data.Store, pack: lng.Pack, mut out: app.Out) {
+    if s.refusal(d) is .Some(_) { return }
+    if s.links.begins { s.begin_links(d, mut out) }
+    for n in move std.mem.take(mut s.links.news) { match n {
+        .Linked { link, page } => {
+            s.links.known.insert(link.clone(), page)
+            s.resolved(d, link, mut out)
+            if s.links.wanted == link { s.take_wanted(d, pack, mut out) }
+        },
+        .Page { id } => {
+            if id == s.links.page { s.take_page(d, mut out) }
+            if !s.links.wanted.is_empty() && s.links.known.lookup(s.links.wanted) == .Some(id) { s.take_wanted(d, pack, mut out) }
+        },
+        _ => {},
+    } }
+    if s.links.text != s.field.text { s.look_again(mut out) }
+    if s.links.is_due { s.find_links(d, mut out) }
+    if s.links.is_late {
+        s.links.is_late = false
+        if s.linked(d) is .Some(_) && !s.links.link.is_empty() { s.ask_page(d, s.links.link.clone(), true, mut out) }
+    }
+    if s.links.is_wanted_late {
+        s.links.is_wanted_late = false
+        if !s.links.wanted.is_empty() { s.ask_page(d, s.links.wanted.clone(), true, mut out) }
+    }
+    d.set_link(s.key(), s.edit != 0, s.links.about, mut out)
+}
+fn Links.hear(mut l: Links, n: data.News) { if n is .Linked { .. } | .Page { .. } { l.news.push(n.clone()) } }
+
+/// The text has changed: it is looked at in a second, or at once after a space or when more than a letter or two came or went.
+fn State.look_again(mut s: State, mut out: app.Out) {
+    s.links.text = s.field.text.clone()
+    let was = s.links.size
+    let n = keywords.units(s.links.text.text)
+    s.links.size = n
+    let has_space = n > was && s.field.to > 0 && s.links.text.text.byte(s.field.to - 1) <= ' '
+    if n == 0 || has_space || std.num.max(n, was) - std.num.min(n, was) > 2 {
+        s.links.is_due = true
+    } else if !s.links.waits {
+        s.links.waits = true
+        out.later("links", LOOK_MS, .Compose(out.at, .Linked))
+    }
+}
+
+/// `MessageLinksParser::parse`, in the order of the text. What is code is no link, and neither is mail.
+fn links_in(t: parts.text.Rich) -> Vec<str> {
+    let all: Vec<(u64, str)> = [(m.from, m.data.clone()) for m in t.marks if m.kind == .Link]
+    for x in parse.sites(t.text) {
+        if !t.marks.any({ m => m.from < x.hi && m.to > x.lo && hides_links(m.kind) }) { all.push((x.lo, t.text[x.lo..x.hi].clone())) }
+    }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    [x.1.clone() for x in all]
+}
+/// `tagCanIntersectWithLink`
+fn hides_links(k: parts.text.Kind) -> bool { k is .Link || k is .Code || k is .Pre || k is .MentionName { .. } || k is .Emoji { .. } || k is .Date { .. } }
+
+/// `parse`, and what follows when the links are others than before.
+fn State.find_links(mut s: State, d: data.Store, mut out: app.Out) {
+    s.links.is_due = false
+    s.links.waits = false
+    out.never("links")
+    let found: Vec<str> = if s.links.is_off { [] } else { links_in(s.field.text) }
+    if found == s.links.found { return }
+    s.want_no_link(mut out)
+    s.links.found = found.clone()
+    s.links.parsed = move found
+    if s.links.about.cloud != .None { s.links.about = data.Link {} }
+    s.check_links(d, mut out)
+}
+
+/// `apply`, for the draft that has just come into the field.
+fn State.begin_links(mut s: State, d: data.Store, mut out: app.Out) {
+    let (was, known, asked, ticket) = (s.links.link.clone(), std.mem.take(mut s.links.known), s.links.asked.clone(), s.links.ticket)
+    s.links = Links { begins: false, known: move known, asked: move asked, ticket, text: s.field.text.clone(), size: keywords.units(s.field.text.text) }
+    out.never("links")
+    out.never("wanted")
+    s.links.is_off = s.edit != 0 && match d.message(s.peer, s.edit) { .Some(m) => match m.media() { .Some(x) => !(x is .MessageMediaWebPage(_)), .None => false }, .None => false }
+    let draft = match if s.edit != 0 { d.edit_draft(s.key()) } else { d.draft(s.key()) } { .Some(x) => x.link.clone(), .None => data.Link {} }
+    if !s.links.is_off {
+        s.links.found = links_in(s.field.text)
+        if draft.is_removed { s.remove_link(mut out) } else if draft.is_manual && !draft.url.is_empty() { s.choose_link(d, move draft, mut out) } else {
+            s.links.parsed = s.links.found.clone()
+            // It is looked for among them again. With one link there is nothing to look for.
+            if draft.cloud == .None || s.links.parsed.len() > 1 { s.links.about = data.Link { cloud: if draft.cloud == .None { .None } else { .Pending }, ..move draft } }
+            if !s.links.parsed.is_empty() { s.check_links(d, mut out) }
+        }
+    }
+    if s.links.link != was { s.drop_page(was, mut out) }
+}
+/// The person, or another device, wants this one.
+fn State.choose_link(mut s: State, d: data.Store, move l: data.Link, mut out: app.Out) {
+    let url = l.url.clone()
+    let page = if l.page != 0 && d.page(l.page) is .Some(_) { l.page } else { s.page_of(d, url) ?? 0 }
+    s.links.link = url.clone()
+    s.links.about = data.Link { cloud: .None, ..move l }
+    let fits = match d.page(page) { .Some(p) => p.url == url || p.till > 0 || s.page_of(d, url) == .Some(page), .None => false }
+    if !fits { return s.ask_page(d, url, false, mut out) }
+    s.links.page = page
+    s.name_page(d)
+    // It was asked for by the link in the text, which can be shorter than its address.
+    let asked = [k.clone() for k in s.links.known.keys_view() if s.links.known.lookup(k) == .Some(page)]
+    if !asked.is_empty() { s.links.link = asked[0].clone() }
+    s.wait_for_page(d, mut out)
+}
+/// `apply({ .removed = true })`. Without a link in the text there is nothing to remove.
+fn State.remove_link(mut s: State, mut out: app.Out) {
+    let was = s.links.link.clone()
+    s.links.parsed = s.links.found.clone()
+    s.links.checked = []
+    s.links.about = data.Link { is_removed: !s.links.parsed.is_empty() }
+    s.links.link = ""
+    s.links.page = 0
+    s.want_no_link(mut out)
+    out.never("page")
+    s.drop_page(was, mut out)
+}
+
+/// The text has gone out. What was chosen for its preview says nothing about the next one.
+fn State.end_link(mut s: State, mut out: app.Out) {
+    s.links.found = []
+    s.remove_link(mut out)
+}
+
+/// `WebpageResolver::lookup`. None: it was not asked for.
+fn State.page_of(s: State, d: data.Store, link: str) -> Option<i64> {
+    let id = s.links.known.lookup(link)?
+    .Some(match d.page(id) { .Some(p) => if p.has_failed { 0 } else { id }, .None => 0 })
+}
+fn is_ready(d: data.Store, page: i64) -> bool { match d.page(page) { .Some(p) => p.till == 0 && !p.has_failed, .None => false } }
+fn url_of(d: data.Store, page: i64) -> str { match d.page(page) { .Some(p) => p.url.clone(), .None => "" } }
+
+/// `checkPreview`
+fn State.check_links(mut s: State, d: data.Store, mut out: app.Out) {
+    if s.links.parsed.is_empty() { s.links.about.is_removed = false }
+    if s.links.about.is_removed { return }
+    if d.bans_links(s.peer) {
+        s.remove_link(mut out)
+        s.links.about = data.Link {}
+        return
+    }
+    if s.links.about.is_manual || s.links.checked == s.links.parsed { return }
+    s.links.checked = s.links.parsed.clone()
+    let (chosen, page, first): (str, i64, u64) = ("", 0, 0)
+    for link in s.links.checked {
+        let x = s.page_of(d, link)
+        if x != .Some(0) {
+            chosen = link.clone()
+            page = x ?? 0
+            break
+        }
+        first += 1
+    }
+    // Another device had a preview for one of them, which may stand behind the first.
+    if s.links.about.cloud != .None && (chosen.is_empty() || is_ready(d, page)) {
+        let url = s.links.about.url.clone()
+        let later = if page != 0 && url_of(d, page) != url { behind(s.links.checked, first, url) } else { "" }
+        let value: Option<i64> = if later.is_empty() { .Some(0) } else { s.page_of(d, later) }
+        let found = value ?? 0
+        let ready = is_ready(d, found)
+        if value is .None || (found != 0 && (!ready || url_of(d, found) == url)) {
+            if ready || later == url { s.links.about.cloud = .Selected }
+            chosen = move later
+            page = found
+        } else { s.links.about.cloud = .None }
+    }
+    if s.links.link != chosen {
+        s.drop_page(s.links.link.clone(), mut out)
+        s.links.link = move chosen
+    }
+    if page == 0 && !s.links.link.is_empty() { s.ask_page(d, s.links.link.clone(), false, mut out) }
+    s.links.page = page
+    if s.links.about.cloud == .None || is_ready(d, page) { if page != 0 { s.name_page(d) } else { s.links.about = data.Link {} } }
+    s.wait_for_page(d, mut out)
+}
+/// `CloudLinkCandidate`
+fn behind(links: Vec<str>, first: u64, url: str) -> str {
+    let later = links.slice(first + 1, links.len())
+    if later.contains(url) { return url.clone() }
+    for scheme in ["https://", "http://"] { if std.text.lower(url).starts_with(scheme) && later.contains(url[scheme.len()..url.len()].clone()) { return url[scheme.len()..url.len()].clone() } }
+    if links.len() == 2 && first == 0 { links[1].clone() } else { "" }
+}
+
+/// The server has answered about this link.
+fn State.resolved(mut s: State, d: data.Store, link: str, mut out: app.Out) {
+    let l = s.links.about
+    if s.links.link != link || l.is_removed || (l.is_manual && l.url != link) { return }
+    s.links.page = s.page_of(d, link) ?? 0
+    s.take_page(d, mut out)
+}
+/// There is a page for it, or none, or more is known of the one that is here.
+fn State.take_page(mut s: State, d: data.Store, mut out: app.Out) {
+    if s.linked(d) is .Some(_) && s.links.about.cloud == .None {
+        s.name_page(d)
+        return s.wait_for_page(d, mut out)
+    }
+    s.links.checked = []
+    s.check_links(d, mut out)
+}
+/// The draft has the address that the server gives this page.
+fn State.name_page(mut s: State, d: data.Store) {
+    s.links.about.page = s.links.page
+    if is_ready(d, s.links.page) || !s.links.about.is_manual { s.links.about.url = url_of(d, s.links.page) }
+}
+/// `updateFromData`: while the server looks at a page, it is asked again when its time is over.
+fn State.wait_for_page(s: State, d: data.Store, mut out: app.Out) {
+    out.never("page")
+    if s.linked(d) is .Some(p) { if p.till != 0 { out.later("page", std.num.max(p.till - out.date, 0).to_u64() * 1000, .Compose(out.at, .PageLate)) } }
+}
+
+/// `WebpageResolver::request`, `cancel`
+fn State.ask_page(mut s: State, d: data.Store, link: str, again: bool, mut out: app.Out) {
+    if s.links.asked == link && !again { return }
+    s.links.asked = link.clone()
+    s.links.ticket = d.ask_link(link, mut out)
+}
+fn State.drop_page(mut s: State, link: str, mut out: app.Out) {
+    if link.is_empty() || s.links.asked != link { return }
+    out.cancel(s.links.ticket)
+    s.links.asked = ""
+}
+
+/// `draftForSend`
+fn State.link_to_send(mut s: State, d: data.Store, mut out: app.Out) -> data.Link {
+    if s.links.begins { s.begin_links(d, mut out) }
+    if s.links.about.cloud == .Selected { s.find_links(d, mut out) }
+    s.links.about.clone()
+}
+
+/// `TitleAndDescriptionFromWebPage`, `ProcessWebPageData`
+fn words_of_page(pack: lng.Pack, p: data.Page, link: str) -> (str, str) {
+    if p.till != 0 { return (lng.preview_loading.now(pack).to_owned(), link.clone()) }
+    let .Some(w) = p.what.get() else { return ("", p.url.clone()) }
+    let (site, title, text, author) = (trimmed(w.site_name), trimmed(w.title), trimmed(w.description), trimmed(w.author))
+    let file = match w.document.get() { .Some(.Document(f)) => name_of_file(f), _ => "" }
+    let last = if !author.is_empty() { author.clone() } else if !file.is_empty() { file.clone() } else { p.url.clone() }
+    let more = if text.is_empty() { last.clone() } else { text.clone() }
+    let (head, below) = if !site.is_empty() { (site, if title.is_empty() { move more } else { title }) }
+        else if !title.is_empty() { (title, move more) }
+        else if !text.is_empty() { (text, move last) }
+        else { (author, if file.is_empty() { p.url.clone() } else { move file }) }
+    if !head.is_empty() { return (move head, move below) }
+    ((if w.document.is_some() { lng.attach_file } else { lng.attach_photo }).now(pack).to_owned(), move below)
+}
+fn trimmed(x: Option<tl.Str>) -> str { match x { .Some(t) => t.shown().trim(), .None => "" } }
+fn name_of_file(f: tl.d.Document) -> str {
+    for a in f.attributes { if a is .DocumentAttributeFilename(x) { return x.file_name.shown() } }
+    ""
+}

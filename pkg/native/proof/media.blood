@@ -1,0 +1,577 @@
+/// The lines of native/proof/media.cpp, through the door.
+namespace native.proof
+
+const PLAIN: native.media.OpenOptions = native.media.OpenOptions { plain: false, ignore_edit_list: false, seekable: true }
+
+fn media(job: Job, list: str) -> str needs { Digest, native.media.Sys, std.sys.Fs } fails { std.sys.IoError } {
+    let out = ""
+    if job.what == "write" {
+        if job.shard == 0 % job.shards { write_voice(mut out) }
+        if job.shard == 1 % job.shards {
+            write_movie("", mut out)
+            let folder = std.r#test.TempDir.new_in("/tmp", "redgram_proof")?
+            let path = "${folder.path()}/movie.mp4"
+            write_movie(path, mut out)
+            let read = try std.sys.Fs.read(path)
+            folder.close()?
+            let file = read?
+            out.push("movie file: ${file.len()} bytes ${sha_of(file)}\n")
+        }
+        if job.shard == 2 % job.shards { write_sticker(mut out) }
+        if job.shard == 3 % job.shards { write_wave(mut out) }
+    }
+    let index: u64 = 0
+    for path in list.lines() {
+        if job.mine(index) && path != "" {
+            let file = std.sys.Fs.read(path)?
+            match job.what {
+                "probe" => probe(path, file, mut out),
+                "video" => video(path, file, mut out),
+                "sound" => sound(path, file, mut out),
+                _ => write_copy(path, file, mut out),
+            }
+        }
+        index += 1
+    }
+    out
+}
+
+/// The code a call failed with, 0 for none.
+fn code(done: Result<(), native.media.MediaError>) -> i32 {
+    match done { .Ok(_) => 0, .Err(e) => e.code }
+}
+
+/// The callers do not print a failure: both sides go on with what is known.
+fn probed(mut input: native.media.Input) -> i32 needs { native.media.Sys } { code(try input.find_info()) }
+
+// ---- probe
+
+fn tag(from: Option<Vec<u8>>) -> str needs { Digest } {
+    match from { .Some(t) => "${sha_of(t)}/${t.len()}", .None => "none" }
+}
+
+fn packets(input: native.media.Input, limit: u64) -> str needs { Digest, native.media.Sys } {
+    let sha = Sha.new()
+    let count: u64 = 0
+    let end: i32 = 0
+    while count < limit {
+        let packet = input.read() catch { native.media.MediaError { code } => {
+            end = code
+            break
+        } }
+        sha.bytes(packet.bytes())
+        let i = packet.info
+        sha.numbers([i.stream.to_i64(), i.flags.to_i64(), i.pts, i.dts, i.duration, i.size])
+        count += 1
+        packet.free()
+    }
+    "$count packets, end $end ${sha.hex()}"
+}
+
+fn probe(path: str, file: [u8], mut out: str) needs { Digest, native.media.Sys } {
+    for mode in 0..4 {
+        let source = native.media.Source.bytes(file)
+        defer source.free()
+        let options = native.media.OpenOptions { plain: false, ignore_edit_list: mode == 1, seekable: mode != 2 }
+        let input = native.media.Input.open(source, options) catch { native.media.MediaError { .. } => {
+            out.push("$path mode $mode refused\n")
+            continue
+        } }
+        defer input.free()
+        if mode != 3 { let _ = probed(mut input) }
+        let name = std.text.from_utf8(input.name()) ?? "?"
+        out.push("$path mode $mode $name, ${input.streams} streams, ${input.duration}\n")
+        for key in ["title", "ARTIST", "album", "major_brand", "comment"] { out.push(" $key ${tag(input.tag(key))}\n") }
+        for i in 0..input.streams.to_i32() {
+            let .Some(s) = input.stream(i) else { continue }
+            let key = if s.first_is_key != 0 { "key" } else { "no" }
+            out.push(" $i: ${s.kind} ${s.codec} ${s.width}x${s.height} ${s.rate}/${s.channels} ${s.format}, ${s.attached_picture}, ${s.initial_padding} ${s.video_delay}, ${s.rotation}, ${s.color[0]} ${s.color[1]} ${s.color[2]} ${s.color[3]}, ")
+            out.push("${s.time_base.num}/${s.time_base.den} ${s.aspect.num}/${s.aspect.den} ${s.frame_rate.num}/${s.frame_rate.den}, ${s.duration} ${s.start} ${s.bit_rate} ${s.first_index} $key ${tag(input.stream_tag(i, "alpha_mode"))}\n")
+            let picture = input.picture(i)
+            if picture.len() > 0 { out.push(" picture ${sha_of(picture)}\n") }
+        }
+        out.push(" best ${input.best(native.media.VIDEO) ?? -1} ${input.best(native.media.AUDIO) ?? -1}\n")
+        out.push(" all: ${packets(input, 1 << 30)}\n")
+        for part in [0i64, 2, 1] {
+            let .Some(s) = input.stream(0) else { break }
+            let to = if s.duration > 0 { s.duration * part / 3 } else { 0 }
+            let seek = try input.seek(0, to, if part != 0 { native.media.SEEK_BACKWARD } else { 0 })
+            out.push(" seek ${code(seek)}: ${packets(input, 5)}\n")
+        }
+    }
+}
+
+// ---- video
+
+fn add_planes(mut sha: Sha, frame: native.media.Frame) needs { Digest, native.media.Sys } {
+    for i in 0i32..4 {
+        let .Some(plane) = frame.plane(i) else { break }
+        let data = Vec.filled(plane.row_bytes * plane.rows, 0u8)
+        if !frame.copy_plane(i, plane.row_bytes, mut data) { break }
+        sha.bytes(data)
+    }
+}
+
+struct Seen { planes: Sha, scaled: Sha, times: Sha, count: u64, cards: u64, errors: u64, last: i32 }
+
+fn receive(decoder: native.media.Decoder, scaler: native.media.Scaler, mut seen: Seen, mut out: str) needs { Digest, native.media.Sys } {
+    loop {
+        let frame = decoder.receive() catch { native.media.MediaError { code } => {
+            seen.last = code
+            return
+        } }
+        defer frame.free()
+        let info = frame.info
+        let picture = frame
+        if info.hw != 0 {
+            seen.cards += 1
+            picture = frame.transfer() catch { native.media.MediaError { code } => {
+                seen.last = code
+                return
+            } }
+        }
+        defer { if info.hw != 0 { picture.free() } }
+        let p = picture.info
+        if seen.count == 0 { out.push(" first ${p.width}x${p.height} ${p.format}\n") }
+        seen.count += 1
+        add_planes(mut seen.planes, picture)
+        seen.times.numbers([info.pts, info.best_effort, p.width.to_i64(), p.height.to_i64(), p.format.to_i64()])
+        let odd = seen.count % 7 == 3
+        let small = scaler.run(picture, if odd { 97 } else { p.width }, if odd { 61 } else { p.height }, native.media.BGRA) catch { native.media.MediaError { .. } => continue }
+        add_planes(mut seen.scaled, small)
+        small.free()
+    }
+}
+
+fn video(path: str, file: [u8], mut out: str) needs { Digest, native.media.Sys } {
+    let damaged = path.contains("damaged_") || path.contains("header_")
+    for hw in 0..2 {
+        let source = native.media.Source.bytes(file)
+        defer source.free()
+        let input = native.media.Input.open(source, PLAIN) catch { native.media.MediaError { .. } => {
+            out.push("$path no video\n")
+            return
+        } }
+        defer input.free()
+        let _ = probed(mut input)
+        let .Some(index) = input.best(native.media.VIDEO) else {
+            out.push("$path no video\n")
+            return
+        }
+        let options = native.media.DecoderOptions { hw: hw == 1, threads: .Some(if damaged { 1 } else { 0 }), max_area: 1920 * 1088 }
+        let decoder = native.media.Decoder.new(input, index, options) catch { native.media.MediaError { .. } => {
+            out.push("$path hw $hw no decoder\n")
+            continue
+        } }
+        defer decoder.free()
+        out.push("$path hw $hw ${decoder.info.codec} ${decoder.info.pixel_format}\n")
+        let scaler = native.media.Scaler.new()
+        defer scaler.free()
+        let seen = Seen { planes: Sha.new(), scaled: Sha.new(), times: Sha.new(), count: 0, cards: 0, errors: 0, last: 0 }
+        loop {
+            let packet = input.read() catch { native.media.MediaError { .. } => break }
+            if packet.info.stream == index {
+                if (try decoder.send(packet)).is_err() { seen.errors += 1 }
+                receive(decoder, scaler, mut seen, mut out)
+            }
+            packet.free()
+        }
+        if (try decoder.finish()).is_err() { seen.errors += 1 }
+        receive(decoder, scaler, mut seen, mut out)
+        out.push(" ${seen.count} frames, ${seen.cards} from the card, ${seen.errors} errors, end ${seen.last}, times ${seen.times.hex()}\n planes ${seen.planes.hex()}\n scaled ${seen.scaled.hex()}\n")
+    }
+}
+
+// ---- sound
+
+struct Drained { line: str, samples: i64, over: bool }
+
+fn drain(sound: native.media.Sound, limit: u64) -> Drained needs { Digest, native.media.Sys } {
+    let sha = Sha.new()
+    let steps: Vec<u8> = []
+    let parts: u64 = 0
+    let bytes: u64 = 0
+    let end: u8 = 0
+    while parts < limit {
+        match sound.read() {
+            .Samples(data) => {
+                sha.bytes(data)
+                bytes += data.len()
+                parts += 1
+                end = 0
+                steps.push('d')
+                continue
+            }
+            .Other => { end = 1 }
+            .Retry => { end = 2 }
+            .RetryNotQueued => { end = 3 }
+            .Wait => { end = 4 }
+            .End => { end = 5 }
+        }
+        steps.push('0' + end)
+        if end != 2 && end != 3 { break }
+    }
+    let path = sha_of(steps)
+    Drained {
+        line: "$parts parts, $bytes bytes, end $end, steps ${path[0..16]}, ${sha.hex()}"
+        samples: bytes.to_i64() / sound.info.sample_size.to_i64()
+        over: end == 5
+    }
+}
+
+/// One digit after the point, for the few speeds used here.
+fn tenths(speed: f64) -> str {
+    let all = (speed * 10.0 + 0.5).to_i64()
+    "${all / 10}.${all % 10}"
+}
+
+fn play(sound: native.media.Sound, from: i64, at: f64, mut out: str) needs { Digest, native.media.Sys } {
+    let position = from
+    let speed = at
+    for next in [1.7f64, 0.2, 1.0] {
+        let part = drain(sound, 6)
+        out.push("  ${part.line}\n")
+        if part.over { return }
+        sound.drop_till(position + (part.samples.to_f64() * speed).to_i64())
+        position = sound.restart(next)
+        speed = std.num.max(next, 0.5)
+        out.push("  again at ${tenths(speed)} from $position\n")
+    }
+    out.push("  ${drain(sound, 1 << 30).line}\n")
+}
+
+@derive(Copy)
+struct Case { memory: u64, rate: i32, position: i64, speed: f64 }
+
+fn sound(path: str, file: [u8], mut out: str) needs { Digest, native.media.Sys } {
+    let cases: Vec<Case> = [
+        Case { memory: 0, rate: 48000, position: 0, speed: 1.0 },
+        Case { memory: 1, rate: 48000, position: 0, speed: 1.7 },
+        Case { memory: 0, rate: 48000, position: 700, speed: 0.5 },
+        Case { memory: 1, rate: 44100, position: 300, speed: 1.0 },
+        Case { memory: 0, rate: 48000, position: 100000, speed: 2.5 },
+    ]
+    for c in cases {
+        let head = "$path ${c.memory} ${c.rate} ${c.position} ${tenths(c.speed)}"
+        let source = if c.memory == 1 { native.media.Source.bytes(file) } else {
+            native.media.Source.file(path) catch { std.NotFound {} => {
+                out.push("$head no file\n")
+                continue
+            } }
+        }
+        defer source.free()
+        let s = native.media.Sound.open(source, c.rate, c.position, c.speed) catch { native.media.SoundFailed {} => {
+            out.push("$head refused\n")
+            continue
+        } }
+        defer s.free()
+        out.push("$head: ${s.info.duration} ${s.info.started_at_sample} ${s.info.format} ${s.info.sample_size}\n")
+        play(s, s.info.started_at_sample, c.speed, mut out)
+    }
+    for speed in [1.0f64, 1.5] { child(path, file, speed, mut out) }
+}
+
+fn next_of(input: native.media.Input, index: i32) -> Option<native.media.Packet> needs { native.media.Sys } {
+    loop {
+        let packet = input.read() catch { native.media.MediaError { .. } => return .None }
+        if packet.info.stream == index { return .Some(packet) }
+        packet.free()
+    }
+}
+
+fn child(path: str, file: [u8], speed: f64, mut out: str) needs { Digest, native.media.Sys } {
+    let source = native.media.Source.bytes(file)
+    defer source.free()
+    let input = native.media.Input.open(source, PLAIN) catch { native.media.MediaError { .. } => return }
+    defer input.free()
+    let _ = probed(mut input)
+    let .Some(index) = input.best(native.media.AUDIO) else { return }
+    let decoder = native.media.Decoder.new(input, index, native.media.DecoderOptions { hw: false, threads: .Some(0), max_area: 0 }) catch { native.media.MediaError { .. } => return }
+    let first: Option<native.media.Frame> = .None
+    let why = native.media.AGAIN
+    while why == native.media.AGAIN {
+        let _ = if next_of(input, index) is .Some(packet) {
+            let sent = code(try decoder.send(packet))
+            packet.free()
+            sent
+        } else { code(try decoder.finish()) }
+        match try decoder.receive() {
+            .Ok(f) => {
+                first = .Some(f)
+                why = 0
+            }
+            .Err(e) => { why = e.code }
+        }
+    }
+    if why < 0 {
+        out.push("$path child: no first frame $why\n")
+        decoder.free()
+        return
+    }
+    let s = native.media.Sound.child(decoder, first, 48000, 12345, 250, speed) catch { native.media.SoundFailed {} => return }
+    defer s.free()
+    out.push("$path child ${tenths(speed)}: ${s.info.duration} ${s.info.started_at_sample} ${s.info.format} ${s.info.sample_size}\n")
+    let more = true
+    while more {
+        for i in 0..9 {
+            if !more { break }
+            match next_of(input, index) {
+                .Some(packet) => s.feed(packet),
+                .None => {
+                    s.feed_end()
+                    more = false
+                }
+            }
+        }
+        let part = drain(s, 4)
+        out.push("  ${part.line} ${if s.eof_reached() { 1u32 } else { 0 }}\n")
+    }
+    play(s, 0, speed, mut out)
+}
+
+// ---- write
+
+fn pixel(x: u32, y: u32, frame: u32, alpha: bool) -> u32 {
+    let r = (x * 3 + frame * 7) & 0xFF
+    let g = (y * 5 + frame * 3) & 0xFF
+    let b = (x * y / 7 + frame) & 0xFF
+    let a = if alpha { (x + y + frame * 4) & 0xFF } else { 0xFF }
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+fn picture(width: u32, height: u32, frame: u32, alpha: bool) -> native.media.Frame needs { native.media.Sys } fails { native.media.MediaError } {
+    let pixels: Vec<u32> = Vec.with_capacity(width.to_u64() * height.to_u64())
+    for y in 0..height {
+        for x in 0..width { pixels.push(pixel(x, y, frame, alpha)) }
+    }
+    native.media.Frame.picture(width, height, pixels)?
+}
+
+fn tone(at: i64, channel: i64) -> i64 {
+    let a: i64 = if at / (55 + channel * 14) % 2 != 0 { 6000 } else { -6000 }
+    a + (at * 37 + channel * 11) % 2001 - 1000
+}
+
+/// 16-bit samples of all channels in turn, or floats one channel after the other.
+fn piece(format: i32, rate: i32, channels: i64, from: i64, samples: i64) -> native.media.Frame needs { native.media.Sys } fails { native.media.MediaError } {
+    let data = std.bytes.Bytes.new()
+    if format == native.media.FLTP {
+        for c in 0..channels {
+            for i in 0..samples { data.push_u32_le((tone(from + i, c).to_f32() / 32768.0).to_bits()) }
+        }
+    } else {
+        for i in 0..samples {
+            for c in 0..channels { data.push_u16_le((tone(from + i, c) & 0xFFFF).to_u16()) }
+        }
+    }
+    native.media.Frame.sound(format, rate, channels.to_i32(), data.view_of())?
+}
+
+/// Sends a frame, or the end, and writes the packets that come out.
+fn encode(output: native.media.Output, encoder: native.media.Encoder, frame: Option<native.media.Frame>, mut out: str) needs { native.media.Sys } {
+    let sent = if frame is .Some(f) { try encoder.send(f) } else { try encoder.finish() }
+    if code(sent) != 0 { out.push("  failed ${code(sent)}\n") }
+    if frame is .Some(f) { f.free() }
+    loop {
+        let packet = encoder.receive() catch { native.media.MediaError { code } => {
+            if code != native.media.AGAIN && code != native.media.END { out.push("  failed $code\n") }
+            return
+        } }
+        let written = try output.write_interleaved(packet)
+        if code(written) != 0 { out.push("  failed ${code(written)}\n") }
+    }
+}
+
+fn done(what: str, output: native.media.Output, mut out: str) needs { Digest, native.media.Sys } fails { native.media.MediaError } {
+    output.trailer()?
+    let bytes = output.bytes()
+    out.push("$what: ${bytes.len()} bytes ${sha_of(bytes)}\n")
+}
+
+fn failed(what: str, run: Result<(), native.media.MediaError>, mut out: str) {
+    if run is .Err(e) { out.push("$what failed ${e.code}\n") }
+}
+
+fn write_voice(mut out: str) needs { Digest, native.media.Sys } { failed("voice", try voice(mut out), mut out) }
+
+fn voice(mut out: str) needs { Digest, native.media.Sys } fails { native.media.MediaError } {
+    let output = native.media.Output.memory("opus")?
+    defer output.free()
+    let options = native.media.EncoderOptions.none()
+    options.sample_format = native.media.FLTP
+    options.bit_rate = 32000
+    options.rate = 48000
+    options.channels = 1
+    options.global_header = 1
+    let encoder = native.media.Encoder.new(output, "libopus", "", options)?
+    defer encoder.free()
+    output.header("fflags=+bitexact")?
+    let size = encoder.info.frame_size.to_i64()
+    for i in 0i64..100 {
+        let frame = piece(native.media.FLTP, 48000, 1, i * size, size)?
+        frame.set_pts(i * size)
+        encode(output, encoder, .Some(frame), mut out)
+    }
+    encode(output, encoder, .None, mut out)
+    done("voice", output, mut out)?
+}
+
+fn scaled(scaler: native.media.Scaler, from: native.media.Frame, format: i32, pts: i64) -> native.media.Frame needs { native.media.Sys } fails { native.media.MediaError } {
+    let to = scaler.run(from, from.info.width, from.info.height, format)?
+    from.free()
+    to.set_pts(pts)
+    to
+}
+
+fn write_movie(path: str, mut out: str) needs { Digest, native.media.Sys } { failed("movie", try movie(path, mut out), mut out) }
+
+fn movie(path: str, mut out: str) needs { Digest, native.media.Sys } fails { native.media.MediaError } {
+    let output = if path == "" { native.media.Output.memory("mp4")? } else { native.media.Output.file("mp4", path)? }
+    defer output.free()
+    let thirty = native.media.Ratio { num: 30, den: 1 }
+    let step = native.media.Ratio { num: 1, den: 30 }
+    let v = native.media.EncoderOptions.none()
+    v.width = 176
+    v.height = 144
+    v.pixel_format = native.media.YUV420P
+    v.time_base = step
+    v.frame_rate = thirty
+    v.stream_time_base = step
+    v.stream_frame_rate = thirty
+    v.bit_rate = 400000
+    v.gop = 12
+    v.color = [1i32, 1, 1, 1]
+    v.global_header = 1
+    let video = native.media.Encoder.new(output, "libopenh264", "", v)?
+    defer video.free()
+    let a = native.media.EncoderOptions.none()
+    a.sample_format = native.media.FLTP
+    a.bit_rate = 64000
+    a.rate = 48000
+    a.channels = 2
+    a.time_base = native.media.Ratio { num: 1, den: 48000 }
+    a.global_header = 1
+    let sound = native.media.Encoder.new(output, "aac", "", a)?
+    defer sound.free()
+    output.header(if path == "" { "movflags=+frag_keyframe+empty_moov+default_base_moof" } else { "movflags=+faststart:brand=mp42" })?
+    let scaler = native.media.Scaler.new()
+    defer scaler.free()
+    let size = sound.info.frame_size.to_i64()
+    for i in 0u32..45 {
+        let at = i.to_i64()
+        encode(output, video, .Some(scaled(scaler, picture(176, 144, i, false)?, native.media.YUV420P, at)?), mut out)
+        let frame = piece(native.media.FLTP, 48000, 2, at * size, size)?
+        frame.set_pts(at * size)
+        encode(output, sound, .Some(frame), mut out)
+    }
+    encode(output, video, .None, mut out)
+    encode(output, sound, .None, mut out)
+    if path == "" { done("movie", output, mut out)? } else { output.trailer()? }
+}
+
+fn write_sticker(mut out: str) needs { Digest, native.media.Sys } { failed("sticker", try sticker(mut out), mut out) }
+
+fn sticker(mut out: str) needs { Digest, native.media.Sys } fails { native.media.MediaError } {
+    let output = native.media.Output.memory("webm")?
+    defer output.free()
+    let v = native.media.EncoderOptions.none()
+    v.width = 128
+    v.height = 96
+    v.pixel_format = native.media.YUVA420P
+    v.time_base = native.media.Ratio { num: 1, den: 30 }
+    v.frame_rate = native.media.Ratio { num: 30, den: 1 }
+    v.bit_rate = 0
+    v.global_header = 1
+    let video = native.media.Encoder.new(output, "libvpx-vp9", "crf=30:auto-alt-ref=0", v)?
+    defer video.free()
+    output.header("fflags=+bitexact")?
+    let scaler = native.media.Scaler.new()
+    defer scaler.free()
+    for i in 0u32..20 {
+        encode(output, video, .Some(scaled(scaler, picture(128, 96, i, true)?, native.media.YUVA420P, i.to_i64())?), mut out)
+    }
+    encode(output, video, .None, mut out)
+    done("sticker", output, mut out)?
+}
+
+fn write_wave(mut out: str) needs { Digest, native.media.Sys } { failed("wave", try wave(mut out), mut out) }
+
+fn wave(mut out: str) needs { Digest, native.media.Sys } fails { native.media.MediaError } {
+    let output = native.media.Output.memory("wav")?
+    defer output.free()
+    let options = native.media.EncoderOptions.none()
+    options.sample_format = native.media.S16
+    options.rate = 16000
+    options.channels = 1
+    options.global_header = 1
+    let sound = native.media.Encoder.new(output, "pcm_s16le", "", options)?
+    defer sound.free()
+    output.header("")?
+    let resampler = native.media.Resampler.new(native.media.S16, 16000, 1)
+    defer resampler.free()
+    let at: i64 = 0
+    for i in 0i64..51 {
+        let part: Option<native.media.Frame> = .None
+        if i < 50 {
+            let from = piece(native.media.S16, 44100, 2, i * 1000, 1000)?
+            part = resampler.run(from)?
+            from.free()
+        } else {
+            part = resampler.rest()?
+        }
+        let .Some(frame) = part else { continue }
+        frame.set_pts(at)
+        at += frame.info.samples.to_i64()
+        encode(output, sound, .Some(frame), mut out)
+    }
+    encode(output, sound, .None, mut out)
+    done("wave", output, mut out)?
+}
+
+fn write_copy(path: str, file: [u8], mut out: str) needs { Digest, native.media.Sys } { failed("$path copy", try copy_of(path, file, mut out), mut out) }
+
+fn copy_of(path: str, file: [u8], mut out: str) needs { Digest, native.media.Sys } fails { native.media.MediaError } {
+    let source = native.media.Source.bytes(file)
+    defer source.free()
+    let input = native.media.Input.open(source, PLAIN) catch { native.media.MediaError { .. } => {
+        out.push("$path nothing to copy\n")
+        return
+    } }
+    defer input.free()
+    let _ = probed(mut input)
+    let .Some(index) = input.best(native.media.VIDEO) else {
+        out.push("$path nothing to copy\n")
+        return
+    }
+    let .Some(info) = input.stream(index) else { return }
+    let output = native.media.Output.memory("mp4")?
+    defer output.free()
+    let stream = output.copy_stream(input, index)?
+    let started = try output.header("")
+    if code(started) != 0 {
+        out.push("$path copy refused ${code(started)}\n")
+        return
+    }
+    let from = info.time_base
+    let to = output.time_base(stream)
+    let errors: u64 = 0
+    while next_of(input, index) is .Some(next) {
+        let packet = next
+        let i = packet.info
+        i.stream = stream
+        i.pts = rescaled(i.pts, from, to)
+        i.dts = rescaled(i.dts, from, to)
+        i.duration = if i.duration > 0 { rescaled(i.duration, from, to) } else { i.duration }
+        packet.set(i)
+        if code(try output.write(packet)) != 0 { errors += 1 }
+    }
+    output.flush()?
+    out.push("$errors errors, ")
+    done("$path copy", output, mut out)?
+}
+
+/// One time of `av_packet_rescale_ts`.
+fn rescaled(value: i64, from: native.media.Ratio, to: native.media.Ratio) -> i64 needs { native.media.Sys } {
+    if value == native.media.NO_PTS { return value }
+    native.media.rescale(value, from.num.to_i64() * to.den.to_i64(), from.den.to_i64() * to.num.to_i64(), .Nearest)
+}

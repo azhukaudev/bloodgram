@@ -1,0 +1,81 @@
+/// What the server announces by itself (`updateServiceNotification`): that it will sign us out, a word for a box, or a message from
+/// "Telegram" that only this program has. Such a message is not on the server and goes with the program.
+namespace data
+
+/// The part of a message that waits until the server has told of the chat.
+struct Telling { text: parts.text.Rich, date: i32, flags: u32, media: tl.Opt<tl.MessageMedia> = .None }
+
+/// `kMaxServiceNotificationMessageSize`
+const MOST_TOLD: u64 = 4096
+
+/// `IsForceLogoutNotification`
+fn is_last_word(x: tl.d.UpdateServiceNotification) -> bool { x.r#type.text.starts_with("AUTH_KEY_DROP_") }
+/// `HasForceLogoutNotification`
+fn has_last_word(u: tl.Updates) -> bool {
+    let any = false
+    each_update(u) { one => if one is .UpdateServiceNotification(x) { if is_last_word(x) { any = true } } }
+    any
+}
+
+fn Store.announced(mut d: Store, x: tl.d.UpdateServiceNotification, mut out: app.Out) {
+    // `IsWithdrawalNotification`: only the page of earnings has something to do with it, also when it wants a box.
+    if x.r#type.text.starts_with("API_WITHDRAWAL_FEATURE_DISABLED_") { return }
+    let text = parts.text.received(x.message.text, x.entities)
+    if is_last_word(x) || x.is_popup() { return d.news.push(.Announced { text: move text, is_last: is_last_word(x) }) }
+    if !d.knows(NOTIFICATIONS) { d.add_people([.User(tl.d.User { flags: tl.d.User.VERIFIED, id: NOTIFICATIONS.bare(), first_name: .Some(tl.Str.of("Telegram")), phone: .Some(tl.Str.of("42777")), status: tl.Opt.of(tl.UserStatus.UserStatusRecently(tl.d.UserStatusRecently {})) })], []) }
+    let flags: u32 = if x.is_invert_media() { tl.d.Message.INVERT_MEDIA.to_u32() } else { 0 }
+    for part in parts.text.messages(text, MOST_TOLD) {
+        d.telling.push(Telling { text: part.clone(), date: out.date, flags, media: if x.media is .MessageMediaEmpty { .None } else { tl.Opt.of(x.media.clone()) } })
+    }
+    // `folderKnown`
+    if d.chats.items[d.ensure(NOTIFICATIONS)].place == .Unknown { d.refresh(NOTIFICATIONS) } else { d.tell() }
+    // It often tells of a new device.
+    d.look_again(mut out)
+}
+
+/// `insertCheckedServiceNotification`
+fn Store.tell(mut d: Store) {
+    if d.telling.is_empty() { return }
+    let peer = NOTIFICATIONS
+    let i = d.ensure(peer)
+    for t in move std.mem.replace(mut d.telling, []) {
+        let id = d.local_id(Manner {})
+        let more: tl.Opt<More> = if t.media.is_some() { tl.Opt.of(More { media: t.media.clone() }) } else { .None }
+        d.chats.items[i].messages.push(Message { id, date: t.date, from: peer, flags: t.flags, text: t.text.clone(), more: move more })
+        d.sort_chat(i)
+        d.news.push(.Newer { peer, from: id, till: id })
+        d.news.push(.New { peer, id })
+        if d.chats.items[i].is_known { d.set_unread(i, d.chats.items[i].unread + 1) }
+    }
+}
+
+/// Not ours on its way, but a word of the service that the server does not have.
+pub fn Message.is_told(m: Message) -> bool { m.is_local() && m.from == NOTIFICATIONS }
+
+/// `ClientSideUnread`: how many of these a person has not seen.
+fn Chat.untold(c: Chat, till: i64 = std.i64.MAX) -> i32 {
+    let n: i32 = 0
+    for m in c.messages.view_of()[c.seek(std.num.max(c.read_told, END) + 1)..] { if m.is_told() && m.id <= till { n += 1 } }
+    n
+}
+/// `readClientSideMessage`: a person has seen this one, and with it all that stands above.
+pub fn Store.read_told(mut d: Store, peer: PeerId, id: i64, mut out: app.Out) {
+    let .Some(i) = d.chats.find(peer) else { return }
+    let n = d.chats.items[i].untold(id)
+    if n == 0 { return }
+    d.chats.items[i].read_told = id
+    d.set_unread(i, std.num.max(d.chats.items[i].unread - n, 0))
+    d.news.push(.Read { peer })
+    let last = d.chats.items[i].newest()
+    if last != 0 { d.read(peer, last, mut out) }
+}
+/// Whether a message of others was read, also if the server has still to hear of it.
+pub fn Store.has_read(d: Store, peer: PeerId, id: i64) -> bool {
+    if id > END { return match d.chat(peer) { .Some(c) => id <= c.read_told, .None => false } }
+    id <= d.read_to(peer)
+}
+/// The same for the topic it is in, which is read by itself.
+pub fn Store.has_read_in(d: Store, room: Room, id: i64) -> bool {
+    if room.part is .Topic(root) { if d.topic(room.peer, root) is .Some(t) { return id <= t.read_till } }
+    d.has_read(room.peer, id)
+}

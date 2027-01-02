@@ -1,0 +1,113 @@
+/// A photo of a person, a group or a channel itself in the viewer: `openPhoto` with a peer. A video, a caption, forwarding and the way to
+/// the message are not for a face.
+namespace viewer
+
+/// Shows it in the place of what was there.
+pub fn open_face(mut s: State, mut accounts: Vec<app.Account>, at: app.At, peer: data.PeerId, f: data.Face, is_above: bool, mut out: app.Out) {
+    if transfer.portrait_pixels(accounts[at.account].data, peer, f).is_none() { return }
+    s.drop(mut accounts, mut out)
+    out.at = at
+    let x = Shown { at, peer, what: .Face(f), is_above }
+    s.shown = .Some(x)
+    look(mut accounts[at.account], x, true, mut out)
+    want(mut accounts[at.account], x, mut out)
+}
+/// It lies over the settings, and not only over the chats.
+pub fn State.is_above(s: State) -> bool { match s.shown { .Some(x) => x.is_above, .None => false } }
+/// `moveToNext`
+fn step_face(mut x: Shown, mut a: app.Account, f: data.Face, by: i64, mut out: app.Out) {
+    a.data.look_faces(x.peer, f, mut out, true)
+    let .Some(next) = a.data.face_near(x.peer, f, by) else { return }
+    x = Shown { what: .Face(next), place: Place {}, held: .None, was_now: .None, leaves: .None, by, ..x }
+    want(mut a, x, mut out)
+}
+/// `preloadData`: the one before, and what a person may want to see now.
+fn faces_near(d: data.Store, x: Shown, f: data.Face) -> Vec<data.Face> {
+    let way: i64 = if x.by < 0 { -1 } else { 1 }
+    let all = Vec.new<data.Face>()
+    if d.face_near(x.peer, f, -way) is .Some(y) { all.push(y) }
+    let last = f
+    for _ in 0..(if x.by == 0 { 1 } else { AHEAD }) {
+        let .Some(y) = d.face_near(x.peer, last, way) else { break }
+        all.push(y)
+        last = y
+    }
+    all
+}
+/// `updateHeader`
+fn face_number(d: data.Store, pack: lng.Pack, peer: data.PeerId, f: data.Face) -> str {
+    if d.is_personal_face(peer, f) { return lng.mediaview_profile_photo_by_you.now(pack).to_owned() }
+    if d.face_number(peer, f) is .Some((n, amount)) { if amount > 1 { return if d.is_public_face(peer, f) { lng.mediaview_profile_public_photo.now(pack).to_owned() } else { lng.MediaviewNOfAmount { n: "$n", amount: "$amount" }.now(pack) } } }
+    (if peer.is_user() { lng.mediaview_profile_photo } else if d.about(peer).kind == .Channel { lng.mediaview_channel_photo } else { lng.mediaview_group_photo }).now(pack).to_owned()
+}
+fn face_date(d: data.Store, peer: data.PeerId, f: data.Face) -> i32 {
+    // `_message->date()`, `_photo->date()`
+    if d.message(peer, f.message) is .Some(m) { m.date } else if d.face_photo(peer, f) is .Some(p) { p.date } else { 0 }
+}
+/// `hasCopyMediaRestriction`
+fn can_keep(d: data.Store, peer: data.PeerId) -> bool { !d.about(peer).has_no_forwards }
+fn can_face(d: data.Store, peer: data.PeerId, f: data.Face, deed: Deed) -> bool {
+    match deed {
+        .Person => true,
+        .Save | .SaveAs | .Copy => can_keep(d, peer),
+        .Main => d.can_use_face(peer, f),
+        .Delete => d.can_clear_face(peer, f) || goes_with_message(d, peer, f),
+        .Go | .Forward | .Cancel | .ShowFile | .Line => false,
+    }
+}
+/// An older one of a group. Of the current one the group has more than the message.
+fn goes_with_message(d: data.Store, peer: data.PeerId, f: data.Face) -> bool { f.message != 0 && !d.can_clear_face(peer, f) && d.can_delete_all(peer, [f.message]) }
+fn State.act_face(mut s: State, mut a: app.Account, x: Shown, f: data.Face, deed: Deed, mut out: app.Out) {
+    match deed {
+        .Save => a.transfer.grab_portrait(a.data, x.peer, f, .Folder, x.at.win(), mut out),
+        .Copy => a.transfer.grab_portrait(a.data, x.peer, f, .Clipboard, x.at.win(), mut out),
+        .SaveAs => a.transfer.save_portrait_as(x.peer, f, x.at.win(), mut out),
+        .Person => {
+            out.at = x.at
+            out.effects.push(.Profile { at: x.at, room: data.Room.whole(x.peer), is_own: x.peer == a.data.me })
+        },
+        .Main => if a.transfer.input_portrait(a.data, x.peer, f) is .Some(photo) {
+            s.shown = .Some(Shown { was_now: .Some(match a.data.photo(x.peer) { .Some(p) => p.id, .None => 0 }), ..x })
+            a.data.use_face(x.peer, f, photo.clone(), mut out)
+        },
+        .Delete => if goes_with_message(a.data, x.peer, f) { out.effects.push(.Say(.Actions(x.at, .Delete { peer: x.peer, ids: [f.message] }))) } else { s.asks = .Some(f) },
+        .Go | .Forward | .Cancel | .ShowFile | .Line => {},
+    }
+}
+
+/// The question before a photo is deleted.
+@derive(Copy) pub enum FaceMsg { Sure, Away }
+/// What is open until it is gone, and what comes then: the next older one, else the next newer one.
+@derive(Copy) struct Leaving { face: data.Face, next: Option<data.Face> }
+/// False: it is gone, and nothing comes. In the original the viewer closes before the question.
+fn goes_on(mut x: Shown, mut a: app.Account, mut out: app.Out) -> bool {
+    let .Some(l) = x.leaves else { return true }
+    if !a.data.is_face_gone(x.peer, l.face) { return true }
+    let .Some(next) = l.next else { return false }
+    if transfer.portrait_pixels(a.data, x.peer, next).is_none() { return false }
+    x = Shown { what: .Face(next), place: Place {}, held: .None, leaves: .None, by: 0, ..x }
+    want(mut a, x, mut out)
+    true
+}
+/// `deleteMedia`
+fn State.on_face(mut s: State, mut accounts: Vec<app.Account>, x: Shown, m: FaceMsg, mut out: app.Out) {
+    let asked: Option<data.Face> = std.mem.replace(mut s.asks, .None)
+    if m is .Away { return }
+    let .Some(f) = asked else { return }
+    let d = accounts[x.at.account].data
+    let photo: Option<tl.InputPhoto> = accounts[x.at.account].transfer.input_portrait(d, x.peer, f)
+    let next: Option<data.Face> = d.face_near(x.peer, f, 1)
+    if next.is_none() { next = d.face_near(x.peer, f, -1) }
+    s.shown = .Some(Shown { leaves: .Some(Leaving { face: f, next }), ..x })
+    if photo is .Some(p) { accounts[x.at.account].data.clear_face(x.peer, f, p.clone(), mut out) }
+}
+fn ask_face(a: app.State, mut v: ui.View<app.Msg>) {
+    let kit = a.look.kit()
+    ui.kit.dialog(mut v, "face-question", true, lng.delete_photo_sure.now(a.pack).to_owned(), kit, .Viewer(.Face(.Away))) { mut v =>
+        v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "cancel", lng.cancel.now(a.pack).to_owned(), ui.kit.ButtonStyle {}, kit, .Viewer(.Face(.Away)))
+            ui.kit.button(mut v, "ok", lng.box_delete.now(a.pack).to_owned(), ui.kit.ButtonStyle { kind: .Danger }, kit, .Viewer(.Face(.Sure)))
+        }
+        v.key(.Enter, ui.Mods {}, .Viewer(.Face(.Sure)))
+    }
+}

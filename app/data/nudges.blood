@@ -1,0 +1,346 @@
+/// The messages that wait for the person: those that name them, and those with a new reaction. The oldest are known by their ids, so
+/// that a button leads from one to the next: `HistoryUnreadThings`, `Api::UnreadThings`. How many there are stands in `Entry` and in
+/// `ForumTopic`. Still to come: votes in polls, and the rooms of direct messages.
+namespace data
+
+@derive(Copy, Eq, Hash, Show) pub enum Nudge { Mention, Reaction }
+
+/// `HistoryUnreadThings::List`
+struct Nudges {
+    /// From old to new. None is missing between two of them, but there may be more behind the last one.
+    ids: Vec<i64> = []
+    /// The request for the next ones.
+    ticket: u64 = 0
+    /// The server gave none. We ask again when the number changes or the chat is opened.
+    is_refused: bool = false
+    /// The request that marks all of them as read.
+    reading: u64 = 0
+}
+pub enum NudgeThen {
+    Next(net.For<tl.messages.Messages>, Room, Nudge)
+    AllRead(net.For<tl.messages.AffectedHistory>, Room, Nudge)
+}
+
+/// `kPreloadIfLess`, `kFirstRequestLimit`, `kNextRequestLimit`
+const ENOUGH_NUDGES: i32 = 5
+const FIRST_NUDGES: i32 = 10
+const NEXT_NUDGES: i32 = 100
+
+// -- For sections
+
+/// How many wait in this room, by the word of the server and by what came since.
+pub fn Store.nudge_count(d: Store, room: Room, k: Nudge) -> i32 {
+    match room.part {
+        .Whole => match d.chats.get(room.peer) { .Some(c) => if k == .Mention { c.entry.mentions } else { c.entry.reactions }, .None => 0 },
+        .Topic(root) => match d.topic(room.peer, root) { .Some(t) => if k == .Mention { t.mentions } else { t.reactions }, .None => 0 },
+        .With(_) => 0,
+    }
+}
+/// `minLoaded`: where the button leads to. `.None`: there is no button.
+pub fn Store.first_nudge(d: Store, room: Room, k: Nudge) -> Option<i64> {
+    if !d.has_nudges(room, k) { return .None }
+    let x = d.nudges.get_view((room, k))?
+    for id in x.ids { if d.shows(room.peer, id) { return .Some(id) } }
+    .None
+}
+/// `trackMentions`, `trackReactions`, `cornerButtonsHas`: the answers to a message have no buttons of their own.
+fn Store.has_nudges(d: Store, room: Room, k: Nudge) -> bool {
+    let a = d.about(room.peer)
+    if room.part != .Whole && (!a.is_forum || room.is_new()) { return false }
+    match a.kind { .Group | .Supergroup => true, .Person | .Bot | .Monoforum => k == .Reaction, .Channel => false }
+}
+
+/// `preloadEnough`: sees to it that some of them are known. It may be called on every turn.
+pub fn Store.look_nudges(mut d: Store, room: Room, mut out: app.Out) {
+    for k in [Nudge.Mention, Nudge.Reaction] {
+        if !d.has_nudges(room, k) { continue }
+        let count = d.nudge_count(room, k)
+        let (loaded, last, is_busy): (i32, i64, bool) = match d.nudges.get_view((room, k)) {
+            .Some(x) => (x.ids.len().to_i32(), if x.ids.is_empty() { 1 } else { x.ids[x.ids.len() - 1] }, x.ticket != 0 || x.is_refused),
+            .None => (0, 1, false),
+        }
+        if is_busy || loaded >= ENOUGH_NUDGES || loaded >= count { continue }
+        let limit = if loaded == 0 { FIRST_NUDGES } else { NEXT_NUDGES }
+        let (peer, top_msg_id, offset_id, add_offset) = (d.input(room.peer), room.part.root(), last.to_i32(), if loaded == 0 { 0 - limit } else { 0 - limit - 1 })
+        let ticket = match k {
+            .Mention => out.ask(tl.rpc.messages.GetUnreadMentions { peer: move peer, top_msg_id, offset_id, add_offset, limit, max_id: 0, min_id: 0 }) { f => .Data(.Nudged(.Next(f, room, k))) },
+            .Reaction => out.ask(tl.rpc.messages.GetUnreadReactions { peer: move peer, top_msg_id, offset_id, add_offset, limit, max_id: 0, min_id: 0 }) { f => .Data(.Nudged(.Next(f, room, k))) },
+        }
+        let x = d.take_nudges(room, k)
+        x.ticket = ticket
+        d.nudges.insert((room, k), move x)
+    }
+}
+
+/// `SetupReadAllMenu`: all of them are read. Once at a time.
+pub fn Store.read_nudges(mut d: Store, room: Room, k: Nudge, mut out: app.Out) {
+    if d.nudges.get_view((room, k)) is .Some(x) { if x.reading != 0 { return } }
+    d.send_nudges_read(room, k, mut out)
+}
+fn Store.send_nudges_read(mut d: Store, room: Room, k: Nudge, mut out: app.Out) {
+    let (peer, top_msg_id) = (d.input(room.peer), room.part.root())
+    let ticket = match k {
+        .Mention => out.ask(tl.rpc.messages.ReadMentions { peer: move peer, top_msg_id }) { f => .Data(.Nudged(.AllRead(f, room, k))) },
+        .Reaction => out.ask(tl.rpc.messages.ReadReactions { peer: move peer, top_msg_id }) { f => .Data(.Nudged(.AllRead(f, room, k))) },
+    }
+    let x = d.take_nudges(room, k)
+    x.reading = ticket
+    d.nudges.insert((room, k), move x)
+}
+
+// -- Looking at them
+
+/// `isUnreadMention`
+fn Message.names_us(m: Message) -> bool { m.flags & (MENTIONED | NOT_PLAYED | OUT) == MENTIONED | NOT_PLAYED }
+/// `isUnreadMedia`, without the flag: whoever only sees it has not played or opened it.
+fn Message.is_to_play(m: Message) -> bool {
+    match m.media() {
+        .Some(.MessageMediaPhoto(x)) => x.ttl_seconds.is_some(),
+        .Some(.MessageMediaDocument(x)) => x.ttl_seconds.is_some() || x.is_voice() || x.is_round(),
+        _ => false,
+    }
+}
+/// Whether a new reaction to it waits, for `app.Thing.Reactions`.
+pub fn Message.has_nudge(m: Message) -> bool { m.has_new_reaction() }
+/// `processPainted`: one that names us counts when any of it can be seen, and in what is read already when its middle can be.
+pub fn Store.waits_for_middle(d: Store, room: Room, ids: Vec<i64>) -> bool {
+    ids.any({ id => match d.message(room.peer, id) { .Some(m) => m.names_us() && id < d.unread_at(room), .None => false } })
+}
+
+/// `ApiWrap::markContentsRead`: the person looks at the reactions to `reacted`, and at the messages `seen`. The server hears of those
+/// where anything is new. Returns the ones that named the person.
+pub fn Store.read_contents(mut d: Store, peer: PeerId, reacted: Vec<i64>, seen: Vec<i64>, mut out: app.Out) -> Vec<i64> {
+    let (all, named): (Vec<i64>, Vec<i64>) = ([], [])
+    for id in reacted { if d.message(peer, id) is .Some(m) { if m.has_new_reaction() && !all.contains(id) { all.push(id) } } }
+    for id in seen { if d.message(peer, id) is .Some(m) { if m.names_us() && !m.is_to_play() && !all.contains(id) {
+        all.push(id)
+        named.push(id)
+    } } }
+    d.mark_contents(peer, all, mut out)
+    named
+}
+/// `CornerButtons::mentionsClick`: a voice or video message that names the person is read, too, when they ask for it once more.
+pub fn Store.read_recording(mut d: Store, peer: PeerId, id: i64, mut out: app.Out) {
+    if d.message(peer, id) is .Some(m) { if m.names_us() && m.play() != .Seen { d.mark_contents(peer, [id], mut out) } }
+}
+fn Store.mark_contents(mut d: Store, peer: PeerId, ids: Vec<i64>, mut out: app.Out) {
+    let read = [id for id in ids if d.mark_content(peer, id, out.date) && id > 0 && id < END]
+    if read.is_empty() { return }
+    let id = [x.to_i32() for x in read]
+    if peer.is_channel() {
+        let _ = out.ask(tl.rpc.channels.ReadMessageContents { channel: d.input_channel(peer), id: move id }) { f => .Data(.React(.ReadInChannel(f))) }
+    } else {
+        let _ = out.ask(tl.rpc.messages.ReadMessageContents { id: move id }) { f => .Data(.React(.Read(f))) }
+    }
+}
+/// `Session::markMediaRead`: the person plays this file, and it may be in more than one message.
+pub fn Store.mark_played(mut d: Store, document: i64, mut out: app.Out) {
+    let all = Vec.new<(PeerId, Vec<i64>)>()
+    for c in d.chats.items {
+        let ids = [m.id for m in c.messages if m.flags & NOT_PLAYED != 0 && m.media() is .Some(.MessageMediaDocument(x)) && x.document() is .Some(.Document(f)) && f.id == document]
+        if !ids.is_empty() { all.push((c.id, move ids)) }
+    }
+    for (peer, ids) in all { d.mark_contents(peer, ids, mut out) }
+}
+/// `isUnreadMedia`: nobody has listened to it, or looked at it. In a channel and a large group nobody knows after some days.
+pub fn Store.is_unheard(d: Store, peer: PeerId, m: Message, now: i32) -> bool { m.is_unplayed() && m.is_to_play() && (!peer.is_channel() || now.to_i64() - m.date.to_i64() < d.config.unheard_for.to_i64()) }
+/// `HistoryItem::markContentsRead`
+fn Store.mark_content(mut d: Store, peer: PeerId, id: i64, now: i32) -> bool {
+    let .Some(m) = d.message(peer, id) else { return false }
+    let (is_new, is_unplayed) = (m.has_new_reaction(), m.names_us() || (!m.is_out() && d.is_unheard(peer, m, now)))
+    if is_new { d.see_reactions(peer, id) }
+    if is_unplayed { d.played(peer, id, now) }
+    is_new || is_unplayed
+}
+/// `markReactionsRead`
+fn Store.see_reactions(mut d: Store, peer: PeerId, id: i64) {
+    let .Some(i) = d.chats.find(peer) else { return }
+    let .Some(k) = d.chats.items[i].find(id) else { return }
+    let .Some(x) = d.chats.items[i].messages[k].reactions() else { return }
+    let r = x.to_owned()
+    let xs = r.recent_reactions.clone() ?? []
+    for n in 0..xs.len() { xs[n].flags = xs[n].flags & (0xffff_ffff ^ tl.MessagePeerReaction.UNREAD) }
+    r.recent_reactions = .Some(move xs)
+    d.chats.items[i].messages[k].set_reactions(tl.Opt.of(move r))
+    d.unnudge(peer, id, d.chats.items[i].messages[k].topic(), .Reaction)
+}
+
+// -- What makes them known
+
+fn Store.take_nudges(mut d: Store, room: Room, k: Nudge) -> Nudges { move d.nudges.remove((room, k)) ?? Nudges {} }
+fn Nudges.place(x: Nudges, id: i64) -> Option<u64> {
+    let k = seek_id(x.ids, id)
+    if k < x.ids.len() && x.ids[k] == id { .Some(k) } else { .None }
+}
+/// The chat and, in a group with topics, the topic: where a message counts. A channel counts nothing.
+fn Store.nudge_rooms(d: Store, peer: PeerId, root: i64) -> Vec<Room> {
+    let a = d.about(peer)
+    if a.kind == .Channel { return [] }
+    let all = [Room.whole(peer)]
+    // What the server has not told about a topic comes with its number.
+    if a.is_forum && d.topic(peer, root) is .Some(t) && t.read_till != 0 { all.push(Room { peer, part: .Topic(root) }) }
+    all
+}
+fn Store.set_nudge_count(mut d: Store, room: Room, k: Nudge, n: i32) {
+    match room.part {
+        .Whole => if d.chats.find(room.peer) is .Some(i) { if k == .Mention { d.chats.items[i].entry.mentions = n } else { d.chats.items[i].entry.reactions = n } },
+        .Topic(root) => if d.topic_at(room.peer, root.to_i32()) is .Some((i, t)) { if k == .Mention { d.forums.items[i].topics[t].mentions = n } else { d.forums.items[i].topics[t].reactions = n } },
+        .With(_) => {},
+    }
+}
+/// What the server has told of a room holds all up to this message.
+fn Store.counted_in(d: Store, room: Room) -> i64 {
+    match room.part {
+        .Whole => match d.chats.get(room.peer) { .Some(c) => c.counted, .None => 0 },
+        .Topic(root) => match d.topic(room.peer, root) { .Some(t) => t.counted, .None => 0 },
+        .With(_) => 0,
+    }
+}
+/// `Proxy::setCount`: this is what the server says.
+fn Store.count_nudges(mut d: Store, room: Room, k: Nudge, n: i32) {
+    let loaded = 0
+    if d.nudges.contains((room, k)) {
+        let x = d.take_nudges(room, k)
+        if n <= 0 { x.ids = [] }
+        x.is_refused = false
+        loaded = x.ids.len().to_i32()
+        d.nudges.insert((room, k), move x)
+    }
+    d.set_nudge_count(room, k, std.num.max(n, loaded))
+}
+
+/// `Proxy::add`. `is_new`: it happened just now, so nobody has counted it. The original forgets to count it while some of the older ones
+/// are not known.
+fn Store.nudge(mut d: Store, peer: PeerId, id: i64, root: i64, k: Nudge, is_new: bool) { for room in d.nudge_rooms(peer, root) { d.nudge_in(room, id, k, is_new) } }
+fn Store.nudge_in(mut d: Store, room: Room, id: i64, k: Nudge, is_new: bool) {
+    let count = d.nudge_count(room, k)
+    let x = d.take_nudges(room, k)
+    let n = x.ids.len()
+    let has_all = n.to_i32() >= count
+    if x.place(id) is .None {
+        // Behind the last one that is known there may be others.
+        if has_all || (n > 0 && id < x.ids[n - 1]) { let _ = try x.ids.insert(seek_id(x.ids, id), id) }
+        if is_new || has_all { d.set_nudge_count(room, k, count + 1) }
+    }
+    x.is_refused = false
+    d.nudges.insert((room, k), move x)
+}
+/// `Proxy::erase`: it was read, or it is gone.
+fn Store.unnudge(mut d: Store, peer: PeerId, id: i64, root: i64, k: Nudge) {
+    for room in d.nudge_rooms(peer, root) {
+        let count = d.nudge_count(room, k)
+        let left = 0
+        if d.nudges.contains((room, k)) {
+            let x = d.take_nudges(room, k)
+            if x.place(id) is .Some(p) { let _ = x.ids.try_remove(p) }
+            left = x.ids.len().to_i32()
+            d.nudges.insert((room, k), move x)
+        }
+        d.set_nudge_count(room, k, std.num.max(count - 1, left))
+    }
+}
+/// `destroyHistoryEntry`: this message is no longer here.
+fn Store.nudge_went(mut d: Store, peer: PeerId, m: Message) {
+    if m.names_us() { d.unnudge(peer, m.id, m.topic(), .Mention) }
+    if m.has_new_reaction() { d.unnudge(peer, m.id, m.topic(), .Reaction) }
+}
+/// `addItemsToLists`, `checkAddAllToUnreadMentions`: messages were loaded, and the end of the chat is here.
+fn Store.nudge_loaded(mut d: Store, peer: PeerId) {
+    let .Some(c) = d.chats.get(peer) else { return }
+    if !c.is_known || !c.has_end() { return }
+    let .Some(r) = c.last() else { return }
+    let found: Vec<(i64, i64, Nudge)> = []
+    for m in d.between(peer, r.from, r.till) { if m.is_regular() {
+        if m.names_us() { found.push((m.id, m.topic(), .Mention)) }
+        if m.has_new_reaction() { found.push((m.id, m.topic(), .Reaction)) }
+    } }
+    for (id, root, k) in found { d.nudge(peer, id, root, k, false) }
+}
+/// `Proxy::checkAdd`: a message that we do not have got a reaction. If newer ones are known, this one is missing among them.
+fn Store.misses_nudge(d: Store, peer: PeerId, id: i64) -> bool {
+    match d.nudges.get_view((Room.whole(peer), .Reaction)) { .Some(x) => !x.ids.is_empty() && x.ids[x.ids.len() - 1] > id, .None => false }
+}
+fn Store.check_nudge(mut d: Store, peer: PeerId, id: i64) {
+    if !d.misses_nudge(peer, id) { return }
+    let root: Option<i64> = match d.message(peer, id) { .Some(m) => if m.has_new_reaction() { .Some(m.topic()) } else { .None }, .None => .None }
+    if root is .Some(root) { d.nudge(peer, id, root, .Reaction, false) }
+}
+
+/// All messages of the chat are gone, or this topic is.
+fn Store.forget_nudges(mut d: Store, peer: PeerId, part: Option<RoomPart> = .None) {
+    let all = [x for x in d.nudges.keys_view() if x.0.peer == peer && (part is .None || part == .Some(x.0.part))]
+    for x in all { let _ = d.nudges.remove(x) }
+}
+/// `clearUnreadMentionsFor`, `clearUnreadReactionsFor`. The original leaves the messages as they were, and counts them again when it
+/// sees them.
+fn Store.clear_nudges(mut d: Store, room: Room, k: Nudge) {
+    let was = d.nudge_count(room, k)
+    let read: Vec<i64> = match d.chats.get(room.peer) {
+        .Some(c) => [m.id for m in c.messages if (room.part == .Whole || room.part == .Topic(m.topic())) && (if k == .Mention { m.names_us() } else { m.has_new_reaction() })],
+        .None => [],
+    }
+    for id in read { if k == .Reaction { d.see_reactions(room.peer, id) } else { d.forget_name(room.peer, id) } }
+    d.count_nudges(room, k, 0)
+    let whole = Room.whole(room.peer)
+    if room.part == .Whole {
+        let topics: Vec<i64> = match d.forums.get(room.peer) { .Some(f) => [t.id for t in f.topics], .None => [] }
+        for root in topics { d.count_nudges(Room { peer: room.peer, part: .Topic(root) }, k, 0) }
+    } else {
+        // Those that we do not have were counted there, too.
+        let rest = was - read.len().to_i32()
+        if rest > 0 { d.count_nudges(whole, k, d.nudge_count(whole, k) - rest) }
+    }
+}
+/// It names nobody any more. A recording still waits to be played.
+fn Store.forget_name(mut d: Store, peer: PeerId, id: i64) {
+    let .Some(i) = d.chats.find(peer) else { return }
+    let .Some(k) = d.chats.items[i].find(id) else { return }
+    let (flags, is_kept, root) = (d.chats.items[i].messages[k].flags, d.chats.items[i].messages[k].is_to_play(), d.chats.items[i].messages[k].topic())
+    d.chats.items[i].messages[k].flags = flags & (0xffff_ffff ^ if is_kept { MENTIONED } else { NOT_PLAYED })
+    d.unnudge(peer, id, root, .Mention)
+}
+
+// -- From the server
+
+fn Store.got_nudges(mut d: Store, t: NudgeThen, a: net.Answer, mut out: app.Out) {
+    match t {
+        .Next(f, room, k) => {
+            // The chat was cleared since.
+            if !(d.nudges.get_view((room, k)) is .Some(x) && x.ticket == f.id) { return }
+            let page = d.take_page(room.peer, (try a.read(f)).ok(), mut out)
+            let x = d.take_nudges(room, k)
+            x.ticket = 0
+            x.is_refused = page is .None
+            let (was, late): (u64, i32) = (x.ids.len(), 0)
+            let whole: i64 = 0
+            if page is .Some((got, count)) {
+                whole = count
+                for (peer, id, _) in got { if peer == room.peer {
+                    // It is newer than all that we were told of. The update that brings it counts it.
+                    let .Some(m) = d.message(peer, id) else {
+                        late += 1
+                        continue
+                    }
+                    let waits = if k == .Mention { m.names_us() } else { m.has_new_reaction() }
+                    if waits && x.place(id) is .None { let _ = try x.ids.insert(seek_id(x.ids, id), id) }
+                } }
+            }
+            let (n, is_told) = (x.ids.len(), !x.is_refused)
+            d.nudges.insert((room, k), move x)
+            if is_told { d.count_nudges(room, k, if n == was { n.to_i32() } else { whole.to_i32() - late }) }
+        },
+        .AllRead(f, room, k) => {
+            if !(d.nudges.get_view((room, k)) is .Some(x) && x.reading == f.id) { return }
+            let done = move (try a.read(f)).ok()
+            if done is .Some(x) {
+                d.arrived(if room.peer.is_channel() { room.peer } else { ACCOUNT }, x.pts, x.pts_count, .Count, mut out)
+                // The server does it in parts.
+                if x.offset > 0 { return d.send_nudges_read(room, k, mut out) }
+            }
+            let x = d.take_nudges(room, k)
+            x.reading = 0
+            d.nudges.insert((room, k), move x)
+            if done is .Some(_) { d.clear_nudges(room, k) }
+        },
+    }
+}

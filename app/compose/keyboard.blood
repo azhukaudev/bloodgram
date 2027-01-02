@@ -1,0 +1,185 @@
+/// The keyboard of a bot below the field (`HistoryWidget::updateBotKeyboard`), the answer that a bot asks for, and the button for its
+/// commands. Which one it is says `data/keyboard.blood`; the list of commands is in `suggest.blood`.
+/// Choosing a person or a chat for a bot, making a poll for it, and its web apps lead to the phone.
+namespace compose
+
+struct Board {
+    keys: Option<data.Keyboard> = .None
+    /// The rows are to be seen. Without rows: the next message answers the bot.
+    is_on: bool = false
+    /// With the space below it. 0: nothing is to be seen.
+    height: f32 = 0.0
+    /// What fits on the buttons.
+    words: Vec<Vec<str>> = []
+    host: u64 = 0
+    width: f32 = 0.0
+}
+/// `ButtonSize.Md`
+const KEY: f32 = 32.0
+const KEY_GAP: f32 = 6.0
+/// Half of a row says that there are more.
+const KEY_ROWS: f32 = 5.5
+
+fn Board.id(b: Board) -> i64 { match b.keys { .Some(k) => k.id, .None => 0 } }
+fn Board.has_rows(b: Board) -> bool { match b.keys { .Some(k) => !k.rows.is_empty(), .None => false } }
+
+/// `updateFieldPlaceholder`
+fn Board.says(b: Board) -> bool { match b.keys { .Some(k) => !k.hint.is_empty() && (b.is_on || k.asks), .None => false } }
+fn Board.hint(b: Board) -> str { match b.keys { .Some(k) => k.hint.clone(), .None => "" } }
+
+fn State.find_keys(s: State, d: data.Store) -> Option<data.Keyboard> {
+    if s.desk != .Chat || s.edit != 0 || s.refusal(d) is .Some(_) || d.closed_in(s.room()) is .Some(_) { return .None }
+    if s.named_answer(d) is .Some(r) { return if r.peer == s.peer { d.keyboard_of(r.peer, r.id) } else { .None } }
+    d.keyboard_in(s.room())
+}
+/// Before the field has its size. A new one is there at once, unless the person writes already or has hidden it.
+fn State.settle_keys(mut s: State, d: data.Store, host: u64, size: ui.Size) needs { parts.text.Shaper } {
+    s.had_words = !s.field.text.text.trim().is_empty()
+    let keys = s.find_keys(d)
+    let was = s.board.id()
+    let is_same = match (keys, s.board.keys) { (.Some(a), .Some(b)) => a.id == b.id && same_rows(a.rows, b.rows), _ => false }
+    s.board.keys = move keys
+    let id = s.board.id()
+    if id == 0 {
+        s.board = Board {}
+        return
+    }
+    if id != was { s.board.is_on = s.board.is_on || s.named_answer(d).is_some() || (s.is_blank(d) && !d.is_keyboard_hidden(s.peer, id) && !(s.board.keys is .Some(k) && k.is_used)) }
+    s.board.height = 0.0
+    let .Some(k) = s.board.keys else { return }
+    if !s.board.is_on || k.rows.is_empty() { return }
+    let n = k.rows.len().to_f32()
+    let most = std.num.clamp(size.h * 0.4, KEY * 1.5, KEY_ROWS * (KEY + KEY_GAP))
+    s.board.height = std.num.min(n * KEY + (n - 1.0) * KEY_GAP, most) + EDGE.bottom
+    if is_same && !s.board.words.is_empty() && s.board.host == host && s.board.width == size.w { return }
+    s.board.host = host
+    s.board.width = size.w
+    s.board.words = [[fits_on(host, b.text.shown(), (size.w - EDGE.left - EDGE.right + KEY_GAP) / row.len().to_f32() - KEY_GAP) for b in row] for row in k.rows]
+}
+/// `pad` of the button on both sides.
+fn fits_on(host: u64, text: str, width: f32) -> str needs { parts.text.Shaper } {
+    let t = parts.text.plain(text.replace("\n", " ").trim())
+    t.mark(0, t.text.len(), .Bold)
+    parts.text.short(host, t, 13.0, std.num.max(width - 26.0, 0.0)).text.text.clone()
+}
+fn same_rows(a: Vec<Vec<tl.KeyboardButton>>, b: Vec<Vec<tl.KeyboardButton>>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].len() != b[i].len() { return false }
+        for j in 0..a[i].len() { if !is_same_key(a[i][j], b[i][j]) { return false } }
+    }
+    true
+}
+fn is_same_key(a: tl.KeyboardButton, b: tl.KeyboardButton) -> bool { a.text.text == b.text.text && key_bytes(a.r#type) == key_bytes(b.r#type) }
+fn key_bytes(x: tl.ButtonType) -> Vec<u8> {
+    let w = tl.Out.new()
+    tl.ButtonType.write(x, mut w)
+    std.bytes.Bytes.into_vec(move w.b)
+}
+
+/// The answer that the person has chosen.
+fn State.named_answer(s: State, d: data.Store) -> Option<data.ReplyTo> { match d.draft(s.key()) { .Some(x) => x.reply.clone(), .None => .None } }
+/// `_kbReplyTo`: in a group everything that is written below an open keyboard is for the bot that has sent it.
+fn State.asked_answer(s: State) -> Option<data.ReplyTo> {
+    if !s.board.is_on || s.edit != 0 { return .None }
+    match s.board.keys { .Some(k) if k.asks || !s.peer.is_user() => .Some(data.ReplyTo { peer: s.peer, id: k.id }), _ => .None }
+}
+/// `HistoryWidget::replyTo`: what is sent now answers this.
+pub fn State.reply(s: State, d: data.Store) -> Option<data.ReplyTo> { match s.named_answer(d) { .Some(r) => .Some(move r), .None => s.asked_answer() } }
+
+/// `toggleKeyboard`. An answer that nobody wants to give is not asked for again.
+fn State.close_keys(mut s: State, mut d: data.Store) {
+    s.board.is_on = false
+    if s.board.has_rows() { d.hide_keyboard(s.peer, s.board.id()) } else { d.end_keyboard(s.peer, s.board.id()) }
+}
+fn State.turn_keys(mut s: State, mut d: data.Store) {
+    if s.board.id() == 0 { return }
+    if s.board.is_on { return s.close_keys(mut d) }
+    s.board.is_on = true
+    d.hide_keyboard(s.peer, 0)
+}
+/// The first letter takes the place of the keyboard, but not if the bot waits for words.
+fn State.type_over_keys(mut s: State, mut d: data.Store) {
+    let asks = match s.board.keys { .Some(k) => k.asks, .None => false }
+    if !s.had_words && !s.field.text.text.trim().is_empty() && s.board.is_on && s.board.has_rows() && !asks { s.close_keys(mut d) }
+}
+/// `hideSingleUseKeyboard`
+fn State.used_keys(mut s: State, mut d: data.Store, id: i64) {
+    if s.board.id() == id && s.board.has_rows() && s.board.keys is .Some(k) && k.is_once { s.close_keys(mut d) }
+}
+
+/// The bot has the answer that it asked for (`cancelReply`).
+fn State.answered_keys(mut s: State, mut d: data.Store, id: i64) { if s.board.keys is .Some(k) && k.asks { s.used_keys(mut d, id) } }
+
+/// `ActivateBotCommand`. `b`: the button that the person has seen. Another one in its place is not pressed.
+fn State.press_board(mut s: State, mut d: data.Store, pack: lng.Pack, id: i64, b: tl.KeyboardButton, mut out: app.Out) {
+    let .Some(k) = s.find_keys(d) else { return }
+    if k.id != id || !k.rows.any({ r => r.any({ x => is_same_key(x, b) }) }) { return }
+    match b.r#type {
+        .ButtonTypeDefault => {
+            if d.pause(s.peer, out.date) is .Some(why) { return out.note(choose.why(why, d, pack, s.peer)) }
+            // In a group it is for this bot only.
+            let to: Option<data.ReplyTo> = if s.peer.is_user() { s.reply(d) } else { .Some(data.ReplyTo { peer: s.peer, id }) }
+            let .Some(paid) = d.pay([(s.peer, 1)], .Compose(out.at, .Key { id, button: b.clone() }), mut out) else { return }
+            if !d.send_text(s.room(), parts.text.plain(b.text.shown()), data.Link {}, mut out, to, false, paid.manner(s.peer, data.Manner { send_as: d.names(s.room()) })) { return }
+            if s.named_answer(d) is .Some(r) && r.id == id { s.answer(mut d, .None, mut out) }
+            s.used_keys(mut d, id)
+            s.focus(d, mut out)
+            out.effects.push(.Say(.Chat(out.at, .Bottom)))
+        },
+        .ButtonTypeRequestPhone => s.shares = id,
+        .ButtonTypeRequestGeoLocation => out.note(lng.bot_share_location_unavailable.now(pack)),
+        .ButtonTypeRequestPoll(_) | .ButtonTypeRequestPeer(_) | .InputButtonTypeRequestPeer(_) | .ButtonTypeSimpleWebView(_) => out.note(lng.intro_qr_step1.now(pack)),
+    }
+}
+/// The person has said that the bot may have the number. `id`: the message that asks for it.
+fn State.share_number(mut s: State, mut d: data.Store, pack: lng.Pack, id: i64, mut out: app.Out) {
+    s.shares = 0
+    let .Some(paid) = d.pay([(s.peer, 1)], .Compose(out.at, .Share(id)), mut out) else { return }
+    if d.share_own_number(s.room(), data.ReplyTo { peer: s.peer, id }, paid.manner(s.peer, data.Manner { send_as: d.names(s.room()) }), mut out) {
+        s.used_keys(mut d, id)
+        out.effects.push(.Say(.Chat(out.at, .Bottom)))
+    } else { out.note(lng.intro_qr_step1.now(pack)) }
+    s.focus(d, mut out)
+}
+
+/// The button that shows the keyboard or hides it.
+fn State.has_keys_button(s: State) -> bool { s.board.id() != 0 && !(s.board.is_on && (!s.board.has_rows() || (s.peer.is_user() && s.board.keys is .Some(k) && k.stays))) }
+/// `updateCmdStartShown`
+fn State.has_slash(s: State, d: data.Store) -> bool { s.desk == .Chat && s.edit == 0 && s.board.id() == 0 && s.is_blank(d) && s.field.text.text.is_empty() && d.has_commands_in(s.peer) }
+
+fn draw_keys_button(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    if s.has_keys_button() { ui.kit.icon_button(mut v, "keys", (if s.board.is_on { lng.bot_keyboard_hide } else { lng.bot_keyboard_show }).now(a.pack), if s.board.is_on { "keyboard.chevron.compact.down" } else { "keyboard" }, .Md, .Ghost, a.look.kit(), .Compose(at, .Keys)) }
+    if s.has_slash(a.data(at)) { ui.kit.icon_button(mut v, "slash", lng.bot_commands_start.now(a.pack), "command", .Md, .Ghost, a.look.kit(), .Compose(at, .Slash)) }
+}
+fn draw_keys(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let .Some(k) = s.board.keys else { return }
+    if s.board.height == 0.0 || s.board.words.len() != k.rows.len() { return }
+    v.scroll("keyboard", ui.Box { h: .Fixed(s.board.height - EDGE.bottom), style: v.style(ui.Style { pad: ui.Insets { left: EDGE.left, top: 0.0, right: EDGE.right, bottom: 0.0 } }) }) { mut v =>
+        v.col("rows", ui.Box { gap: KEY_GAP }) { mut v =>
+            for i in 0..k.rows.len() {
+                v.row_ix(i, ui.Box { h: .Fixed(KEY), gap: KEY_GAP }) { mut v =>
+                    for j in 0..k.rows[i].len() {
+                        let b = k.rows[i][j]
+                        let kind: ui.kit.ButtonKind = match b.style.get() { .Some(x) => if x.is_bg_danger() { .Danger } else if x.is_bg_primary() || x.is_bg_success() { .Primary } else { .Secondary }, .None => .Secondary }
+                        ui.kit.button(mut v, "key$j", s.board.words[i][j], ui.kit.ButtonStyle { kind, fill: true }, a.look.kit(), .Compose(at, .Key { id: k.id, button: b.clone() }))
+                        v.describe_label(b.text.shown())
+                    }
+                }
+            }
+        }
+    }
+    v.row("under", ui.Box { h: .Fixed(EDGE.bottom) }) { mut _v => {} }
+}
+fn draw_shares(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    if s.shares == 0 { return }
+    let kit = a.look.kit()
+    ui.kit.dialog(mut v, "number", true, "", kit, .Compose(at, .Share(0))) { mut v =>
+        v.text("text", lng.bot_share_phone.now(a.pack), v.style(ui.Style { color: .Some(a.look.colors().text) }))
+        v.row("buttons", ui.Box { justify: .End, gap: GAP }) { mut v =>
+            ui.kit.button(mut v, "no", lng.cancel.now(a.pack), ui.kit.ButtonStyle {}, kit, .Compose(at, .Share(0)))
+            ui.kit.button(mut v, "yes", lng.bot_share_phone_confirm.now(a.pack), ui.kit.ButtonStyle { kind: .Primary }, kit, .Compose(at, .Share(s.shares)))
+        }
+        v.key(.Enter, ui.Mods {}, .Compose(at, .Share(s.shares)))
+    }
+}

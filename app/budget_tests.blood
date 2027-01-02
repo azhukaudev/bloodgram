@@ -1,0 +1,177 @@
+/// What the program may cost: in blocks of memory for a turn, and in turns while nobody does anything. Milliseconds depend on what else
+/// the Mac does. `--show-output` says the numbers of today. Look for the reason before you raise a limit.
+namespace app
+
+/// How many blocks the turns take that come after `f`, until nothing is left to draw: the median of `count` times.
+fn cost(mut d: Drive, name: str, count: u64, f: (mut Drive, u64) -> ()) -> u64 needs { ui.WindowHost, parts.text.Shaper, std.sys.Stdio } {
+    let (all, times, turns): (Vec<u64>, Vec<u64>, u64) = ([], [], 0)
+    for i in 0..count {
+        f(mut d, i)
+        // Here is no network and no disk. What is for them would stay, and each turn would look through it again.
+        d.s.out.effects = []
+        let (from, had) = (std.perf.now_ns(), std.perf.heap_allocs())
+        loop {
+            let _ = turn(mut d.r, mut d.s, mut d.seen, -1, 0, true)
+            turns += 1
+            if !has_work(mut d.r) { break }
+        }
+        all.push(std.perf.heap_allocs() - had)
+        times.push(std.perf.now_ns() - from)
+    }
+    all.sort()
+    times.sort()
+    std.sys.Stdio.eprintln("$name: blocks ${all[count / 2]}, from ${all[0]} to ${all[count - 1]}; ${times[count / 2] / 1000} us, at most ${times[count - 1] / 1000}; ${turns * 10 / count} turns for 10")
+    all[count / 2]
+}
+fn send(mut d: Drive, kind: u32, a: i32, b: i32) needs { ui.WindowHost } { let _ = d.r.with_window(.Main) { mut sh => let _ = sh.post_event(kind, 0, a, b) } }
+
+test "a turn takes no more memory than it needs" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemStdio } {
+    let d = Drive.with_chats(3000)
+    defer d.close()
+    d.say(.Chatlist(At {}, .Chosen(data.PeerId { raw: 2 })))
+    let _ = d.turn()
+    let _ = d.answer { q: tl.rpc.messages.GetHistory => fake.page(q, 2, 1000) }
+    for _ in 0..30 { let _ = d.turn() }
+    std.test.assert_eq("nothing", cost(mut d, "nothing", 20, { mut _d, _i => {} }), 0)
+    assert cost(mut d, "all is drawn", 20, { mut d, _i => d.r.invalidate_all() }) <= 100
+    assert cost(mut d, "the pointer in one row", 20, { mut d, i => send(mut d, ui.engine.EV_MOVE, (150 + i.to_i32()) * 16, 160 * 16) }) <= 10
+    assert cost(mut d, "the pointer over the list", 40, { mut d, i => send(mut d, ui.engine.EV_MOVE, 150 * 16, (150 + ((i * 40) % 300).to_i32()) * 16) }) <= 110
+    send(mut d, ui.engine.EV_MOVE, 600 * 16, 300 * 16)
+    let _ = d.turn()
+    assert cost(mut d, "the chat scrolls", 40, { mut d, i => send(mut d, ui.engine.EV_SCROLL, 0, if i % 40 < 20 { 640 } else { 0 - 640 }) }) <= 300
+    d.click(.Main, 600, 575)
+    assert cost(mut d, "a key", 20, { mut d, _i => send(mut d, ui.engine.EV_TEXT, 0, 0x61) }) <= 180
+    assert cost(mut d, "a message", 20, { mut d, i => d.take(.Updates { account: 0, updates: fake.update(2, 1001 + i.to_i32(), 2 + i.to_i32(), "Hello") }) }) <= 330
+    std.test.assert_eq("nothing after all that", cost(mut d, "nothing after all that", 20, { mut _d, _i => {} }), 0)
+} }
+
+/// What `ms` cost while nobody does anything: the turns, and the blocks of memory of most of them. A busy Mac makes the turns fewer, never more.
+@derive(Copy) struct Quiet { turns: u64, blocks: u64 }
+fn Life.quiet(mut l: Life, mut x: Long, name: str, ms: i64) -> Quiet needs { Machine, ui.desktop.Host, std.sys.Stdio, std.sys.Env, std.sys.Process, std.test.Asserts } {
+    l.rest(mut x)
+    l.end_motion(mut x)
+    let (from, turns): (u64, u64) = (busy(), 0)
+    let all: Vec<u64> = []
+    let end = mtp.now() + ms
+    l.s.out.later("long", ms.to_u64() + 1, .Woke)
+    while mtp.now() < end {
+        refresh(mut l.r)
+        let had = std.perf.heap_allocs()
+        provide { mac.Others.Memory(false) } { let _ = l.round() }
+        all.push(std.perf.heap_allocs() - had)
+        turns += 1
+    }
+    all.sort()
+    let blocks = all[all.len() / 2]
+    std.sys.Stdio.eprintln("$name: $turns turns, ${busy() - from} ms of work in $ms ms, blocks $blocks, at most ${all[all.len() - 1]}; on the screen, without a picture, broken: ${[show_movers(y.1) for y in l.seen]}")
+    Quiet { turns, blocks }
+}
+/// Nothing may move for ever.
+fn Life.end_motion(mut l: Life, mut x: Long) needs { Machine, ui.desktop.Host, std.sys.Stdio, std.sys.Env, std.test.Asserts } {
+    for _ in 0..400 {
+        if !is_moving(mut l.r) { return }
+        refresh(mut l.r)
+        l.go(mut x, 16)
+    }
+    std.test.fail_msg("something in a window moves for ever")
+}
+fn has_mover(l: Life) -> bool { l.seen[0].1.movers.any({ m => match l.seen[0].1.moving.get_view(m) { .Some(y) => y.image != ui.ImageId.none(), .None => false } }) }
+
+/// `BUDGET_MS`: so long it looks at each, and then it also says how it is with two windows.
+@timeout(ms: 120000)
+test "the program sleeps while nothing happens, and a sticker that nobody sees does not wake it" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bloodgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let all: Vec<(str, Vec<u8>)> = [("photo", files.jpeg(1280, 960)?), ("face", files.jpeg(160, 160)?), ("sticker", files.webp(512, 512, (200, 40, 90, 255))?), ("moving", std.sys.Fs.read("pkg/parts/pictures/fixtures/pin.tgs")?), ("clip", std.sys.Fs.read("app/media/fixtures/steps.mp4")?)]
+        let l = Life.start(folder, h)?
+        let begun = l.w.date()
+        h.town { mut t =>
+            t.is_crowded = true
+            t.begun_at = begun
+            for (name, bytes) in all { t.files.insert(name.clone(), bytes.clone()) }
+        }
+        for (face, name) in parts.text.faces() { l.r.font(face, name, 0) }
+        l.sign_in("6620001")
+        l.until("the whole list", { s => s.accounts[0].data.list.is_whole })
+        let x = Long {}
+        let long = setting("BUDGET_MS").to_i64()
+        let ms = if long != 0 { long } else { 250 }
+        // Twice a second, and some for what was still on its way.
+        let few = 5 + ms.to_u64() / 250
+        l.look_at(.Some(.Main))
+        assert l.quiet(mut x, "the list", ms).turns <= few
+        on(mut l.s, .Chatlist(At {}, .Chosen(crowd_peer(mtp.crowd.Chat { kind: .Channel, n: 77 }))))
+        l.r.invalidate_all()
+        let q = l.quiet(mut x, "a channel", ms)
+        // The posts on the screen are counted in each turn.
+        assert l.s.accounts[0].data.views.watches[0].sights.len() > 1
+        assert q.turns <= few
+
+        on(mut l.s, .Chatlist(At {}, .Chosen(crowd_peer(mtp.crowd.STICKERS_ONLY))))
+        l.r.invalidate_all()
+        l.until("first frame", { s => s.accounts[0].transfer.tasks.is_empty() })
+        let q = l.quiet(mut x, "stickers", ms)
+        // Or the tests below would show nothing.
+        assert q.turns > few && has_mover(l)
+        // A new frame is no reason to draw: that alone takes more than 80.
+        assert q.blocks <= 50
+        if long != 0 {
+            let _ = l.r.with_window(.Main) { mut sh => let _ = sh.post_event(ui.engine.EV_RESIZE, 0, 900 * 16, 3000 * 16) }
+            l.r.invalidate_all()
+            for _ in 0..3 { l.rest(mut x, 2000) }
+            let _ = l.quiet(mut x, "many stickers", ms)
+            let _ = l.r.with_window(.Main) { mut sh => let _ = sh.post_event(ui.engine.EV_RESIZE, 0, 900 * 16, 600 * 16) }
+            l.r.invalidate_all()
+        }
+        l.s.covered = [.Main]
+        assert l.quiet(mut x, "stickers behind another window or minimised", ms).turns <= few
+        l.s.covered = []
+        on(mut l.s, .Shell(.Closed(.Main)))
+        assert l.s.shell.is_hidden
+        assert l.quiet(mut x, "stickers in a hidden window", ms).turns <= few
+        on(mut l.s, .Shell(.Front))
+
+        // One sticker among other messages, and then the person goes on.
+        for k: i64 in 0..90 {
+            if k % 9 == 0 { on(mut l.s, .Chatlist(At {}, .Chosen(crowd_peer(mtp.crowd.Chat { kind: .Group, n: k / 9 + 1 })))) } else { on(mut l.s, .Chat(At {}, .Paged { by: -0.7 })) }
+            l.r.invalidate_all()
+            l.rest(mut x, 400)
+            if k % 9 != 0 && has_mover(l) { break }
+        }
+        assert has_mover(l)
+        for _ in 0..20 {
+            if !has_mover(l) { break }
+            on(mut l.s, .Chat(At {}, .Paged { by: -0.7 }))
+            l.r.invalidate_all()
+            l.rest(mut x, 400)
+        }
+        assert !has_mover(l)
+        assert l.quiet(mut x, "the sticker is out of sight", ms).turns <= few
+        if long != 0 {
+            // No limit: each picture of a video wakes the loop with a message, and after each message `ui` draws all windows.
+            on(mut l.s, .Chatlist(At {}, .Chosen(crowd_peer(mtp.crowd.ONE_CLIP))))
+            l.r.invalidate_all()
+            for _ in 0..50 {
+                if l.seen[0].1.films.any({ x => x.has_picture }) { break }
+                l.rest(mut x, 200)
+            }
+            assert l.seen[0].1.films.any({ x => x.has_picture })
+            let _ = l.quiet(mut x, "a video", ms)
+            on(mut l.s, .Chatlist(At {}, .Chosen(crowd_peer(mtp.crowd.STICKERS_ONLY))))
+            l.r.invalidate_all()
+            l.rest(mut x, 1000)
+            // No limit: `ui` wakes every 16 ms as long as there is a second window (`compute_wait_ms`).
+            l.s.out.effects.push(.Open { account: 0, peer: crowd_peer(mtp.crowd.Chat { kind: .Person, n: 9 }) })
+            on(mut l.s, .Woke)
+            l.rest(mut x)
+            let _ = l.quiet(mut x, "${l.r.open_count()} windows", ms)
+            l.look_at(.None)
+            let _ = l.quiet(mut x, "${l.r.open_count()} windows behind others", ms)
+        }
+        Life.quit(move l)
+    }
+}

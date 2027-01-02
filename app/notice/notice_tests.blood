@@ -1,0 +1,129 @@
+namespace notice
+
+const TELEGRAM: data.PeerId = data.NOTIFICATIONS
+fn at() -> app.At { app.At {} }
+fn store(d: app.Drive) -> view data.Store from { d } { d.s.accounts[0].data }
+fn word(kind: str, text: str, is_popup: bool = false) -> tl.Update {
+    .UpdateServiceNotification(tl.d.UpdateServiceNotification { flags: if is_popup { tl.d.UpdateServiceNotification.POPUP } else { 0 }, r#type: tl.Str.of(kind), message: tl.Str.of(text), media: .MessageMediaEmpty, entities: [] })
+}
+fn short(u: tl.Update) -> tl.Updates { .UpdateShort(tl.d.UpdateShort { update: u.clone(), date: 1_700_003_000 }) }
+fn come(mut d: app.Drive, u: tl.Update, account: u64 = 0) needs { parts.text.Shaper } { d.take(.Updates { account, updates: short(u) }) }
+fn forced(d: app.Drive) -> Option<u64> { match d.s.out.effects.find_index({ e => e is .SignOut { is_forced: true, .. } }) { .Some(i) => match d.s.out.effects[i] { .SignOut { account, .. } => .Some(account), _ => .None }, .None => .None } }
+const LAST: str = "Your session was ended from another device. If this was not you, change your password."
+
+test "a forced sign-out says why, and happens when the person has read it" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    // The fonts come with the first turn.
+    let _ = d.turn()
+    come(mut d, word("AUTH_KEY_DROP_DUPLICATE", LAST))
+    assert d.s.notice.all[0].sheet.laid[0].laid.h > 13.0
+    d.save(.Main, "notice-last-dark")
+    // Neither Esc nor a click beside it takes the reason away.
+    d.key(.Main, 27)
+    d.click(.Main, 20, 580)
+    assert is_open(d.s.notice, 0) && forced(d).is_none()
+    d.key(.Main, 13)
+    assert !is_open(d.s.notice, 0) && forced(d) == .Some(0)
+    d.take(.SignedOut { account: 0 })
+    assert d.s.accounts[0].stage == .Gone
+} }
+
+test "the reason stays when the server is faster than the person" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    come(mut d, word("NEWS", "Something else", true))
+    come(mut d, word("AUTH_KEY_DROP_DUPLICATE", "First"))
+    come(mut d, word("AUTH_KEY_DROP_DUPLICATE", LAST))
+    d.take(.SignedOut { account: 0 })
+    assert d.s.notice.all.len() == 1 && d.s.notice.all[0].sheet.text.text == LAST
+    d.say(.Notice(.Read))
+    assert d.s.notice.all.is_empty() && forced(d).is_none()
+} }
+
+test "whom the server puts out without a word hears why" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    let _ = d.turn()
+    d.s.accounts[0].data.me = data.PeerId.user(100)
+    d.s.accounts[0].data.add_people([app.fake.me(100, "Ada")], [])
+    d.take(.Ended { account: 0, what: "SESSION_REVOKED" })
+    d.take(.SignedOut { account: 0 })
+    d.save(.Main, "notice-ended")
+    assert d.s.notice.all.len() == 1 && d.s.notice.all[0].sheet.text.text == "Ada is signed out.\n\nThis session was ended on another device."
+    d.key(.Main, 13)
+    assert d.s.notice.all.is_empty() && forced(d).is_none()
+    // What the server has said itself is better.
+    let e = app.Drive.with_chats(3)
+    come(mut e, word("AUTH_KEY_DROP_DUPLICATE", LAST))
+    e.take(.Ended { account: 0, what: "AUTH_KEY_UNREGISTERED" })
+    assert e.s.notice.all.len() == 1 && e.s.notice.all[0].sheet.text.text == LAST
+} }
+
+test "a forced sign-out does not wait for missed messages" { provide { parts.text.Shaper.Fixed } {
+    // `GetState` has no answer yet.
+    let d = app.Drive.open()
+    come(mut d, word("NEWS", "A box", true))
+    assert d.s.notice.all.is_empty()
+    come(mut d, word("AUTH_KEY_DROP_DUPLICATE", LAST))
+    assert d.s.notice.all.len() == 1 && d.s.notice.all[0].is_last
+} }
+
+test "a box of another account waits for it" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(2, 2)
+    come(mut d, word("NEWS", "For the second", true), 1)
+    assert !is_open(d.s.notice, 0) && is_open(d.s.notice, 1)
+    come(mut d, word("AUTH_KEY_DROP_DUPLICATE", LAST), 1)
+    assert is_open(d.s.notice, 0)
+    d.say(.Notice(.Read))
+    assert forced(d) == .Some(1)
+    d.take(.SignedOut { account: 1 })
+    assert d.s.notice.all.is_empty()
+} }
+
+test "a word that is no box is a message from Telegram" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    d.light()
+    come(mut d, word("API_WITHDRAWAL_FEATURE_DISABLED_X", "Not for a chat"))
+    come(mut d, word("API_WITHDRAWAL_FEATURE_DISABLED_X", "Nor for a box", true))
+    assert !is_open(d.s.notice, 0)
+    assert !d.answer { _q: tl.rpc.messages.GetPeerDialogs => tl.messages.PeerDialogs { dialogs: [], messages: [], chats: [], users: [], state: app.fake.state() } }
+    come(mut d, word("NEWS", "New login from a Mac."))
+    // First the server tells where that chat stands. Here it does not know one.
+    assert store(d).chat(TELEGRAM) is .Some(c) && c.messages.is_empty()
+    let line = tl.Dialog.Dialog(tl.d.Dialog { peer: app.fake.peer(777000), top_message: 40, read_inbox_max_id: 40, read_outbox_max_id: 0, unread_count: 0, unread_mentions_count: 0, unread_reactions_count: 0, unread_poll_votes_count: 0, notify_settings: tl.PeerNotifySettings { mute_until: .Some(0) } })
+    let old = tl.Message.Message(tl.d.Message { id: 40, from_id: .Some(app.fake.peer(777000)), peer_id: app.fake.peer(777000), date: 1_700_000_000, message: tl.Str.of("Your login code: 1") })
+    assert d.answer { _q: tl.rpc.messages.GetPeerDialogs => tl.messages.PeerDialogs { dialogs: [line.clone()], messages: [old.clone()], chats: [], users: [], state: app.fake.state() } }
+    assert store(d).chat(TELEGRAM) is .Some(c) && c.unread == 1 && c.newest_at() is .Some(i) && c.messages[i].text.text == "New login from a Mac." && c.messages[i].is_told()
+    assert store(d).order[store(d).order.len() - 1].peer == TELEGRAM
+    d.save(.Main, "notice-list-light")
+    // One that comes later stands there at once. Who sees them has read them, and the server hears of none.
+    come(mut d, word("NEWS", "Once more."))
+    assert store(d).chat(TELEGRAM) is .Some(c) && c.unread == 2
+    d.say(.Chatlist(at(), .Chosen(TELEGRAM)))
+    let _ = d.answer { _q: tl.rpc.messages.GetHistory => tl.messages.Messages.Messages(tl.d.messages.Messages { messages: [old.clone()], topics: [], chats: [], users: [] }) }
+    assert d.s.open[0].s.rows.len() == 3
+    let ids = [r.id for r in d.s.open[0].s.rows]
+    d.take(.Seen { win: .Main, active: true, things: [.Read { peer: TELEGRAM, id: ids[0] }, .Read { peer: TELEGRAM, id: ids[1] }] })
+    assert store(d).chat(TELEGRAM) is .Some(c) && c.unread == 1 && !store(d).has_read(TELEGRAM, ids[2]) && store(d).has_read(TELEGRAM, ids[1])
+    d.take(.Seen { win: .Main, active: true, things: [.Read { peer: TELEGRAM, id: ids[2] }] })
+    assert store(d).chat(TELEGRAM) is .Some(c) && c.unread == 0 && c.read_till <= data.END
+    d.save(.Main, "notice-chat-light")
+    assert d.asked<tl.rpc.messages.ReadHistory>().is_none()
+} }
+
+test "a box with a link, and the field after it" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    d.say(.Chatlist(at(), .Chosen(data.PeerId.user(1))))
+    let _ = d.turn()
+    come(mut d, word("NEWS", "Read https://telegram.org first", true))
+    d.save(.Main, "notice-box-dark")
+    assert d.clean(.Main) == ""
+    d.typed(.Main, "x")
+    assert d.s.open[0].field.field.text.text == ""
+    d.key(.Main, 13)
+    assert !is_open(d.s.notice, 0) && forced(d).is_none()
+    d.typed(.Main, "Hi")
+    assert d.s.open[0].field.field.text.text == "Hi"
+} }

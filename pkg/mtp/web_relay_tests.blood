@@ -1,0 +1,262 @@
+/// The page of a proxy of type "Web" and the relay behind it, in one: a stream becomes a socket to the test server, which
+/// plays an MTProto proxy. It keeps the rules of the frames itself, so it finds who does not. Whoever has a `WebProxy` of
+/// their own gives its page with `do_page` and takes `said`.
+namespace mtp
+
+linear struct RelayLine { stream: u32, fd: std.os.Fd, out: std.bytes.Bytes = std.bytes.Bytes.new(), credit: u64 = 4_194_304 }
+
+pub linear struct Relay {
+    pub w: WebProxy
+    port: u16
+    page: u64 = 0
+    url: str = ""
+    /// What pages said, and who: page, text, address.
+    said: Vec<(u64, str, str)> = []
+    lines: Vec<RelayLine>
+    pub pages: u64 = 0
+    pub opened: u64 = 0
+    /// How many bytes the client allowed us to send again.
+    granted: u64 = 0
+    states: Vec<WebProxyState> = []
+    server: LocalServer
+    /// The number of `server` for `Bell`.
+    bell: u64
+    /// The person's browser, or nothing.
+    tab: Vec<Tab>
+    tabs: u64 = 0
+    pub faults: Vec<str> = []
+}
+
+/// What a tab waits for: our page, the start of the WebSocket, or frames.
+@derive(Copy, Eq)
+enum TabStage { Page, Socket, Frames }
+
+/// One tab of a browser, without its script. The page and the WebSocket have a connection each.
+linear struct Tab { fd: std.os.Fd, url: str, out: std.bytes.Bytes, input: Vec<u8> = [], stage: TabStage }
+
+pub fn Relay.new(port: u16) -> Relay {
+    let bell = std.hot.box_new_shared<bool>(false)
+    Relay { w: WebProxy.new(), port, lines: Vec.new_linear<RelayLine>(), server: LocalServer.new(bell), bell, tab: Vec.new_linear<Tab>() }
+}
+
+fn RelayLine.close(move x: RelayLine) needs { std.sys.Net } {
+    let RelayLine { fd, .. } = move x
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Relay.hang_up(mut r: Relay) needs { std.sys.Net } { while r.lines.try_remove(0) is .Some(x) { RelayLine.close(move x) } }
+
+pub fn Relay.release(move r: Relay) needs { std.sys.Net, std.sys.Clock, std.sys.Threads } {
+    r.w.close()
+    r.close_tab()
+    let Relay { lines, server, bell, tab, .. } = move r
+    LocalServer.close(move server)
+    std.hot.box_drop<bool>(bell)
+    Vec.drain_with(move tab, { move x => Tab.close(move x) })
+    Vec.drain_with(move lines, { move x => RelayLine.close(move x) })
+}
+
+fn Relay.says(mut r: Relay, text: str) { r.said.push((r.page, text.clone(), r.url.clone())) }
+
+fn Relay.frame(mut r: Relay, kind: u8, stream: u32, payload: [u8]) needs { std.sys.Clock } {
+    if r.tab.len_linear() > 0 { return r.tab[0].out.push_bytes(shaped(to_frame(kind, stream, payload), 0x82, 0, 0x1f2e3d4c)) }
+    let text = std.enc.base64_str(to_frame(kind, stream, payload), .Standard)
+    r.says("b$text")
+}
+
+/// Does what the program wants from its page. The answers for the streams are what it returns.
+fn Relay.run(mut r: Relay) -> Vec<(StreamName, StreamNews)> needs { std.sys.Net, std.sys.Clock, std.sys.Random, native.crypto.Sys, std.sys.Poll, std.sys.Threads, mtp.MainThread } {
+    let news = Vec.new<(StreamName, StreamNews)>()
+    if r.w.next_timer() != 0 && r.w.next_timer() <= now() { r.w.run_timers() }
+    if mark(r.bell, false) { while r.server.next_news() is .Some(x) { r.w.local(move x) } }
+    r.read_all()
+    while !r.w.ops.is_empty() || !r.said.is_empty() {
+        for (page, text, url) in std.mem.take(mut r.said) { r.w.said(page, text, url) }
+        for op in std.mem.replace(mut r.w.ops, Vec.new<WebProxyOp>()) {
+            match op {
+                .Stream { name, news: x } => news.push((name, x.clone())),
+                .Local { what } => r.server.ask(what.clone()),
+                .Browse { url } => {
+                    r.tabs += 1
+                    r.open_tab(url, .Page)
+                },
+                .State { state, .. } => r.states.push(state),
+                x => r.do_page(x),
+            }
+        }
+    }
+    news
+}
+
+/// `Open`, `Run` or `Close`.
+pub fn Relay.do_page(mut r: Relay, op: WebProxyOp) needs { std.sys.Net, std.sys.Clock, native.crypto.Sys } {
+    match op {
+        .Open { page, url, .. } => {
+            r.page = page
+            r.url = url.clone()
+            r.pages += 1
+            r.says("h")
+            let at = url.find("#android=") catch { std.NotFound => url.len() }
+            let nonce = url["#android=".len() + at..].clone()
+            r.says("c{\"t\":\"tproxy-android-init\",\"v\":1,\"nonce\":\"$nonce\"}")
+        },
+        .Run { page, script } => if page == r.page { r.script(script) },
+        _ => {},
+    }
+}
+/// What came for the streams goes on to them, as frames.
+pub fn Relay.read_all(mut r: Relay) needs { std.sys.Net, std.sys.Clock, native.crypto.Sys } {
+    r.read_tab()
+    r.read_lines()
+}
+pub fn Relay.take_said(mut r: Relay) -> Vec<(u64, str, str)> { std.mem.take(mut r.said) }
+
+fn Relay.script(mut r: Relay, script: str) needs { std.sys.Net, std.sys.Clock, native.crypto.Sys } {
+    let receive = "window.TelegramWebProxy?.receive("
+    if !script.starts_with(receive) {
+        if script.contains("invoke('h')") { r.says("h") } else { r.hang_up() }
+        return
+    }
+    let inner = script[receive.len()..script.len() - 2].clone()
+    let parts = inner.split(",'")
+    let d = (try std.enc.base64_decode_vec(std.bytes.of_str(parts[1]), .Standard)).ok() ?? []
+    let .Some(frames) = parse_frames(d) else { return r.faults.push("bad frames") }
+    r.says("a${parts[0]}")
+    for f in frames { r.got(f) }
+}
+
+fn Tab.close(move x: Tab) needs { std.sys.Net } {
+    let Tab { fd, .. } = move x
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Relay.close_tab(mut r: Relay) needs { std.sys.Net } { if r.tab.try_remove(0) is .Some(x) { Tab.close(move x) } }
+
+/// The browser opens this address of ours.
+pub fn Relay.browse(mut r: Relay, url: str) needs { std.sys.Net } { r.open_tab(url, .Page) }
+fn Relay.open_tab(mut r: Relay, url: str, stage: TabStage) needs { std.sys.Net } {
+    r.close_tab()
+    let address = url["http://".len()..].clone()
+    let host = address.split("/")[0].clone()
+    let port = (try std.num.parse_u64(host["127.0.0.1:".len()..])).ok() ?? 0
+    let .Some(fd) = move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None)).ok() else { return r.faults.push("no server of ours") }
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() { r.faults.push("the tab waits") }
+    let out = std.bytes.Bytes.new()
+    if stage == .Page { out.push_str("GET / HTTP/1.1\r\nHost: $host\r\n\r\n") } else {
+        out.push_str("GET /transport HTTP/1.1\r\nHost: $host\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nOrigin: http://$host\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+    }
+    r.tab.push_linear(Tab { fd: move fd, url: url.clone(), out: move out, stage })
+}
+
+fn Relay.read_tab(mut r: Relay) needs { std.sys.Net, std.sys.Clock, native.crypto.Sys } {
+    if r.tab.len_linear() == 0 { return }
+    if !r.tab[0].out.is_empty() {
+        let sent = std.sys.Net.send_from(r.tab[0].fd, r.tab[0].out, 0) catch { std.sys.IoError { .. } => 0 }
+        let left = std.bytes.Bytes.new()
+        left.push_bytes(r.tab[0].out.view_of()[sent..r.tab[0].out.len()])
+        r.tab[0].out = move left
+    }
+    let b = std.bytes.Bytes.new()
+    let is_gone = try {
+        std.sys.Net.recv_upto(r.tab[0].fd, mut b, 1_000_000)? == 0
+    } catch { std.sys.IoError { kind, .. } => kind != .WouldBlock }
+    r.tab[0].input.push_bytes(b)
+    let url = r.tab[0].url.clone()
+    match r.tab[0].stage {
+        .Page => if is_gone {
+            let text = text_of(r.tab[0].input)
+            if !text.starts_with("HTTP/1.1 200 OK") || !text.ends_with("</script>") { r.faults.push("the page is $text") }
+            r.open_tab(url, .Socket)
+        },
+        .Socket => if find_header_end(r.tab[0].input) is .Some(end) {
+            let text = text_of(r.tab[0].input[0..end])
+            if !text.starts_with("HTTP/1.1 101 ") { r.faults.push("the socket says $text") }
+            r.tab[0].input = r.tab[0].input[end + 4..r.tab[0].input.len()].to_vec()
+            r.tab[0].stage = .Frames
+            let secret = url[(url.find("#") catch { std.NotFound => 0 }) + 1..].clone()
+            r.tab[0].out.push_bytes(shaped(std.bytes.of_str("{\"t\":\"auth\",\"token\":\"$secret\",\"browser\":\"Tests 1\"}"), 0x81, 0, 7))
+        },
+        .Frames => while r.tab.len_linear() > 0 {
+            let .Some((opcode, payload)) = r.tab[0].next_frame() else { break }
+            if opcode == SOCKET_TEXT {
+                if !text_of(payload).contains("${r.w.proxy.bridge_url()}") { r.faults.push("the bridge is ${text_of(payload)}") }
+                continue
+            }
+            let frames: Option<Vec<Frame>> = if opcode == SOCKET_BINARY { parse_frames(payload) } else { .None }
+            if frames is .Some(list) { for f in list { r.got(f) } } else { r.faults.push("the browser got $opcode ${show(payload)}") }
+        },
+    }
+}
+
+/// The next frame of our server, which hides nothing with a mask.
+fn Tab.next_frame(mut x: Tab) -> Option<(u8, Vec<u8>)> {
+    let d = x.input.clone()
+    if d.len() < 2 { return .None }
+    let (size, from) = (d[1].to_u64(), 2u64)
+    if size > 125 {
+        from = if size == 126 { 4 } else { 10 }
+        if d.len() < from { return .None }
+        size = 0
+        for i in 2..from { size = (size << 8) | d[i].to_u64() }
+    }
+    if d.len() < from + size { return .None }
+    x.input = d[from + size..d.len()].to_vec()
+    .Some((d[0] & 0x0f, d[from..from + size].to_vec()))
+}
+
+fn Relay.line(r: Relay, stream: u32) -> Option<u64> { r.lines.find_index({ x => x.stream == stream }) }
+
+fn Relay.got(mut r: Relay, f: Frame) needs { std.sys.Net, std.sys.Clock } {
+    match f.kind {
+        FRAME_HELLO => r.frame(FRAME_WELCOME, 0, []),
+        FRAME_OPEN => match move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(r.port), .None)).ok() {
+            .Some(fd) => {
+                if (try std.sys.Net.set_nonblocking(fd, true)).is_err() { r.faults.push("the socket waits") }
+                r.opened += 1
+                r.lines.push_linear(RelayLine { stream: f.stream, fd: move fd })
+            },
+            .None => r.faults.push("no server"),
+        },
+        FRAME_DATA => {
+            let .Some(i) = r.line(f.stream) else { return }
+            r.lines[i].out.push_bytes(f.payload)
+            r.frame(FRAME_WINDOW, f.stream, window_payload(f.payload.len().to_u32()))
+        },
+        FRAME_WINDOW => {
+            let .Some(i) = r.line(f.stream) else { return }
+            let amount = read_u32_be(f.payload[0..4]).to_u64()
+            r.lines[i].credit += amount
+            r.granted += amount
+            if r.lines[i].credit > INITIAL_STREAM_WINDOW.to_u64() { r.faults.push("too much credit") }
+        },
+        FRAME_CLOSE => if r.line(f.stream) is .Some(i) { if r.lines.try_remove(i) is .Some(x) { RelayLine.close(move x) } },
+        _ => r.faults.push("frame ${f.kind}"),
+    }
+}
+
+/// Moves bytes between the streams and their sockets.
+fn Relay.read_lines(mut r: Relay) needs { std.sys.Net, std.sys.Clock } {
+    let came = Vec.new<(u32, Vec<u8>)>()
+    for i in 0..r.lines.len_linear() {
+        let stream = r.lines[i].stream
+        if !r.lines[i].out.is_empty() {
+            let sent = std.sys.Net.send_from(r.lines[i].fd, r.lines[i].out, 0) catch { std.sys.IoError { .. } => 0 }
+            let left = std.bytes.Bytes.new()
+            left.push_bytes(r.lines[i].out.view_of()[sent..r.lines[i].out.len()])
+            r.lines[i].out = move left
+        }
+        let b = std.bytes.Bytes.new()
+        let is_gone = try {
+            std.sys.Net.recv_upto(r.lines[i].fd, mut b, 65536)? == 0
+        } catch { std.sys.IoError { kind, .. } => kind != .WouldBlock }
+        if is_gone { came.push((stream, [])) } else if !b.is_empty() {
+            r.lines[i].credit -= b.len()
+            came.push((stream, b.view_of().to_vec()))
+        }
+    }
+    for (stream, d) in came {
+        if !d.is_empty() { r.frame(FRAME_DATA, stream, d); continue }
+        if r.line(stream) is .Some(i) { if r.lines.try_remove(i) is .Some(x) { RelayLine.close(move x) } }
+        r.frame(FRAME_CLOSE, stream, [])
+    }
+}

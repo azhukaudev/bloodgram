@@ -1,0 +1,175 @@
+/// Writing as a channel of ours, or as the group itself.
+namespace data
+
+/// A channel of ours, and one that only people with Premium may write as.
+const PAPER: PeerId = PeerId { raw: 2 << 48 | 90 }
+const RICH: PeerId = PeerId { raw: 2 << 48 | 91 }
+const HIDDEN_ADMIN: tl.ChatAdminRights = tl.ChatAdminRights { flags: tl.ChatAdminRights.ANONYMOUS }
+
+fn choices_of(all: Vec<PeerId>) -> tl.channels.SendAsPeers {
+    tl.channels.SendAsPeers { peers: [tl.SendAsPeer { flags: if p == RICH { tl.SendAsPeer.PREMIUM_REQUIRED } else { 0 }, peer: p.tl() } for p in all], users: [], chats: [app.fake.group(90, "Paper", tl.d.Channel.BROADCAST), app.fake.group(91, "Rich", tl.d.Channel.BROADCAST)] }
+}
+/// Answers both requests: the list for messages, and the one for reactions with stars. False if they were not there.
+fn say_choices(mut d: app.Drive, all: Vec<PeerId>, id: i64 = 77) -> bool needs { parts.text.Shaper } {
+    for flags in [0u32, tl.rpc.channels.GetSendAs.FOR_PAID_REACTIONS] {
+        let is_there = d.answer { q: tl.rpc.channels.GetSendAs =>
+            assert q.flags == flags && q.peer is .InputPeerChannel(p) && p.channel_id == id
+            choices_of(if flags == 0 { all } else { [PAPER, RICH] })
+        }
+        if !is_there { return false }
+    }
+    d.asked<tl.rpc.channels.GetSendAs>() is .None
+}
+/// The club is open, and there is a choice.
+fn with_choice(is_nameless: bool = false) -> app.Drive needs { parts.text.Shaper } {
+    let d = places()
+    is_club(mut d, if is_nameless { hidden_club() } else { club() })
+    enter(mut d, CLUB)
+    let me = store(d).me
+    assert say_choices(mut d, [me, PAPER, RICH])
+    d
+}
+fn default_is(mut d: app.Drive, who: Option<PeerId>) needs { parts.text.Shaper } {
+    d.wait(6000)
+    ask_again(mut d)
+    let is_there = d.answer { _q: tl.rpc.channels.GetFullChannel =>
+        let x = full_channel(77, .None, 0)
+        x.full_chat = match move x.full_chat { .ChannelFull(c) => .ChannelFull(tl.d.ChannelFull { default_send_as: match who { .Some(p) => .Some(p.tl()), .None => .None }, ..c }), y => y }
+        x
+    }
+    assert is_there
+}
+fn hidden_club() -> tl.Chat { match club() { .Channel(c) => .Channel(tl.d.Channel { admin_rights: tl.Opt.of(HIDDEN_ADMIN), ..c }), x => x } }
+fn choose(mut d: app.Drive, who: PeerId) needs { parts.text.Shaper } {
+    let is_me = who == store(d).me
+    act(mut d) { mut s, mut out => s.choose_send_as(CLUB, who, mut out) }
+    assert d.answer { q: tl.rpc.messages.SaveDefaultSendAs =>
+        assert q.peer is .InputPeerChannel(p) && p.channel_id == 77
+        assert if is_me { q.send_as is .InputPeerSelf } else { q.send_as is .InputPeerChannel(c) && c.channel_id == who.bare() }
+        true
+    }
+}
+fn is_paper(x: Option<view tl.InputPeer>) -> bool { x is .Some(.InputPeerChannel(c)) && c.channel_id == 90 && c.access_hash == 90 * 7 }
+
+test "the list is asked for when a chat opens, but not twice in half a minute" { provide { parts.text.Shaper.Fixed } {
+    let d = with_choice()
+    let me = store(d).me
+    assert store(d).send_as_in(Room.whole(CLUB)).len() == 3 && store(d).names(Room.whole(CLUB)) == .Some(me)
+    enter(mut d, PeerId.user(1))
+    assert d.asked<tl.rpc.channels.GetSendAs>() is .None
+    d.wait(29_000)
+    enter(mut d, CLUB)
+    assert d.asked<tl.rpc.channels.GetSendAs>() is .None
+    enter(mut d, PeerId.user(1))
+    d.wait(2000)
+    enter(mut d, CLUB)
+    // Only one name: nothing to choose.
+    assert say_choices(mut d, [me]) && store(d).names(Room.whole(CLUB)) is .None
+    // The rights changed.
+    is_club(mut d, hidden_club())
+    d.say(.Woke)
+    assert say_choices(mut d, [CLUB, me, PAPER]) && store(d).names(Room.whole(CLUB)) == .Some(CLUB)
+    is_club(mut d, hidden_club())
+    d.say(.Woke)
+    assert d.asked<tl.rpc.channels.GetSendAs>() is .None
+    // A small group has none.
+    enter(mut d, FAMILY)
+    assert d.asked<tl.rpc.channels.GetSendAs>() is .None
+} }
+
+test "who we are: the choice, what the server keeps, and what is there" { provide { parts.text.Shaper.Fixed } {
+    let d = with_choice()
+    default_is(mut d, .Some(PAPER))
+    assert store(d).sends_as(CLUB) == PAPER
+    choose(mut d, RICH)
+    assert store(d).sends_as(CLUB) == RICH
+    default_is(mut d, .None)
+    assert store(d).sends_as(CLUB) == store(d).me
+    // The server keeps one that is not in the list any more: the first is it.
+    default_is(mut d, .Some(NEWS))
+    assert store(d).sends_as(CLUB) == store(d).me
+    // Without a choice it is always us.
+    choose(mut d, PAPER)
+    d.s.accounts[0].data.send_as.items[0].all = []
+    assert store(d).sends_as(CLUB) == store(d).me && store(d).names(Room.whole(CLUB)) is .None
+} }
+
+test "a hidden admin is the group, and can also be somebody else" { provide { parts.text.Shaper.Fixed } {
+    let d = with_choice(true)
+    let me = store(d).me
+    // Its own name is not in the list: the first one.
+    assert store(d).sends_as(CLUB) == me
+    d.wait(31_000)
+    enter(mut d, FAMILY)
+    enter(mut d, CLUB)
+    assert say_choices(mut d, [CLUB, me, PAPER]) && store(d).sends_as(CLUB) == CLUB
+    act(mut d) { mut s, mut out => let _ = s.send_text(Room.whole(CLUB), parts.text.plain("One"), Link {}, mut out, .None, true, Manner { send_as: s.names(Room.whole(CLUB)) }) }
+    assert d.answer { q: tl.rpc.messages.SendMessage =>
+        assert q.send_as() is .Some(.InputPeerChannel(c)) && c.channel_id == 77
+        tl.Updates.UpdateShortSentMessage(tl.d.UpdateShortSentMessage { id: 500, pts: 2, pts_count: 1, date: MOMENT })
+    }
+    assert store(d).message(CLUB, 500) is .Some(m) && m.from == CLUB && m.is_out()
+    choose(mut d, me)
+    assert store(d).names(Room.whole(CLUB)) == .Some(me) && store(d).writes_as(CLUB, Manner { send_as: .Some(me) }) == me && store(d).writes_as(CLUB, Manner {}) == CLUB
+} }
+
+test "a channel has a choice only where posts are signed" { provide { parts.text.Shaper.Fixed } {
+    let d = places()
+    let me = store(d).me
+    for (flags, has, from) in [(0u64, false, NEWS), (tl.d.Channel.SIGNATURES, true, NEWS), (tl.d.Channel.SIGNATURES | tl.d.Channel.SIGNATURE_PROFILES, true, PAPER)] {
+        is_club(mut d, app.fake.group(78, "News", tl.d.Channel.BROADCAST | tl.d.Channel.CREATOR | flags))
+        if flags == 0 { enter(mut d, NEWS) } else { d.say(.Woke) }
+        assert say_choices(mut d, [me, PAPER], 78)
+        std.test.assert_eq("$flags", store(d).names(Room.whole(NEWS)) is .Some(_), has)
+        std.test.assert_eq("$flags", store(d).writes_as(NEWS, Manner { send_as: .Some(PAPER) }), from)
+    }
+    // Who may not write there has nothing to choose.
+    is_club(mut d, app.fake.group(78, "News", tl.d.Channel.BROADCAST | tl.d.Channel.SIGNATURES))
+    assert store(d).send_as_in(Room.whole(NEWS)).is_empty()
+} }
+
+test "each request that sends names the sender" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = with_choice()
+    defer d.close()
+    choose(mut d, PAPER)
+    let (room, manner) = (Room.whole(CLUB), Manner { send_as: store(d).names(Room.whole(CLUB)) })
+    let refused = "CHAT_WRITE_FORBIDDEN"
+    act(mut d) { mut s, mut out =>
+        let _ = s.send_text(room, parts.text.plain("Now"), Link {}, mut out, .None, true, manner)
+    }
+    assert store(d).chat(CLUB) is .Some(c) && c.messages.len() == 1 && c.messages[0].from == PAPER && c.messages[0].is_out()
+    assert d.asked<tl.rpc.messages.SendMessage>() is .Some((_, q)) && is_paper(q.send_as()) && d.refuse<tl.rpc.messages.SendMessage>(400, refused)
+    act(mut d) { mut s, mut out =>
+        let _ = s.send_text(room, parts.text.plain("Later"), Link {}, mut out, .None, true, Manner { at: MOMENT + 9000, ..manner })
+    }
+    assert store(d).plans_of(CLUB).len() == 1 && store(d).plans_of(CLUB)[0].from == PAPER
+    assert d.asked<tl.rpc.messages.SendMessage>() is .Some((_, q)) && is_paper(q.send_as()) && q.schedule_date is .Some(_) && d.refuse<tl.rpc.messages.SendMessage>(400, refused)
+    act(mut d) { mut s, mut out =>
+        let _ = s.send_text(room, parts.text.plain("https://a.example"), Link { url: "https://a.example", is_manual: true }, mut out, .None, true, manner)
+    }
+    assert d.asked<tl.rpc.messages.SendMedia>() is .Some((_, q)) && is_paper(q.send_as()) && d.refuse<tl.rpc.messages.SendMedia>(400, refused)
+    let newest = match store(d).chat(PeerId.user(1)) { .Some(c) => c.newest(), .None => 0 }
+    act(mut d) { mut s, mut out => let _ = s.forward(PeerId.user(1), [newest], room, .Named, mut out, false, manner) }
+    assert d.asked<tl.rpc.messages.ForwardMessages>() is .Some((_, q)) && is_paper(q.send_as()) && d.refuse<tl.rpc.messages.ForwardMessages>(400, refused)
+    // One file, and then two.
+    for i in 0..3 { d.files.insert("/x/$i.jpg", files.jpeg(900, 600)?) }
+    act(mut d) { mut s, mut out => let _ = send_files(mut s, room, [[attached("/x/0.jpg")], [attached("/x/1.jpg"), attached("/x/2.jpg")]], .None, mut out, manner) }
+    d.make()
+    upload(mut d)
+    assert d.asked<tl.rpc.messages.SendMedia>() is .Some((_, q)) && is_paper(q.send_as())
+    for i in 0..2 { assert d.answer { q: tl.rpc.messages.UploadMedia => stored(q.media, i.to_i64() + 1) } }
+    assert d.asked<tl.rpc.messages.SendMultiMedia>() is .Some((_, q)) && is_paper(q.send_as())
+    // Where nobody chose, nothing is said.
+    act(mut d) { mut s, mut out => let _ = s.send_text(room, parts.text.plain("Bare"), Link {}, mut out) }
+    assert d.asked<tl.rpc.messages.SendMessage>() is .Some((_, q)) && q.send_as() is .None
+} }
+
+test "a reaction is from the same sender" { provide { parts.text.Shaper.Fixed } {
+    let d = with_choice()
+    choose(mut d, PAPER)
+    d.take(.Updates { account: 0, updates: packet([.UpdateNewChannelMessage(tl.d.UpdateNewChannelMessage { message: .Message(tl.d.Message { id: 5, from_id: .Some(app.fake.peer(1)), peer_id: CLUB.tl(), date: MOMENT, message: tl.Str.of("x") }), pts: 2, pts_count: 1 })]) })
+    act(mut d) { mut s, mut out => s.react(CLUB, 5, .ReactionEmoji(tl.d.ReactionEmoji { emoticon: tl.Str.of("👍") }), false, mut out) }
+    assert store(d).message(CLUB, 5) is .Some(m) && m.reactions() is .Some(r) && r.recent_reactions is .Some(who) && who.len() == 1 && PeerId.of(who[0].peer_id) == PAPER && who[0].is_my()
+    act(mut d) { mut s, mut out => s.react(CLUB, 5, .ReactionEmoji(tl.d.ReactionEmoji { emoticon: tl.Str.of("👍") }), false, mut out) }
+    assert store(d).message(CLUB, 5) is .Some(m) && m.reactions() is .None
+} }

@@ -1,0 +1,140 @@
+namespace net
+
+/// One story of `fixtures/desk.cpp`. Its numbers are those of the original: in the order in which it heard of them.
+struct Story { d: Desk, now: i64 = 1_000_000, ids: Vec<i32> = [], calls: Vec<u32> = [] }
+
+fn Story.number(mut x: Story, id: i32) -> u64 {
+    if x.ids.find_index({ y => y == id }) is .Some(i) { return i + 1 }
+    x.ids.push(id)
+    x.calls.push(0)
+    x.ids.len()
+}
+fn Story.told(mut x: Story) -> str {
+    let r = ""
+    for t in move x.d.take() { match move t {
+        .Send { dc, id, call, after } => {
+            let n = x.number(id)
+            x.calls[n - 1] = std.bytes.load_u32_le(call, 0)
+            r.push(" s$n,$dc,${if after == 0 { 0 } else { x.number(after) }},${std.hash.crc32(call)}")
+        },
+        .Cancel { dc, id } => r.push(" c${x.number(id)},$dc"),
+        .Answer { id, body } => if error_of(body) is .Some(e) { r.push(" e${x.number(id)},${e.code},${e.what}") } else { r.push(" a${x.number(id)}") },
+        .Delayed { id } => r.push(" d${x.number(id)}"),
+        .Home { dc } => r.push(" h$dc"),
+        .NotInited { dc } => r.push(" i$dc"),
+        .LoggedOut { .. } => r.push(" o"),
+        .Kill { .. } => {},
+    } }
+    r
+}
+
+/// The same requests go out at the same moments, and the same ones hear of an error.
+test "errors are handled as the original does" {
+    provide { std.sys.Host } {
+        let x = Story { d: Desk.new(2) }
+        let line_of: u64 = 0
+        for line in std.sys.Fs.read_text(std.sys.Env.var("DESK") ?? "app/net/fixtures/desk.txt")?.lines() {
+            line_of += 1
+            let w = line.split(" ")
+            let n: Vec<i32> = [(try std.num.parse_i64(t)).ok().unwrap_or(0).to_i32() for t in w]
+            // How many words say what happens. The rest is what the original did.
+            let words: u64 = match w[0] { "N" => 1, "A" => 5, "E" => 4, _ => 2 }
+            let is_busy = false
+            match w[0] {
+                "N" => x = Story { d: Desk.new(2) },
+                "A" => {
+                    let id = 1 + x.ids.len().to_i32()
+                    assert x.number(id) == n[1].to_u64()
+                    x.d.send(id, call(tl.rpc.Ping { ping_id: n[1].to_i64() }), n[2], if n[3] == 0 { 0 } else { x.ids[n[3].to_u64() - 1] }, if n[4] == 1 { .Floods } else { .Nothing })
+                },
+                "D" => {
+                    let id = n[1].to_i64()
+                    let kind = x.calls[id.to_u64() - 1]
+                    let body = if kind == tl.rpc.auth.ExportAuthorization.ID {
+                        Answer.of(tl.auth.ExportedAuthorization { id: id * 11, bytes: std.bytes.of_str("bytes$id") })
+                    } else { Answer.of(true) }
+                    x.d.answer(x.ids[id.to_u64() - 1], body.body.clone(), x.now)
+                },
+                "E" => x.d.answer(x.ids[n[1].to_u64() - 1], Answer.failed(n[2], w[3]).body.clone(), x.now),
+                "T" => {
+                    x.now += n[1].to_i64()
+                    x.d.run(x.now)
+                },
+                "C" => x.d.cancel(x.ids[n[1].to_u64() - 1]),
+                "K" => is_busy = !x.d.close(n[1]),
+                _ => x.d.set_home(n[1]),
+            }
+            let told = x.told()
+            if is_busy { told.push(" busy") }
+            let wanted = ""
+            for t in w[words..] { wanted.push(" $t") }
+            assert "$line_of: ${w[0]}$told" == "$line_of: ${w[0]}$wanted"
+        }
+        assert line_of > 0
+    }
+}
+
+/// The original forgets them.
+test "requests on their way move with the main data centre" {
+    let x = Story { d: Desk.new(2) }
+    x.d.send(1, [1u8, 0, 0, 0])
+    x.d.send(2, [2u8, 0, 0, 0], mtp.download_dc_id(2, 0))
+    x.d.send(3, [3u8, 0, 0, 0])
+    let _ = x.told()
+    x.d.answer(3, Answer.failed(303, "USER_MIGRATE_4").body.clone(), x.now)
+    let told = ""
+    for t in x.d.take() { match t {
+        .Home { dc } => told.push(" home $dc"),
+        .Send { id, dc, .. } => told.push(" $id to $dc"),
+        _ => told.push(" ?"),
+    } }
+    assert told == " home 4 1 to 4 3 to 4"
+}
+
+/// In the original it waits for itself, and everybody else with it.
+test "a sign-in to another data centre that is refused fails" {
+    let x = Story { d: Desk.new(2) }
+    x.d.send(1, [1u8, 0, 0, 0], 4)
+    x.d.answer(1, Answer.failed(401, "AUTH_KEY_UNREGISTERED").body.clone(), x.now)
+    x.d.answer(OWN + 1, Answer.of(tl.auth.ExportedAuthorization { id: 7, bytes: [] }).body.clone(), x.now)
+    let _ = x.d.take()
+    x.d.answer(OWN + 2, Answer.failed(401, "AUTH_KEY_INVALID").body.clone(), x.now)
+    assert x.told() == " e1,401,AUTH_KEY_INVALID"
+    assert x.d.sent.is_empty()
+}
+
+test "a shift without a number is a session with the main data centre" {
+    let d = Desk.new(4)
+    d.send(1, [1], mtp.upload_dc_id(0, 1))
+    assert d.take() == [Todo.Send { dc: mtp.upload_dc_id(4, 1), id: 1, call: [1], after: 0 }]
+    let dc = d.whole(mtp.upload_dc_id(0, 1))
+    assert !d.close(dc)
+    d.cancel(1)
+    assert d.close(dc)
+    assert d.take() == [Todo.Cancel { dc: mtp.upload_dc_id(4, 1), id: 1 }, .Kill { dc: mtp.upload_dc_id(4, 1) }]
+}
+
+test "who wants to hear of all errors hears of those that pass too" {
+    for (code, what) in [(500i32, "INTERNAL"), (-503, "Timeout"), (420, "FLOOD_WAIT_9")] {
+        for all in [true, false] {
+            let x = Story { d: Desk.new(2) }
+            assert x.number(1) == 1
+            x.d.send(1, call(tl.rpc.Ping { ping_id: 1 }), 0, 0, if all { .All } else { .Nothing })
+            let _ = x.told()
+            x.d.answer(1, Answer.failed(code, what).body.clone(), x.now)
+            assert (x.told() == " e1,$code,$what") == all && (x.d.next_timer() == 0) == all
+        }
+    }
+}
+
+/// Telegram does not trust these data centres. The original asks the main one for a sign-in, and only its server can say no.
+test "nobody signs in to a data centre for copies of files" {
+    for (code, what) in [(401i32, "AUTH_KEY_UNREGISTERED"), (400, "FILE_ID_INVALID")] {
+        let x = Story { d: Desk.new(2) }
+        x.d.send(1, [1u8, 0, 0, 0], mtp.download_dc_id(203, 0))
+        let _ = x.told()
+        x.d.answer(1, Answer.failed(code, what).body.clone(), x.now, true)
+        assert x.told() == " e1,$code,$what"
+        assert x.d.sent.is_empty()
+    }
+}

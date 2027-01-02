@@ -1,0 +1,272 @@
+namespace compose
+
+fn picks(mut d: app.Drive, t: Tool) needs { parts.text.Shaper } {
+    let .Some(m) = here(d).tools else { return assert false }
+    let .Some(i) = m.all.find_index({ x => x == t }) else { return assert false }
+    d.say(.Compose(at(), .Picked(i)))
+}
+fn holds(mut d: app.Drive, key: str, shift: bool = false) needs { parts.text.Shaper } { d.say(.Compose(at(), .Field(.Key { key: .Char { ch: key.byte(0).to_u32() }, mods: ui.Mods { cmd: true, shift } }))) }
+/// Selects these bytes and asks for the menu there.
+fn asks_for_menu(mut d: app.Drive, from: u64, to: u64) needs { parts.text.Shaper } {
+    d.s.open[0].field.field.from = from
+    d.s.open[0].field.field.to = to
+    d.s.open[0].field.open_tools(10.0, 10.0, TOOLS, mut d.s.out)
+}
+fn marks(d: app.Drive) -> str { std.text.join(["${m.from}-${m.to} ${m.kind}${if m.data.is_empty() { "" } else { " ${m.data}" }}" for m in here(d).field.text.marks], ", ").replace("Kind.", "") }
+/// The rows of the menu that can be chosen.
+fn can_do(d: app.Drive) -> str {
+    let .Some(m) = here(d).tools else { return "" }
+    let out: Vec<str> = []
+    for r in here(d).tool_rows(d.s.pack, m.all) { if r is .Action { label, shortcut, disabled, .. } { if !disabled { out.push("$label $shortcut".trim()) } } }
+    std.text.join(out, "|")
+}
+fn sets_line(mut d: app.Drive, words: str, url: str) {
+    if move std.mem.take(mut d.s.open[0].field.link_card) is .Some(was) {
+        let c = move was
+        c.text.set(words)
+        c.url.set(url)
+        d.s.open[0].field.link_card = .Some(move c)
+    } else { assert false }
+}
+
+test "the menu of the field cuts, copies and gives a style" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    asks_for_menu(mut d, 0, 0)
+    // Nothing is there yet but a link can be made.
+    std.test.assert_eq("empty", can_do(d), "Paste ⌘V|Formatting")
+    picks(mut d, .Formats)
+    std.test.assert_eq("empty formats", can_do(d), "Create link ⌘K")
+    d.say(.Compose(at(), .Away))
+    assert here(d).tools is .None && here(d).field.focus
+    write(mut d, "Hello Ann")
+    asks_for_menu(mut d, 6, 9)
+    std.test.assert_eq("menu", can_do(d), "Cut ⌘X|Copy ⌘C|Paste ⌘V|Formatting|Select All ⌘A")
+    picks(mut d, .Formats)
+    std.test.assert_eq("formats", can_do(d), "Bold ⌘B|Italic ⌘I|Underline ⌘U|Strikethrough ⇧⌘X|Quote ⇧⌘.|Monospace ⇧⌘M|Spoiler ⇧⌘P|Create link ⌘K|Date ⇧⌘D")
+    // The arrows go over what cannot be chosen.
+    d.say(.Compose(at(), .Reached { is_down: false }))
+    assert here(d).tools is .Some(m) && m.state.highlighted == .Some(9)
+    picks(mut d, .Bold)
+    assert here(d).tools is .None && here(d).field.focus && marks(d) == "6-9 Bold" && draft(d, 2) == "Hello Ann"
+    asks_for_menu(mut d, 0, 9)
+    picks(mut d, .Formats)
+    assert can_do(d).ends_with("Clear formatting ⇧⌘N")
+    picks(mut d, .Clear)
+    assert marks(d) == ""
+    asks_for_menu(mut d, 5, 9)
+    picks(mut d, .Cut)
+    assert text(d) == "Hello" && d.s.out.effects.any({ e => match e { .Copy { what, .. } => what.text == " Ann", _ => false } })
+    asks_for_menu(mut d, 5, 5)
+    picks(mut d, .All)
+    assert here(d).field.span() == (0, 5)
+} }
+
+fn bar_rows(d: app.Drive, focus: app.Win) -> Vec<(u64, str, bool)> { [(id, "$title ${if mods.shift { "+" } else { "" }}$key", on) for r in d.s.menus(.Some(focus))[1].rows if r is .Item { id, title, key, mods, on, .. }] }
+test "the menu bar styles the field of the window that has the keyboard" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    write(mut d, "Hello")
+    let now = bar_rows(d, .Main)
+    std.test.assert_eq("rows", std.text.join([x.1.clone() for x in now], "|"), "Bold b|Italic i|Underline u|Strikethrough +x|Quote +.|Monospace +m|Clear formatting +n")
+    assert now.all({ x => x.2 }) && bar_rows(d, .Chat(7)).all({ x => !x.2 })
+    d.s.open[0].field.field.from = 0
+    d.take(.Picked(now[0].0))
+    d.take(.Picked(now[3].0))
+    assert marks(d) == "0-5 Bold, 0-5 Strike"
+    d.take(.Picked(now[6].0))
+    assert marks(d) == ""
+    // The keyboard is somewhere else.
+    d.say(.Compose(at(), .Field(.Blur)))
+    assert bar_rows(d, .Main).all({ x => !x.2 })
+} }
+
+test "a link is made of the selected words, and changed" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    write(mut d, "See our big page now")
+    d.s.open[0].field.field.from = 8
+    d.s.open[0].field.field.to = 16
+    holds(mut d, "k")
+    assert here(d).link_card is .Some(c) && c.is_new && c.text.value == "big page" && c.url.value == ""
+    // Files in the clipboard are not for the chat now.
+    assert here(d).wants_address()
+    d.take(.Taken { at: at(), what: mac.Copied { files: ["/a.png"] }, is_plain: true })
+    assert here(d).link_card is .Some(c) && !c.waits && c.url.value == "" && text(d) == "See our big page now"
+    d.say(.Compose(at(), .Card(.Done)))
+    assert here(d).link_card is .Some(c) && c.has_no_url && !c.has_no_text
+    sets_line(mut d, "", "example.com")
+    d.say(.Compose(at(), .Card(.Done)))
+    assert here(d).link_card is .Some(c) && c.has_no_text && !c.has_no_url
+    sets_line(mut d, "big page", " example.com/a ")
+    d.say(.Compose(at(), .Card(.Done)))
+    assert here(d).link_card is .None && here(d).field.focus
+    std.test.assert_eq("made", marks(d), "8-16 Link http://example.com/a")
+
+    // Again, with other words. The styles of those that stay are kept.
+    d.s.open[0].field.field.from = 8
+    d.s.open[0].field.field.to = 11
+    holds(mut d, "b")
+    asks_for_menu(mut d, 12, 14)
+    picks(mut d, .Formats)
+    assert can_do(d).contains("Edit link")
+    picks(mut d, .Link)
+    assert here(d).link_card is .Some(c) && !c.is_new && c.text.value == "big page" && c.url.value == "http://example.com/a" && !c.waits
+    sets_line(mut d, "big new page", "tg://settings")
+    d.say(.Compose(at(), .Card(.Done)))
+    std.test.assert_eq("changed", marks(d), "8-20 Link tg://settings, 8-11 Bold")
+    assert text(d) == "See our big new page now"
+    enter(mut d)
+    assert d.answer { q: tl.rpc.messages.SendMessage =>
+        assert (q.entities ?? []).any({ e => e is .MessageEntityTextUrl(x) && x.url.shown() == "tg://settings" && x.offset == 8 && x.length == 12 })
+        short(1500, 2)
+    }
+} }
+
+test "a copied address is there already, and closing the box changes nothing" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    holds(mut d, "k")
+    d.take(.Taken { at: at(), what: mac.Copied { text: " https://example.com/x\n" }, is_plain: true })
+    assert here(d).link_card is .Some(c) && c.url.value == "https://example.com/x" && c.is_new
+    d.say(.Compose(at(), .Card(.Closed)))
+    assert here(d).link_card is .None && text(d) == "" && here(d).field.focus
+    holds(mut d, "k")
+    d.take(.Taken { at: at(), what: mac.Copied { text: "example.com" }, is_plain: true })
+    assert here(d).link_card is .Some(c) && c.url.value == ""
+    // Without a selection the words come at the caret.
+    sets_line(mut d, "here", "example.com")
+    d.say(.Compose(at(), .Card(.Done)))
+    assert text(d) == "here " && marks(d) == "0-4 Link http://example.com"
+} }
+
+fn names_code(mut d: app.Drive, t: str) {
+    if move std.mem.take(mut d.s.open[0].field.code_card) is .Some(was) {
+        let c = move was
+        c.name.set(t)
+        d.s.open[0].field.code_card = .Some(move c)
+    } else { assert false }
+}
+test "the language of a block of code" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    write(mut d, "let a = 1")
+    d.say(.Compose(at(), .Field(.Key { key: .Enter, mods: ui.Mods { shift: true } })))
+    write(mut d, "let b = 2")
+    holds(mut d, "a")
+    holds(mut d, "m", true)
+    assert marks(d) == "0-19 Pre"
+    d.s.open[0].field.open_code(0, "", mut d.s.out)
+    for bad in ["c sharp", "é"] {
+        names_code(mut d, bad)
+        d.say(.Compose(at(), .Card(.Done)))
+        assert here(d).code_card is .Some(c) && c.is_wrong
+    }
+    names_code(mut d, " c++ ")
+    d.say(.Compose(at(), .Card(.Done)))
+    assert here(d).code_card is .None && marks(d) == "0-19 Pre c++" && here(d).field.focus
+} }
+
+test "a date is given to the selected words, and goes out with them" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    // Thursday, 2026-12-31, 14:07
+    d.s.out.date = 1798726020
+    write(mut d, "See you tomorrow")
+    d.s.open[0].field.field.from = 8
+    asks_for_menu(mut d, 8, 16)
+    picks(mut d, .Formats)
+    picks(mut d, .Date)
+    // Noon of today, and nothing goes out.
+    d.say(.Schedule(at(), .Month(.Pick { day: std.time.Date { year: 2027, month: 1, day: 1 } })))
+    d.say(.Schedule(at(), .Done { has_cmd: false }))
+    std.test.assert_eq("made", marks(d), "8-16 Date { at: 1798804800, flags: 0 }")
+    assert here(d).field.focus && draft(d, 2) == "See you tomorrow" && d.asked<tl.rpc.messages.SendMessage>() is .None
+    // From inside of it the box has the same moment. A day long gone can be chosen.
+    asks_for_menu(mut d, 10, 10)
+    picks(mut d, .Formats)
+    std.test.assert_eq("in a date", can_do(d), "Edit link ⌘K|Date ⇧⌘D")
+    picks(mut d, .Date)
+    d.say(.Schedule(at(), .Month(.Pick { day: std.time.Date { year: 1999, month: 12, day: 31 } })))
+    d.say(.Schedule(at(), .Done { has_cmd: false }))
+    std.test.assert_eq("changed", marks(d), "8-16 Date { at: 946641600, flags: 0 }")
+    // Closing the box changes nothing.
+    holds(mut d, "d", true)
+    d.say(.Schedule(at(), .Closed))
+    std.test.assert_eq("closed", marks(d), "8-16 Date { at: 946641600, flags: 0 }")
+    enter(mut d)
+    assert d.answer { q: tl.rpc.messages.SendMessage =>
+        assert q.schedule_date is .None && (q.entities ?? []).any({ e => e is .MessageEntityFormattedDate(x) && x.date == 946641600 && x.flags == 0 && x.offset == 8 && x.length == 8 })
+        short(1500, 2)
+    }
+} }
+
+/// `ui` tells a box of ours that the keyboard has gone only with the next event, so the loop looks for itself.
+test "only what has the keyboard shows a caret" { provide { std.sys.Clock.Live, ui.WindowHost, parts.text.Shaper.Live } {
+    let d = opened()
+    defer d.close()
+    let _ = d.turn()
+    let _ = d.turn()
+    assert here(d).field.focus
+    // The program gives the keyboard to another field.
+    d.say(.Search(at(), .Inside(.Open { room: data.Room.whole(person(2)) })))
+    for _ in 0..3 { let _ = d.turn() }
+    assert !here(d).field.focus
+    d.say(.Compose(at(), .Focus))
+    for _ in 0..3 { let _ = d.turn() }
+    assert here(d).field.focus
+    // A box takes it, and gives it back.
+    holds(mut d, "k")
+    for _ in 0..3 { let _ = d.turn() }
+    assert here(d).link_card is .Some(_) && !here(d).field.focus
+    d.say(.Compose(at(), .Card(.Closed)))
+    for _ in 0..3 { let _ = d.turn() }
+    assert here(d).field.focus
+    // Who knows it already hears nothing.
+    assert !d.s.tell_fields(.Main, field_id(), true, false)
+    d.typed(.Main, "ok")
+    assert text(d) == "ok"
+} }
+
+test "how the menu of the field and its boxes look" { provide { std.sys.Clock.Live, ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+    let d = opened()
+    defer d.close()
+    write(mut d, "The plan for the summer is on our page now")
+    // A right click takes the word under the pointer.
+    let .Some((x, y)) = d.middle(.Main, field_id()) else { return assert false }
+    d.click(.Main, x - 130, y, 1 << 16)
+    assert here(d).tools is .Some(_) && here(d).field.from != here(d).field.to
+    d.save(.Main, "format-menu")
+    picks(mut d, .Formats)
+    d.save(.Main, "formats")
+    d.light()
+    d.save(.Main, "formats-light")
+    d.say(.Compose(at(), .Away))
+    d.s.open[0].field.field.from = 30
+    d.s.open[0].field.field.to = 38
+    holds(mut d, "k")
+    d.save(.Main, "link-box-light")
+    // Typed with the keyboard, which the box has.
+    d.typed(.Main, "nothing")
+    assert here(d).link_card is .Some(c) && c.url.value == "nothing"
+    let panel = ui.Id.root().child("window").child("link").child("center").child("middle").child("panel")
+    assert d.press(.Main, panel.child("buttons").child("yes"))
+    assert here(d).link_card is .Some(c) && c.has_no_url
+    d.light(false)
+    d.save(.Main, "link-box")
+    assert d.press(.Main, panel.child("buttons").child("no")) && here(d).link_card is .None
+    d.typed(.Main, "x")
+    assert text(d).contains("x")
+    d.s.open[0].field.open_code(0, "swift", mut d.s.out)
+    d.save(.Main, "code-box")
+    // No more than fits.
+    d.typed(.Main, "a23456789012345678901234567890123456")
+    assert here(d).code_card is .Some(c) && c.name.value == "a2345678901234567890123456789012"
+    d.say(.Compose(at(), .Card(.Closed)))
+    d.s.open[0].field.field.from = 0
+    d.s.open[0].field.field.to = 3
+    holds(mut d, "d", true)
+    d.save(.Main, "date-box")
+    d.light()
+    d.typed(.Main, "77")
+    d.key(.Main, 13)
+    d.save(.Main, "date-box-light")
+    d.typed(.Main, "930")
+    d.key(.Main, 13)
+    assert marks(d).starts_with("0-3 Date") && here(d).field.focus
+    d.save(.Main, "date-in-text")
+} }

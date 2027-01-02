@@ -1,0 +1,255 @@
+namespace chatlist
+
+const DOWN: i32 = ui.engine.HOST_KEY_DOWN
+const UP: i32 = ui.engine.HOST_KEY_UP
+/// The middle of the strip.
+const TABS_Y: i32 = app.TOP + 62
+
+fn known_input(p: i64) -> tl.InputPeer { .InputPeerUser(tl.d.InputPeerUser { user_id: p, access_hash: p * 7 }) }
+fn named(id: i32, title: str, chats: Vec<i64>, pinned: Vec<i64> = []) -> tl.DialogFilter {
+    .DialogFilter(tl.d.DialogFilter { flags: 0, id, title: tl.TextWithEntities { text: tl.Str.of(title), entities: [] }, emoticon: .Some(tl.Str.of("")), pinned_peers: [known_input(p) for p in pinned], include_peers: [known_input(p) for p in chats], exclude_peers: [] })
+}
+/// 20 chats, and work: 1 to 4, friends: 5, 7 and 9, nobody. The tabs are above the list.
+fn with_tabs(more: Vec<tl.DialogFilter> = []) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(20)
+    d.say(.Folders(at(), .Moved { is_at_side: false }))
+    refolder(mut d, [named(2, "Work", [2, 3, 4], [1]), named(3, "Friends", [5, 7, 9]), named(4, "Nobody", [])], more)
+    d
+}
+fn refolder(mut d: app.Drive, all: Vec<tl.DialogFilter>, more: Vec<tl.DialogFilter> = []) needs { parts.text.Shaper } {
+    let filters = all.clone()
+    for f in more { filters.push(f.clone()) }
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateDialogFilters, date: 1 }) })
+    let _ = d.answer { _q: tl.rpc.messages.GetDialogFilters => tl.messages.DialogFilters { filters: filters.clone() } }
+}
+/// The names and numbers of the tabs.
+fn strip(d: app.Drive) -> str { std.text.join(["${t.title.text} ${t.waits.count}" for t in d.s.chatlist.tabs], ", ") }
+fn listed(d: app.Drive) -> Vec<u64> { [x.peer.raw for x in d.s.chatlist.shown] }
+/// The middle of a tab from the left.
+fn tab_x(d: app.Drive, i: u64) -> i32 {
+    let left = 0.0 - d.s.chatlist.slid
+    for k in 0..i { left += d.s.chatlist.tabs[k].span }
+    (left + d.s.chatlist.tabs[i].span / 2.0).to_i32()
+}
+fn press_tab(mut d: app.Drive, i: u64) needs { ui.WindowHost, parts.text.Shaper } { d.click(.Main, tab_x(d, i), TABS_Y) }
+
+test "tabs: what is in a folder, how much is unread, and a press on the open one goes to the top" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(20)
+    defer d.close()
+    // Without folders there is nothing to choose.
+    assert d.s.chatlist.tabs.is_empty() && d.s.chatlist.strip_height() == 0.0
+    d.say(.Folders(at(), .Moved { is_at_side: false }))
+    refolder(mut d, [named(2, "Work", [2, 3, 4], [1]), named(3, "Friends", [5, 7, 9]), named(4, "Nobody", [])])
+    // Every third chat has something new.
+    assert strip(d) == "All 7, Work 2, Friends 1, Nobody 0"
+    d.save(.Main, "tabs-dark")
+    press_tab(mut d, 1)
+    assert d.s.chatlist.folder == 2 && listed(d) == [1, 2, 3, 4] && open(d) == 0
+    assert d.s.chatlist.shown[0].row.is_pinned && !d.s.chatlist.shown[1].row.is_pinned
+    d.save(.Main, "folder-dark")
+    press_tab(mut d, 3)
+    assert d.s.chatlist.folder == 4 && listed(d).is_empty()
+    d.save(.Main, "folder-empty-dark")
+    press_tab(mut d, 0)
+    d.wheel(.Main, 100, 300, 400)
+    assert d.s.chatlist.folder == 0 && d.s.chatlist.scroll > 0.0
+    press_tab(mut d, 0)
+    assert d.s.chatlist.scroll == 0.0
+    d.light()
+    d.save(.Main, "tabs-light")
+    // A chat of the folder is read, one is muted.
+    d.say(.Chatlist(at(), .Did { peer: person(1), deed: .Read }))
+    d.say(.Chatlist(at(), .Did { peer: person(7), deed: .MuteForever }))
+    assert strip(d) == "All 6, Work 1, Friends 1, Nobody 0" && d.s.chatlist.tabs[2].waits.is_muted && !d.s.chatlist.tabs[1].waits.is_muted
+    d.save(.Main, "tabs-muted-light")
+} }
+
+test "keys go from folder to folder, and Escape to the first one" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = with_tabs()
+    defer d.close()
+    d.key(.Main, 0x32, app.CTRL)
+    assert d.s.chatlist.folder == 2
+    // The last key is for the last folder, and so is a number that is too high.
+    d.key(.Main, 0x38, app.CTRL)
+    assert d.s.chatlist.folder == 4
+    d.key(.Main, DOWN, app.CTRL | app.SHIFT)
+    assert d.s.chatlist.folder == 4
+    d.key(.Main, UP, app.CTRL | app.SHIFT)
+    assert d.s.chatlist.folder == 3
+    d.key(.Main, 0x36, app.CTRL)
+    assert d.s.chatlist.folder == 4
+    d.key(.Main, 0x31, app.CTRL)
+    assert d.s.chatlist.folder == 0
+    d.key(.Main, UP, app.CTRL | app.SHIFT)
+    assert d.s.chatlist.folder == 0
+    d.key(.Main, DOWN, app.CTRL | app.SHIFT)
+    assert d.s.chatlist.folder == 2
+    // Its own pin, and no other chat has a number.
+    d.key(.Main, 0x32, app.CMD)
+    assert open(d) == 0
+    d.key(.Main, 0x31, app.CMD)
+    assert open(d) == 1
+    // The next chat is the next one of the folder. Escape closes the chat first.
+    d.key(.Main, DOWN, app.OPT)
+    assert open(d) == 2
+    d.key(.Main, 27)
+    assert d.s.chatlist.folder == 2 && open(d) == 0
+    d.key(.Main, 27)
+    assert d.s.chatlist.folder == 0
+    // Also out of an empty one.
+    d.key(.Main, 0x34, app.CTRL)
+    assert d.s.chatlist.folder == 4
+    d.key(.Main, 27)
+    assert d.s.chatlist.folder == 0
+} }
+
+test "the archive belongs to all chats" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_tabs()
+    defer d.close()
+    archived(mut d, [3, 7])
+    // It has no row in a folder, but its chats have.
+    assert strip(d) == "All 6, Work 2, Friends 1, Nobody 0"
+    press_tab(mut d, 1)
+    assert listed(d) == [1, 2, 3, 4]
+    d.key(.Main, 0x39, app.CMD)
+    assert d.s.chatlist.is_archive && d.s.chatlist.folder == 0 && listed(d) == [3, 7]
+    d.save(.Main, "tabs-archive-dark")
+    press_tab(mut d, 0)
+    assert !d.s.chatlist.is_archive && listed(d)[0] == data.ARCHIVE.raw
+    d.key(.Main, 0x39, app.CMD)
+    press_tab(mut d, 2)
+    assert !d.s.chatlist.is_archive && d.s.chatlist.folder == 3 && listed(d) == [5, 7, 9]
+    // The thin row is not there either.
+    d.say(.Chatlist(at(), .Folder(0)))
+    d.say(.Chatlist(at(), .Did { peer: data.ARCHIVE, deed: .Narrow }))
+    assert d.s.chatlist.has_band(store(d))
+    press_tab(mut d, 1)
+    assert !d.s.chatlist.has_band(store(d)) && listed(d) == [1, 2, 3, 4]
+} }
+
+test "folders come and go while one is open" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = with_tabs()
+    defer d.close()
+    press_tab(mut d, 1)
+    refolder(mut d, [named(2, "Office", [2, 9]), named(3, "Friends", [5])])
+    assert d.s.chatlist.folder == 2 && listed(d) == [2, 9] && strip(d) == "All 7, Office 0, Friends 0"
+    refolder(mut d, [named(3, "Friends", [5])])
+    assert d.s.chatlist.folder == 0 && listed(d)[0] == 1
+    press_tab(mut d, 1)
+    refolder(mut d, [])
+    assert d.s.chatlist.folder == 0 && d.s.chatlist.tabs.is_empty() && listed(d)[0] == 1
+} }
+
+test "rows that the pointer holds follow the folder" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = with_tabs()
+    defer d.close()
+    press_tab(mut d, 1)
+    d.point(.Main, 100, 200)
+    assert d.s.chatlist.held.len() == 4
+    refolder(mut d, [named(2, "Work", [2, 4, 9]), named(3, "Friends", [])])
+    // A new one comes on top until the pointer rests.
+    assert listed(d) == [9, 2, 4]
+    d.wait(3000)
+    assert listed(d) == [2, 4, 9]
+    press_tab(mut d, 0)
+    assert listed(d).len() > 5
+} }
+
+test "a pin of a folder, and too many of them" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = with_tabs()
+    defer d.close()
+    press_tab(mut d, 1)
+    let (s, now) = (store(d), d.s.out.date)
+    assert deeds(s, person(1), now, 2).contains(.Unpin) && deeds(s, person(1), now).contains(.Pin) && deeds(s, person(3), now, 2).contains(.Pin)
+    d.say(.Chatlist(at(), .Did { peer: person(3), deed: .Pin }))
+    assert listed(d) == [3, 1, 2, 4] && pins(d).is_empty()
+    assert d.asked<tl.rpc.messages.UpdateDialogFilter>().is_some() && d.asked<tl.rpc.messages.ToggleDialogPin>().is_none()
+    d.say(.Chatlist(at(), .Did { peer: person(1), deed: .Unpin }))
+    assert listed(d) == [3, 1, 2, 4] && !d.s.chatlist.shown[1].row.is_pinned
+    // The folder names as many chats as it may, and this one is in it by a rule.
+    d.s.accounts[0].data.config.values = Map.new<str, tl.JSONValue>()
+    let _ = d.s.accounts[0].data.config.values.insert("dialog_filters_chats_limit_default", app.fake.json_number(4.0))
+    d.say(.Chatlist(at(), .Did { peer: person(6), deed: .Pin }))
+    assert d.s.chatlist.full == .FolderPins && Full.FolderPins.text(store(d), d.s.pack).contains(" 4 ") && listed(d) == [3, 1, 2, 4]
+} }
+
+test "more folders than there is room for, and more than there may be" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let more = [named(i, "Folder $i", [i.to_i64()]) for i in 5i32..13]
+    more[0] = named(5, "WWWWWWWWWWWW", [1, 4, 7])
+    more[1] = named(6, "👩‍👩‍👧‍👦👩‍👩‍👧‍👦👩‍👩‍👧‍👦", [2])
+    more[2] = named(7, "עבודה", [3])
+    let d = with_tabs(more)
+    defer d.close()
+    let width = d.s.shell.side_size(d.s.out).w
+    assert d.s.chatlist.tabs.len() == 12 && d.s.chatlist.tabs_span() > width
+    // Without Premium there may be ten.
+    assert !d.s.chatlist.tabs[10].is_locked && d.s.chatlist.tabs[11].is_locked
+    d.save(.Main, "tabs-many-dark")
+    d.wheel(.Main, 100, TABS_Y, 60)
+    assert d.s.chatlist.slid == 60.0 && d.s.chatlist.scroll == 0.0
+    d.wheel(.Main, 100, TABS_Y, 9000)
+    assert d.s.chatlist.slid == d.s.chatlist.tabs_span() - width
+    d.save(.Main, "tabs-many-end-dark")
+    press_tab(mut d, 11)
+    assert d.s.chatlist.folder == 0
+    // The last one has a lock, so its key does nothing.
+    d.key(.Main, 0x38, app.CTRL)
+    assert d.s.chatlist.folder == 0
+    press_tab(mut d, 10)
+    assert d.s.chatlist.folder == 11 && listed(d) == [11]
+    d.key(.Main, DOWN, app.CTRL | app.SHIFT)
+    assert d.s.chatlist.folder == 11
+    // The keys bring the tab with them.
+    d.key(.Main, 0x32, app.CTRL)
+    assert d.s.chatlist.folder == 2 && tab_x(d, 1) > 0 && d.s.chatlist.slid < 60.0
+    d.key(.Main, 0x37, app.CTRL)
+    assert d.s.chatlist.folder == 7 && tab_x(d, 6) > 0 && tab_x(d, 6) < width.to_i32()
+    d.save(.Main, "tabs-many-middle-dark")
+} }
+
+test "with Premium the order is that of the person, and the first folder is shown" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = app.Drive.with_chats(20)
+    defer d.close()
+    let me = store(d).me
+    d.s.accounts[0].data.put_person(data.Peer { id: me, name: "Me", access_hash: 0, about: data.About { is_premium: true } })
+    d.s.chatlist = State {}
+    d.s.accounts[0].data.folders.is_loaded = false
+    refolder(mut d, [named(3, "Friends", [5, 7]), .DialogFilterDefault, named(2, "Work", [1])])
+    assert strip(d) == "Friends 1, All chats 7, Work 1" && d.s.chatlist.folder == 3
+    d.key(.Main, 0x32, app.CTRL)
+    assert d.s.chatlist.folder == 0
+    d.key(.Main, 27)
+    assert d.s.chatlist.folder == 3
+} }
+
+fn labelled(x: folders.Labels) -> app.Msg { .Folders(at(), .Labelled(x)) }
+test "tabs with names, icons or both" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_tabs()
+    defer d.close()
+    // The first widths are those of a window that is not there yet.
+    d.save(.Main, "names-dark")
+    let widths = [t.span for t in d.s.chatlist.tabs]
+    d.say(labelled(.Names))
+    let _ = d.turn()
+    assert [t.span for t in d.s.chatlist.tabs] == widths && d.s.chatlist.tabs[1].symbol == ""
+    d.say(labelled(.Both))
+    let _ = d.turn()
+    d.save(.Main, "icons-and-names-dark")
+    assert [t.symbol.clone() for t in d.s.chatlist.tabs] == ["bubble.left.and.bubble.right.fill", "folder.fill", "folder.fill", "folder.fill"]
+    for i in 0..4 { assert d.s.chatlist.tabs[i].span == widths[i] + ICON + GAP }
+    // They are as easy to press as before.
+    press_tab(mut d, 2)
+    assert d.s.chatlist.folder == 3
+    d.say(labelled(.Icons))
+    let _ = d.turn()
+    d.save(.Main, "icons-dark")
+    // Without a number it is just the icon.
+    assert d.s.chatlist.tabs[3].span == ICON + PAD * 2.0
+    press_tab(mut d, 1)
+    assert d.s.chatlist.folder == 2
+    d.light()
+    d.save(.Main, "icons-light")
+    // Another icon, from another device.
+    refolder(mut d, [.DialogFilter(tl.d.DialogFilter { flags: 0, id: 2, title: tl.TextWithEntities { text: tl.Str.of("Work"), entities: [] }, emoticon: .Some(tl.Str.of("💼")), pinned_peers: [], include_peers: [known_input(2)], exclude_peers: [] })])
+    assert d.s.chatlist.tabs[1].symbol == "briefcase.fill"
+} }

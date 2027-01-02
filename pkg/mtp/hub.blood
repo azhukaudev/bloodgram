@@ -1,0 +1,121 @@
+/// What stands between the threads: one lock around everything they share, and a list of work for each of them.
+namespace mtp
+
+/// Calls the program's main thread: it has to call `Sessions.next_event` soon, until nothing is left. Comes from any
+/// thread, and not again before the main thread took the first event. `sessions` is the number from `Sessions.new`.
+pub shareable service MainThread {
+    /// `QCoreApplication::postEvent`
+    fn notify(sessions: u64)
+}
+
+/// What a thread has to do next, in the order asked.
+pub enum Task {
+    /// A new worker for the session with the number `session`.
+    Begin { session: u64, worker: Worker }
+    Do { worker: u64, job: Job }
+    /// The socket could not even start. `child` is `Crew.child` of that time.
+    NotOpened { worker: u64, link: u64, lane: u64, child: u64 }
+    /// The answer of the system. `proxy` is `.None` if it had none.
+    Found { lookup: u64, proxy: Option<ProxyData>, ips: Vec<str> }
+    /// For a stream of a proxy of type "Web".
+    Stream { wire: u64, news: StreamNews }
+}
+
+/// The thread of a worker, and the number of its session.
+@derive(Copy)
+struct Home { place: u64, session: u64 }
+
+pub struct Hub {
+    pub net: Net
+    /// By the number of the session: a killed session and a new one of the same data centre can be here together.
+    data: Flat<SessionData> = Flat.new<SessionData>()
+    /// By the number of the worker.
+    homes: Flat<Home> = Flat.new<Home>()
+    /// Workers that no thread has yet.
+    born: Vec<Worker> = []
+    /// By place of the thread, see `place_of`.
+    inboxes: Vec<Vec<Task>> = []
+    main: Vec<Post> = []
+    /// For `MainThread.notify`.
+    number: u64
+    main_called: bool = false
+    closing: bool = false
+}
+
+/// `file_threads` is an even number, see `file_threads_for`.
+pub fn Hub.new(move net: Net, file_threads: u64, number: u64) -> Hub requires file_threads > 0 && file_threads % 2 == 0 {
+    let h = Hub { net: move net, number }
+    for _ in 0..FILE_PLACES + file_threads { h.inboxes.push(Vec.new<Task>()) }
+    h
+}
+
+const MAIN_PLACE: u64 = 0
+const OTHER_PLACE: u64 = 1
+const FILE_PLACES: u64 = 2
+
+/// `cores` is `QThread::idealThreadCount()`.
+pub fn file_threads_for(cores: u64) -> u64 { 2 * std.num.max(cores / 2, 1) }
+
+/// `getThreadForDc`: where the thread of a session is in the list of threads.
+fn place_of(dc: i32, file_threads: u64) -> u64 {
+    if dc == bare_dc_id(dc) { return MAIN_PLACE }
+    let upload = is_upload_dc_id(dc)
+    if !upload && !is_download_dc_id(dc) { return OTHER_PLACE }
+    let shift = dc_id_shift(dc) - (if upload { BASE_UPLOAD_DC_SHIFT } else { BASE_DOWNLOAD_DC_SHIFT })
+    let index = (shift + bare_dc_id(dc)).to_u64() % file_threads
+    if index >= file_threads / 2 { index = (file_threads - 1) - (index - file_threads / 2) }
+    if upload { index = (index + file_threads / 2) % file_threads }
+    FILE_PLACES + index
+}
+
+/// The original names a file thread after its first session.
+fn thread_name(place: u64, dc: i32) -> str {
+    if place == MAIN_PLACE { return "MTP Main Session" }
+    if place == OTHER_PLACE { return "MTP Other Session" }
+    "MTP ${if is_upload_dc_id(dc) { "Upload" } else { "Download" }} Session (${place - FILE_PLACES})"
+}
+
+/// Who has to look at its list.
+struct Routed { places: Vec<u64>, call_main: Option<u64> }
+
+/// Gives every post to its thread. Whoever changed something calls this before it lets go of the lock.
+fn Hub.route(mut h: Hub, u: UnixTime) -> Routed {
+    let r = Routed { places: [], call_main: .None }
+    let born = std.mem.replace(mut h.born, Vec.new<Worker>())
+    for w in move born {
+        let .Some(i) = h.homes.find(w.id) else { continue }
+        let home = h.homes.values[i]
+        h.inboxes[home.place].push(.Begin { session: home.session, worker: move w })
+        if !r.places.contains(home.place) { r.places.push(home.place) }
+    }
+    let posts = std.mem.replace(mut h.net.posts, Vec.new<Post>())
+    for p in move posts {
+        match move p {
+            .Work { worker, job, .. } => {
+                let .Some(i) = h.homes.find(worker) else { continue }
+                let place = h.homes.values[i].place
+                h.inboxes[place].push(.Do { worker, job: move job })
+                if !r.places.contains(place) { r.places.push(place) }
+            },
+            other => h.main.push(move other),
+        }
+    }
+    if u.take_changed() { h.main.push(.TimeChanged) }
+    if !h.main.is_empty() && !h.main_called {
+        h.main_called = true
+        r.call_main = .Some(h.number)
+    }
+    r
+}
+
+/// The worker is gone. What its session leaves goes with the last of its workers.
+fn Hub.forget_worker(mut h: Hub, worker: u64) {
+    if h.homes.take(worker) is .Some(home) { h.drop_unused(home.session) }
+}
+
+fn Hub.drop_unused(mut h: Hub, session: u64) {
+    let .Some(i) = h.data.find(session) else { return }
+    if !h.data.values[i].closed { return }
+    for x in h.homes.values { if x.session == session { return } }
+    let _ = h.data.take_at(i)
+}

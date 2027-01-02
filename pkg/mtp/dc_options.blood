@@ -1,0 +1,174 @@
+/// The part of mtproto/mtproto_dc_options.cpp that a session asks: addresses and keys of data centres.
+namespace mtp
+
+@derive(Copy, Eq)
+pub enum DcType { Regular, Temporary, MediaCluster, Cdn }
+
+pub const OPTION_IPV6: u32 = 1
+pub const OPTION_MEDIA_ONLY: u32 = 2
+pub const OPTION_TCPO_ONLY: u32 = 4
+pub const OPTION_CDN: u32 = 8
+pub const OPTION_STATIC: u32 = 16
+pub const OPTION_SECRET: u32 = 1024
+
+pub struct Endpoint { pub flags: u32, pub ip: str, pub port: i32, pub secret: Vec<u8> }
+
+pub struct DcOptions {
+    /// By data centre, in the order they came.
+    pub endpoints: Flat<Vec<Endpoint>>
+    pub keys: Vec<RsaPublicKey>
+    pub cdn_keys: Flat<Vec<RsaPublicKey>>
+}
+
+pub fn DcOptions.new() -> DcOptions {
+    DcOptions { endpoints: Flat.new<Vec<Endpoint>>(), keys: [], cdn_keys: Flat.new<Vec<RsaPublicKey>>() }
+}
+
+/// `kPublicRSAKeys` and `kTestPublicRSAKeys`, one each.
+const PUBLIC_KEY: str = """
+-----BEGIN RSA PUBLIC KEY-----
+MIIBCgKCAQEA6LszBcC1LGzyr992NzE0ieY+BSaOW622Aa9Bd4ZHLl+TuFQ4lo4g
+5nKaMBwK/BIb9xUfg0Q29/2mgIR6Zr9krM7HjuIcCzFvDtr+L0GQjae9H0pRB2OO
+62cECs5HKhT5DZ98K33vmWiLowc621dQuwKWSQKjWf50XYFw42h21P2KXUGyp2y/
++aEyZ+uVgLLQbRA1dEjSDZ2iGRy12Mk5gpYc397aYp438fsJoHIgJ2lgMv5h7WY9
+t6N/byY9Nw9p21Og3AoXSL2q/2IJ1WRUhebgAdGVMlV1fkuOQoEzR7EdpqtQD9Cs
+5+bfo3Nhmcyvk5ftB0WkJ9z6bNZ7yxrP8wIDAQAB
+-----END RSA PUBLIC KEY-----
+"""
+const TEST_PUBLIC_KEY: str = """
+-----BEGIN RSA PUBLIC KEY-----
+MIIBCgKCAQEAyMEdY1aR+sCR3ZSJrtztKTKqigvO/vBfqACJLZtS7QMgCGXJ6XIR
+yy7mx66W0/sOFa7/1mAZtEoIokDP3ShoqF4fVNb6XeqgQfaUHd8wJpDWHcR2OFwv
+plUUI1PLTktZ9uW2WE23b+ixNwJjJGwBDJPQEQFBE+vfmH0JP503wr5INS1poWg/
+j25sIWeYPHYeOrFp/eXaqhISP6G+q2IeTaWTXpwZj4LzXq5YOpk4bYEQ6mvRq7D1
+aHWfYmlEGepfaYR8Q0YqvvhYtMte3ITnuSJs171+GDqpdKcSwHnd6FudwGO4pcCO
+j4WcDuXc2CTHgH8gFTNhp/Y8/SpDOhvn9QIDAQAB
+-----END RSA PUBLIC KEY-----
+"""
+
+/// `constructFromBuiltIn`: what is known before the server has told its own settings.
+pub fn DcOptions.built_in(is_test_mode: bool) -> DcOptions needs { native.crypto.Sys } fails { native.crypto.CryptoFailed } {
+    let o = DcOptions.new()
+    o.keys.push(RsaPublicKey.from_pem(if is_test_mode { TEST_PUBLIC_KEY } else { PUBLIC_KEY })?)
+    let v4: Vec<(i32, str)> = if is_test_mode { [(1, "149.154.175.10"), (2, "149.154.167.40"), (3, "149.154.175.117")] } else {
+        [(1, "149.154.175.50"), (2, "149.154.167.51"), (2, "95.161.76.100"), (3, "149.154.175.100"), (4, "149.154.167.91"), (5, "149.154.171.5")]
+    }
+    let v6: Vec<(i32, str)> = if is_test_mode {
+        [(1, "2001:0b28:f23d:f001:0000:0000:0000:000e"), (2, "2001:067c:04e8:f002:0000:0000:0000:000e"), (3, "2001:0b28:f23d:f003:0000:0000:0000:000e")]
+    } else {
+        [(1, "2001:0b28:f23d:f001:0000:0000:0000:000a"), (2, "2001:067c:04e8:f002:0000:0000:0000:000a"), (3, "2001:0b28:f23d:f003:0000:0000:0000:000a")
+            (4, "2001:067c:04e8:f004:0000:0000:0000:000a"), (5, "2001:0b28:f23f:f005:0000:0000:0000:000a")]
+    }
+    for (dc, ip) in v4 { let _ = o.add(dc, Endpoint { flags: OPTION_STATIC, ip: ip.clone(), port: 443, secret: [] }) }
+    for (dc, ip) in v6 { let _ = o.add(dc, Endpoint { flags: OPTION_STATIC | OPTION_IPV6, ip: ip.clone(), port: 443, secret: [] }) }
+    o
+}
+
+/// `ApplyOneOption`: false for an address that is there already.
+pub fn DcOptions.add(mut o: DcOptions, dc: i32, move e: Endpoint) -> bool {
+    let _ = o.endpoints.insert(dc_key(dc), Vec.new<Endpoint>())
+    let .Some(i) = o.endpoints.find(dc_key(dc)) else { return false }
+    for x in o.endpoints.values[i] { if x.ip == e.ip && x.port == e.port { return false } }
+    o.endpoints.values[i].push(move e)
+    true
+}
+
+/// `setFromList`: these addresses replace all others. Gives the data centres that have other addresses now.
+pub fn DcOptions.set_from_list(mut o: DcOptions, list: [tl.DcOption]) -> Vec<i32> { o.use_list(list, DcOptions.new()) }
+/// `addFromList`: the same, beside those that are there.
+pub fn DcOptions.add_from_list(mut o: DcOptions, list: [tl.DcOption]) -> Vec<i32> { o.use_list(list, o.clone()) }
+fn DcOptions.use_list(mut o: DcOptions, list: [tl.DcOption], move made: DcOptions) -> Vec<i32> {
+    let changed = Vec.new<i32>()
+    if list.is_empty() { return changed }
+    for x in list {
+        let _ = made.add(x.id, Endpoint {
+            flags: x.flags, ip: x.ip_address.text.clone(), port: x.port, secret: match x.secret { .Some(s) => s.clone(), .None => [] },
+        })
+    }
+    let dcs = Flat.new<()>()
+    for k in o.endpoints.keys { let _ = dcs.insert(k, ()) }
+    for k in made.endpoints.keys { let _ = dcs.insert(k, ()) }
+    for k in dcs.keys { if !same_addresses(o.endpoints_at(k), made.endpoints_at(k)) { changed.push(k.to_u32().to_i32()) } }
+    // The order alone, or other flags, change nothing, as in the original.
+    if !changed.is_empty() { o.endpoints = made.endpoints }
+    changed
+}
+
+fn DcOptions.endpoints_at(o: DcOptions, key: u64) -> Vec<Endpoint> { match o.endpoints.find(key) { .Some(i) => o.endpoints.values[i].clone(), .None => [] } }
+
+fn same_addresses(a: [Endpoint], b: [Endpoint]) -> bool {
+    a.len() == b.len() && a.all({ x => b.any({ y => x.ip == y.ip && x.port == y.port }) })
+}
+
+/// The data centres that are asked for the settings.
+fn DcOptions.config_enum_dc_ids(o: DcOptions) -> Vec<i32> {
+    o.endpoints.keys.map({ k => k.to_u32().to_i32() }).filter({ dc => !is_temporary_dc_id(dc) && !o.is_cdn(dc) })
+}
+
+fn dc_key(dc: i32) -> u64 { dc.to_u32().to_u64() }
+
+/// `DcOptions::ValidateSecret`
+pub fn is_valid_secret(s: [u8]) -> bool {
+    s.is_empty() || s.len() == 16 || (s.len() == 17 && s[0] == 0xdd) || (s.len() >= 21 && s[0] == 0xee)
+}
+
+fn DcOptions.has_flag(o: DcOptions, dc: i32, flag: u32) -> bool {
+    let .Some(i) = o.endpoints.find(dc_key(dc)) else { return false }
+    for e in o.endpoints.values[i] { if e.flags & flag != 0 { return true } }
+    false
+}
+
+/// `computeCdnDcIds` runs after every change, and asks only the first address.
+priv fn DcOptions.is_cdn(o: DcOptions, dc: i32) -> bool {
+    let .Some(i) = o.endpoints.find(dc_key(dc)) else { return false }
+    match o.endpoints.values[i].get_view(0) { .Some(e) => e.flags & OPTION_CDN != 0, .None => false }
+}
+
+pub fn DcOptions.dc_type(o: DcOptions, shifted: i32) -> DcType {
+    let dc = bare_dc_id(shifted)
+    if is_temporary_dc_id(shifted) { return .Temporary }
+    if o.is_cdn(dc) { return .Cdn }
+    if is_media_cluster_dc_id(shifted) && o.has_flag(dc, OPTION_MEDIA_ONLY) { return .MediaCluster }
+    .Regular
+}
+
+pub fn DcOptions.has_cdn_keys(o: DcOptions, dc: i32) -> bool { o.cdn_keys.contains(dc_key(dc)) }
+
+/// The keys that `getDcRSAKey` looks through.
+pub fn DcOptions.keys_for(o: DcOptions, dc: i32) -> [RsaPublicKey] from { o } {
+    match o.cdn_keys.find(dc_key(dc)) { .Some(i) => o.cdn_keys.values[i][..], .None => o.keys[..] }
+}
+
+@derive(Copy, Eq)
+pub enum Protocol { Tcp, Http }
+
+pub struct Route { pub ipv6: bool, pub protocol: Protocol, pub endpoint: Endpoint }
+
+/// `DcOptions::lookup`: IPv4 before IPv6, and in each TCP before HTTP.
+pub fn DcOptions.lookup(o: DcOptions, dc: i32, kind: DcType, through_proxy: bool) -> Vec<Route> {
+    let r = Vec.new<Route>()
+    let .Some(i) = o.endpoints.find(dc_key(dc)) else { return r }
+    for ipv6 in [false, true] {
+        for protocol in [Protocol.Tcp, .Http] {
+            let list = Vec.new<Endpoint>()
+            for e in o.endpoints.values[i] {
+                if kind == .Cdn && e.flags & OPTION_CDN == 0 { continue }
+                if kind != .MediaCluster && e.flags & OPTION_MEDIA_ONLY != 0 { continue }
+                if !is_valid_secret(e.secret) || (e.flags & OPTION_IPV6 != 0) != ipv6 { continue }
+                if protocol == .Http && e.flags & (OPTION_TCPO_ONLY | OPTION_SECRET) != 0 { continue }
+                list.push(e.clone())
+            }
+            if kind == .MediaCluster { list = prefer(move list, OPTION_MEDIA_ONLY) }
+            if through_proxy { list = prefer(move list, OPTION_STATIC) }
+            for e in list { r.push(Route { ipv6, protocol, endpoint: e.clone() }) }
+        }
+    }
+    r
+}
+
+/// `FilterIfHasWithFlag`
+priv fn prefer(move list: Vec<Endpoint>, flag: u32) -> Vec<Endpoint> {
+    let r = Vec.new<Endpoint>()
+    for e in list { if e.flags & flag != 0 { r.push(e.clone()) } }
+    if r.is_empty() { list } else { r }
+}

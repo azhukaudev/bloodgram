@@ -1,0 +1,211 @@
+/// Somebody types, deletes and waits at random, and answers come at random. What we ask the server is compared with what the
+/// original asked, which got the same keys and the same answers at the same time: fixtures/typing.sh records it.
+namespace search
+
+struct Key { at: u64, what: str, text: str = "", call: Vec<u8> = [], body: Vec<u8> = [] }
+struct Call { at: u64, call: Vec<u8> }
+struct Typing { d: app.Drive, now: u64 = 0, last: u64 = 0, calls: Vec<Call> = [] }
+
+fn Typing.new() -> Typing needs { parts.text.Shaper } {
+    let t = Typing { d: app.Drive.with_chats(0) }
+    t.d.s.out.effects.clear()
+    t
+}
+/// Only the requests of this section.
+fn is_ours(call: Vec<u8>) -> bool {
+    let id = std.bytes.load_u32_le(call, 0)
+    id == tl.rpc.messages.SearchGlobal.ID || id == tl.rpc.contacts.Search.ID || is_of_link(call)
+}
+fn is_of_link(call: Vec<u8>) -> bool {
+    let id = std.bytes.load_u32_le(call, 0)
+    id == tl.rpc.contacts.ResolveUsername.ID || id == tl.rpc.channels.GetChannels.ID || id == tl.rpc.channels.GetMessages.ID
+}
+/// At the first letter the original also asks for the next page of the search before, whose results it has dropped. Nobody
+/// looks at the answer, so we do not ask.
+fn is_slip(x: Call, begun: Vec<(u64, str)>) -> bool {
+    if std.bytes.load_u32_le(x.call, 0) != tl.rpc.messages.SearchGlobal.ID { return false }
+    begun.any({ b => x.at < b.0 + NEAR && b.0 < x.at + NEAR && !std.enc.hex_str(x.call).contains(std.enc.hex_str(bytes_of(b.1))) })
+}
+/// A text as the server gets it.
+fn bytes_of(q: str) -> Vec<u8> {
+    let w = tl.Out.new()
+    tl.Str.of(q).write(mut w)
+    std.bytes.Bytes.into_vec(move w.b)
+}
+/// Goes there in steps of the original's clock.
+fn Typing.go(mut t: Typing, at: u64) needs { parts.text.Shaper } {
+    while t.now < at {
+        t.d.wait(10)
+        t.now += 10
+        t.note()
+    }
+}
+fn Typing.note(mut t: Typing) {
+    for e in t.d.s.out.effects { if e is .Ask(a) { if a.ticket > t.last {
+        t.last = a.ticket
+        if is_ours(a.call) { t.calls.push(Call { at: t.now, call: a.call.clone() }) }
+    } } }
+}
+fn Typing.waiting(t: Typing) -> Vec<(u64, Vec<u8>)> {
+    let out: Vec<(u64, Vec<u8>)> = []
+    for e in t.d.s.out.effects { if e is .Ask(a) { if is_ours(a.call) && t.d.s.out.waiting.contains(a.ticket) { out.push((a.ticket, a.call.clone())) } } }
+    out
+}
+fn Typing.act(mut t: Typing, k: Key) needs { parts.text.Shaper } {
+    let q = t.d.s.search.query.clone()
+    match k.what {
+        // Letter by letter, as the original gets it.
+        "text" => for c in k.text.chars() { t.d.say(.Search(app.At {}, .Typed { text: "${t.d.s.search.query}${std.text.from_scalar(c)}" })) },
+        "back" => t.d.say(.Search(app.At {}, .Typed { text: q[..q.floor_char_boundary(q.len() - 1)].clone() })),
+        "leave" => t.d.say(.Search(app.At {}, .Left)),
+        _ => for (ticket, call) in t.waiting() { if call == k.call {
+            t.d.take(.Answer { ticket, answer: net.Answer.new(k.body.clone()) })
+            break
+        } },
+    }
+    t.note()
+}
+
+fn bytes<T: tl.Object>(x: T) -> Vec<u8> {
+    let w = tl.Out.new()
+    x.write(mut w)
+    std.bytes.Bytes.into_vec(move w.b)
+}
+/// "ann" is a channel or a person, and not every post is there.
+fn about_link(mut r: std.rand.Rng, call: Vec<u8>) -> Vec<u8> {
+    let id = std.bytes.load_u32_le(call, 0)
+    let channel = tl.Chat.Channel(tl.d.Channel { flags: tl.d.Channel.BROADCAST, id: 77, access_hash: .Some(539), title: tl.Str.of("Ann"), username: .Some(tl.Str.of("ann")), photo: .ChatPhotoEmpty, date: 1 })
+    if id == tl.rpc.channels.GetChannels.ID { return bytes<tl.messages.Chats>(.Chats(tl.d.messages.Chats { chats: [channel] })) }
+    if id == tl.rpc.contacts.ResolveUsername.ID {
+        if r.below(4) == 0 { return bytes(tl.contacts.ResolvedPeer { peer: app.fake.peer(1), chats: [], users: [app.fake.user(1, "Person 1")] }) }
+        return bytes(tl.contacts.ResolvedPeer { peer: .PeerChannel(tl.d.PeerChannel { channel_id: 77 }), chats: [channel], users: [] })
+    }
+    let post = std.bytes.load_u32_le(call, call.len() - 4).to_i32()
+    let message = if r.below(3) == 0 { tl.Message.MessageEmpty(tl.d.MessageEmpty { id: post }) } else {
+        tl.Message.Message(tl.d.Message { id: post, peer_id: .PeerChannel(tl.d.PeerChannel { channel_id: 77 }), date: 1_700_000_000, message: tl.Str.of("Post $post") })
+    }
+    bytes<tl.messages.Messages>(.ChannelMessages(tl.d.messages.ChannelMessages { pts: 5, count: 1, messages: [message], topics: [], chats: [channel], users: [] }))
+}
+/// An answer of a server that has a few people and messages.
+fn made_up(mut r: std.rand.Rng, call: Vec<u8>, n: u64) -> Vec<u8> {
+    if r.below(12) == 0 { return net.Answer.failed(400, if r.below(2) == 0 { "SEARCH_QUERY_EMPTY" } else { "INPUT_FETCH_ERROR" }).body }
+    if is_of_link(call) { return about_link(mut r, call) }
+    let people = [app.fake.user(i, "Person $i") for i in 1i64..4]
+    if std.bytes.load_u32_le(call, 0) == tl.rpc.contacts.Search.ID {
+        return bytes(tl.contacts.Found { my_results: [], results: [app.fake.peer(i.to_i64() + 1) for i in 0..r.below(3)], chats: [], users: move people })
+    }
+    let messages = [app.fake.message(1 + r.below(3).to_i64(), (n * 10 + i).to_i32() + 1, "an") for i in 0..r.below(4)]
+    if r.below(2) == 0 { return bytes<tl.messages.Messages>(.Messages(tl.d.messages.Messages { messages: move messages, topics: [], chats: [], users: move people })) }
+    let next_rate: Option<i32> = if r.below(3) == 0 { .None } else { .Some(1 + r.below(3).to_i32()) }
+    bytes<tl.messages.Messages>(.MessagesSlice(tl.d.messages.MessagesSlice { count: 100, next_rate, messages: move messages, topics: [], chats: [], users: move people }))
+}
+fn play_random(seed: u64) -> Vec<Key> needs { parts.text.Shaper } {
+    let r = std.rand.seeded(seed)
+    // Every other seed often comes back to an empty field.
+    let backs: u64 = if seed % 2 == 0 { 3 } else { 2 }
+    let t = Typing.new()
+    let keys: Vec<Key> = []
+    let at: u64 = 1000
+    for n in 0..80 {
+        at += (if r.below(3) == 0 { 900 + r.below(500) } else { 50 + r.below(500) }) / 10 * 10
+        t.go(at)
+        // The clock of the original goes in steps of 10 ms, so nothing may happen just when a timer of it rings, nor right after.
+        let rings = t.d.s.out.timers.find_index({ x => x.name == "search" && x.due < t.d.s.out.now + NEAR * 1_000_000 }).is_some()
+        if rings || (!t.calls.is_empty() && t.calls[t.calls.len() - 1].at + NEAR > at) {
+            at += 2 * NEAR
+            t.go(at)
+        }
+        let waiting = t.waiting()
+        let k = Key { at, what: "text" }
+        if !waiting.is_empty() && r.below(2) == 0 {
+            k.what = "answer"
+            k.call = waiting[r.below(waiting.len())].1.clone()
+            k.body = made_up(mut r, k.call, n)
+        } else if !t.d.s.search.query.is_empty() && r.below(5) < backs { k.what = if r.below(10) == 0 { "leave" } else { "back" } } else if t.d.s.search.query.is_empty() && r.below(2) == 0 { k.text = ["t.me/ann/4", "t.me/c/77/5"][r.below(2)].clone() }
+        else if post_of(t.d.s.search.query.trim()).is_some() && r.below(2) == 0 { k.text = ["2", " "][r.below(2)].clone() } else { k.text = ["a", "n", "a", "n", "a", "#", " ", "@", "-", "$$", "A"][r.below(11)].clone() }
+        t.act(k)
+        keys.push(move k)
+    }
+    keys
+}
+/// For `run.py` of the lab. A step without a time runs right behind the one before it.
+fn scenario(keys: Vec<Key>) -> str {
+    let field = "\"x\":180,\"y\":58"
+    let all: Vec<str> = ["{\"do\":\"wait\",\"ticks\":50}", "{\"do\":\"watch\",\"at\":0,\"place\":0,\"peer\":\"\"}"]
+    for k in keys {
+        if k.what == "answer" { all.push("{\"do\":\"answer\",\"at\":${k.at},\"call\":\"${std.enc.hex_str(k.call)}\",\"body\":\"${std.enc.hex_str(k.body)}\"}"); continue }
+        all.push("{\"do\":\"watch\",\"at\":${k.at},\"place\":0,\"peer\":\"\"}")
+        match k.what {
+            "text" => all.push("{\"do\":\"text\",$field,\"text\":\"${k.text}\"}"),
+            "back" => all.push("{\"do\":\"key\",$field,\"key\":\"Backspace\"}"),
+            _ => all.push("{\"do\":\"key\",$field,\"key\":\"Escape\"}"),
+        }
+    }
+    all.push("{\"do\":\"wait\",\"ticks\":300}")
+    "{\"name\":\"typing\",\"served\":true,\"window\":[900,700],\"settle_ticks\":100,\"self\":{\"id\":1000,\"first_name\":\"Olive\",\"phone\":\"9996610000\"},\"steps\":[\n${std.text.join(all, ",\n")}\n]}\n"
+}
+
+/// The time that the clock of the original can be wrong, in ms.
+const NEAR: u64 = 60
+
+test "somebody types for the original" (seed: u64) { provide { parts.text.Shaper.Fixed, std.sys.SystemEnv, std.sys.SystemFs } {
+    let keys = play_random(seed)
+    assert keys.len() == 80
+    if std.sys.Env.var("REDGRAM_ORIGINAL") is .Some(dir) {
+        std.sys.write_text("$dir/$seed.json", scenario(keys))?
+        std.sys.write_text("$dir/$seed.keys", std.text.join(["${k.what} ${k.at} ${if k.what == "answer" { std.enc.hex_str(k.call) } else { std.enc.hex_str(std.bytes.of_str(k.text)) }}- ${std.enc.hex_str(k.body)}-" for k in keys], "\n"))?
+    }
+} }
+
+test "typing asks what the original asks" { provide { parts.text.Shaper.Fixed, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+    let dir = std.sys.Env.var("REDGRAM_ORIGINAL") ?? "app/search/fixtures"
+    let (files, wrong): (u64, u64) = (0, 0)
+    for f in std.sys.Fs.list(dir)? { if f.name.starts_with("typing") && f.name.ends_with(".txt") {
+        files += 1
+        let t = Typing.new()
+        let theirs: Vec<Call> = []
+        let note: Vec<(u64, str)> = []
+        // When the first words came, and when a request had its answer or, without one, the field was empty.
+        let begun: Vec<(u64, str)> = []
+        let ends: Vec<Call> = []
+        for line in std.sys.Fs.read_text("$dir/${f.name}")?.lines() {
+            let x = line.split(" ")
+            let at = std.num.parse_u64(x[1])?
+            let hex = std.enc.hex_decode_vec(x[2].replace("-", ""))?
+            if x[0] == "Q" {
+                theirs.push(Call { at, call: move hex })
+                continue
+            }
+            let k = Key { at, what: x[0].clone(), body: std.enc.hex_decode_vec(x[3].replace("-", ""))? }
+            if k.what == "answer" { k.call = move hex } else { k.text = hex.to_str()? }
+            t.go(at)
+            let was = is_query(t.d.s.search.query)
+            t.act(k)
+            let q = t.d.s.search.query.clone()
+            if !was && is_query(q) { begun.push((at, q.trim())) }
+            if k.what == "answer" { ends.push(Call { at, call: k.call.clone() }) } else if q.is_empty() { ends.push(Call { at, call: [] }) }
+            note.push((at, "$at ${k.what} ${k.text} -> '${t.d.s.search.query}'"))
+        }
+        t.go(t.now + 2000)
+        let asked = [Call { at: x.at, call: x.call.clone() } for x in theirs]
+        let n: u64 = 0
+        for h in t.calls {
+            if theirs.find_index({ x => x.call == h.call && x.at < h.at + NEAR && h.at < x.at + NEAR }) is .Some(i) { let _ = theirs.try_remove(i) } else {
+                n += 1
+                note.push((h.at, "ONLY WE ${h.at} ${std.enc.hex_str(h.call)}"))
+            }
+        }
+        theirs.retain({ x => !is_slip(x, begun) })
+        // They ask once more for the same post when the words come back to it and the answer is not here yet.
+        theirs.retain({ x => !is_of_link(x.call) || !asked.any({ y => y.call == x.call && y.at < x.at && !ends.any({ e => y.at < e.at && e.at < x.at && (e.call.is_empty() || e.call == x.call) }) }) })
+        for h in theirs { note.push((h.at, "ONLY THEY ${h.at} ${std.enc.hex_str(h.call)}")) }
+        n += theirs.len()
+        std.sys.Stdio.eprintln("${f.name}: ${t.calls.len()} requests, $n without a partner")
+        wrong += n
+        if n > 0 && std.sys.Env.var("FULL").is_some() {
+            note.sort_by { a, b => a.0.cmp(b.0) }
+            for x in note { std.sys.Stdio.eprintln(x.1) }
+        }
+    } }
+    assert files > 0 && wrong == 0
+} }

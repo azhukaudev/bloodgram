@@ -1,0 +1,230 @@
+/// Checks of proxies on real threads, against the server of server_tests.blood.
+namespace mtp
+
+const CHECK_KEY: str = "000102030405060708090a0b0c0d0e0f"
+
+fn dash_text(s: str) -> Vec<u8> { if s == "-" { [] } else { std.bytes.of_str(s) } }
+
+/// Gives the number of cases.
+fn replay_checks(lines: [str]) -> u64 needs { std.test.Asserts } fails { std.Malformed, std.Overflow } {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < lines.len() {
+        let name = lines[at].clone()
+        assert name.starts_with("case ")
+        count += 1
+        at += 1
+        let options = DcOptions.new()
+        while lines[at].starts_with("option ") {
+            let f = lines[at].split(" ")
+            let _ = options.add(number(f[1])?.to_i32(), Endpoint { flags: number(f[2])?.to_u32(), ip: f[3].clone(), port: number(f[4])?.to_i32(), secret: hex(f[5])? })
+            at += 1
+        }
+        let clock = Shared.new_mutex(clock_at(100000))
+        defer { Shared.release_mutex(move clock) }
+        provide { ScriptClock(clock.share()) } {
+            let p = Probe { worker: 1, links: [] }
+            let started = now()
+            while at < lines.len() && !lines[at].starts_with("case ") {
+                let label = "$name, line ${at + 1}: ${lines[at]}"
+                let g = lines[at].split(" ")
+                at += 1
+                let expected = expected_lines(lines, mut at)
+                let said = Vec.new<str>()
+                let end: Option<str> = .None
+                match g[1] {
+                    "check" => {
+                        let kinds = [ProxyType.None, .Socks5, .Http, .Mtproto, .Web]
+                        let proxy = ProxyData { kind: kinds[number(g[2])?], host: dash_text(g[3]), port: number(g[4])?.to_u32(), password: dash_text(g[5]) }
+                        let has_way = proxy.kind != .Web || g[9] == "1"
+                        for t in if has_way { check_targets(options, number(g[8])?.to_i32(), proxy, g[6] == "1") } else { [] } {
+                            p.links.push(p.links.len() + 1)
+                            said.push("start ${p.links.len()} ${if t.protocol == .Http { "http" } else { "tcp" }} ${t.ip} ${t.port} ${show(t.secret)} ${t.dc_id}")
+                        }
+                        if p.links.is_empty() { said.push("not-tested 0") } else if g[7] != "0" { p.timer.once(number(g[7])?.to_i64()) }
+                    },
+                    "wait" => {
+                        let until = now() + number(g[2])?.to_i64()
+                        run_until(clock, until, { =>
+                            if p.timer.next != 0 && p.timer.next <= now() { end = .Some("unavailable 0") }
+                            if end.is_some() { 0 } else { p.timer.next }
+                        })
+                    },
+                    "connected" => end = .Some("available ${now() - started}"),
+                    "end" => said.push("left ${p.links.len()}"),
+                    _ => {
+                        said.push("gone ${g[2]}")
+                        if p.lost(number(g[2])?) { end = .Some("unavailable 0") }
+                    },
+                }
+                if end is .Some(result) {
+                    for link in p.links { said.push("gone $link") }
+                    said.push(result)
+                    p = Probe { worker: 1, links: [] }
+                }
+                same(label, std.text.join(said, "\n"), std.text.join(expected, "\n"))
+            }
+        }
+    }
+    count
+}
+
+test "checks: as the original does them" {
+    provide { std.sys.SystemFs } { assert replay_checks(std.sys.Fs.read_text("pkg/mtp/fixtures/check.txt")?.lines())? >= 60 }
+}
+
+/// What became of the check `id`, without its time.
+fn Life.checked(mut l: Life, id: u64) -> str
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies, std.test.Asserts } {
+    l.until("end of check $id", { h => h.checked.view_of().any({ x => x.0 == id }) })
+    let i = l.h.checked.find_index({ x => x.0 == id }) ?? 0
+    match l.h.checked[i].1 {
+        .NotTested => "not tested",
+        .Unavailable => "unavailable",
+        .Available { ping } => if ping >= 0 && ping < 20000 { "available" } else { "available after $ping" },
+    }
+}
+
+fn Life.check(mut l: Life, try_ipv6: bool = false, timeout: i64 = 0) -> str
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies, std.test.Asserts } {
+    let proxy = l.s.office.options.proxy.clone()
+    l.checked(l.s.check_proxy(proxy, try_ipv6, timeout))
+}
+
+test "threads: a check of each kind of proxy" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        for (what, kind, password, target) in [
+            ("socks5", ProxyType.Socks5, "", "$FAR_AWAY:443"), ("http", .Http, "", "$FAR_AWAY:80"), ("mtproto", .Mtproto, CHECK_KEY.clone(), ""), ("padded", .Mtproto, "dd$CHECK_KEY", ""), ("hidden", .Mtproto, "ee${CHECK_KEY}6578616d706c652e636f6d", ""),
+        ] {
+            let rules = match kind { .Socks5 => Rules { door: .Socks5 }, .Http => Rules { door: .Http }, _ => Rules { secret: hex(password)? } }
+            let l = Life.behind(kind, move rules, std.bytes.of_str(password))?
+            // It needs no session.
+            same(what, l.check(false, 15000), "available")
+            assert l.h.checked.len() == 1 && l.h.states.is_empty() && l.s.office.checks.is_empty()
+            assert Shared.with_mutex(l.s.hub, { mut h => h.homes.len() }) == 0
+            // It leaves those of the same proxy alone.
+            l.talk()
+            let id = l.s.check_proxy(l.s.office.options.proxy.clone(), false)
+            l.s.send(2, ask(30, ECHO, 30), 0)
+            l.wait(14)
+            same("$what again", l.checked(id), "available")
+            let seen = Life.end(move l)
+            if !target.is_empty() { assert seen.targets[0] == target }
+        }
+    }
+}
+
+test "threads: a check makes no key" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        for try_ipv6 in [false, true] {
+            let l = Life.behind(.Socks5, Rules { door: .Socks5 }, [])?
+            l.s.change { mut _o, mut h => let _ = h.net.options.add(2, Endpoint { flags: 1, ip: "2001:67c:4e8:f002::a", port: 443, secret: [] }) }
+            assert l.check(try_ipv6) == "available"
+            let seen = Life.end(move l)
+            assert seen.keys == 0
+            assert seen.connections == 1 || (try_ipv6 && seen.connections == 2)
+            assert seen.targets.contains("$FAR_AWAY:443") || try_ipv6
+        }
+    }
+}
+
+/// True if the other side has hung up.
+fn is_over(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        loop { if std.sys.Net.recv_upto(fd, mut b, 100)? == 0 { return true } }
+    } catch { std.sys.IoError { kind, .. } => kind != .WouldBlock }
+}
+
+test "threads: a check of a proxy that does not work" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        let someone = std.bytes.of_str("someone")
+        for kind in [ProxyType.Socks5, .Http] {
+            let l = Life.behind(kind, Rules { door: if kind == .Http { .Http } else { .Socks5 }, user: someone.clone(), password: std.bytes.of_str("secret") }, std.bytes.of_str("wrong"))?
+            assert l.check() == "unavailable"
+            let seen = Life.end(move l)
+            assert seen.refused > 0 && seen.keys == 0
+        }
+        // This one takes the call and says nothing.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?.to_u32()
+        let l = Life.start(4)?
+        defer { let _ = Life.end(move l) }
+        let silent = ProxyData { kind: .Socks5, host: std.bytes.of_str("127.0.0.1"), port }
+        let from = now()
+        let slow = l.s.check_proxy(silent, false, 300)
+        let endless = l.s.check_proxy(silent, false)
+        let canceled = l.s.check_proxy(silent, false)
+        let calls = Vec.new_linear<std.os.Fd>()
+        defer { Vec.drain_with(move calls, { move x => std.sys.Net.close_quiet(move x) }) }
+        for _ in 0..3 { calls.push_linear(std.sys.Net.accept(listener)?) }
+        l.s.change { mut o, mut h => o.cancel_check(canceled, mut h) }
+        assert l.checked(slow) == "unavailable" && now() - from >= 300
+        let end = now() + 300
+        while now() < end { l.turn() }
+        assert l.h.checked.len() == 1 && l.s.office.checks == [endless]
+        // Only the one that somebody still waits for keeps its connection.
+        let kept: u64 = 0
+        for fd in calls.view_linear() { if !is_over(fd) { kept += 1 } }
+        assert kept == 1
+        assert Shared.with_mutex(l.s.hub, { mut h => h.homes.len() }) == 1
+        // An answer that comes after nobody wants it.
+        let late = l.s.check_proxy(ProxyData {}, true)
+        l.s.change { mut o, mut h => o.cancel_check(late, mut h) }
+        assert l.checked(l.s.check_proxy(ProxyData {}, true)) == "not tested"
+        assert l.h.checked.len() == 2
+        // A data centre without an address, and a name that nobody has.
+        l.s.change { mut o, mut _h => o.main_dc = 9 }
+        assert l.checked(l.s.check_proxy(silent, true)) == "not tested"
+        assert l.checked(l.s.check_proxy(ProxyData { kind: .Mtproto, host: std.bytes.of_str("127.0.0.1"), port: 1, password: std.bytes.of_str(CHECK_KEY) }, true)) == "unavailable"
+        l.s.change { mut o, mut _h => o.main_dc = 2 }
+        assert l.checked(l.s.check_proxy(ProxyData { kind: .Http, host: std.bytes.of_str("nobody.example"), port: 80 }, true)) == "unavailable"
+    }
+}
+
+test "threads: a check of a proxy whose name only the web knows" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        let l = Life.behind(.Mtproto, Rules { secret: hex(CHECK_KEY)? }, std.bytes.of_str(CHECK_KEY), true, "hidden.example")?
+        let id = l.s.check_proxy(l.s.office.options.proxy.clone(), false)
+        l.until("a question for a name", { h => h.asked.len() >= 2 })
+        l.tell("{\"Answer\":[{\"data\":\"127.0.0.1\",\"TTL\":60}]}")
+        assert l.checked(id) == "available"
+        l.until("a good address", { h => !h.good.is_empty() })
+        assert l.h.good == ["hidden.example 127.0.0.1"]
+        // Nobody knows this one.
+        let other = l.s.check_proxy(ProxyData { kind: .Socks5, host: std.bytes.of_str("nobody.example"), port: 1080 }, false)
+        while l.s.office.checks.contains(other) {
+            l.turn()
+            l.tell("")
+        }
+        assert l.checked(other) == "unavailable"
+        let _ = Life.end(move l)
+    }
+}
+
+test "threads: a check of a proxy of type web" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        let l = Life.behind(.Web, Rules { secret: hex(CHECK_KEY)? }, std.bytes.of_str(CHECK_KEY), true, "web.example")?
+        let proxy = l.s.office.options.proxy.clone()
+        // A page of its own, and nobody hears of it.
+        assert l.check() == "available"
+        l.turn()
+        assert l.relay.pages == 1 && l.relay.states.is_empty() && l.relay.w.checks.is_empty()
+        // The page that is there already.
+        l.relay.w.use_proxy(proxy)
+        l.talk()
+        assert l.relay.pages == 2
+        assert l.check() == "available"
+        assert l.relay.pages == 2 && l.relay.w.state_of(proxy) == .Connected
+        // No page at all.
+        l.relay.w.use_proxy(ProxyData {})
+        let _ = l.relay.w.toggle_pages()
+        assert l.check() == "not tested"
+        let _ = l.relay.w.toggle_pages()
+        // The program ends in the middle.
+        let _ = l.s.check_proxy(proxy, false)
+        let _ = Life.end(move l)
+    }
+}

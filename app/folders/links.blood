@@ -1,0 +1,275 @@
+/// One's own links to a folder: `EditFilterBox` makes them, `ShowLinkBox` says which chats go with one.
+namespace folders
+
+/// The box of a link.
+struct LinkBox {
+    at: app.At
+    folder: i32
+    /// Empty: no chat of the folder can be shared.
+    url: str
+    /// Those of the link, then the others of the folder.
+    chats: Vec<data.PeerId>
+    was: Vec<data.PeerId> = []
+    chosen: Vec<data.PeerId> = []
+    ticket: u64 = 0
+    // From `settle`
+    rows: Picks = Picks {}
+}
+/// Something over it that belongs to one link.
+struct LinkAsk { at: app.At, folder: i32, url: str, what: Asked }
+enum Asked { Menu { x: f32, y: f32, state: ui.kit.MenuState }, Code(parts.qr.Code), Name(ui.TextField), Sure }
+/// What one can do with a link, in the order of the menu.
+@derive(Copy, Eq, Show) pub enum LinkDeed { Copy, Share, Code, Name, Delete }
+const LINK_DEEDS: [LinkDeed; 5] = [.Copy, .Share, .Code, .Name, .Delete]
+/// `kMaxLinkTitleLength`
+const LINK_LETTERS: u64 = 32
+
+pub enum LinkMsg {
+    /// A new one for the folder in the box.
+    Make
+    /// The folder or its link was refused.
+    Failed(net.Error)
+    Open { url: str }
+    /// The menu at this point of the window.
+    Menu { url: str, x: f32, y: f32 }
+    Reached { is_down: bool }
+    Picked(u64)
+    Do { url: str, deed: LinkDeed }
+    Typed(ui.FieldChange)
+    /// The button of what is asked: names it, copies the code, or deletes the link.
+    Yes
+    Away
+    Pressed(data.PeerId)
+    /// All, or none if all of them are chosen.
+    All
+    Scrolled { by: f32 }
+    Save
+    /// Esc, or a press beside the box. Work would be lost: `setCloseByOutsideClick(!has)`.
+    Beside
+    Closed
+    /// The keyboard comes back.
+    Back
+}
+
+/// `GoodForExportFilterLink`, `CollectFilterLinkChats`
+fn Edit.share(mut e: Edit, mut d: data.Store, p: lng.Pack, mut out: app.Out) -> Option<LinkBox> {
+    if e.is_sharing || !e.is_good(p, mut out) { return .None }
+    if e.folder.rules != 0 || !e.folder.never.is_empty() {
+        out.note(lng.filters_link_cant.now(p))
+        return .None
+    }
+    let peers = [q for q in e.folder.always if d.no_share(q).is_none()]
+    if peers.is_empty() { return .Some(LinkBox { at: e.at, folder: e.folder.id, url: "", chats: e.folder.always.clone() }) }
+    let is_new = e.folder.id <= 0
+    let .Some(id) = d.export_folder(e.folder, peers, mut out) else {
+        out.note(no_room(d, p))
+        return .None
+    }
+    e.folder.id = id
+    e.is_sharing = true
+    e.is_new = is_new
+    .None
+}
+fn State.on_link(mut s: State, mut d: data.Store, p: lng.Pack, m: LinkMsg, mut out: app.Out) {
+    let folder = match s.edit { .Some(e) if e.at == out.at => e.folder.id, _ => return }
+    match m {
+        .Make => {
+            let .Some(was) = move std.mem.replace(mut s.edit, .None) else { return }
+            let e = move was
+            let b = e.share(mut d, p, mut out)
+            s.edit = .Some(move e)
+            if move b is .Some(b) { s.open_link(move b, mut out) }
+        },
+        .Failed(x) => {
+            s.unshare()
+            out.note(why_not(d, p, x))
+        },
+        .Open { url } => s.show_link(d, folder, url, mut out),
+        .Menu { url, x, y } => {
+            s.link_ask = .Some(LinkAsk { at: out.at, folder, url: url.clone(), what: .Menu { x, y, state: ui.kit.MenuState { open: true } } })
+            out.focus(.Main, app.menu_id())
+        },
+        .Reached { is_down } => if move std.mem.replace(mut s.link_ask, .None) is .Some(was) {
+            let q = move was
+            if q.what is .Menu { x, y, state } {
+                let state = state
+                let _ = if is_down { state.move_next(link_menu(p)) } else { state.move_prev(link_menu(p)) }
+                q.what = .Menu { x, y, state }
+            }
+            s.link_ask = .Some(move q)
+        },
+        .Picked(i) => {
+            let url = match s.link_ask { .Some(q) => q.url.clone(), .None => return }
+            s.give_back(mut out)
+            if i < LINK_DEEDS.len() { s.do_link(d, p, folder, url, LINK_DEEDS[i], mut out) }
+        },
+        .Do { url, deed } => s.do_link(d, p, folder, url, deed, mut out),
+        .Typed(x) => if move std.mem.replace(mut s.link_ask, .None) is .Some(was) {
+            let q = move was
+            if q.what is .Name(field) {
+                let field = field.clone()
+                if field.apply_change(x) is .Changed { if letters(field.value) <= LINK_LETTERS || letters(field.value) < letters(match q.what { .Name(f) => f.value.clone(), _ => "" }) { q.what = .Name(move field) } } else { q.what = .Name(move field) }
+            }
+            s.link_ask = .Some(move q)
+        },
+        .Yes => {
+            let .Some(q) = move std.mem.replace(mut s.link_ask, .None) else { return }
+            match q.what {
+                .Menu { .. } => {},
+                .Name(field) => d.name_folder_link(q.folder, q.url, field.value.trim(), mut out),
+                .Sure => d.drop_folder_link(q.folder, q.url, mut out),
+                .Code(c) => {
+                    out.effects.push(.Copy { at: out.at, what: mac.Copied { picture: c.picture() } })
+                    out.note(lng.group_invite_qr_copied.now(p))
+                    s.link_ask = .Some(move q)
+                    return
+                },
+            }
+            if s.link is .Some(b) && b.url == q.url && q.what is .Sure { s.link = .None }
+            s.give_back(mut out)
+        },
+        .Away | .Back => s.give_back(mut out),
+        .Pressed(_) | .All | .Scrolled { .. } | .Save | .Beside | .Closed => {
+            let .Some(was) = move std.mem.replace(mut s.link, .None) else { return }
+            let b = move was
+            if b.on(d, p, m, mut out) { s.link = .Some(move b) } else { s.give_back(mut out) }
+        },
+    }
+}
+/// The export has come to nothing.
+fn State.unshare(mut s: State) {
+    if move std.mem.replace(mut s.edit, .None) is .Some(was) {
+        let e = move was
+        e.is_sharing = false
+        // The server does not have it, so the next try makes it once more.
+        if e.is_new { e.folder.id = 0 }
+        s.edit = .Some(move e)
+    }
+}
+/// What is over the rest goes, and the keyboard belongs to what was below.
+fn State.give_back(mut s: State, mut out: app.Out) {
+    s.link_ask = .None
+    if s.link is .Some(b) { out.focus(.Main, b.main_button()) } else { out.focus(.Main, name_id()) }
+}
+fn State.open_link(mut s: State, move b: LinkBox, mut out: app.Out) {
+    out.focus(.Main, b.main_button())
+    s.link = .Some(move b)
+}
+/// `LinkController::prepare`
+fn State.show_link(mut s: State, d: data.Store, folder: i32, url: str, mut out: app.Out) {
+    let .Some(l) = d.folder_link(folder, url) else { return }
+    let chats = l.chats.clone()
+    if s.edit is .Some(e) { for q in e.folder.always { if !chats.contains(q) { chats.push(q) } } }
+    s.open_link(LinkBox { at: out.at, folder, url: url.clone(), chats, was: l.chats.clone(), chosen: l.chats.clone() }, mut out)
+}
+fn State.do_link(mut s: State, d: data.Store, p: lng.Pack, folder: i32, url: str, deed: LinkDeed, mut out: app.Out) {
+    let .Some(l) = d.folder_link(folder, url) else { return }
+    let what: Asked = match deed {
+        // `CopyInviteLink`
+        .Copy => {
+            out.effects.push(.Copy { at: out.at, what: mac.Copied { text: url.clone() } })
+            return out.note(lng.group_invite_copied.now(p))
+        },
+        .Share => return out.choose(choose.Ask { title: lng.share_title.now(p).to_owned(), goal: .Invite { url: url.clone() }, many: true }),
+        .Code => match parts.qr.encode(url, .Quartile) { .Some(c) => .Code(c.clone()), .None => return },
+        .Name => {
+            let field = ui.TextField {}
+            field.set(l.title)
+            .Name(move field)
+        },
+        .Delete => .Sure,
+    }
+    out.focus(.Main, match what { .Name(_) => ask_panel("name").child("name"), .Code(_) => ask_panel("code").child("buttons").child("yes"), _ => ask_panel("sure").child("buttons").child("cancel") })
+    s.link_ask = .Some(LinkAsk { at: out.at, folder, url: url.clone(), what })
+}
+
+fn LinkBox.is_changed(b: LinkBox) -> bool { b.chosen.len() != b.was.len() || !b.chosen.all({ q => b.was.contains(q) }) }
+/// `_denied`: a chat that is in the link can always be taken out and put back.
+fn LinkBox.can(b: LinkBox, d: data.Store, peer: data.PeerId) -> bool { b.was.contains(peer) || (!b.url.is_empty() && d.no_share(peer).is_none()) }
+fn LinkBox.open_to(b: LinkBox, d: data.Store) -> Vec<data.PeerId> { [q for q in b.chats if b.can(d, q)] }
+/// False: it closes.
+fn LinkBox.on(mut b: LinkBox, d: data.Store, p: lng.Pack, m: LinkMsg, mut out: app.Out) -> bool {
+    match m {
+        .Pressed(peer) => {
+            if !b.can(d, peer) { if d.no_share(peer) is .Some(x) { out.note(no_share_note(x, p)) } }
+            else if b.chosen.contains(peer) { b.chosen.retain({ q => q != peer }) } else { b.chosen.push(peer) }
+        },
+        .All => {
+            let all = b.open_to(d)
+            b.chosen = if b.chosen.len() == all.len() { [] } else { move all }
+        },
+        .Scrolled { by } => b.rows.scroll = std.num.max(b.rows.scroll + by, 0.0),
+        .Beside => return b.is_changed(),
+        .Closed => return false,
+        // `EditLinkChats`
+        .Save => {
+            if !b.is_changed() { return false }
+            if b.ticket != 0 { return true }
+            if b.chosen.is_empty() {
+                out.note(lng.filters_empty.now(p))
+                return true
+            }
+            let folder = b.folder
+            let q = tl.rpc.chatlists.EditExportedInvite { chatlist: tl.InputChatlist { filter_id: folder }, slug: tl.Str.of(b.url), peers: .Some([d.input(q) for q in b.chats if b.chosen.contains(q)]) }
+            b.ticket = out.ask(q) { f => .Folders(.Saved(f, folder)) }
+        },
+        _ => {},
+    }
+    true
+}
+
+/// `ExportFilterLink`
+fn State.exported(mut s: State, mut d: data.Store, p: lng.Pack, id: i32, move x: Result<tl.chatlists.ExportedChatlistInvite, net.Error>, mut out: app.Out) {
+    let is_here = s.edit is .Some(e) && e.is_sharing && e.folder.id == id
+    match move x {
+        .Ok(x) => {
+            d.know_exported(id, x)
+            if !is_here { return }
+            if move std.mem.replace(mut s.edit, .None) is .Some(was) {
+                let e = move was
+                e.is_sharing = false
+                e.folder.is_shared = true
+                e.folder.has_links = true
+                s.edit = .Some(move e)
+            }
+            s.show_link(d, id, x.invite.url.shown(), mut out)
+        },
+        .Err(e) => if is_here {
+            // The folder itself is saved.
+            if move std.mem.replace(mut s.edit, .None) is .Some(was) {
+                let b = move was
+                b.is_sharing = false
+                s.edit = .Some(move b)
+            }
+            out.note(why_not(d, p, e))
+        },
+    }
+}
+fn State.link_saved(mut s: State, mut d: data.Store, p: lng.Pack, ticket: u64, id: i32, move x: Result<tl.ExportedChatlistInvite, net.Error>, mut out: app.Out) {
+    let is_here = s.link is .Some(b) && b.ticket == ticket
+    match move x {
+        .Ok(x) => {
+            d.put_folder_link(id, x)
+            if !is_here { return }
+            s.link = .None
+            s.give_back(mut out)
+        },
+        .Err(e) => if is_here {
+            if move std.mem.replace(mut s.link, .None) is .Some(was) {
+                let b = move was
+                b.ticket = 0
+                s.link = .Some(move b)
+            }
+            out.note(why_not(d, p, e))
+        },
+    }
+}
+
+/// `LinkRow::generateName`
+fn link_name(l: data.FolderLink) -> str { if l.title.is_empty() { l.url.replace("https://", "").replace("t.me/+", "").replace("t.me/joinchat/", "") } else { l.title.clone() } }
+fn no_share_word(x: data.NoShare, p: lng.Pack) -> str { (match x { .Bot => lng.filters_link_bot_status, .Private => lng.filters_link_private_status, .Group | .Channel => lng.filters_link_noadmin_status }).now(p).to_owned() }
+fn no_share_note(x: data.NoShare, p: lng.Pack) -> str {
+    (match x { .Bot => lng.filters_link_bot_error, .Private => lng.filters_link_private_error, .Group => lng.filters_link_noadmin_group_error, .Channel => lng.filters_link_noadmin_channel_error }).now(p).to_owned()
+}
+fn link_menu(p: lng.Pack) -> Vec<ui.kit.MenuEntry> { [ui.kit.MenuEntry.Action { id: "", label: x.word().now(p).to_owned(), destructive: x == .Delete } for x in LINK_DEEDS] }
+fn LinkDeed.word(x: LinkDeed) -> lng.Key { match x { .Copy => lng.group_invite_context_copy, .Share => lng.group_invite_context_share, .Code => lng.group_invite_context_qr, .Name => lng.filters_link_name_it, .Delete => lng.group_invite_context_delete } }

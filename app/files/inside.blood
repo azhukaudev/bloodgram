@@ -1,0 +1,147 @@
+/// What a song or a video says of itself: `FileLoadTask::ReadMediaInformation`.
+/// Still to come: making another video of one that the server does not play, and of a part of one.
+namespace files
+
+/// `PreparedFileInformation::Video`. The size is the one to show, the right way up.
+pub struct Film { w: i32, h: i32, ms: i64, has_sound: bool, can_stream: bool, is_h264: bool, still: Small }
+/// `DefaultVideoAsGif`
+fn Film.is_gif(x: Film, size: u64) -> bool { !x.has_sound && size <= MOST_GIF }
+/// `kMaxGifSize`, `kMaxInMemory`
+const MOST_GIF: u64 = 10_485_760
+/// `PreparedFileInformation::Song`
+pub struct Song { ms: i64, title: str, performer: str, cover: Option<Small>, is_ogg_opus: bool = false }
+/// `Voice`: only if a sound file has to go as one.
+pub enum Inside { Song(Song), Film(Film), Voice(Voice), Nothing }
+
+/// Of a file on the disk. `side`: how large the picture of it may be.
+fn inside_file(path: str, size: u64, name: str, mime: str, side: u32) -> Inside needs { native.media.Sys, native.image.Sys, std.sys.Fs } {
+    if !is_song(name, mime) && !is_video(name, mime) { return .Nothing }
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return .Nothing }
+    let can_stream = streams(size, { at, n => (try std.sys.Fs.read_exact_at(fd, at, n)).ok() ?? [] })
+    std.sys.Fs.close_quiet(move fd)
+    let .Ok(source) = try native.media.Source.file(path) else { return .Nothing }
+    inside(source, name, mime, side, can_stream)
+}
+/// Frees `source`.
+fn inside(source: native.media.Source, name: str, mime: str, side: u32, can_stream: bool) -> Inside needs { native.media.Sys, native.image.Sys } {
+    defer source.free()
+    let .Ok(input) = try native.media.Input.open(source, native.media.OpenOptions { plain: true, ignore_edit_list: false, seekable: true }) else { return .Nothing }
+    defer input.free()
+    if (try input.find_info()).is_err() { return .Nothing }
+    if is_song(name, mime) { if song_in(input, side) is .Some(x) { return .Song(move x) } }
+    if is_video(name, mime) { if film_in(input, side, can_stream) is .Some(x) { return .Film(move x) } }
+    .Nothing
+}
+/// `CheckForSong`, `IsVideoFile`: the kind or the end of the name.
+fn is_song(name: str, mime: str) -> bool { is_one(name, mime, ["audio/mp3", "audio/m4a", "audio/aac", "audio/ogg", "audio/flac", "audio/opus"], [".mp3", ".m4a", ".aac", ".ogg", ".flac", ".opus", ".oga"]) }
+fn is_video(name: str, mime: str) -> bool { is_one(name, mime, ["video/mp4", "video/quicktime"], [".mp4", ".mov", ".m4v", ".webm"]) }
+fn is_one(name: str, mime: str, mimes: Vec<str>, ends: Vec<str>) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    mimes.contains(mime) || ends.any({ x => low.ends_with(x) })
+}
+
+/// Of the track, or of the whole file if the track does not say it. In thousandths of a second.
+fn length(input: native.media.Input, info: native.media.StreamInfo) -> i64 needs { native.media.Sys } {
+    if info.duration != native.media.NO_PTS && info.time_base.den != 0 { return native.media.rescale(info.duration, 1000 * info.time_base.num.to_i64(), info.time_base.den.to_i64(), .Zero) }
+    if input.duration == native.media.NO_PTS { 0 } else { input.duration / 1000 }
+}
+
+/// `FFMpegAttributesReader`
+fn song_in(input: native.media.Input, side: u32) -> Option<Song> needs { native.media.Sys, native.image.Sys } {
+    let track = input.best(native.media.AUDIO)?
+    let info = input.stream(track)?
+    let ms = length(input, info)
+    if ms <= 0 { return .None }
+    let cover: Option<Small> = .None
+    for i in 0..input.streams.to_i32() { if input.stream(i) is .Some(x) {
+        if x.attached_picture == 0 {
+            // It is a film.
+            if x.kind == native.media.VIDEO { return .None }
+        } else if cover is .None {
+            let bytes = input.picture(i)
+            if (try native.image.measure(bytes)).ok() is .Some(h) && is_usual(h.width, h.height) { cover = (try Small.drawn(bytes, side, false)).ok() }
+        }
+    } }
+    .Some(Song { ms, title: tag(input, track, ["title"]), performer: tag(input, track, ["artist", "performer", "album_artist"]), cover: move cover, is_ogg_opus: is_ogg_opus(input, info) })
+}
+/// The track says it before the file does.
+fn tag(input: native.media.Input, track: i32, names: Vec<str>) -> str needs { native.media.Sys } {
+    for from in [track, -1] { for x in names { if input.stream_tag(from, x) is .Some(bytes) { if !bytes.is_empty() { return std.text.from_utf8_lossy(bytes) } } } }
+    ""
+}
+
+/// `kMaxSendingArea`
+const MOST_AREA: i64 = 3840 * 2160
+/// `Clip::PrepareForSending`: with its first picture, as all other programs and the server do it.
+fn film_in(input: native.media.Input, side: u32, can_stream: bool) -> Option<Film> needs { native.media.Sys, native.image.Sys } {
+    let track = input.best(native.media.VIDEO)?
+    let info = input.stream(track)?
+    let ms = length(input, info)
+    if ms <= 0 { return .None }
+    let decoder = (try native.media.Decoder.new(input, track, native.media.DecoderOptions { hw: false, threads: .None, max_area: MOST_AREA })).ok()?
+    defer decoder.free()
+    let frame = first(input, decoder, track)?
+    defer frame.free()
+    let (w, h) = if info.rotation == 90 || info.rotation == 270 { (frame.info.height, frame.info.width) } else { (frame.info.width, frame.info.height) }
+    if w <= 0 || h <= 0 || !is_usual(w.to_u32(), h.to_u32()) { return .None }
+    .Some(Film { w, h, ms, has_sound: input.best(native.media.AUDIO).is_some(), can_stream, is_h264: info.codec == native.media.H264, still: Small.shot(frame, w, h, info.rotation, side.to_i32())? })
+}
+/// `kSkipInvalidDataPackets`: so many broken pieces are left out.
+const MOST_BROKEN: i32 = 10
+fn first(input: native.media.Input, decoder: native.media.Decoder, track: i32) -> Option<native.media.Frame> needs { native.media.Sys } {
+    let broken: i32 = 0
+    loop {
+        match try decoder.receive() {
+            .Ok(x) => return .Some(x),
+            .Err(e) => if e.code != native.media.AGAIN { return .None },
+        }
+        match try input.read() {
+            .Ok(p) => {
+                if p.info.stream == track { if (try decoder.send(p)).err() is .Some(e) { broken += if e.code == native.media.INVALID_DATA { 1 } else { MOST_BROKEN } } }
+                p.free()
+                if broken >= MOST_BROKEN { return .None }
+            },
+            .Err(_) => if (try decoder.finish()).is_err() { return .None },
+        }
+    }
+}
+fn Small.shot(frame: native.media.Frame, w: i32, h: i32, rotation: i32, side: i32) -> Option<Small> needs { native.media.Sys, native.image.Sys } {
+    let most = std.num.max(w, h)
+    let (w, h) = if most > side { (std.num.max((w * side + most / 2) / most, 1), std.num.max((h * side + most / 2) / most, 1)) } else { (w, h) }
+    let p = native.media.Presenter.new()
+    defer p.free()
+    let shown = (try p.run(frame, w, h, rotation)).ok()?
+    defer shown.free()
+    let bytes = (try native.image.jpeg_of_words(shown.pixels(), w, h, native.image.JpegOptions { quality: QUALITY, progressive: false, dots_x: 2835, dots_y: 2835 })).ok()?
+    .Some(Small { w, h, bytes: move bytes })
+}
+
+/// `kFindMoovBefore`
+const EARLY: u64 = 131_072
+/// `CheckStreamingSupport`: what the file holds stands at its beginning, so that it plays while it loads.
+/// `read` gives so many bytes from there. They are in the file.
+fn streams(size: u64, read: |u64, u64| -> Vec<u8>) -> bool {
+    let (at, last) = (0u64, 0u64)
+    loop {
+        if size - at < 8 { return false }
+        let head = read(at, 8)
+        if head.len() < 8 || last >= EARLY { return false }
+        if head[4..8] == std.bytes.of_str("moov").view_of() { return true }
+        let (own, length) = (8u64, number(head, 0, 4))
+        if length == 1 {
+            if size - at < 16 { return false }
+            let more = read(at + 8, 8)
+            if more.len() < 8 { return false }
+            own = 16
+            length = number(more, 0, 8)
+        }
+        if length < own || length > size - at { return false }
+        last = at
+        at += length
+    }
+}
+fn number(bytes: [u8], from: u64, n: u64) -> u64 {
+    let r: u64 = 0
+    for i in from..from + n { r = r << 8 | bytes[i].to_u64() }
+    r
+}

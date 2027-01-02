@@ -1,0 +1,308 @@
+/// The topics of a group, in place of the list of chats: `Dialogs::Widget::showForum`, and what `SubsectionTabs` shows as tabs. In the
+/// same way the saved messages by the chat that they came from: `Info::Saved::SublistsWidget`.
+namespace topics
+
+pub struct State {
+    /// The group whose topics are shown, or oneself. `.None`: the chats are.
+    pub of: Option<data.PeerId> = .None
+    pub scroll: f32 = 0.0
+    /// The row that the keys have reached.
+    pub marked: Option<data.RoomPart> = .None
+    /// The topics have not come for a while, so the shape of the list is shown.
+    is_slow: bool = false
+    is_waiting: bool = false
+    // From `settle`, for `draw`.
+    shown: Vec<Shown> = []
+    title: parts.text.Short = parts.text.Short {}
+    /// Of `order.blood`
+    pull: Option<Pull> = .None
+}
+struct Shown { part: data.RoomPart, row: chatlist.Shown }
+
+pub enum Msg {
+    /// The person has chosen the group in a list, or wants to see the saved messages by chat.
+    Opened(data.PeerId)
+    /// The newest topic, in the row of the group.
+    Jumped { peer: data.PeerId, root: i64 }
+    Back
+    Scrolled { by: f32 }
+    Chosen(data.RoomPart)
+    /// In a window of its own.
+    Apart(data.RoomPart)
+    /// Somebody drags a pinned row. `by`: from where it began.
+    Pulled { part: data.RoomPart, kind: ui.DragKind, by: f32 }
+    /// Escape: the held topic goes back.
+    Unpulled
+    /// The pointer moved over the rows.
+    Pointed
+    Stepped { step: chatlist.Step, height: f32 }
+    Entered
+    /// A key opens a topic, wherever the mark is.
+    Moved { part: data.RoomPart, height: f32 }
+    Slow
+}
+
+/// A button of the head and the gap beside it.
+const BUTTON: f32 = 40.0
+
+pub fn on(mut s: State, mut d: data.Store, move msg: Msg, mut out: app.Out) {
+    match move msg {
+        .Opened(peer) => {
+            s.show(peer)
+            // `SessionController::showForum`. Without tabs the place of the chat stays as it is, unless the person wants all messages.
+            if d.about(peer).has_tabs { show(d.last_room(peer), mut out) } else if d.is_flat(peer) { show(data.Room.whole(peer), mut out) }
+        },
+        .Jumped { peer, root } => {
+            s.show(peer)
+            show(data.Room { peer, part: .Topic(root) }, mut out)
+        },
+        .Back => s.close(),
+        .Scrolled { by } => s.scroll = std.num.max(s.scroll + by, 0.0),
+        .Chosen(part) => s.choose(mut d, part, mut out),
+        .Apart(part) => if s.of is .Some(peer) { out.effects.push(.Open { account: out.at.account, peer, spot: app.Spot { part } }) },
+        .Pulled { part, kind, by } => s.pulled(mut d, part, kind, by, mut out),
+        .Unpulled => s.pull = .None,
+        .Pointed => s.marked = .None,
+        .Stepped { step, height } => {
+            let was: Option<u64> = match s.marked { .Some(part) => s.place(d, part), .None => .None }
+            let i = step.from(was, s.count(d), height)
+            s.marked = .Some(s.part_at(d, i))
+            s.reveal(i, height)
+        },
+        .Entered => if s.marked is .Some(part) { s.choose(mut d, part, mut out) },
+        .Moved { part, height } => {
+            if s.place(d, part) is .Some(i) { s.reveal(i, height) }
+            s.choose(mut d, part, mut out)
+        },
+        .Slow => s.is_slow = s.is_waiting,
+    }
+}
+
+fn show(room: data.Room, mut out: app.Out) { out.effects.push(.Show { at: out.at, peer: room.peer, spot: app.Spot { part: room.part } }) }
+
+fn State.show(mut s: State, peer: data.PeerId) { if s.of != .Some(peer) { s = State { of: .Some(peer) } } }
+pub fn State.close(mut s: State) { s = State {} }
+/// `chosenRow`, and `Filler::addViewAsMessages` for all of them. Where the admins chose tabs, both are there anyway.
+fn State.choose(s: State, mut d: data.Store, part: data.RoomPart, mut out: app.Out) {
+    let .Some(peer) = s.of else { return }
+    if !d.about(peer).has_tabs { d.view_flat(peer, part == .Whole, mut out) }
+    show(data.Room { peer, part }, mut out)
+}
+
+/// The group may have no topics any more, or we may be thrown out of it: `closeAndShowHistory`. `open` is what stands beside the list.
+pub fn State.check(mut s: State, d: data.Store, open: Option<data.PeerId>, mut out: app.Out) {
+    let .Some(peer) = s.of else { return }
+    // `showInternal` goes back when the server does not have them.
+    if peer == d.me { return if !d.has_saved_chats() { s.close() } }
+    let a = d.about(peer)
+    if a.is_forum && a.is_in() { return }
+    s.close()
+    // Who has left it does not want to see it again.
+    if !a.is_left && (open is .None || open == .Some(peer)) { show(data.Room.whole(peer), mut out) }
+}
+
+// -- The rows: all messages, then each part
+
+fn State.count(s: State, d: data.Store) -> u64 { match s.of { .Some(peer) => d.part_count(peer) + 1, .None => 0 } }
+fn State.part_at(s: State, d: data.Store, i: u64) -> data.RoomPart {
+    let .Some(peer) = s.of else { return .Whole }
+    if i == 0 || i > d.part_count(peer) { .Whole } else { d.part_at(peer, i - 1) }
+}
+fn State.place(s: State, d: data.Store, part: data.RoomPart) -> Option<u64> {
+    if part == .Whole { return .Some(0) }
+    .Some(d.part_place(s.of?, part)? + 1)
+}
+/// Names a row.
+fn key(part: data.RoomPart) -> u64 { match part { .Whole => 0, .Topic(id) => id.to_u64(), .With(who) => who.raw } }
+fn State.reveal(mut s: State, i: u64, height: f32) {
+    let top = i.to_f32() * chatlist.ROW
+    s.scroll = std.num.max(std.num.min(s.scroll, top), top + chatlist.ROW - height)
+}
+/// What the rows have of the height of the column.
+fn room(height: f32) -> f32 { height - chatlist.HEAD }
+
+pub fn settle(mut s: State, mut d: data.Store, pack: lng.Pack, host: u64, size: ui.Size, mut out: app.Out) needs { parts.text.Shaper } {
+    let .Some(peer) = s.of else { return }
+    let n = s.count(d)
+    let is_waiting = n == 1 && !d.has_all_parts(peer)
+    if is_waiting && !s.is_waiting { out.later("topics", chatlist.SLOW, .Topics(out.at, .Slow)) }
+    if !is_waiting && s.is_waiting {
+        out.never("topics")
+        s.is_slow = false
+    }
+    s.is_waiting = is_waiting
+    let top = std.num.min(s.scroll, std.num.max(n.to_f32() * chatlist.ROW - size.h, 0.0))
+    if n.to_f32() * chatlist.ROW - top < size.h * (1.0 + chatlist.AHEAD) { d.more_parts(peer, mut out) }
+    let title = parts.text.plain(d.title(pack, peer))
+    title.mark(0, title.text.len(), .Bold)
+    s.title = parts.text.short(host, title, 15.0, size.w - chatlist.PAD * 2.0 - BUTTON * if d.can_make_topic(peer) { 2.0 } else { 1.0 })
+    let first = (top / chatlist.ROW).to_u64()
+    let old = std.mem.replace(mut s.shown, [])
+    for i in first..std.num.min(first + (size.h / chatlist.ROW).to_u64() + 4, n) {
+        let part = s.part_at(d, i)
+        let r = row(d, pack, peer, part, out.date)
+        if old.find_index({ x => x.part == part && x.row.is_same(peer, r, host, size.w) }) is .Some(k) {
+            if move old.try_remove(k) is .Some(x) { s.shown.push(move x) }
+        } else { s.shown.push(Shown { part, row: chatlist.fitted(peer, move r, pack, host, size.w) }) }
+    }
+    out.ages(out.date.to_i64() + chatlist.AGE)
+}
+
+/// `now` is the server's time.
+fn row(d: data.Store, pack: lng.Pack, peer: data.PeerId, part: data.RoomPart, now: i32) -> chatlist.Row {
+    if part is .With(who) { return saved_row(d, pack, who, now) }
+    let .Topic(id) = part else { return chatlist.Row { name: lng.forum_all_messages.now(pack).to_owned(), waits: data.Badges {}, is_muted: false, is_pinned: false, kind: "", badge: .None, ..chatlist.row(d, pack, peer, now, true) } }
+    let room = data.Room { peer, part }
+    let waits = d.topic_badges(peer, id, now)
+    let out = chatlist.Row { name: "", kind: "", badge: .None, time: "", sent: .None, last: chatlist.Preview {}, is_draft: false, waits, is_pinned: false, is_online: false, doing: .None, has_call: false, is_speaking: false, is_muted: d.is_muted_in(room, now) }
+    let .Some(t) = d.topic(peer, id) else { return out }
+    out.name = t.title.clone()
+    out.is_pinned = t.pin != 0
+    out.is_closed = t.is_closed
+    let last = match t.top { .Some(top) => d.message(peer, top), .None => Option<view data.Message>.None }
+    let from: i32 = match last { .Some(m) => m.date, .None => 0 }
+    if last is .Some(m) {
+        out.time = pack.format_dialogs_date(from.to_i64(), now.to_i64())
+        out.last = chatlist.preview(d, pack, peer, m, chatlist.Options {}, now)
+        // Each topic is read by itself.
+        out.sent = match message.sent(d, peer, m) { .Sent | .Read => if m.id <= t.read_out { .Read } else { .Sent }, x => x }
+    }
+    if last is .None || !waits.is_unread { if d.cloud_draft(room) is .Some(x) {
+        out.is_draft = true
+        out.time = pack.format_dialogs_date(std.num.max(from, x.date).to_i64(), now.to_i64())
+        out.last = chatlist.begun(pack, x)
+        out.sent = if last is .Some(m) && m.has_failed() { .Failed } else if d.is_saving(room) { .Sending } else { .None }
+    } }
+    if d.doing_text(pack, peer, id.to_i32()) is .Some((action, text)) {
+        out.doing = .Some(action)
+        out.last = chatlist.Preview { text: parts.text.plain(text) }
+        out.is_draft = false
+    }
+    out
+}
+
+/// Nobody has to read them, and one's own name in front of each would say nothing.
+fn saved_row(d: data.Store, pack: lng.Pack, who: data.PeerId, now: i32) -> chatlist.Row {
+    let out = chatlist.Row { name: d.saved_title(pack, who), kind: "", badge: .None, time: "", sent: .None, last: chatlist.Preview {}, is_draft: false, waits: data.Badges {}, is_pinned: false, is_online: false, doing: .None, has_call: false, is_speaking: false, is_muted: false }
+    let .Some(c) = d.saved_chat(who) else { return out }
+    out.is_pinned = c.pin != 0
+    if c.top is .Some(top) { if d.message(d.me, top) is .Some(m) {
+        out.time = pack.format_dialogs_date(m.date.to_i64(), now.to_i64())
+        out.last = chatlist.preview(d, pack, d.me, m, chatlist.Options { hide_sender: true }, now)
+    } }
+    out
+}
+
+/// `height` is what the column has below the search.
+pub fn draw(s: State, a: app.State, at: app.At, height: f32, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let .Some(peer) = s.of else { return }
+    let d = a.data(at)
+    draw_head(a, d, at, peer, mut v)
+    let height = room(height)
+    let n = s.count(d)
+    let most = std.num.max(n.to_f32() * chatlist.ROW - height, 0.0)
+    let top = std.num.min(s.scroll, most)
+    let first = (top / chatlist.ROW).to_u64()
+    let end = std.num.min(first + (height / chatlist.ROW).to_u64() + 2, n)
+    let t = a.look.colors()
+    let pad = ui.Insets.xy(chatlist.PAD, 0.0)
+    let plain = v.style(ui.Style { pad, hover_bg: if s.marked is .None { .Some(t.surface) } else { .None } })
+    let marked = v.style(ui.Style { pad, bg: .Some(t.surface) })
+    let chosen = v.style(ui.Style { pad, bg: .Some(t.border) })
+    let beside = open_room(a, at)
+    // The same name as that of the chats: whoever gives the keyboard to the list means the one that is there.
+    v.stack("chats", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.list("rows", ui.Box { h: .Fill }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * chatlist.ROW - top, sticky: .None, count: n }) { mut v =>
+            seen.within(v)
+            for i in first..end {
+                let part = s.part_at(d, i)
+                if s.shown.find_index({ x => x.part == part }).is_none() { continue }
+                let style = if beside == .Some(data.Room { peer, part }) { chosen } else if s.marked == .Some(part) { marked } else { plain }
+                v.row_ix(key(part), ui.Box { h: .Fixed(chatlist.ROW), gap: chatlist.PAD, align: .Center, style }) { mut v =>
+                    v.on_click(.Topics(at, .Chosen(part)))
+                    if can_pull(d, peer, part) { v.on_drag { e => .Some(.Topics(at, .Pulled { part, kind: e.kind, by: e.dy })) } }
+                    draw_row(s, part, a, at, mut v, mut seen)
+                }
+                v.on_input_masked(ui.InputMask.of(.Down).with(.Move)) { move e => match e.kind {
+                    .Move => if s.marked is .None { .Pass } else { .Send(.Topics(at, .Pointed)) },
+                    .Down { button, .. } => if button is .Right || (button is .Left && e.mods.ctrl) { if part != .Whole { .Send(.Chatlist(at, .AskedPart { peer, part, x: e.rect.x + e.x, y: e.rect.y + e.y })) } else { .Pass } } else if button is .Left && e.mods.cmd { .Send(.Topics(at, .Apart(part))) } else { .Pass },
+                    _ => .Pass,
+                } }
+            }
+        }
+        draw_pull(s, a, at, top, mut v, mut seen)
+    }
+    if peer == d.me && n == 1 && d.has_all_parts(peer) {
+        v.col("empty", ui.Box { h: .Fixed(height - chatlist.ROW), align: .Center, justify: .Center, pad }) { mut v => v.text("text", lng.no_saved_sublists.now(a.pack), v.style(ui.Style { color: .Some(t.muted), text_align: .Some(.Center) })) }
+    }
+    if s.is_slow { v.col("blanks", ui.Box { h: .Fixed(height - chatlist.ROW) }) { mut v => for i in 0..(height / chatlist.ROW).to_u64() { chatlist.draw_blank(i, a, mut v) } } }
+    // `redirectKeyToSearch`
+    v.on_key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .Search(at, .Paste))
+    v.on_input_masked(ui.InputMask.of(.Wheel).with(.Text)) { move e => match e.kind {
+        .Text { text } => if text == "?" { .Pass } else { .Send(.Search(at, .Begun { text: text.clone() })) },
+        .Wheel { dy, .. } => .Send(.Topics(at, .Scrolled { by: std.num.clamp(top + dy, 0.0, most) - s.scroll })),
+        _ => .Pass,
+    } }
+    jumps(s, a, at, height, mut v)
+    chatlist.fixed_jumps(a.chatlist.chats(d), d, at, height, mut v)
+    // An open chat takes them for itself.
+    if beside is .None {
+        if !a.is_covered(at) { for (key, step) in chatlist.STEPS { v.key(key, ui.Mods {}, .Topics(at, .Stepped { step, height })) } }
+        if s.marked is .Some(_) && !a.is_covered(at) { v.key(.Enter, ui.Mods {}, .Topics(at, .Entered)) }
+        v.key(.Escape, ui.Mods {}, .Topics(at, .Back))
+    }
+}
+fn draw_row(s: State, part: data.RoomPart, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let (.Some(peer), .Some(k)) = (s.of, s.shown.find_index({ x => x.part == part })) else { return }
+    s.shown[k].row.describe(a, mut v)
+    face(a.data(at), peer, part, a, at, mut v, mut seen)
+    chatlist.draw_said(s.shown[k].row, a, at, mut v, mut seen)
+}
+/// What is open beside the list.
+fn open_room(a: app.State, at: app.At) -> Option<data.Room> { match a.placed(at) { .Some(i) => .Some(a.open[i].s.room()), .None => .None } }
+/// The keys that go from topic to topic.
+pub fn jumps(s: State, a: app.State, at: app.At, height: f32, mut v: ui.View<app.Msg>) {
+    let d = a.data(at)
+    let open: Option<data.Room> = match a.placed(at) { .Some(i) => .Some(a.open[i].s.room()), .None => .None }
+    let here: Option<u64> = if open is .Some(r) && s.of == .Some(r.peer) { s.place(d, r.part) } else { .None }
+    for (key, mods, i) in chatlist.moves(here, open.is_some(), s.count(d)) { v.key(key, mods, .Topics(at, .Moved { part: s.part_at(d, i), height })) }
+}
+/// Goes through the topics while the field of the search has the keyboard.
+pub fn keys(s: State, at: app.At, height: f32, mut v: ui.View<app.Msg>) {
+    for (key, step) in chatlist.STEPS { if step != .Home && step != .End { v.on_key(key, ui.Mods {}, .Topics(at, .Stepped { step, height: room(height) })) } }
+    if s.marked is .Some(_) { v.on_key(.Enter, ui.Mods {}, .Topics(at, .Entered)) }
+}
+
+fn draw_head(a: app.State, d: data.Store, at: app.At, peer: data.PeerId, mut v: ui.View<app.Msg>) {
+    v.row("topics", ui.Box { h: .Fixed(chatlist.HEAD), align: .Center, gap: 8.0, pad: ui.Insets.xy(chatlist.PAD, 0.0) }) { mut v =>
+        ui.kit.icon_button(mut v, "back", lng.go_back.now(a.pack), "chevron.left", .Md, .Ghost, a.look.kit(), .Topics(at, .Back))
+        a.topics.title.draw(mut v, "title", a.look.ink())
+        if d.can_make_topic(peer) {
+            v.space()
+            ui.kit.icon_button(mut v, "new", lng.forum_create_topic.now(a.pack), "plus", .Md, .Ghost, a.look.kit(), .Chatlist(at, .NewTopic(peer)))
+        }
+    }
+}
+
+/// Until the emoji of the topics are here, the first letter stands on the colour of the topic: `ForumTopicIcon`.
+fn face(d: data.Store, peer: data.PeerId, part: data.RoomPart, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let id = match part {
+        .Whole => return if peer == d.me { sign(a, "bookmark.fill", mut v) } else { transfer.face(a, at, peer, "photo", chatlist.FACE, mut v, mut seen) },
+        // `PaintMyNotes`, `PaintHiddenAuthor`
+        .With(who) => return if who == d.me { sign(a, "note.text", mut v) } else if who == data.HIDDEN_AUTHOR { sign(a, "eye.slash.fill", mut v) } else { transfer.face(a, at, who, "photo", chatlist.FACE, mut v, mut seen) },
+        .Topic(id) => id,
+    }
+    if id == data.GENERAL { return sign(a, "number", mut v) }
+    if d.topic(peer, id) is .Some(t) { parts.pictures.avatar(mut v, "photo", chatlist.FACE, t.title, color_of(t.color), .None) }
+}
+fn sign(a: app.State, name: str, mut v: ui.View<app.Msg>) {
+    let circle = v.style(ui.Style { corners: .Circle, bg: .Some(a.look.colors().subtle) })
+    v.row("photo", ui.Box { w: .Fixed(chatlist.FACE), h: .Fixed(chatlist.FACE), align: .Center, justify: .Center, style: circle }) { mut v =>
+        v.icon("s", name, ui.Size { w: 20.0, h: 20.0 }, ui.IconSpec { weight: 1, pt_size: 16.0, tint: .Color { color: ui.Color.srgb(255, 255, 255, 1.0) } })
+        v.decorative()
+    }
+}
+/// `ForumTopicIconColors`, each as the one of `avatar_color` that is next to it.
+pub fn color_of(x: i32) -> u64 {
+    match x { 0xffd67e => 1, 0xcb86db => 2, 0x8eee98 => 3, 0xff93b2 => 6, 0xfb6f5f => 0, _ => 5 }
+}

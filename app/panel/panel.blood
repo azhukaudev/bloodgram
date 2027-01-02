@@ -1,0 +1,493 @@
+/// The panel over the field with all emoji and the stickers and the GIFs: `TabbedPanel`, `TabbedSelector`, `EmojiListWidget`. Custom emoji are
+/// to come.
+/// Pointing at its button opens it, and it goes when the pointer leaves. A click on the button keeps it, and gives the keyboard to the search.
+namespace panel
+
+/// There is one in the program, at one place.
+pub struct State {
+    at: Option<app.At> = .None
+    /// The chat it is for.
+    room: Option<data.Field> = .None
+    /// It was opened by a click, or something was typed there: it stays when the pointer leaves.
+    is_kept: bool = false
+    /// The search was given the keyboard, and the field of the chat gets it back.
+    has_keys: bool = false
+    /// Where the pointer is.
+    on_button: bool = false
+    on_panel: bool = false
+    /// Its window was in front.
+    was_active: bool = false
+    tab: Tab = .Emoji
+    scroll: f32 = 0.0
+    height: f32 = 0.0
+    /// The kinds, and first what was used last. They stay as they are while the panel is open: nothing moves away under the pointer.
+    all: Vec<Vec<emoji.One>> = []
+    query: str = ""
+    /// One group with what the words find, those of `asked` with the keywords of `turn`.
+    found: Vec<Vec<emoji.One>> = []
+    asked: str = ""
+    turn: u64 = 0
+    /// Where the arrows are.
+    lit: Option<Cell> = .None
+    /// The button of the mouse is down there.
+    held: Option<Cell> = .None
+    tones: Option<Tones> = .None
+    menu: Option<Asked> = .None
+    /// The person is asked whether all recent ones may go.
+    asks: bool = false
+    /// Of `stickers.blood`: what lies on the tab with the stickers, how far the row with the packs has moved, and the menu of one.
+    shelf: Vec<Group> = []
+    /// Of `gifs.blood`: where each of them lies.
+    tiles: Vec<Tile> = []
+    /// They were found by the words of the person.
+    are_found: bool = false
+    foot: f32 = 0.0
+    /// The kind that was at the top when the row moved last.
+    foot_at: u64 = 0
+    stuck: Option<Stuck> = .None
+}
+@derive(Copy, Eq, Show) pub enum Tab { Emoji, Stickers, Gifs }
+const TABS_THERE: [Tab; 3] = [.Emoji, .Stickers, .Gifs]
+/// The one that was open last.
+const TAB: disk.Kept<u64> = disk.Kept { name: "panel_tab", of: .Account, first: 0 }
+/// The row with the skin tones: of one emoji, or of all. `by_key`: the keyboard opened it.
+struct Tones { cell: Option<Cell>, e: emoji.One, lit: Option<u64> = .None, by_key: bool = false }
+/// The menu of a recent one.
+struct Asked { e: emoji.One, x: f32, y: f32, state: ui.kit.MenuState = ui.kit.MenuState { open: true } }
+
+@derive(Copy, Eq, Show) pub enum Spot { Button, Panel }
+pub enum Msg {
+    /// A click on the button.
+    Pressed
+    /// The pointer came there, or left.
+    Near { spot: Spot, is_here: bool }
+    /// It was away for a moment.
+    Left
+    Shut
+    /// Escape: first the search, then the panel.
+    Back
+    Rolled { by: f32 }
+    /// To the first line of a kind.
+    Jump(u64)
+    Typed { text: str }
+    Stepped(Step)
+    /// The pointer moves: what the arrows have reached does not count any more.
+    Pointed
+    /// Enter
+    Entered
+    Take(Cell)
+    /// The mouse goes down on an emoji that has a colour already: a click takes it, holding shows the others.
+    Hold(Cell)
+    Long
+    LetGo { is_there: bool }
+    AllTones
+    Turned { is_right: bool }
+    /// 0: yellow
+    Tone(u64)
+    Untoned
+    Menu { cell: Cell, x: f32, y: f32 }
+    Reached { is_down: bool }
+    /// A row of the menu, counted with its line.
+    Picked(u64)
+    Away
+    Reset { is_sure: bool }
+    Turn(Tab)
+    /// A click on a sticker.
+    Stick { id: i64, of: Kind }
+    StickerMenu { id: i64, of: Kind, x: f32, y: f32 }
+    /// A click on the name of a pack.
+    Open(i64)
+    /// The person has stopped typing, or has come near the end of what was found.
+    Seek
+    /// The wheel over the row with the packs.
+    Slid { by: f32 }
+}
+
+/// `kHideTimeoutMs`
+const LEAVE_MS: u64 = 300
+/// `kColorPickerDelay`
+const HOLD_MS: u64 = 500
+/// `kSearchRequestDelay`
+const SEEK_MS: u64 = 400
+/// A yellow hand stands for all: `showPicker`.
+const HAND: str = "👋"
+
+fn query_id() -> ui.Id { ui.Id.root().child("window").child("emoji panel").child("card").child("head").child("query") }
+
+pub fn on(mut s: State, mut d: data.Store, room: Option<data.Field>, pack: lng.Pack, move msg: Msg, mut out: app.Out) {
+    match move msg {
+        .Pressed => if s.is_at(out.at) && s.is_kept { s.end(mut out) } else {
+            s.open(mut d, room, mut out)
+            if s.at.is_none() { return }
+            s.is_kept = true
+            s.take_keys(mut out)
+        },
+        .Near { spot, is_here } => {
+            match spot { .Button => s.on_button = is_here, .Panel => s.on_panel = is_here }
+            if is_here {
+                out.never("panel")
+                if spot == .Button { s.open(mut d, room, mut out) }
+            } else { s.wait(mut out) }
+        },
+        .Left => if !s.is_kept && !s.on_button && !s.on_panel && !s.is_busy() { s.end(mut out) },
+        .Shut => s.end(mut out),
+        .Back => if s.tones is .Some(_) { s.tones = .None } else if s.query.is_empty() { s.end(mut out) } else { s.type_in(mut d, "", mut out) },
+        .Rolled { by } => s.go(s.scroll + by),
+        .Jump(k) => {
+            s.look_for("")
+            let y: f32 = 0.0
+            for i in 0..std.num.min(k, s.counts().len()) { y += s.tall(i) }
+            s.go(y)
+        },
+        .Typed { text } => {
+            s.is_kept = true
+            s.has_keys = true
+            s.type_in(mut d, text, mut out)
+            // `keywords.refresh`
+            if s.is_searching() && s.tab == .Emoji { out.effects.push(.Say(.Keywords(out.at, .Typed))) }
+        },
+        .Stepped(step) => {
+            let lines = [l for l in s.all_lines() if !l.is_head]
+            let page = s.room_for_list()
+            let was = s.lit
+            s.lit = moved(lines, was, step, page)
+            if s.lit is .Some(c) { s.reveal(c) } else { s.go(0.0) }
+        },
+        .Pointed => s.lit = .None,
+        .Entered => if s.lit is .Some(c) { s.take(c, true, mut out) } else if s.is_searching() { s.take(Cell { kind: 0, i: 0 }, true, mut out) },
+        .Take(c) => s.take(c, false, mut out),
+        .Hold(c) => {
+            s.held = .Some(c)
+            out.later("panel hold", HOLD_MS, .Panel(out.at, .Long))
+        },
+        .Long => if s.held is .Some(c) {
+            s.held = .None
+            if s.one(c) is .Some(e) { s.tones = .Some(Tones { cell: .Some(c), e }) }
+        },
+        .LetGo { is_there } => if s.held is .Some(c) {
+            s.held = .None
+            out.never("panel hold")
+            if is_there { s.take(c, false, mut out) }
+        },
+        .AllTones => if one_of(HAND) is .Some(e) { s.tones = .Some(Tones { cell: .None, e }) },
+        .Turned { is_right } => if move std.mem.take(mut s.tones) is .Some(was) {
+            let t = move was
+            let n = t.e.tones().len() + 1
+            t.lit = .Some(match t.lit { .None => if is_right { 0 } else { n - 1 }, .Some(i) => if is_right { (i + 1) % n } else { (i + n - 1) % n } })
+            s.tones = .Some(move t)
+        },
+        .Tone(n) => s.color(n, mut out),
+        .Untoned => {
+            s.tones = .None
+            s.on_panel = true
+        },
+        .Menu { cell, x, y } => if s.has_menu(cell) { if s.one(cell) is .Some(e) {
+            s.menu = .Some(Asked { e, x, y })
+            // Else the search would get its arrows and Escape.
+            out.focus(out.at.win(), app.menu_id())
+        } },
+        .Reached { is_down } => if move std.mem.take(mut s.stuck) is .Some(was) {
+            let m = move was
+            let list = choices(d, m, pack)
+            let _ = if is_down { m.state.move_next(list.1) } else { m.state.move_prev(list.1) }
+            s.stuck = .Some(move m)
+        } else if move std.mem.take(mut s.menu) is .Some(was) {
+            let m = move was
+            let list = entries(pack)
+            let _ = if is_down { m.state.move_next(list) } else { m.state.move_prev(list) }
+            s.menu = .Some(move m)
+        },
+        .Picked(i) => if move std.mem.take(mut s.stuck) is .Some(m) {
+            s.go_on(mut out)
+            s.choose(mut d, m, i, pack, mut out)
+        } else if move std.mem.take(mut s.menu) is .Some(m) {
+            match i {
+                0 => out.effects.push(.Copy { at: out.at, what: mac.Copied { text: m.e.text() } }),
+                1 => {
+                    hide(m.e, mut out)
+                    s.again(out)
+                },
+                _ => s.asks = true,
+            }
+            if !s.asks { s.go_on(mut out) }
+        },
+        .Away => {
+            s.menu = .None
+            s.stuck = .None
+            s.go_on(mut out)
+        },
+        .Reset { is_sure } => {
+            s.asks = false
+            if is_sure {
+                reset(mut out)
+                s.again(out)
+            }
+            s.go_on(mut out)
+        },
+        .Turn(tab) => if s.tab != tab {
+            s.type_in(mut d, "", mut out)
+            s.tab = tab
+            s.lit = .None
+            s.scroll = 0.0
+            s.foot = 0.0
+            out.keep(TAB, TABS_THERE.find_index({ x => x == tab }) ?? 0)
+            s.is_kept = true
+            s.take_keys(mut out)
+        },
+        .Stick { id, of } => if d.sticker(id) is .Some(f) {
+            let way: data.Way = match of {
+                .Pack(_) => .FromPack,
+                .Found => match d.found_gif(id) { .Some(x) => .Found { query: x.query, name: x.name.clone() }, .None => .Plain },
+                _ => .Plain,
+            }
+            out.effects.push(.Say(.Compose(out.at, .Known { file: move f, way: move way })))
+            // `hideSelectorControlsAnimated`. The field takes the keyboard itself.
+            s.has_keys = false
+            s.end(mut out)
+        },
+        .StickerMenu { id, of, x, y } => {
+            s.stuck = .Some(Stuck { id, of, x, y })
+            out.focus(out.at.win(), app.menu_id())
+        },
+        .Open(id) => if d.pack(id) is .Some(p) { s.show_pack(tl.d.InputStickerSetID { id, access_hash: p.about.access_hash }, mut out) },
+        .Seek => if s.room is .Some(room) {
+            let here = std.mem.replace(mut out.at, out.at.of_account())
+            d.seek_gifs(room.room.peer, mut out)
+            out.at = here
+        },
+        .Slid { by } => s.slide(s.foot + by),
+    }
+}
+/// The menu or the question is gone: the keyboard is where it was, and the pointer, which it had taken, is likely on the panel.
+fn State.go_on(mut s: State, mut out: app.Out) {
+    if s.has_keys { out.focus(out.at.win(), query_id()) } else { out.effects.push(.Say(.Compose(out.at, .Focus))) }
+    s.on_panel = true
+}
+
+/// Is it open there?
+pub fn State.is_at(s: State, at: app.At) -> bool { s.at == .Some(at) }
+fn State.open(mut s: State, mut d: data.Store, room: Option<data.Field>, mut out: app.Out) {
+    if s.is_at(out.at) || room.is_none() { return }
+    s = State { at: .Some(out.at), room, on_button: s.on_button, tab: TABS_THERE[std.num.min(out.kept(TAB), TABS_THERE.len() - 1)] }
+    // `TabbedSelector::showStarted`
+    let here = std.mem.replace(mut out.at, out.at.of_account())
+    d.look_at_stickers(mut out)
+    let _ = d.want_gifs("", mut out)
+    out.at = here
+    s.all = [recent(out)]
+    for k in KINDS { s.all.push([toned(e, out.kept(TONES)) for e in emoji.section(k.0)]) }
+}
+/// The recent ones have changed by the will of the person.
+fn State.again(mut s: State, out: app.Out) {
+    if s.all.is_empty() { return }
+    s.all[0] = recent(out)
+    s.lit = .None
+}
+fn State.take_keys(mut s: State, mut out: app.Out) {
+    if s.tab == .Stickers {
+        s.has_keys = false
+        return out.effects.push(.Say(.Compose(out.at, .Focus)))
+    }
+    s.has_keys = true
+    out.focus(out.at.win(), query_id())
+}
+/// Something of the panel lies over it, and the pointer is there.
+fn State.is_busy(s: State) -> bool { s.tones is .Some(_) || s.menu is .Some(_) || s.stuck is .Some(_) || s.asks }
+/// The pointer is neither here nor there: soon the panel goes.
+fn State.wait(s: State, mut out: app.Out) { if s.at.is_some() && !s.is_kept && !s.on_button && !s.on_panel { out.later("panel", LEAVE_MS, .Panel(out.at, .Left)) } }
+/// The person is done with it, and goes on writing.
+fn State.end(mut s: State, mut out: app.Out) {
+    if s.at is .Some(at) { if s.has_keys { out.effects.push(.Say(.Compose(at, .Focus))) } }
+    s.shut(mut out)
+}
+pub fn State.shut(mut s: State, mut out: app.Out) {
+    let .Some(at) = s.at else { return }
+    let here = std.mem.replace(mut out.at, at)
+    out.never("panel")
+    out.never("panel hold")
+    out.never("panel gifs")
+    out.at = here
+    // The pointer may still be on the button, and it does not open the panel again before it has left.
+    s = State { on_button: s.on_button }
+}
+
+/// Before the picture. `room`: of the field that stands at the place of the panel, if a text can go there. `free`: the height above that
+/// field. `end`: where the chat ends.
+pub fn settle(mut s: State, d: data.Store, pack: lng.Pack, room: Option<data.Field>, free: f32, end: f32, words: keywords.State, mut out: app.Out) {
+    if s.at.is_none() { return }
+    if room.is_none() || room != s.room { return s.shut(mut out) }
+    if s.tab == .Stickers { s.shelf = groups(d, pack) }
+    if s.tab == .Emoji && s.is_searching() && (s.asked != s.query || s.turn != words.turn) {
+        s.found = [sought(words, s.query.trim(), out)]
+        s.asked = s.query.clone()
+        s.turn = words.turn
+    }
+    // The buttons of the window stay free.
+    let corner = shell.corner(out)
+    let above = if left_of(end) < corner.w { std.num.max(corner.h, GAP) } else { GAP }
+    // `emojiPanHeightRatio`, `emojiPanMinHeight`, `emojiPanMaxHeight`
+    s.height = std.num.max(std.num.min(std.num.clamp(free * 0.75, 278.0, 640.0), free - above), s.top() + CELL + FOOT)
+    if s.tab == .Gifs { s.settle_gifs(d, mut out) }
+    s.go(s.scroll)
+    s.follow_foot()
+}
+/// Where it is open.
+pub fn State.place(s: State) -> Option<app.At> { s.at }
+/// `macWindowDeactivateEvents`: the person has left the window.
+pub fn State.seen(mut s: State, win: app.Win, active: bool, mut out: app.Out) {
+    let .Some(at) = s.at else { return }
+    // Nor does it count as active while the question of the panel covers the chat, or while the person only reads.
+    if at.win() != win || (!active && (s.is_busy() || out.is_away())) { return }
+    if s.was_active && !active { return s.end(mut out) }
+    s.was_active = active
+}
+/// What the person does now is not for the panel: a click on the messages, or the text goes out.
+pub fn is_done(s: State, msg: app.Msg) -> bool {
+    match msg {
+        .Chat(at, .Touch(.Down { .. })) | .Chat(at, .Touch(.Menu { .. })) | .Compose(at, .Send) | .Compose(at, .Later(_)) => s.is_at(at),
+        .Chatlist(_, .Chosen(_)) => s.at.is_some(),
+        _ => false,
+    }
+}
+
+// -- What is taken
+
+fn State.one(s: State, c: Cell) -> Option<emoji.One> {
+    let all = s.list()
+    if c.kind < all.len() { all[c.kind].get_cloned(c.i) } else { .None }
+}
+/// A click or Enter. The first time an emoji with skin tones asks for one.
+fn State.take(mut s: State, c: Cell, by_key: bool, mut out: app.Out) {
+    let .Some(e) = s.one(c) else { return }
+    if must_choose(e, out.kept(TONES)) {
+        s.tones = .Some(Tones { cell: .Some(c), e, lit: if by_key { .Some(0) } else { .None }, by_key })
+    } else { s.pick(e, by_key, mut out) }
+}
+/// `by_key`: the person goes on in the search. After a click they go on writing.
+fn State.pick(mut s: State, e: emoji.One, by_key: bool, mut out: app.Out) {
+    count(e, mut out)
+    if !by_key { s.has_keys = false }
+    out.effects.push(.Say(.Compose(out.at, .Insert { text: parts.text.plain(e.text()), keeps_keys: by_key })))
+}
+/// `colorChosen`
+fn State.color(mut s: State, n: u64, mut out: app.Out) {
+    let .Some(t) = move std.mem.take(mut s.tones) else { return }
+    let e = variant(t.e, n)
+    let tone = std.num.min(n, 5).to_u8()
+    s.on_panel = true
+    if t.cell is .Some(c) {
+        choose_tone(e, tone, mut out)
+        // Among the recent ones each colour is one of its own.
+        if s.is_searching() { s.found[c.kind][c.i] = e } else if c.kind > 0 { s.all[c.kind][c.i] = e }
+        return s.pick(e, t.by_key, mut out)
+    }
+    // `saveAllEmojiVariants`
+    out.keep(TONES, [Tone { tone }])
+    let chosen = out.kept(TONES).clone()
+    for k in 1..s.all.len() { s.all[k] = [toned(x, chosen) for x in s.all[k]] }
+}
+/// `fillRecentMenu`
+fn State.has_menu(s: State, c: Cell) -> bool { c.kind == 0 && !s.is_searching() }
+
+// -- The search
+
+fn State.is_searching(s: State) -> bool { !s.query.trim().is_empty() }
+fn State.look_for(mut s: State, text: str) {
+    if s.query == text { return }
+    s.query = text.clone()
+    s.lit = .None
+    s.scroll = 0.0
+}
+/// The words in the search are others now.
+fn State.type_in(mut s: State, mut d: data.Store, text: str, mut out: app.Out) {
+    s.look_for(text)
+    if s.tab != .Gifs { return }
+    let here = std.mem.replace(mut out.at, out.at.of_account())
+    let must_ask = d.want_gifs(text.trim(), mut out)
+    out.at = here
+    if must_ask { out.later("panel gifs", SEEK_MS, .Panel(out.at, .Seek)) } else { out.never("panel gifs") }
+}
+/// What the panel shows: the kinds, or what was found.
+fn State.list(s: State) -> view Vec<Vec<emoji.One>> from { s } { if s.is_searching() { s.found } else { s.all } }
+
+// -- Where things are
+
+/// With the signs for the row at the bottom.
+const KINDS: [(emoji.Section, str); 7] = [(.People, "face.smiling"), (.Nature, "pawprint"), (.Food, "fork.knife"), (.Activity, "soccerball"), (.Travel, "car"), (.Objects, "lightbulb"), (.Symbols, "number")]
+/// `st::emojiPanWidth`
+const WIDTH: f32 = 345.0
+const PAD: f32 = 8.0
+const GAP: f32 = 8.0
+const ACROSS: u64 = 8
+const CELL_W: f32 = 41.0
+const CELL: f32 = 40.0
+/// The name of a kind.
+const TITLE: f32 = 32.0
+/// The row with the tabs.
+const TABS: f32 = 44.0
+/// The row with the search.
+const HEAD: f32 = 44.0
+/// The row with the kinds.
+const FOOT: f32 = 44.0
+
+/// Its left edge, in a chat that ends there.
+fn left_of(end: f32) -> f32 { std.num.max(end - 16.0 - WIDTH, 0.0) }
+/// How much stands above the list.
+fn State.top(s: State) -> f32 { TABS + if s.tab == .Stickers { 0.0 } else { HEAD } }
+fn State.room_for_list(s: State) -> f32 { s.height - s.top() - if s.tab == .Gifs { 0.0 } else { FOOT } }
+/// How many are in a line, and how high it is.
+fn State.across(s: State) -> u64 { if s.tab == .Emoji { ACROSS } else { STICKERS_ACROSS } }
+fn State.cell(s: State) -> f32 { if s.tab == .Emoji { CELL } else { STICKER_CELL } }
+/// How many there are of each kind.
+fn State.counts(s: State) -> Vec<u64> { match s.tab { .Emoji => [x.len() for x in s.list()], .Stickers => [g.n for g in s.shelf], .Gifs => [] } }
+/// Of the first ones the place says enough.
+fn head(k: u64) -> f32 { if k == 0 { 0.0 } else { TITLE } }
+fn State.head_of(s: State, k: u64) -> f32 { if s.tab == .Emoji { head(k) } else { TITLE } }
+fn State.tall(s: State, k: u64) -> f32 { s.head_of(k) + ((s.counts()[k] + s.across() - 1) / s.across()).to_f32() * s.cell() }
+fn State.go(mut s: State, y: f32) {
+    let all: f32 = PAD + if s.tab == .Gifs { s.gifs_tall() } else { 0.0 }
+    for k in 0..s.counts().len() { all += s.tall(k) }
+    s.scroll = std.num.clamp(y, 0.0f32, std.num.max(all - s.room_for_list(), 0.0))
+}
+/// The kind at the top.
+fn State.here(s: State) -> u64 {
+    let y: f32 = 0.0
+    for k in 0..s.counts().len() {
+        y += s.tall(k)
+        if s.scroll < y - 0.5 { return k }
+    }
+    0
+}
+
+/// A line of the list: the head of a kind, or `n` of its emoji, the first of them with the number `from`.
+@derive(Copy) struct Line { kind: u64, from: u64, n: u64, is_head: bool, y: f32, h: f32 }
+fn State.all_lines(s: State) -> Vec<Line> {
+    let out = Vec.new<Line>()
+    let y: f32 = 0.0
+    let (all, across, cell) = (s.counts(), s.across(), s.cell())
+    for kind in 0..all.len() {
+        let h = s.head_of(kind)
+        out.push(Line { kind, from: 0, n: 0, is_head: true, y, h })
+        y += h
+        let from: u64 = 0
+        while from < all[kind] {
+            out.push(Line { kind, from, n: std.num.min(across, all[kind] - from), is_head: false, y, h: cell })
+            from += across
+            y += cell
+        }
+    }
+    out.push(Line { kind: all.len(), from: 0, n: 0, is_head: true, y, h: PAD })
+    out
+}
+/// How far from the top of the list the line of an emoji is.
+fn State.y_of(s: State, c: Cell) -> f32 {
+    for l in s.all_lines() { if !l.is_head && l.kind == c.kind && c.i >= l.from && c.i < l.from + l.n { return l.y } }
+    0.0
+}
+/// Scrolls so far that an emoji can be seen, and the name of its kind with the first line.
+fn State.reveal(mut s: State, c: Cell) {
+    let y = s.y_of(c)
+    let top = if c.i < ACROSS { y - head(c.kind) } else { y }
+    let low = y + CELL + PAD - s.room_for_list()
+    if top < s.scroll { s.go(top) } else if low > s.scroll { s.go(low) }
+}

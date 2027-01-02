@@ -1,0 +1,362 @@
+namespace disk
+
+fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+test "a sealed file shows every change" { provide { std.sys.Random.Live, native.crypto.Sys } {
+    let k = Key.random()?
+    for text in ["", "a", "sixteen letters.", "a longer text that has more than one block"] {
+        let file = k.seal("1/keys", bytes(text))?
+        assert k.open("1/keys", file) == .Some(bytes(text))
+        assert k.open("2/keys", file).is_none()
+        assert Key.random()?.open("1/keys", file).is_none()
+        for i in 0..file.len() { for bit in [1u8, 128] {
+            file[i] = file[i] ^ bit
+            assert k.open("1/keys", file).is_none()
+            file[i] = file[i] ^ bit
+        } }
+        for n in 0..file.len() { assert k.open("1/keys", file[0..n]).is_none() }
+        assert k.open("1/keys", file).is_some()
+    }
+    // The same text is another file each time.
+    assert k.seal("a", bytes("text"))? != k.seal("a", bytes("text"))?
+} }
+
+test "the passcode opens the key, and another one does not" { provide { std.sys.Random.Live, native.crypto.Sys } {
+    let k = Key.random()?
+    let cheap = Way.Argon2id { memory: 64, time: 1, lanes: 1 }
+    let w = Wrap.new(k, "1234", cheap)?
+    assert (w.open("1234") ?? Key.known()).bytes == k.bytes
+    assert w.open("1235").is_none() && w.open("").is_none()
+    let open = Wrap.new(k, "", .Open)?
+    assert (open.open("") ?? Key.known()).bytes == k.bytes
+    assert open.open("1234").is_none()
+    // Nobody makes a wrap that looks closed and is not.
+    assert (try Wrap.new(k, "1234", .Open)).is_err() && (try Wrap.new(k, "", STRONG)).is_err()
+    // The original's own cost, and what a bad file may ask for.
+    assert STRONG.key("1234", noise(32)?).is_some()
+    for bad in [Way.Argon2id { memory: 262145, time: 1, lanes: 1 }, .Argon2id { memory: 64, time: 65, lanes: 1 }, .Argon2id { memory: 64, time: 0, lanes: 1 }, .Argon2id { memory: 7, time: 1, lanes: 1 }] {
+        assert bad.key("1234", noise(32)?).is_none()
+    }
+} }
+
+@derive(std.Json, Eq, Show) enum Size { Small, Big }
+@derive(std.Json, Eq, Show) struct Old { is_light: bool = false, size: Size = .Small }
+@derive(std.Json, Eq, Show) enum Size2 { Small, Big, Huge }
+@derive(std.Json, Eq, Show) struct New { is_light: bool = false, size: Size2 = .Big, words: Vec<str> = ["a"] }
+const OLD: Kept<Old> = Kept { name: "look", of: .Program, first: Old {} }
+const NEW: Kept<New> = Kept { name: "look", of: .Program, first: New {} }
+const MINE: Kept<u64> = Kept { name: "mine", of: .Account, first: 7 }
+
+test "a value of an older or a newer version" {
+    let v = Values {}
+    assert v.get(OLD, 0) == Old {}
+    v.set(OLD, 0, Old { is_light: true, size: .Small }, 0)
+    assert v.get(NEW, 0) == New { is_light: true, size: .Small, words: ["a"] }
+    // `Huge` is unknown to the old version, and only that is lost.
+    v.set(NEW, 0, New { is_light: true, size: .Huge, words: ["b"] }, 0)
+    assert v.get(OLD, 0) == Old { is_light: true, size: .Small }
+    v.put(.None, "look", "[1, 2]")
+    assert v.get(OLD, 0) == Old {}
+    v.put(.None, "look", "no json")
+    assert v.get(OLD, 0) == Old {}
+}
+
+test "a value is written once in a second, and only when it is another one" {
+    let v = Values {}
+    assert v.deadline() == 0
+    v.set(MINE, 1, 8, 100)
+    v.set(MINE, 1, 9, 200)
+    assert v.changed.len() == 1 && v.deadline() == 100 + DELAY
+    assert v.get(MINE, 1) == 9 && v.get(MINE, 0) == 7 && v.get(MINE, 5) == 7
+    v.changed.clear()
+    v.set(MINE, 1, 9, 300)
+    assert v.changed.is_empty()
+}
+
+fn somebody(user: u64) -> Login { Login { user, home: 2, keys: [DcKey { dc: 2, bytes: "0a${user}" }, DcKey { dc: 4, bytes: "ff" }] } }
+/// Reads the folder as a new start does.
+fn start(path: str = "/r") -> (Folder, Start) needs { std.sys.Fs, std.sys.Random, native.crypto.Sys } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path, PRIVATE_DIR)? }
+    Folder.read(path, "") catch { Refused.Busy => fail std.sys.io(.WouldBlock, path), Refused.Passcode => fail std.sys.io(.Denied, path), e => fail e }
+}
+fn users(s: Start) -> Vec<u64> {
+    let r = Vec.new<u64>()
+    for x in s.logins { r.push(x.1.user) }
+    r
+}
+fn damage(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.sys.Fs.read(path)?
+    b[b.len() / 2] = b[b.len() / 2] ^ 1
+    std.sys.Fs.write(path, b)?
+}
+
+test "accounts and values come back" { provide { std.sys.MemFs, std.sys.Random.Live, native.crypto.Sys } {
+    let (f, s) = start()?
+    assert s.logins.is_empty() && s.lost == 0
+    f.write_login(1, somebody(11))?
+    f.write_login(3, somebody(33))?
+    f.write_value(.None, "look", "{\"is_light\":true}")?
+    f.write_value(.Some(3), "mine", "8")?
+    let (g, t) = start()?
+    assert t.logins == [(1, somebody(11)), (3, somebody(33))] && t.top == 3
+    assert t.values.get(OLD, 0).is_light && t.values.get(MINE, 1) == 8 && t.values.get(MINE, 0) == 7
+    assert g.key.bytes == f.key.bytes
+    // Nothing of it stands there for everybody to read.
+    for x in std.sys.Fs.list("/r/3/values")? { assert !x.name.contains("mine") }
+    g.forget(1)?
+    let (_h, u) = start()?
+    assert users(u) == [33] && !std.sys.Fs.exists("/r/1")?
+} }
+
+test "a damaged file stands aside, and the rest opens" { provide { std.sys.MemFs, std.sys.Random.Live, native.crypto.Sys } {
+    let (f, _s) = start()?
+    for n in 1..=3 { f.write_login(n, somebody(n * 11))? }
+    f.write_value(.Some(1), "mine", "8")?
+    damage("/r/2/keys")?
+    let (_g, t) = start()?
+    assert users(t) == [11, 33] && t.lost == 1 && t.top == 3
+    assert std.sys.Fs.exists("/r/2/keys.bad-1")? && !std.sys.Fs.exists("/r/2/keys")?
+    // It is told once, and the file stays.
+    let (_h, u) = start()?
+    assert users(u) == [11, 33] && u.lost == 0 && std.sys.Fs.exists("/r/2/keys.bad-1")?
+    for x in std.sys.Fs.list("/r/1/values")? { damage("/r/1/values/${x.name}")? }
+    let (_i, w) = start()?
+    assert users(w) == [11, 33] && w.lost == 0 && w.values.get(MINE, 0) == 7
+    // Without the key nothing can be read, and nothing is deleted.
+    damage("/r/key")?
+    let (_j, y) = start()?
+    assert y.logins.is_empty() && y.lost == 2
+    for p in ["/r/key.bad-1", "/r/1/keys.bad-1", "/r/3/keys.bad-1", "/r/key"] { assert std.sys.Fs.exists(p)? }
+} }
+
+test "another passcode is refused and changes nothing" { provide { std.sys.MemFs, std.sys.Random.Live, native.crypto.Sys } {
+    let (f, _s) = start()?
+    f.write_login(1, somebody(11))?
+    assert (try { let _ = Folder.read("/r", "1234")?; false } catch { Refused.Passcode => true, _ => ? })
+    assert !std.sys.Fs.exists("/r/key.bad-1")?
+    let (_g, t) = start()?
+    assert users(t) == [11]
+} }
+
+/// Two accounts and a value, and then the thing that a crash interrupts.
+test "a file for another program lies with its account, and goes with the next start" { provide { std.sys.MemFs, std.sys.Random.Live, native.crypto.Sys } {
+    let f = two()?
+    assert f.write_plain(1, "event_1700000000.ics", "old")? == "/r/1/open/event_1700000000.ics"
+    let _ = f.write_plain(1, "event_1700000000.ics", "BEGIN:VCALENDAR\r\n")?
+    assert f.perform(.Plain { number: 2, account: 1, window: 3, name: "event_1.ics", text: "x" }) is .Some(.Plain { account: 1, window: 3, path }) && path == "/r/2/open/event_1.ics"
+    assert std.sys.Fs.read_text("/r/1/open/event_1700000000.ics")? == "BEGIN:VCALENDAR\r\n" && std.sys.Fs.list("/r/1/open")?.len() == 1
+    f.drop_rest(2)?
+    assert !std.sys.Fs.exists("/r/2/open")? && std.sys.Fs.exists("/r/1/open")?
+    let s = reopen()?
+    assert users(s) == [11, 22] && s.values.get(MINE, 0) == 8 && !std.sys.Fs.exists("/r/1/open")?
+    // Not even a mistake of ours leads to another folder or to a program.
+    for name in ["../keys", "../a.ics", "a/b.ics", "a.command", "a.ics.command", ".ics", "", "..ics", "a\n.ics", "/a.ics"] {
+        assert f.perform(.Plain { number: 1, account: 0, window: 0, name: name.clone(), text: "x" }) is .None
+    }
+    assert !std.sys.Fs.exists("/r/1/open")?
+} }
+
+fn two() -> Folder needs { std.sys.Fs, std.sys.Random, native.crypto.Sys } fails { std.sys.IoError } {
+    let (f, _s) = start()?
+    f.write_login(1, somebody(11))?
+    f.write_login(2, somebody(22))?
+    f.write_value(.Some(1), "mine", "8")?
+    f
+}
+fn reopen() -> Start needs { std.sys.Fs, std.sys.Random, native.crypto.Sys } fails { std.sys.IoError } {
+    let (_f, s) = start()?
+    s
+}
+
+test "what was said to be on the disk is there after the power went" { provide { std.sys.Random.Live, native.crypto.Sys } {
+    for seed in 0..64 { provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let (lock, f, _s) = take("/a/b/Bloodgram", "")?
+        let written = try f.write_login(1, somebody(11))
+        std.sys.Fs.Lock.release(move lock)
+        written?
+        std.sim.Disk.crash(seed)
+        let (again, _g, t) = take("/a/b/Bloodgram", "")?
+        std.sys.Fs.Lock.release(move again)
+        assert (seed, users(t)) == (seed, [11])
+    } }
+} }
+
+layer First: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Random, native.crypto.Sys } {
+    fn setup() fails { std.sys.IoError } {}
+    fn run() fails { std.sys.IoError } { start()?.0.write_login(1, somebody(11))? }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let s = reopen()?
+        s.lost == 0 && (s.logins.is_empty() || users(s) == [11])
+    }
+}
+layer SignIn: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Random, native.crypto.Sys } {
+    fn setup() fails { std.sys.IoError } { let _ = two()? }
+    fn run() fails { std.sys.IoError } { start()?.0.write_login(3, somebody(33))? }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let s = reopen()?
+        s.lost == 0 && (users(s) == [11, 22] || users(s) == [11, 22, 33]) && s.values.get(MINE, 0) == 8
+    }
+}
+layer NewKeys: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Random, native.crypto.Sys } {
+    fn setup() fails { std.sys.IoError } { let _ = two()? }
+    fn run() fails { std.sys.IoError } { start()?.0.write_login(1, somebody(12))? }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let s = reopen()?
+        s.lost == 0 && (users(s) == [11, 22] || users(s) == [12, 22])
+    }
+}
+layer SignOut: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Random, native.crypto.Sys } {
+    fn setup() fails { std.sys.IoError } { let _ = two()? }
+    fn run() fails { std.sys.IoError } { start()?.0.forget(1)? }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let s = reopen()?
+        s.lost == 0 && (users(s) == [11, 22] || users(s) == [22])
+    }
+}
+layer NewValue: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Random, native.crypto.Sys } {
+    fn setup() fails { std.sys.IoError } { let _ = two()? }
+    fn run() fails { std.sys.IoError } {
+        let (f, _s) = start()?
+        f.write_value(.Some(1), "mine", "9")?
+        f.write_value(.None, "look", "{\"is_light\":true}")?
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let s = reopen()?
+        let mine = s.values.get(MINE, 0)
+        s.lost == 0 && users(s) == [11, 22] && (mine == 8 || mine == 9)
+    }
+}
+
+/// Cuts the power before and after each write, sync and rename, with 16 ways of what the disk had taken until then.
+fn sweep_all() needs { std.sim.Disk, std.sim.CutSweepTarget } fails { std.sys.IoError } {
+    let r = std.sim.sim_fs_cut_sweep()?
+    assert r.baseline()
+    assert r.edges() >= 3
+    assert r.first_bad() == (0, false)
+    assert r.passed()
+}
+test "the power goes while the first account is written" { provide { std.sys.Random.Live, native.crypto.Sys, std.sim.SimDisk(), std.sys.SimFs, First } { sweep_all()? } }
+test "the power goes while somebody signs in" { provide { std.sys.Random.Live, native.crypto.Sys, std.sim.SimDisk(), std.sys.SimFs, SignIn } { sweep_all()? } }
+test "the power goes while an account gets new keys" { provide { std.sys.Random.Live, native.crypto.Sys, std.sim.SimDisk(), std.sys.SimFs, NewKeys } { sweep_all()? } }
+test "the power goes while somebody signs out" { provide { std.sys.Random.Live, native.crypto.Sys, std.sim.SimDisk(), std.sys.SimFs, SignOut } { sweep_all()? } }
+test "the power goes while a value is written" { provide { std.sys.Random.Live, native.crypto.Sys, std.sim.SimDisk(), std.sys.SimFs, NewValue } { sweep_all()? } }
+
+test "a disk that is full or fails costs no account" { provide { std.sys.Random.Live, native.crypto.Sys } {
+    // The nth step fails, with every step of a start and of a write in its turn.
+    for kind in 0..5 {
+        let failed: u64 = 0
+        for n in 1..60 { provide { std.sim.SimDisk(), std.sys.SimFs } {
+            let _ = two()?
+            let none = std.sim.SimFsFaults { eio_at: 0, space: 0 }
+            std.sim.Disk.faults(match kind {
+                0 => std.sim.SimFsFaults { eio_at: n, ..none },
+                1 => std.sim.SimFsFaults { space: 500 + n * 40, ..none },
+                2 => std.sim.SimFsFaults { read_eio_at: n, ..none },
+                3 => std.sim.SimFsFaults { meta_eio_at: n, ..none },
+                _ => std.sim.SimFsFaults { short_write_at: n, ..none },
+            })
+            let ok = try { start()?.0.write_login(1, somebody(12))?; true } catch { std.sys.IoError { .. } => false }
+            if !ok { failed += 1 }
+            std.sim.Disk.faults(none)
+            let s = reopen()?
+            assert s.lost == 0 && s.values.get(MINE, 0) == 8
+            assert users(s) == [12, 22] || (!ok && users(s) == [11, 22])
+        } }
+        assert (kind, failed > 0) == (kind, true)
+    }
+} }
+
+layer Quiet: mtp.MainThread { fn notify(_sessions: u64) {} }
+fn is_busy(path: str) -> bool needs { std.sys.Fs, std.sys.Random, native.crypto.Sys } fails { std.sys.IoError, Refused } {
+    let (lock, _f, _s) = take(path, "") catch { Refused.Busy => return true, _ => ? }
+    std.sys.Fs.Lock.release(move lock)
+    false
+}
+
+test "real files: written by a thread, there after a restart, and closed to a second program" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, std.sys.Random.Live, native.crypto.Sys, Quiet } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/Bloodgram"
+        let log = "${t.path()}/log.txt"
+        std.sys.Fs.write(log, bytes("title\n"))?
+        let (d, s) = open(path, 0)?
+        assert s.logins.is_empty()
+        let busy: Option<bool> = try is_busy(path)
+        assert busy == .Some(true)
+        let v = Values {}
+        for n in 0..2 { d.login(n, somebody((n + 1) * 11), n) }
+        v.set(MINE, 1, 9, 0)
+        v.set(OLD, 0, Old { is_light: true }, 5)
+        d.write(mut v, DELAY - 1)
+        assert v.changed.len() == 2
+        d.write(mut v, DELAY)
+        assert v.changed.len() == 1
+        // What the disk did not take comes again, unless there is something newer.
+        std.sync.Shared.with_mutex(d.done, { mut x => x.push(.Unwritten { account: .Some(1), name: "mine" }); x.push(.Unwritten { account: .None, name: "look" }) })
+        let _ = d.next(mut v, 100)
+        // Of an account that has no folder nothing is written.
+        d.plain(1, 3, "event_5.ics", "five")
+        d.plain(7, 0, "event_6.ics", "six")
+        // They go to the end of a file, in their order, and not to one that is not there.
+        for n in 0..50 { d.add_lines(log, "line $n\n") }
+        d.add_lines("${t.path()}/no/log.txt", "nobody\n")
+        assert v.changed.len() == 2 && v.deadline() == 5 + DELAY && v.changed[1].due == 100 + AGAIN
+        Disk.close(move d, mut v)
+        let want = "title\n"
+        for n in 0..50 { want.push("line $n\n") }
+        assert std.sys.Fs.read_text(log)? == want && !std.sys.Fs.exists("${t.path()}/no")?
+        for x in ["", "/1", "/1/keys", "/2/values", "/2/open", "/2/open/event_5.ics", "/key"] { assert std.sys.Fs.stat("$path$x")?.mode & 0x3f == 0 }
+        let (e, u) = open(path, 0)?
+        assert users(u) == [11, 22] && u.values.get(MINE, 1) == 9 && u.values.get(OLD, 0).is_light
+        e.forget(0)
+        e.login(2, somebody(33), 3)
+        let w = move u.values
+        Disk.close(move e, mut w)
+        let (g, y) = open(path, 0)?
+        assert users(y) == [22, 33] && y.values.get(MINE, 0) == 9
+        let z = move y.values
+        Disk.close(move g, mut z)
+    }
+}
+
+test "a value waits for the folder of its account, and none comes back after it is gone" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, std.sys.Random.Live, native.crypto.Sys, Quiet } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/Bloodgram"
+        let (d, s) = open(path, 0)?
+        let v = move s.values
+        v.set(MINE, 0, 9, 0)
+        v.set(MINE, 1, 5, 0)
+        d.write(mut v, DELAY * 10)
+        assert d.cache(0).is_none() && d.cache(9).is_none()
+        // Nothing to wake up for.
+        assert v.changed.len() == 2 && v.deadline() == 0
+        d.login(0, somebody(11), 1)
+        d.login(1, somebody(22), 2)
+        d.write(mut v, DELAY * 10)
+        assert v.changed.is_empty()
+        // Signed out, but the server has to forget the keys: who it was stays, and nothing else.
+        d.login(1, Login { dying: somebody(22).keys }, 3, true)
+        d.login(2, somebody(33), 4)
+        d.forget(2)
+        v.forget(2)
+        v.set(MINE, 2, 5, 0)
+        std.sync.Shared.with_mutex(d.done, { mut x => x.push(.Unwritten { account: .Some(3), name: "mine" }) })
+        let _ = d.next(mut v, 0)
+        d.write(mut v, DELAY * 10)
+        assert v.deadline() == 0
+        Disk.close(move d, mut v)
+        assert !std.sys.Fs.exists("$path/2/values")? && !std.sys.Fs.exists("$path/3")?
+        let (e, u) = open(path, 0)?
+        assert users(u) == [11, 0] && u.logins[1].1.is_over() && u.values.get(MINE, 0) == 9 && u.values.get(MINE, 1) == 7
+        let w = move u.values
+        Disk.close(move e, mut w)
+    }
+}
+
+/// `printf Redgram | shasum -a 256`. Every folder that a person has is sealed with it.
+test "the key that everybody knows stays the same, whatever the program is called" { provide { native.crypto.Sys } {
+    assert std.enc.hex_str(Key.known().bytes) == "77ca3d8f2f0ae29ac3fe131cd1c9fac355dc137fbaacfa11f2113c75037d620c"
+} }

@@ -1,0 +1,312 @@
+/// What the network does about an error before the one who asked hears of it: mtproto/mtp_instance.cpp. Here are only the
+/// decisions, for one account. `Desk.take` gives what has to be done.
+///
+/// The original forgets requests that are on their way to the main data centre when another one becomes the main one. Here they
+/// go to the new one.
+namespace net
+
+/// Requests of the desk itself have numbers from here up. Those of the app count from 1, those of `mtp` down from the largest.
+const OWN: i32 = 1 << 30
+
+@derive(Copy, Eq) enum Kind {
+    App
+    /// `auth.exportAuthorization` and `auth.importAuthorization`, to sign in to this data centre.
+    Export { dc: i32 }
+    Import { dc: i32 }
+}
+/// Why a request is not on its way.
+@derive(Copy, Eq) enum Hold {
+    No
+    Until { at: i64 }
+    /// This one has to be answered first.
+    Behind { id: i32 }
+    /// Nobody is signed in to its data centre yet.
+    Guest
+}
+
+/// The errors that the one who asks hears of at once. All others are for the desk: it waits, asks again, or gives them on when nobody can help.
+@derive(Copy, Eq, Show) pub enum Hears {
+    Nothing
+    /// `handleFloodErrors`: `FLOOD_WAIT_X` and `FLOOD_PREMIUM_WAIT_X`
+    Floods
+    /// `handleAllErrors`: also those of a server in trouble, so the request goes out once.
+    All
+}
+
+struct Sent {
+    id: i32
+    call: Vec<u8>
+    /// With its shift, or 0 for the main one, whichever that is.
+    dc: i32
+    after: i32
+    hears: Hears = .Nothing
+    kind: Kind = .App
+    hold: Hold = .No
+    /// When it was held, by `Desk.turn`.
+    turn: u64 = 0
+    /// Seconds. It doubles with every error of the server.
+    delay: i64 = 0
+    /// `_badGuestDcRequests`
+    is_bad_guest: bool = false
+    /// When the app asked, in milliseconds of `mtp.now`, or 0.
+    asked: i64 = 0
+}
+
+@derive(Eq, Show) pub enum Todo {
+    Send { dc: i32, id: i32, call: Vec<u8>, after: i32 }
+    Cancel { dc: i32, id: i32 }
+    /// For the one who asked.
+    Answer { id: i32, body: Vec<u8> }
+    /// `floodDelayedRequests`: it goes out again later.
+    Delayed { id: i32 }
+    /// Another main data centre.
+    Home { dc: i32 }
+    Kill { dc: i32 }
+    NotInited { dc: i32 }
+    /// The main data centre does not know the person any more. `what`: its error.
+    LoggedOut { what: str }
+}
+
+pub struct Desk { home: i32, sent: Vec<Sent> = [], todo: Vec<Todo> = [], last: i32 = OWN, turn: u64 = 0 }
+
+pub fn Desk.new(home: i32) -> Desk { Desk { home } }
+pub fn Desk.take(mut d: Desk) -> Vec<Todo> { std.mem.take(mut d.todo) }
+
+/// `dc` has its shift and may lack the number: then it is the main one. 0 is the main one as well.
+pub fn Desk.send(mut d: Desk, id: i32, move call: Vec<u8>, dc: i32 = 0, after: i32 = 0, hears: Hears = .Nothing, asked: i64 = 0) {
+    d.add(Sent { id, call: move call, dc: if dc == 0 { 0 } else { d.whole(dc) }, after, hears, asked })
+}
+/// What the app asked for with this request, and when.
+fn Desk.asked(d: Desk, id: i32) -> Option<(u32, i64)> {
+    let x = d.sent[d.find(id)?]
+    if x.asked == 0 || x.call.len() < 4 { .None } else { .Some((std.bytes.load_u32_le(x.call, 0), x.asked)) }
+}
+/// `dc` with the number of the main one if it has only a shift.
+fn Desk.whole(d: Desk, dc: i32) -> i32 { if mtp.bare_dc_id(dc) == 0 { dc + d.home } else { dc } }
+fn Desk.add(mut d: Desk, move x: Sent) {
+    let first = d.find(x.after)
+    if first is .Some(i) { if d.sent[i].hold is .Until { .. } | .Behind { .. } { x.hold = .Behind { id: x.after } } } else { x.after = 0 }
+    let is_free = x.hold == .No
+    d.sent.push(move x)
+    if is_free { d.go(d.sent.len() - 1) }
+}
+fn Desk.own(mut d: Desk, kind: Kind, move call: Vec<u8>, dc: i32) {
+    d.last += 1
+    d.add(Sent { id: d.last, call: move call, dc, after: 0, kind })
+}
+
+fn Desk.find(d: Desk, id: i32) -> Option<u64> { d.sent.find_index({ x => x.id == id }) }
+/// The data centre of a request, or 0.
+pub fn Desk.place_of(d: Desk, id: i32) -> i32 { match d.find(id) { .Some(i) => d.place(i), .None => 0 } }
+fn Desk.place(d: Desk, i: u64) -> i32 { if d.sent[i].dc == 0 { d.home } else { d.sent[i].dc } }
+fn Desk.go(mut d: Desk, i: u64) {
+    d.sent[i].hold = .No
+    d.todo.push(.Send { dc: d.place(i), id: d.sent[i].id, call: d.sent[i].call.clone(), after: d.sent[i].after })
+}
+fn Desk.go_all(mut d: Desk, ids: Vec<i32>) { for id in ids { if d.find(id) is .Some(i) { d.go(i) } } }
+fn Desk.hold(mut d: Desk, i: u64, why: Hold) {
+    d.turn += 1
+    d.sent[i].turn = d.turn
+    d.sent[i].hold = why
+}
+
+/// `unregisterRequest`: what waits for this one goes on.
+fn Desk.forget(mut d: Desk, id: i32) {
+    let .Some(i) = d.find(id) else { return }
+    let hold = d.sent[i].hold
+    let _ = d.sent.try_remove(i)
+    if hold is .Behind { id: parent } {
+        for k in 0..d.sent.len() { if (d.sent[k].hold == .Behind { id }) {
+            d.sent[k].hold = hold
+            d.sent[k].after = parent
+        } }
+        return
+    }
+    let free: Vec<i32> = [id]
+    let n: u64 = 0
+    while n < free.len() {
+        for x in d.sent { if (x.hold == .Behind { id: free[n] }) { free.push(x.id) } }
+        n += 1
+    }
+    let _ = free.try_remove(0)
+    free.sort()
+    d.go_all(free)
+}
+
+pub fn Desk.cancel(mut d: Desk, id: i32) {
+    let .Some(i) = d.find(id) else { return }
+    let (dc, is_out) = (d.place(i), d.sent[i].hold == .No)
+    d.forget(id)
+    if is_out { d.todo.push(.Cancel { dc, id }) }
+}
+
+/// `setMainDcId`. The sessions of both data centres begin again.
+pub fn Desk.set_home(mut d: Desk, dc: i32) {
+    let old = d.home
+    d.home = dc
+    d.todo.push(.Home { dc })
+    if old == dc { return }
+    let lost = [x.id for x in d.sent if x.hold == .No && x.kind is .App | .Export { .. } && (x.dc == 0 || x.dc == old || x.dc == dc)]
+    d.import_again(old)
+    d.import_again(dc)
+    d.go_all(lost)
+}
+/// All sessions are new, and what was on its way has to go once more.
+fn Desk.again(mut d: Desk) { d.go_all([x.id for x in d.sent if x.hold == .No]) }
+/// `killSessionIfIdle`. False if something still needs it. `dc` has its number: `Desk.whole`.
+pub fn Desk.close(mut d: Desk, dc: i32) -> bool {
+    for i in 0..d.sent.len() { if d.place(i) == dc && !(d.sent[i].kind is .Import { .. }) { return false } }
+    d.todo.push(.Kill { dc })
+    d.import_again(dc)
+    true
+}
+/// `failOverAuthImports`: a session is gone, and with it the sign-in that others wait for.
+fn Desk.import_again(mut d: Desk, dc: i32) {
+    for id in [x.id for x in d.sent if x.dc == dc && x.kind is .Import { .. }] {
+        let .Some(i) = d.find(id) else { continue }
+        let kind = d.sent[i].kind
+        d.forget(id)
+        if kind is .Import { dc: to } { if !d.guests(to).is_empty() { d.export(to) } }
+    }
+}
+
+/// Those who wait until somebody is signed in to a data centre, the first one first.
+fn Desk.guests(d: Desk, dc: i32) -> Vec<i32> {
+    let r = [(x.turn, x.id) for x in d.sent if x.hold == .Guest && mtp.bare_dc_id(x.dc) == dc]
+    r.sort()
+    [x.1 for x in r]
+}
+fn Desk.export(mut d: Desk, dc: i32) { d.own(.Export { dc }, call(tl.rpc.auth.ExportAuthorization { dc_id: dc }), 0) }
+fn call<Q: tl.Rpc<R>, R>(q: Q) -> Vec<u8> {
+    let w = tl.Out.new()
+    q.write_call(mut w)
+    std.bytes.Bytes.into_vec(move w.b)
+}
+
+/// When to call `run`, in milliseconds of `mtp.now`, or 0.
+pub fn Desk.next_timer(d: Desk) -> i64 {
+    let r: i64 = 0
+    for x in d.sent { if x.hold is .Until { at } { if r == 0 || at < r { r = at } } }
+    r
+}
+/// `checkDelayedRequests`
+pub fn Desk.run(mut d: Desk, now: i64) {
+    let due = Vec.new<(i64, u64, i32)>()
+    for x in d.sent { if x.hold is .Until { at } { if at <= now { due.push((at, x.turn, x.id)) } } }
+    due.sort()
+    d.go_all([x.2 for x in due])
+}
+
+/// `processCallback`. `is_cdn`: it came from a data centre for copies of files.
+pub fn Desk.answer(mut d: Desk, id: i32, move body: Vec<u8>, now: i64, is_cdn: bool = false) {
+    let .Some(i) = d.find(id) else { return }
+    if error_of(body) is .Some(e) {
+        let is_down = e.code < 0 || e.code >= 500
+        let is_wanted = match d.sent[i].hears { .Nothing => false, .Floods => !is_down && is_flood(e.what), .All => is_down || is_flood(e.what) }
+        if is_wanted || !d.retry(i, e, now, is_cdn) { d.fail(id, move body) }
+        return
+    }
+    match d.sent[i].kind {
+        .App => {
+            d.todo.push(.Answer { id, body: move body })
+            d.forget(id)
+        },
+        .Export { dc } => {
+            let .Some(x) = (try Answer.new(move body).read(For<tl.auth.ExportedAuthorization> { id: 0 })).ok() else {
+                return d.fail(id, Answer.failed(0, "RESPONSE_PARSE_FAILED").body.clone())
+            }
+            // Nobody waits any more if they were cancelled.
+            if d.guests(dc).get_cloned(0) is .Some(first) { if d.find(first) is .Some(k) {
+                d.own(.Import { dc }, call(tl.rpc.auth.ImportAuthorization { id: x.id, bytes: x.bytes.clone() }), d.sent[k].dc)
+            } }
+            d.forget(id)
+        },
+        .Import { dc } => {
+            d.go_all(d.guests(dc))
+            d.forget(id)
+        },
+    }
+}
+/// Nobody can help. Those who wait for this sign-in get its error.
+fn Desk.fail(mut d: Desk, id: i32, move body: Vec<u8>) {
+    let .Some(i) = d.find(id) else { return }
+    let to = match d.sent[i].kind {
+        .App => {
+            d.todo.push(.Answer { id, body: move body })
+            return d.forget(id)
+        },
+        .Export { dc } | .Import { dc } => dc,
+    }
+    let guests = d.guests(to)
+    d.forget(id)
+    for x in guests {
+        d.todo.push(.Answer { id: x, body: body.clone() })
+        d.forget(x)
+    }
+}
+
+fn is_flood(what: str) -> bool { what.starts_with("FLOOD_WAIT_") || what.starts_with("FLOOD_PREMIUM_WAIT_") }
+/// `^(FILE|PHONE|NETWORK|USER)_MIGRATE_(\d+)$`
+fn migrates_to(what: str) -> Option<i32> {
+    for name in ["FILE_MIGRATE_", "PHONE_MIGRATE_", "NETWORK_MIGRATE_", "USER_MIGRATE_"] { if what.starts_with(name) {
+        let n = (try std.num.parse_u64(what[name.len()..])).ok()?
+        return if n > 0 && n < mtp.DC_SHIFT.to_u64() { .Some(n.to_i32()) } else { .None }
+    } }
+    .None
+}
+
+/// `onErrorDefault`. False if the one who asked has to know.
+fn Desk.retry(mut d: Desk, i: u64, e: Error, now: i64, is_cdn: bool) -> bool {
+    let (id, dc) = (d.sent[i].id, d.place(i))
+    if migrates_to(e.what) is .Some(new) {
+        if d.sent[i].dc != 0 { d.sent[i].dc = mtp.shift_dc_id(new, mtp.dc_id_shift(dc)) } else {
+            let is_same = new == d.home
+            d.set_home(new)
+            // Else it is among those that `set_home` sends.
+            if !is_same { return true }
+        }
+        d.go(i)
+        return true
+    }
+    if e.what is "MSG_WAIT_TIMEOUT" | "MSG_WAIT_FAILED" {
+        if d.sent[i].after == 0 { return false }
+        let is_near = if d.find(d.sent[i].after) is .Some(k) { d.sent[k].dc == d.sent[i].dc } else { false }
+        if is_near { d.hold(i, .Behind { id: d.sent[i].after }) } else {
+            d.sent[i].after = 0
+            d.go(i)
+        }
+        return true
+    }
+    let is_down = e.code < 0 || e.code >= 500
+    let wait: Option<i64> = if is_down { .Some(if d.sent[i].delay == 0 { 1 } else if d.sent[i].delay > 60 { d.sent[i].delay } else { d.sent[i].delay * 2 }) } else { mtp.flood_seconds(e.what) }
+    if wait is .Some(seconds) {
+        if is_down { d.sent[i].delay = seconds }
+        d.hold(i, .Until { at: now + seconds * 1000 + 10 })
+        if !is_down && is_flood(e.what) { d.todo.push(.Delayed { id }) }
+        return true
+    }
+    let is_bad_guest = e.code == 400 && e.what == "FILE_ID_INVALID"
+    if (e.code == 401 && e.what != "AUTH_KEY_PERM_EMPTY") || (is_bad_guest && !d.sent[i].is_bad_guest) {
+        // It would wait for itself.
+        if d.sent[i].kind is .Import { .. } { return false }
+        // Telegram does not trust these. The original would give them a sign-in, if the main one agreed.
+        if is_cdn { return false }
+        let to = mtp.bare_dc_id(dc)
+        if to == d.home {
+            if !is_bad_guest { d.todo.push(.LoggedOut { what: e.what.clone() }) }
+            return false
+        }
+        let is_first = d.guests(to).is_empty()
+        if is_bad_guest { d.sent[i].is_bad_guest = true }
+        d.hold(i, .Guest)
+        if is_first { d.export(to) }
+        return true
+    }
+    if e.what is "CONNECTION_NOT_INITED" | "CONNECTION_LAYER_INVALID" {
+        d.todo.push(.NotInited { dc })
+        d.go(i)
+        return true
+    }
+    if is_bad_guest { d.sent[i].is_bad_guest = false }
+    false
+}

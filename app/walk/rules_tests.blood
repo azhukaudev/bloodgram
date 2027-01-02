@@ -1,0 +1,157 @@
+/// What always has to hold. `wrong` looks after each step, and `finish` once behind the last one, when everything has had its time.
+namespace walk
+
+fn Walk.store(w: Walk) -> view data.Store from { w } { w.d.s.accounts[0].data }
+fn Walk.is_in(w: Walk) -> bool { w.d.s.accounts.len() == 1 && w.d.s.accounts[0].stage == .In }
+
+/// What the person has begun in a chat and not sent.
+fn Walk.unsent(w: Walk, room: u64) -> str {
+    let whole = data.Room.whole(w.v.rooms[room].peer())
+    if w.store().draft(whole.field()) is .Some(x) { return x.text.text.trim() }
+    if w.store().cloud_draft(whole) is .Some(x) {
+        // As in the original, the server keeps it for a while after a file has taken it along.
+        let text = x.message.shown().trim()
+        // The person wrote over it, and the server hears of it later.
+        if text.replace("\n", " ").split(" ").all({ y => y.is_empty() || w.replaced.contains(y) }) { return "" }
+        let is_on_its_way = match w.store().chat(whole.peer) { .Some(c) => c.messages.any({ m => m.is_local() && m.text.text.contains(text) }), .None => false } || w.store().plans_of(whole.peer).any({ m => m.text.text.contains(text) })
+        if !is_on_its_way { return text }
+    }
+    ""
+}
+fn Walk.all_unsent(w: Walk) -> Vec<str> { [w.unsent(i) for i in 0..w.v.rooms.len()] }
+fn Walk.listed(w: Walk) -> Vec<u64> { [r.peer.raw for r in w.store().order] }
+
+/// The parts of a window for a screen reader, one in a line.
+fn Walk.tree(mut w: Walk, win: app.Win) -> str {
+    let text = ""
+    let .Some(i) = w.d.r.find_slot(win) else { return text }
+    if move w.d.r.take_slot(i) is .Some(slot) {
+        let nodes: Vec<ui.engine.A11yNode> = []
+        let removed: Vec<u64> = []
+        let bytes: Vec<u8> = []
+        let _ = slot.session.scene.a11y.pack_full(mut nodes, mut removed, mut bytes)
+        let depths = Map.new<u64, u64>()
+        for x in nodes {
+            let depth = match depths.lookup(x.parent) { .Some(d) => d + 1, .None => 0 }
+            depths.insert(x.id, depth)
+            for _ in 0..depth { text.push("  ") }
+            let label = std.text.from_utf8_lossy(bytes.slice(x.label_at.to_u64(), (x.label_at + x.label_len).to_u64()))
+            let value = std.text.from_utf8_lossy(bytes.slice(x.value_at.to_u64(), (x.value_at + x.value_len).to_u64()))
+            text.push("${ROLES[x.role.to_u64()]} ${x.x.to_i32()},${x.y.to_i32()} ${x.w.to_i32()}x${x.h.to_i32()} \"$label\"${if value.is_empty() { "" } else { " = \"$value\"" }}\n")
+        }
+        w.d.r.restore_slot(i, move slot)
+    }
+    text
+}
+const ROLES: [str; 14] = ["group", "grid", "scrolls", "list", "row", "heading", "text", "button", "field", "switch", "dialog", "embed", "radio", "picture"]
+
+/// The first rule that does not hold. `was`: what was not sent before `word`.
+fn Walk.wrong(mut w: Walk, word: str, was: Vec<str>) -> Option<str> needs { Bench } {
+    if w.broken is .Some(x) { return .Some(x.clone()) }
+    for win in w.windows() { if w.tree(win).is_empty() { return .Some("a window is empty") } }
+    if !w.is_in() { return .None }
+    for c in w.store().chats.items { if c.unread < 0 || c.entry.mentions < 0 || c.entry.reactions < 0 || c.entry.votes < 0 { return .Some("a count is below zero") } }
+    // Of these steps none is about the words of the person.
+    if "owjsapclrfgdnizq".contains(word[0..1]) { for i in 0..was.len() { if !was[i].is_empty() && !w.unsent(i).contains(was[i]) && !w.v.rooms[i].is_gone && !w.v.has_had(was[i]) { return .Some("an unsent text is lost") } } }
+    if w.twice() { return .Some("a message was sent twice") }
+    for x in w.d.s.chatlist.shown { if x.peer != data.ARCHIVE {
+        let .Some(c) = w.store().chat(x.peer) else { return .Some("the list shows a chat that is not there") }
+        if x.row.waits.count != w.store().badges(x.peer, w.d.s.out.date).count { return .Some("the list shows another count") }
+        let _ = c
+    } }
+    .None
+}
+fn Walk.windows(w: Walk) -> Vec<app.Win> {
+    let all: Vec<app.Win> = [.Main]
+    for x in w.d.s.open { if x.at.window != 0 { all.push(x.at.win()) } }
+    all
+}
+/// Each word that was typed is another one, so no two letters have the same.
+fn Walk.twice(w: Walk) -> bool {
+    let known = Set.new<str>()
+    for r in w.v.rooms { for l in r.letters { if l.is_ours { for x in l.text.split(" ") { if x.starts_with("w") && x.contains("x") && x.len() > 3 && x.byte(1) < 58 && !known.insert(x.clone()) { return true } } } } }
+    false
+}
+
+/// The words of `lng` for what is not there yet.
+const WAITING: [str; 5] = ["Loading", "Getting Link", "Connecting", "Updating", "waiting..."]
+/// The connection is there and nothing is late: the program and the server have to agree, and Esc leads to the list of chats.
+fn Walk.finish(mut w: Walk) -> Option<str> needs { Bench } {
+    let was = w.all_unsent()
+    w.v.failures.clear()
+    w.come_back()
+    w.pass(600_000)
+    if w.wrong("i", was) is .Some(x) { return .Some(x) }
+    if !w.is_in() { return .None }
+    if w.d.waits() > 0 { return .Some("a request waits for ever") }
+    for x in w.store().own_faces(w.store().me) { if !w.v.faces.contains(x) { return .Some("a photo of the person that the server does not have") } }
+    // Nothing is under way any more, so nothing may say that it is.
+    w.skip()
+    for _ in 0..3 { w.turn() }
+    if app.has_work(mut w.d.r) { return .Some("something turns for ever") }
+    for win in w.windows() {
+        let page = w.tree(win)
+        for x in WAITING { if page.contains(x) { return .Some("a page says \"$x\" for ever") } }
+    }
+    // A file that was refused is not asked for again while it is on the page.
+    if !w.v.has_failed { for x in w.d.seen { for p in x.1.shown { if x.1.pictures.lacks(p, .Whole) && !w.stopped.contains(p.what) {
+        let t: view transfer.State = w.d.s.accounts[p.account].transfer
+        w.say("${p.what} in ${x.0}, ${p.side} wide. A thread reads it: ${x.1.coming.contains((p, parts.pictures.Stage.Whole))}, it loads: ${t.coming_at(p.what, .Whole).is_some()}, it failed: ${t.failed.contains((p.what, parts.pictures.Stage.Whole))}")
+        return .Some("a picture never comes")
+    } } } }
+    // Every text that left a field is at the server, in the chat as not sent, or back in the field, where the person may write over it.
+    for text in w.sent { if !w.has_text(text) { return .Some("a sent text is lost") } }
+    for i in 0..w.v.rooms.len() { if w.differs(i) is .Some(what) {
+        w.say(what)
+        return .Some("${w.v.rooms[i].name}: ${alike(what)}")
+    } }
+    w.at = .Main
+    for _ in 0..12 {
+        // Esc asks before changes are lost, and takes the question back.
+        let asks = match w.d.s.chat_in(.Main) { .Some(i) => w.d.s.open[i].field.asks, .None => false }
+        w.d.key(.Main, if asks { ENTER } else { 27 })
+    }
+    w.rest()
+    if w.d.s.has_frame() || w.tree(.Main).contains("dialog ") || w.d.rect(.Main, chatlist.list_id()) is .None {
+        if w.d.s.search.is_shown() { return .Some("Esc does not lead out of the search") }
+        let over = places(w.d.s)
+        return .Some("Esc does not lead out of ${std.text.join([x.0.clone() for x in over if x.1 && !x.0.starts_with("a chat")], ", ")}")
+    }
+    .None
+}
+/// Words, for a message can be changed or cut into two.
+fn Walk.has_text(w: Walk, text: str) -> bool {
+    for x in text.split(" ") { if !x.is_empty() {
+        let found = w.v.had.any({ y => y.contains(x) }) || w.replaced.contains(x)
+        for c in w.store().chats.items { for m in c.messages { found = found || m.text.text.contains(x) } }
+        for r in w.v.rooms { for m in w.store().plans_of(r.peer()) { found = found || m.text.text.contains(x) } }
+        for y in w.all_unsent() { found = found || y.contains(x) }
+        if !found { return false }
+    } }
+    true
+}
+/// Without the numbers and the words of a letter: the same fault has the same name.
+fn alike(what: str) -> str {
+    let all = what.split("\"")[0].clone()
+    for n in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"] { all = all.replace(n, "") }
+    all
+}
+/// What the program has of a chat and the server has in another way.
+fn Walk.differs(w: Walk, room: u64) -> Option<str> {
+    let r = w.v.rooms[room]
+    let peer = r.peer()
+    let is_listed = (if r.is_archived { w.store().archive } else { w.store().order }).any({ x => x.peer == peer })
+    let .Some(c) = w.store().chat(peer) else { return if r.is_there() { .Some("it is missing") } else { .None } }
+    if r.is_there() && !is_listed && !w.v.has_failed { return .Some("it is not in the list") }
+    if !r.is_there() { return .None }
+    for m in c.messages { if !m.is_local() {
+        // As in the original, a chat looks empty although the server has refused to clear it.
+        if w.v.keeps && m.more.get() is .Some(x) && x.action is .Some(.MessageActionHistoryClear) { continue }
+        let .Some(k) = r.letters.find_index({ x => x.id.to_i64() == m.id }) else { return .Some("message ${m.id} is still there") }
+        if r.letters[k].text.trim() != m.text.text.trim() { return .Some("message ${m.id} says \"${m.text.text}\" and not \"${r.letters[k].text}\"") }
+    } }
+    if !w.v.has_failed && c.newest() < data.END && c.newest() != r.top().to_i64() { return .Some("the newest message is ${c.newest()} and not ${r.top()}") }
+    // As in the original, not every call is made again after an error.
+    if !w.v.has_failed && c.unread != r.unread() { return .Some("${c.unread} are unread and not ${r.unread()}") }
+    .None
+}

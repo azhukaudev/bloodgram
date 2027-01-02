@@ -1,0 +1,88 @@
+/// Who comes into a small group and goes, who is an admin of it, and what everybody may do there (`data/data_chat.cpp`). The server
+/// numbers these changes: when one is missing, we ask for the whole.
+/// Who the members are is in `who.blood`.
+namespace data
+
+fn Store.change_members(mut d: Store, u: tl.Update, mut out: app.Out) {
+    match u {
+        .UpdateChatParticipants(x) => d.take_members(x.participants, mut out),
+        .UpdateChatParticipantAdd(x) => {
+            let .Some(i) = d.next_version(x.chat_id, x.version, mut out) else { return }
+            if d.peers.items[i].about.members > 0 { d.peers.items[i].about.members += 1 }
+            d.member_changed(PeerId.chat(x.chat_id), PeerId.user(x.user_id), true)
+            if PeerId.user(x.inviter_id) == d.me { if d.who.find(PeerId.chat(x.chat_id)) is .Some(k) { d.who.items[k].brought.push(PeerId.user(x.user_id)) } }
+        },
+        .UpdateChatParticipantDelete(x) => {
+            let .Some(i) = d.next_version(x.chat_id, x.version, mut out) else { return }
+            if d.peers.items[i].about.members > 0 { d.peers.items[i].about.members -= 1 }
+            if PeerId.user(x.user_id) == d.me { d.peers.items[i].about.set_admin(false) }
+            d.member_changed(PeerId.chat(x.chat_id), PeerId.user(x.user_id), false)
+        },
+        .UpdateChatParticipantAdmin(x) => {
+            let .Some(i) = d.next_version(x.chat_id, x.version, mut out) else { return }
+            if PeerId.user(x.user_id) == d.me { d.peers.items[i].about.set_admin(x.is_admin) }
+            d.set_admin_of(PeerId.chat(x.chat_id), PeerId.user(x.user_id), x.is_admin)
+        },
+        .UpdateChatParticipantRank(x) => if d.next_version(x.chat_id, x.version, mut out) is .Some(_) { d.set_rank(PeerId.chat(x.chat_id), PeerId.user(x.user_id), x.rank.shown()) },
+        .UpdateChatDefaultBannedRights(x) => {
+            let i = match x.peer {
+                .PeerChat(p) => d.next_version(p.chat_id, x.version, mut out),
+                .PeerChannel(p) => d.peers.find(PeerId.channel(p.channel_id)),
+                .PeerUser(_) => return,
+            }
+            if i is .Some(i) { d.peers.items[i].about.rights.all = x.default_banned_rights.flags }
+        },
+        _ => {},
+    }
+}
+
+/// `applyUpdateVersion`: where the group is, if this change is the next one.
+fn Store.next_version(mut d: Store, chat: i64, version: i32, mut out: app.Out) -> Option<u64> {
+    let peer = PeerId.chat(chat)
+    let .Some(i) = d.peers.find(peer) else { return .None }
+    let was = d.peers.items[i].about.version
+    if was > version { return .None }
+    if was.to_i64() + 1 < version.to_i64() {
+        d.ask_full(peer, mut out)
+        return .None
+    }
+    d.peers.items[i].about.version = version
+    .Some(i)
+}
+
+/// `applyMaximumChatVersions`: the answer about the whole counts, even if we were ahead of it.
+fn Store.lower_versions(mut d: Store, chats: Vec<tl.Chat>) {
+    for c in chats { if c is .Chat(c) { if d.peers.find(PeerId.chat(c.id)) is .Some(i) {
+        d.peers.items[i].about.version = std.num.min(d.peers.items[i].about.version, c.version)
+    } } }
+}
+
+fn Store.take_members(mut d: Store, all: tl.ChatParticipants, mut out: app.Out) {
+    match all {
+        .ChatParticipantsForbidden(x) => {
+            if d.peers.find(PeerId.chat(x.chat_id)) is .Some(i) { d.peers.items[i].about.members = 0 }
+            d.forget_who(PeerId.chat(x.chat_id))
+        },
+        .ChatParticipants(x) => {
+            let .Some(i) = d.peers.find(PeerId.chat(x.chat_id)) else { return }
+            if d.peers.items[i].about.version > x.version { return }
+            // Members are right even if a change before them is missing. What everybody may do is not among them.
+            let _ = d.next_version(x.chat_id, x.version, mut out)
+            d.peers.items[i].about.version = x.version
+            d.peers.items[i].about.members = x.participants.len().to_i32()
+            let me = d.me
+            d.peers.items[i].about.set_admin(x.participants.any({ p => p is .ChatParticipantAdmin(a) && PeerId.user(a.user_id) == me }))
+            d.set_members(PeerId.chat(x.chat_id), x.participants)
+        },
+    }
+}
+
+/// `defaultAdminRights`: in a small group an admin may do everything.
+fn About.set_admin(mut a: About, is_on: bool) {
+    a.rights.is_admin = is_on || a.is_creator
+    a.rights.gives = if a.is_creator { std.u32.MAX } else if is_on { SMALL_JOB } else { 0 }
+    a.rights.pins = is_on
+    a.rights.invites = is_on || a.is_creator
+    a.rights.is_anonymous = false
+    a.can_delete = is_on || a.is_creator
+}

@@ -1,0 +1,210 @@
+namespace chatlist
+
+const FAMILY: i64 = 50
+fn row_of(p: tl.Peer, id: i32) -> tl.Dialog {
+    .Dialog(tl.d.Dialog { peer: p, top_message: id, read_inbox_max_id: id, read_outbox_max_id: id, unread_count: 0, unread_mentions_count: 0, unread_reactions_count: 0, unread_poll_votes_count: 0
+        notify_settings: tl.PeerNotifySettings {}, pts: if p is .PeerChannel(_) { .Some(5) } else { .None } })
+}
+fn word_of(p: tl.Peer, id: i32, text: str) -> tl.Message { .Message(tl.d.Message { id, from_id: .Some(app.fake.peer(1)), peer_id: p, date: 1_700_000_000 + id, message: tl.Str.of(text) }) }
+/// From the top: our group 103, a channel 102, a small group and a bot. Behind them seven people.
+fn many() -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(7)
+    let peers: Vec<tl.Peer> = [app.fake.peer(9), .PeerChat(tl.d.PeerChat { chat_id: FAMILY }), .PeerChannel(tl.d.PeerChannel { channel_id: 102 }), .PeerChannel(tl.d.PeerChannel { channel_id: 103 })]
+    let texts = ["What can I do for you?", "See you on Sunday", "Trains run again from noon", "The hut is booked for all of us"]
+    let bot: tl.User = .User(tl.d.User { flags: tl.d.User.BOT, id: 9, access_hash: .Some(63), first_name: .Some(tl.Str.of("Weather Bot")), bot_info_version: .Some(1) })
+    let small: tl.Chat = .Chat(tl.d.Chat { id: FAMILY, title: tl.Str.of("Family"), photo: .ChatPhotoEmpty, participants_count: 4, date: 1, version: 1 })
+    d.s.accounts[0].data.add_dialogs([row_of(peers[i], 1300 + i.to_i32()) for i in 0..4], [word_of(peers[i], 1300 + i.to_i32(), texts[i]) for i in 0..4], [bot],
+        [small, app.fake.group(102, "City News", tl.d.Channel.BROADCAST), app.fake.group(103, "Hikers", tl.d.Channel.MEGAGROUP | tl.d.Channel.CREATOR)], false, mut d.s.out)
+    d.s.accounts[0].data.config.revokes = true
+    d.say(.Woke)
+    d
+}
+fn act(mut d: app.Drive, peer: data.PeerId, x: Deed) needs { parts.text.Shaper } { d.say(.Chatlist(at(), .Did { peer, deed: x })) }
+fn offers(d: app.Drive, peer: data.PeerId) -> Vec<Deed> { deeds(store(d), peer, d.s.out.date) }
+fn first(d: app.Drive) -> data.PeerId { store(d).order[store(d).order.len() - 1].peer }
+fn asks(d: app.Drive) -> str { match d.s.chatlist.farewell { .Some(q) => "${q.title(store(d), d.s.pack)}: ${q.text(store(d), d.s.pack)}", .None => "" } }
+fn told(d: app.Drive) -> str { match d.s.notes.all.find_index({ n => n.note.key == "undo" }) { .Some(i) => d.s.notes.all[i].note.text.clone(), .None => "" } }
+
+test "what the menu offers for each kind of chat" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = many()
+    defer d.close()
+    assert offers(d, data.PeerId.user(9)) == [.Window, .Line, .Archive, .Pin, .Mute, .Unread, .Line, .Block, .Clear, .Delete]
+    assert offers(d, data.PeerId.chat(FAMILY)) == [.Window, .Line, .Archive, .Pin, .Mute, .Unread, .Line, .Clear, .Delete]
+    assert offers(d, data.PeerId.channel(102)) == [.Window, .Line, .Archive, .Pin, .Mute, .Unread, .Line, .LeaveChannel]
+    assert offers(d, data.PeerId.channel(103)) == [.Window, .Line, .Archive, .Pin, .Mute, .Unread, .Line, .Clear, .LeaveGroup]
+    d.s.accounts[0].data.add_people([], [app.fake.group(102, "City News", tl.d.Channel.BROADCAST | tl.d.Channel.LEFT)])
+    assert offers(d, data.PeerId.channel(102)) == [.Window, .Join]
+    d.click(.Main, 100, app.TOP + 70, RIGHT)
+    d.save(.Main, "leave-menu-dark")
+} }
+
+test "clearing: the question, the countdown and back" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = many()
+    defer d.close()
+    act(mut d, person(1), .Clear)
+    assert asks(d) == "Clear history: Are you sure you want to delete all message history with Person 1?"
+    assert d.answer { _q: tl.rpc.users.GetFullUser => app.fake.full(1) }
+    d.say(.Chatlist(at(), .ForAll))
+    d.save(.Main, "clear-ask-dark")
+    d.key(.Main, 27)
+    assert d.s.chatlist.farewell is .None && told(d) == ""
+    act(mut d, person(1), .Clear)
+    d.key(.Main, 13)
+    assert d.s.chatlist.farewell is .None && told(d) == "History cleared" && store(d).between(person(1), 0, data.END).is_empty()
+    d.save(.Main, "cleared-dark")
+    d.wait(4900)
+    assert d.waits() == 0
+    d.wait(100)
+    assert d.answer { q: tl.rpc.messages.DeleteHistory =>
+        // It was not asked for the other person: the box is empty each time.
+        assert q.is_just_clear() && !q.is_revoke()
+        tl.messages.AffectedHistory { pts: 1, pts_count: 0, offset: 0 }
+    }
+    d.wait(1000)
+    assert told(d) == ""
+} }
+
+test "deleting the chat that is open, and undo with the button" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = many()
+    defer d.close()
+    d.light()
+    d.say(.Chatlist(at(), .Chosen(person(1))))
+
+    act(mut d, person(1), .Window)
+    assert d.s.open.len() == 2
+    act(mut d, person(1), .Delete)
+    d.say(.Chatlist(at(), .ForAll))
+    d.save(.Main, "delete-ask-light")
+    // Enter is not enough.
+    d.key(.Main, 13)
+    assert d.s.chatlist.farewell is .Some(_)
+    d.say(.Chatlist(at(), .Leave))
+    assert d.s.open.is_empty() && told(d) == "Chat deleted"
+    d.save(.Main, "deleted-light")
+    d.click(.Main, 505, 77)
+    assert told(d) == "" && first(d) == data.PeerId.channel(103) && store(d).order.find_index({ r => r.peer == person(1) }).is_some()
+    d.wait(6000)
+    assert d.asked<tl.rpc.messages.DeleteHistory>().is_none()
+} }
+
+test "an open chat is empty while it can come back" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = many()
+    defer d.close()
+    d.say(.Chatlist(at(), .Chosen(person(2))))
+    assert d.s.open[0].s.rows.len() == 1
+    act(mut d, person(2), .Clear)
+    d.say(.Chatlist(at(), .Leave))
+    assert d.s.open[0].s.rows.is_empty()
+    d.save(.Main, "cleared-open-dark")
+    d.say(.Data(at(), .Leave(.Back(1))))
+    assert d.s.open[0].s.rows.len() == 1
+    act(mut d, person(2), .Clear)
+    d.say(.Chatlist(at(), .Leave))
+    d.wait(5000)
+    d.take(.Updates { account: 0, updates: app.fake.update(2, 1500, 2, "A new start") })
+    let rows = d.s.open[0].s.rows
+    assert rows[rows.len() - 1].id == 1500
+    d.save(.Main, "cleared-new-dark")
+} }
+
+test "leaving what others own" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = many()
+    defer d.close()
+    act(mut d, data.PeerId.channel(102), .LeaveChannel)
+    assert asks(d) == "City News: Are you sure you want to leave this channel?"
+    d.save(.Main, "leave-ask-dark")
+    d.say(.Chatlist(at(), .Leave))
+    assert told(d) == "You left the channel" && d.waits() == 0
+    act(mut d, data.PeerId.user(9), .Delete)
+    d.say(.Chatlist(at(), .Blocks))
+    d.save(.Main, "bot-ask-dark")
+    d.say(.Chatlist(at(), .Leave))
+    assert d.asked<tl.rpc.channels.LeaveChannel>().is_some()
+    d.wait(5000)
+    assert d.asked<tl.rpc.contacts.Block>().is_some() && d.asked<tl.rpc.messages.DeleteHistory>().is_some()
+} }
+
+test "the owner leaves: somebody else owns it then" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = many()
+    defer d.close()
+    d.light()
+    let mine = data.PeerId.channel(103)
+    act(mut d, mine, .LeaveGroup)
+    d.say(.Chatlist(at(), .Leave))
+    assert d.s.chatlist.farewell is .None && told(d) == "" && first(d) == mine
+    assert d.answer { q: tl.rpc.messages.GetFutureChatCreatorAfterLeave =>
+        assert q.peer is .InputPeerChannel(c) && c.channel_id == 103
+        app.fake.user(3, "Person 3")
+    }
+    d.save(.Main, "heir-light")
+    d.say(.Chatlist(at(), .Leave))
+    assert told(d) == "You left the group" && first(d) != mine
+    d.wait(5000)
+    assert d.asked<tl.rpc.channels.LeaveChannel>().is_some()
+    // Nobody can own it, and we leave at once. For all it is deleted, and nobody is asked.
+    let e = many()
+    defer e.close()
+    act(mut e, mine, .LeaveGroup)
+    e.say(.Chatlist(at(), .Leave))
+    assert e.refuse<tl.rpc.messages.GetFutureChatCreatorAfterLeave>(400, "USER_NOT_FOUND") && told(e) == "You left the group"
+    let f = many()
+    defer f.close()
+    act(mut f, mine, .LeaveGroup)
+    f.say(.Chatlist(at(), .ForAll))
+    f.save(.Main, "group-for-all-dark")
+    f.say(.Chatlist(at(), .Leave))
+    assert told(f) == "Group deleted" && f.waits() == 0
+} }
+
+fn timer_link() -> ui.Id { ui.Id.root().child("window").child("farewell").child("center").child("middle").child("panel").child("later").child("timer") }
+fn timed(id: i64, seconds: i32) -> tl.Updates {
+    let u: tl.Update = .UpdatePeerHistoryTTL(tl.d.UpdatePeerHistoryTTL { flags: 1, peer: app.fake.peer(id), ttl_period: .Some(seconds) })
+    .UpdateShort(tl.d.UpdateShort { update: move u, date: 1 })
+}
+fn hears_timer(mut d: app.Drive, id: i64, seconds: i32) needs { parts.text.Shaper } { d.take(.Updates { account: 0, updates: timed(id, seconds) }) }
+
+test "the question about clearing leads to the timer" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = many()
+    defer d.close()
+    let first = person(1)
+    act(mut d, first, .Clear)
+    // `updateFull`
+    assert d.answer { q: tl.rpc.users.GetFullUser => assert q.id is .InputUser(u) && u.user_id == 1; app.fake.full(1) }
+    d.save(.Main, "clear-enable")
+    assert d.press(.Main, timer_link())
+    // The question goes, so that Enter in the box of the timer clears nothing.
+    assert d.s.chatlist.farewell is .None && d.s.schedule.timers.len() == 1 && d.s.schedule.timers[0].s.peer == first
+    d.save(.Main, "clear-timer")
+    d.key(.Main, 13)
+    assert d.s.schedule.timers.is_empty() && told(d) == "" && d.answer { q: tl.rpc.messages.SetHistoryTTL => assert q.period == 86400; timed(1, 86400) }
+
+    hears_timer(mut d, 1, 14 * 86400)
+    act(mut d, first, .Clear)
+    d.save(.Main, "clear-edit")
+    d.light()
+    d.save(.Main, "clear-edit-light")
+    assert d.clean(.Main) == ""
+    assert d.press(.Main, timer_link()) && d.s.schedule.timers[0].s.seconds == 14 * 86400
+    d.key(.Main, 27)
+    // Not where the chat goes, and not where we may not set it.
+    act(mut d, first, .Delete)
+    assert !d.press(.Main, timer_link())
+    act(mut d, d.s.accounts[0].data.me, .Clear)
+    assert !d.press(.Main, timer_link())
+} }
+
+test "the picture of a chat has the time of its timer" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = many()
+    defer d.close()
+    assert row(store(d), d.s.pack, person(1), d.s.out.date).timer == ""
+    let days: [i32; 5] = [1, 14, 31, 335, 365]
+    for i in 0..5 { hears_timer(mut d, i.to_i64() + 1, days[i] * 86400) }
+    std.test.assert_eq("marks", std.text.join([row(store(d), d.s.pack, person(i.to_i64()), d.s.out.date).timer.clone() for i in 1..=5], " "), "1d 2w 1m 10m 1y")
+    let r = row(store(d), d.s.pack, person(2), d.s.out.date)
+    assert r.spoken(d.s.pack).ends_with(", Auto-delete enabled") && r.bare().timer == ""
+    // Who is online has the dot instead.
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateUserStatus(tl.d.UpdateUserStatus { user_id: 3, status: .UserStatusOnline(tl.d.UserStatusOnline { expires: d.s.out.date + 300 }) }), date: 1 }) })
+    d.save(.Main, "marks")
+    d.light()
+    d.save(.Main, "marks-light")
+} }

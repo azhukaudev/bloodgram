@@ -1,0 +1,144 @@
+/// fixtures/dates.txt is written by fixtures/dates.cpp, which says how. Another one can be tested with
+/// `DATES=/path/dates.txt blood test pkg/lng`.
+namespace lng
+
+/// One line for a locale: its name, zone, zero, patterns and halves of the day. Then lines with `now`, a moment, and
+/// what the original says about it.
+test "days and times equal the original's" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let p = Pack.english()
+        let seen: u64 = 0
+        for line in std.sys.Fs.read_text(std.sys.Env.var("DATES") ?? "pkg/lng/fixtures/dates.txt")?.lines() {
+            let f = line.split("\t")
+            if !f[0].is_empty() {
+                p.locale = Locale { zero: f[2].clone(), day: f[3].clone(), time: f[4].clone(), am: f[5].clone(), pm: f[6].clone(), zone: time.load_system(f[1]) ?? time.TimeZone.utc() }
+                continue
+            }
+            let now = std.num.parse_i64(f[1])?
+            let at = std.num.parse_i64(f[2])?
+            let mine: Vec<str> = [p.day_of_month(at, now), p.day_of_month_full(at, now), p.day_of_month_short(at, now), p.month_full(at, now), p.day_of_week(at), p.day_of_week_full(at),
+                p.date_time(at, now), p.date_time_full(at, now), p.format_date_time(at, now), p.format_date_time_saved_from(at, now), p.format_dialogs_date(at, now)]
+            let statuses = [LastSeen.till(at), LastSeen.till(at, true), .Recently, .WithinWeek, .WithinMonth, .LongAgo, LastSeen.till(4)]
+            for s in statuses { if mine.len() + 3 < f.len() { mine.push("${p.online_text(s, now)} ${p.online_change_timeout(s, now)}") } }
+            std.test.assert_eq("$at in ${f[1]}", std.text.join(mine, "\t"), std.text.join(f.slice(3, f.len()), "\t"))
+            seen += 1
+        }
+        assert seen == 420
+    }
+}
+
+/// Any moment, in zones with and without a change in spring: the clock and back. In the second of the two hours in autumn it is the
+/// first one that comes back.
+test "the clock of the user gives the moment again" (seed: u64) {
+    provide { std.sys.SystemFs } {
+        let r = std.rand.seeded(seed)
+        for name in ["Europe/Berlin", "America/New_York", "Australia/Lord_Howe", "Asia/Kolkata", "Africa/Casablanca"] {
+            let l = Locale { zone: time.load_system(name)? }
+            for _ in 0..200 {
+                let at = 1700000000 + r.below(200000000).to_i64()
+                let back = l.unix(l.moment(at))
+                assert l.moment(back) == l.moment(at) && back <= at && at - back <= 3600
+            }
+        }
+        let berlin = Locale { zone: time.load_system("Europe/Berlin")? }
+        // 02:30 on 2026-10-25 comes twice, and on 2026-03-29 never.
+        let half = std.time.TimeOfDay { hour: 2, minute: 30, second: 0, nano: 0 }
+        std.test.assert_eq("autumn", berlin.unix(std.time.DateTime { date: std.time.parse_date("2026-10-25")?, time: half }), 1792888200)
+        std.test.assert_eq("spring", berlin.unix(std.time.DateTime { date: std.time.parse_date("2026-03-29")?, time: half }), 1774747800)
+    }
+}
+
+test "when somebody was online" {
+    let p = Pack.english()
+    // 27 September 2023, 12:00 in Greenwich.
+    let now: i64 = 1695816000
+    for (ago, text) in [(60i64, "today at 11:59\u{202f}AM"), (13 * 3600, "yesterday at 11:00\u{202f}PM"), (86400 * 9, "9/18/23 at 12:00\u{202f}PM")] {
+        std.test.assert_eq(text, p.online_text_full(LastSeen.till(now - ago), now), "last seen $text")
+    }
+    let hidden = LastSeen.till(now + 30, true)
+    assert hidden.is_online(now) && !hidden.is_online(now + 30)
+    assert LastSeen.of(.UserStatusRecently(tl.d.UserStatusRecently {}), hidden) == hidden
+    assert LastSeen.of(.UserStatusRecently(tl.d.UserStatusRecently {}), .LongAgo) == .Recently
+    assert LastSeen.of(.UserStatusOffline(tl.d.UserStatusOffline { was_online: 5 }), .Recently) == .LongAgo
+    let order = [s.order(now) for s in [LastSeen.LongAgo, .WithinMonth, .WithinWeek, .Recently, .Till(now)]]
+    let sorted = order.clone()
+    sorted.sort()
+    assert order == sorted
+}
+
+test "names and capitals follow the language" {
+    let p = Pack.english()
+    std.test.assert_eq("English", "${p.full_name("Ada", "Low")},${p.full_name("", "Low")},${p.full_name("Ada", "")}", "Ada Low,Low,Ada")
+    for (code, text, want) in [("en", "iyun", "Iyun"), ("az", "iyun", "İyun"), ("ru", "май", "Май"), ("ka", "მაისი", "მაისი"), ("hy", "և", "Եվ"), ("en", "", "")] {
+        p.switch_to(Language { id: code.clone() })
+        std.test.assert_eq(code, p.capitalized(text), want)
+    }
+    assert p.apply_difference(.Current, tl.LangPackDifference { lang_code: tl.Str.of("en"), from_version: 0, version: 1, strings: [.LangPackString(tl.d.LangPackString { key: tl.Str.of("lng_full_name"), value: tl.Str.of("{last_name} {first_name}") })] })
+    std.test.assert_eq("turned around", p.full_name("Ada", "Low"), "Low Ada")
+}
+
+shareable extern service AllLocales {
+    fn all() -> CoreRef = "CFLocaleCopyAvailableLocaleIdentifiers"
+    fn count(list: CoreRef) -> i64 = "CFArrayGetCount"
+    fn item(list: CoreRef, i: i64) -> CoreRef = "CFArrayGetValueAtIndex"
+}
+
+fn core_number(locale: CoreRef, x: f64) -> str needs { Core } {
+    let f = Core.numbers(.None, locale, DECIMAL_STYLE)
+    let value = x
+    let out = taken(Core.number_text(.None, f, DOUBLE, mut value))
+    Core.release(f)
+    out
+}
+fn core_moment(locale: CoreRef, at: i64, date_style: i64, time_style: i64) -> str needs { Core } {
+    let f = Core.dates(.None, locale, date_style, time_style)
+    let out = taken(Core.date_text(.None, f, (at - 978307200).to_f64()))
+    Core.release(f)
+    out
+}
+
+test "every region of macOS is written as macOS writes it" {
+    provide { Core, AllLocales, std.sys.SystemFs } {
+        let zone = std.sys.Fs.read("/etc/localtime")?
+        let list = AllLocales.all()
+        let n = AllLocales.count(list)
+        assert n > 500
+        let wrong = ""
+        for i in 0..n {
+            let name = from_core(AllLocales.item(list, i))
+            // Tibetan has other digits in days than in numbers, and Hawaiian writes months in Roman ones.
+            if name.starts_with("bo") || name.starts_with("haw") { continue }
+            let locale = named_locale("$name@calendar=gregorian")
+            let r = read_locale(locale)
+            r.zone = time.TimeZone.parse(zone)?
+            let pairs: Vec<(str, str)> = []
+            for x in [0i64, 7, -12, 999, 1234, -9876, 12345, 1234567, 9876543210] { pairs.push((r.count(x), core_number(locale, x.to_f64()))) }
+            for x in [0.5f64, -1234.25, 1234567.125] { pairs.push((r.exact(x), core_number(locale, x))) }
+            for at in [1709510460i64, 1709553660, 1735660740, 1700003045, 1720000000] {
+                pairs.push((r.short_day(at), core_moment(locale, at, SHORT_STYLE, NO_STYLE)))
+                pairs.push((r.short_time(at), core_moment(locale, at, NO_STYLE, SHORT_STYLE)))
+            }
+            for (mine, its) in pairs { if mine != its { wrong.push("$name: $mine | $its (${r.day}, ${r.time})\n") } }
+            Core.release(locale)
+        }
+        Core.release(list)
+        std.test.assert_eq("regions", wrong, "")
+        assert !Locale.system().day.is_empty()
+    }
+}
+
+test "names of a region" {
+    provide { Core, std.sys.SystemFs } {
+        for (id, want, home) in [("de_AT", "de-AT", "AT"), ("zh_Hant_TW", "zh-TW", "TW"), ("en_US@rg=gbzzzz", "en-GB", "GB"), ("eo", "eo", "")] {
+            let locale = named_locale(id)
+            let (name, language, country) = names(locale)
+            Core.release(locale)
+            std.test.assert_eq(id, name, want)
+            std.test.assert_eq("country of $id", country, home)
+            assert !language.is_empty() && !language.contains("Key")
+        }
+        // Of this Mac, whatever it is set to.
+        let r = Locale.system()
+        assert r.name.len() >= 2 && !r.name.contains("_") && r.language.len() >= 2
+    }
+}

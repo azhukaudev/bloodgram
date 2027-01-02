@@ -1,0 +1,335 @@
+/// What was begun in a chat and not sent: here for the field where one writes, and on the server for all devices.
+/// Still to come: how the preview of a link looks, a price that was suggested, and long texts with a page of their own, which stay as they are.
+namespace data
+
+/// The two fields of a room: its own, and the one below the messages that go out later.
+@derive(Copy, Eq, Hash, Show) pub enum Desk { Chat, Plans }
+/// `Data::DraftKey`: a field where a person writes. What was begun there and what a message is changed to go by it.
+@derive(Copy, Eq, Hash, Show) pub struct Field { pub room: Room, pub desk: Desk = .Chat }
+
+@inline pub fn Room.field(r: Room) -> Field { Field { room: r } }
+@inline pub fn Room.plans(r: Room) -> Field { Field { room: r, desk: .Plans } }
+
+/// What stands in the field of a chat.
+pub struct Draft {
+    pub text: parts.text.Rich = parts.text.Rich {}
+    /// The selection, in bytes. It stays on this computer.
+    pub from: u64 = 0
+    pub to: u64 = 0
+    pub reply: Option<ReplyTo> = .None
+    pub link: Link = Link {}
+    /// When its words were written, here or on another device. The last one who wrote is right.
+    date: i32 = 0
+}
+pub struct ReplyTo {
+    /// Where the message is. It may be another chat.
+    pub peer: PeerId
+    pub id: i64
+    pub quote: parts.text.Rich = parts.text.Rich {}
+    pub offset: i32 = 0
+}
+/// A chat whose draft the server has to get. `ticket` is 0 while it waits for its turn.
+struct Saving { room: Room, ticket: u64 = 0, has_changed: bool = false }
+/// A draft on the disk: the bytes that the server would get, and the selection.
+@derive(std.Json) struct Stored { peer: u64, draft: str, from: u64, to: u64 }
+const STORED: disk.Kept<Vec<Stored>> = disk.Kept { name: "drafts", of: .Account, first: [] }
+/// `DraftKey::Scheduled`
+const PLAN_DRAFTS: disk.Kept<Vec<Stored>> = disk.Kept { name: "plan_drafts", of: .Account, first: [] }
+
+/// `kSaveCloudDraftTimeout`
+const SAVE_DRAFT: u64 = 1000
+/// `kSaveDraftTimeout` and behind it `kSaveCloudDraftIdleTimeout`: so long the person has not touched the field.
+const REST: u64 = 15000
+/// `kSkipCloudDraftsFor`, in seconds
+const SKIP: i32 = 2
+
+// -- Here
+
+/// What was begun in this field, if there is something. Lent until the store changes.
+pub fn Store.draft(d: Store, field: Field) -> Option<view Draft> { d.drafts.get_view(field) }
+
+/// The field has changed, or its selection. The disk gets it soon, and the server when the person rests or leaves the chat. It never
+/// hears of what is begun below the plans. What a message is changed to is no draft: do not give it here.
+pub fn Store.set_draft(mut d: Store, field: Field, move x: Draft, mut out: app.Out) {
+    // Another selection makes it no newer.
+    let date = match d.draft(field) { .Some(was) if was.says(x) => was.date, _ => out.date }
+    if x.is_empty() { let _ = d.drafts.remove(field) } else { d.drafts.insert(field, Draft { date, ..move x }) }
+    // `saveCurrentDraftToCloud`: nobody else knows this topic, nor do we after a restart.
+    if field.room.is_new() { return }
+    d.store_drafts(mut out, field.desk)
+    if field.desk == .Plans { return }
+    let room = field.room
+    out.later("draft ${room.peer.raw} ${room.part.root() ?? 0}", REST, .Data(out.at, .Entry(.Rested(room))))
+}
+/// `saveCurrentDraftToCloud`: the person leaves the chat or its window.
+pub fn Store.save_draft(mut d: Store, room: Room, mut out: app.Out) {
+    // `ShouldSkipPlainDraftCloudSave`
+    if d.cloud_draft(room) is .Some(x) { if x.rich_message.is_some() { return } }
+    if room.is_new() || room.part is .With(_) || d.is_thread(room) || d.is_saved(room) { return }
+    if d.savings.find_index({ s => s.room == room }) is .Some(i) {
+        if d.savings[i].ticket != 0 { d.savings[i].has_changed = true }
+        return
+    }
+    let is_first = d.savings.find_index({ s => s.ticket == 0 }).is_none()
+    d.savings.push(Saving { room })
+    if is_first { out.later("drafts", SAVE_DRAFT, .Data(out.at, .Entry(.SaveDrafts))) }
+}
+/// It went out as a message. The request for that says `clear_draft`, so the server is not told here.
+fn Store.clear_draft(mut d: Store, room: Room, mut out: app.Out) {
+    let _ = d.drafts.remove(room.field())
+    d.savings.retain({ s => s.room != room || s.ticket != 0 })
+    d.put_cloud(room, .None)
+    d.skip_drafts(room, out)
+    d.store_drafts(mut out)
+}
+
+/// `DraftIsNull`: nothing in it that a person would miss.
+fn Draft.is_empty(x: Draft) -> bool { x.reply is .None && x.text.text.trim().is_empty() }
+
+/// `DraftsAreEqual`: does the server have what is here? Both take the same way, so that marks which never go out do not count.
+fn Store.is_saved(d: Store, room: Room) -> bool {
+    let here: Option<Draft> = match d.draft(room.field()) { .Some(x) => .Some(d.read_draft(room.peer, d.written(room, x, 0))), .None => .None }
+    let there: Option<Draft> = match d.cloud_draft(room) { .Some(x) => .Some(d.read_draft(room.peer, x)), .None => .None }
+    match here { .Some(a) => match there { .Some(b) => a.says(b), .None => a.is_empty() }, .None => there is .None }
+}
+fn Draft.says(a: Draft, b: Draft) -> bool {
+    let is_same_reply = match a.reply {
+        .Some(x) => match b.reply { .Some(y) => x.peer == y.peer && x.id == y.id && x.quote == y.quote && x.offset == y.offset, .None => false },
+        .None => b.reply is .None,
+    }
+    // What the server gets of it.
+    let is_same_link = a.link.says(b.link)
+    is_same_reply && a.text == b.text && is_same_link
+}
+
+// -- On the disk
+
+fn Store.store_drafts(d: Store, mut out: app.Out, of: Desk = .Chat) { match of { .Chat => out.keep(STORED, d.stored(d.drafts, of)), .Plans => out.keep(PLAN_DRAFTS, d.stored(d.drafts, of)) } }
+fn Store.store_edits(d: Store, mut out: app.Out, of: Desk) { match of { .Chat => out.keep(EDITS, d.stored(d.edits, of)), .Plans => out.keep(PLAN_EDITS, d.stored(d.edits, of)) } }
+fn Store.stored(d: Store, drafts: Map<Field, Draft>, of: Desk) -> Vec<Stored> {
+    let all = Vec.new<Stored>()
+    drafts.for_each { field, x =>
+        if field.desk != of || field.room.is_new() { return }
+        let w = tl.Out.new()
+        tl.DraftMessage.DraftMessage(d.written(field.room, x, x.date)).write(mut w)
+        all.push(Stored { peer: field.room.peer.raw, draft: std.enc.base64_str(w.b.view_of(), .Standard), from: x.from, to: x.to })
+    }
+    all
+}
+/// What was here when the program ended.
+fn Store.load_drafts(mut d: Store, out: app.Out) {
+    let (drafts, edits) = (Map.new<Field, Draft>(), Map.new<Field, Draft>())
+    d.restore(out.kept(STORED), .Chat, mut drafts)
+    d.restore(out.kept(PLAN_DRAFTS), .Plans, mut drafts)
+    d.restore(out.kept(EDITS), .Chat, mut edits)
+    d.restore(out.kept(PLAN_EDITS), .Plans, mut edits)
+    d.drafts = move drafts
+    d.edits = move edits
+}
+fn Store.restore(d: Store, all: Vec<Stored>, desk: Desk, mut found: Map<Field, Draft>) {
+    for s in all {
+        let .Some(bytes) = move (try std.enc.base64_decode_vec(s.draft, .Standard)).ok() else { continue }
+        let r = tl.In.new(move bytes)
+        let .Some(.DraftMessage(x)) = move (try tl.DraftMessage.read(mut r)).ok() else { continue }
+        let peer = PeerId { raw: s.peer }
+        let one = d.read_draft(peer, x)
+        let (from, to) = (one.text.text.floor_char_boundary(s.from), one.text.text.floor_char_boundary(s.to))
+        // The topic stands in it, as the server gets it.
+        let part: RoomPart = match x.reply_to.get() { .Some(.InputReplyToMessage(m)) => match m.top_msg_id { .Some(root) => .Topic(root.to_i64()), .None => .Whole }, _ => .Whole }
+        found.insert(Field { room: Room { peer, part }, desk }, Draft { from, to, ..move one })
+    }
+}
+
+// -- On the server
+
+/// What the server has. The list of chats shows this one.
+pub fn Store.cloud_draft(d: Store, room: Room) -> Option<view tl.d.DraftMessage> {
+    match room.part {
+        .Whole => match d.chats.get(room.peer) { .Some(c) => c.entry.draft.get(), .None => .None },
+        .Topic(root) => match d.topic(room.peer, root) { .Some(t) => t.draft.get(), .None => .None },
+        .With(_) => .None,
+    }
+}
+fn Store.put_cloud(mut d: Store, room: Room, move x: tl.Opt<tl.d.DraftMessage>) {
+    if room.part is .Topic(root) {
+        if d.is_thread(room) { return }
+        if d.topic_at(room.peer, root.to_i32()) is .Some((i, k)) { 
+            d.forums.items[i].topics[k].draft = move x
+            d.sort_topic(room.peer, i, root)
+        }
+        return
+    }
+    let i = d.ensure(room.peer)
+    d.chats.items[i].entry.draft = move x
+    d.sort_chat(i)
+}
+fn is_draft_empty(x: tl.d.DraftMessage) -> bool {
+    let answers = match x.reply_to.get() { .Some(r) => if r is .InputReplyToMessage(m) { m.reply_to_msg_id != 0 } else { false }, .None => false }
+    !answers && !x.rich_message.is_some() && !x.suggested_post.is_some() && x.message.shown().trim().is_empty()
+}
+/// `Draft::saveRequestId`: the server does not have it yet.
+pub fn Store.is_saving(d: Store, room: Room) -> bool { d.savings.any({ s => s.room == room && s.ticket != 0 }) }
+
+/// `saveDraftsToCloud`
+fn Store.send_drafts(mut d: Store, mut out: app.Out) {
+    for k in 0..d.savings.len() {
+        if d.savings[k].ticket != 0 { continue }
+        let room = d.savings[k].room
+        // `createCloudDraft`
+        let x = match d.draft(room.field()) { .Some(x) => d.written(room, x, out.date), .None => d.written(room, Draft {}, 0) }
+        d.savings[k].ticket = out.ask(tl.rpc.messages.SaveDraft {
+            flags: (if x.is_no_webpage() { tl.rpc.messages.SaveDraft.NO_WEBPAGE } else { 0 }) | if x.is_invert_media() { tl.rpc.messages.SaveDraft.INVERT_MEDIA } else { 0 }
+            reply_to: d.reply_out(x.reply_to)
+            peer: d.input(room.peer)
+            message: x.message.clone()
+            entities: d.marks_out(x.entities)
+            media: x.media.clone()
+        }) { f => .Data(.Entry(.DraftSaved(f, room))) }
+        d.put_cloud(room, if is_draft_empty(x) { .None } else { tl.Opt.of(move x) })
+    }
+}
+/// The answer to it. `finishSavingCloudDraft`
+fn Store.draft_saved(mut d: Store, room: Room, is_done: bool, mut out: app.Out) {
+    d.skip_drafts(room, out)
+    let .Some(i) = d.savings.find_index({ s => s.room == room && s.ticket != 0 }) else { return }
+    let has_changed = d.savings[i].has_changed
+    let _ = d.savings.try_remove(i)
+    // `clearOnFail`
+    if !is_done { d.put_cloud(room, .None) }
+    if has_changed { d.save_draft(room, mut out) }
+}
+/// What the server says of a time before this one is older than what we said.
+fn Store.skip_drafts(mut d: Store, room: Room, out: app.Out) { d.drafts_from.insert(room, std.num.max(d.drafts_from.lookup(room) ?? 0, out.date + SKIP)) }
+
+/// `ApplyPeerCloudDraft`, `ClearPeerCloudDraft`: another device has written, or this one is told what it said itself.
+fn Store.hear_draft(mut d: Store, room: Room, x: tl.DraftMessage, mut out: app.Out) {
+    let date = match x { .DraftMessage(m) => m.date, .DraftMessageEmpty(e) => e.date ?? 0 }
+    // `skipCloudDraftUpdate`
+    if d.savings.find_index({ s => s.room == room && s.ticket != 0 }).is_some() || date < (d.drafts_from.lookup(room) ?? 0) { return }
+    let (was_rich, was_there) = match d.cloud_draft(room) { .Some(c) => (c.rich_message.is_some(), true), .None => (false, false) }
+    let .DraftMessage(m) = x else {
+        d.put_cloud(room, .None)
+        // Without one before it nothing has ended, and what is written here is new.
+        if was_there && !was_rich { d.drop_draft(room, date, mut out) }
+        return
+    }
+    let new = d.read_draft(room.peer, m)
+    // The original takes an old one again, and with it what was written here since.
+    let is_known = match d.cloud_draft(room) { .Some(c) => c.date == m.date && !was_rich && d.read_draft(room.peer, c).says(new), .None => false }
+    if is_known { return }
+    d.put_cloud(room, if is_draft_empty(m) { .None } else { tl.Opt.of(m.clone()) })
+    if m.rich_message.is_some() {
+        if was_there && !was_rich { d.drop_draft(room, date, mut out) }
+        return
+    }
+    // `createLocalDraftFromCloud`
+    if new.is_empty() || m.date == 0 { return }
+    if d.draft(room.field()) is .Some(here) { if here.date > m.date || here.says(new) { return } }
+    let end = new.text.text.len()
+    d.drafts.insert(room.field(), Draft { from: end, to: end, date: m.date, ..move new })
+    d.changed_draft(room, mut out)
+}
+/// It has ended on another device, at `date` or, if that is 0, now. What was written here later stays.
+fn Store.drop_draft(mut d: Store, room: Room, date: i32, mut out: app.Out) {
+    if d.draft(room.field()) is .Some(here) { if date > 0 && here.date > date { return } }
+    if d.drafts.remove(room.field()) is .Some(_) { d.changed_draft(room, mut out) }
+}
+fn Store.changed_draft(mut d: Store, room: Room, mut out: app.Out) {
+    d.store_drafts(mut out)
+    d.news.push(.Draft { field: room.field() })
+}
+
+/// `adjustedChatListTimeId`: a draft brings its chat up.
+fn Store.draft_date(d: Store, i: u64) -> i32 {
+    match d.chats.items[i].entry.draft.get() { .Some(x) => if d.about(d.chats.items[i].id).is_forum { 0 } else { x.date }, .None => 0 }
+}
+
+// -- Between the two
+
+/// `savePreparedDraftToCloud`: the text goes out as it stands in the field, with its spaces.
+fn Store.written(d: Store, room: Room, x: Draft, date: i32) -> tl.d.DraftMessage {
+    let l = x.link
+    let flags = if l.is_removed { tl.d.DraftMessage.NO_WEBPAGE } else if l.is_named() && l.is_above { tl.d.DraftMessage.INVERT_MEDIA } else { 0 }
+    tl.d.DraftMessage { flags, media: if l.is_named() { tl.Opt.of(l.media()) } else { .None }, reply_to: d.reply_in(room, x.reply, true), message: tl.Str.of(x.text.text), entities: marks_of(x.text), date }
+}
+/// `ReplyToForMTP`, for a message in `room`. One that the server does not have yet cannot be answered. In a topic a message that
+/// answers nothing answers the first one there, and a draft says 0 for it.
+fn Store.reply_in(d: Store, room: Room, r: Option<ReplyTo>, is_draft: bool = false) -> tl.Opt<tl.InputReplyTo> {
+    let top_msg_id = room.part.root()
+    let first: tl.Opt<tl.InputReplyTo> = match top_msg_id { .Some(root) => tl.Opt.of(tl.InputReplyTo.InputReplyToMessage(tl.d.InputReplyToMessage { reply_to_msg_id: if is_draft { 0 } else { root }, top_msg_id })), .None => .None }
+    let .Some(r) = r else { return move first }
+    if !r.is_sound() { return move first }
+    let has_quote = !r.quote.text.is_empty()
+    // A message of another topic is like one of another chat. A thread is no topic.
+    let is_elsewhere = r.peer != room.peer || match room.part { .Topic(_) if !d.about(room.peer).is_forum => false, .Topic(root) => r.id != root && d.message(r.peer, r.id) is .Some(m) && m.topic() != root, _ => false }
+    tl.Opt.of(tl.InputReplyTo.InputReplyToMessage(tl.d.InputReplyToMessage {
+        reply_to_msg_id: r.id.to_i32(), top_msg_id
+        reply_to_peer_id: if is_elsewhere { tl.Opt.of(d.input(r.peer)) } else { .None }
+        quote_text: if has_quote { .Some(tl.Str.of(r.quote.text)) } else { .None }
+        quote_entities: marks_of(r.quote)
+        quote_offset: if has_quote { .Some(r.offset) } else { .None }
+    }))
+}
+fn ReplyTo.is_sound(r: ReplyTo) -> bool { r.id > 0 && r.id < END }
+/// `NewMessageReplyHeader`: how a message that has just been written says where it is and whom it answers, until the server does.
+fn Store.header(d: Store, room: Room, r: Option<ReplyTo>) -> tl.Opt<tl.MessageReplyHeader> {
+    let is_topic = !d.is_thread(room)
+    if r is .Some(r) { if r.is_sound() { return tl.Opt.of(r.header(room, is_topic)) } }
+    if room.part is .Topic(root) { return tl.Opt.of(ReplyTo { peer: room.peer, id: root }.header(room, is_topic)) }
+    .None
+}
+fn ReplyTo.header(r: ReplyTo, room: Room, is_topic: bool) -> tl.MessageReplyHeader {
+    let has_quote = !r.quote.text.is_empty()
+    .MessageReplyHeader(tl.d.MessageReplyHeader {
+        flags: (if has_quote { tl.d.MessageReplyHeader.QUOTE } else { 0 }) | match room.part { .Topic(root) if is_topic && root != GENERAL => tl.d.MessageReplyHeader.FORUM_TOPIC, _ => 0 }
+        reply_to_msg_id: .Some(r.id.to_i32()), reply_to_top_id: room.part.root(), reply_to_peer_id: if r.peer == room.peer { .None } else { .Some(r.peer.tl()) }
+        quote_text: if has_quote { .Some(tl.Str.of(r.quote.text)) } else { .None }, quote_entities: marks_of(r.quote), quote_offset: if has_quote { .Some(r.offset) } else { .None }
+    })
+}
+/// The marks as the server gives them, where a mention names nobody's key.
+fn marks_of(t: parts.text.Rich) -> Option<Vec<tl.MessageEntity>> {
+    let all: Vec<tl.MessageEntity> = []
+    let found = parts.text.entities(parts.text.nested(t)) { id => .Some(tl.InputUser.InputUser(tl.d.InputUser { user_id: id, access_hash: 0 })) }
+    for e in found { all.push(match e {
+        .InputMessageEntityMentionName(m) => .MessageEntityMentionName(tl.d.MessageEntityMentionName { offset: m.offset, length: m.length, user_id: match m.user_id { .InputUser(u) => u.user_id, _ => 0 } }),
+        _ => e.clone(),
+    }) }
+    if all.is_empty() { .None } else { .Some(move all) }
+}
+/// The same as a request has to say it. Somebody of whom we know nothing is not mentioned.
+fn Store.marks_out(d: Store, marks: Option<Vec<tl.MessageEntity>>) -> Option<Vec<tl.MessageEntity>> {
+    let .Some(all) = marks else { return .None }
+    let out: Vec<tl.MessageEntity> = []
+    for e in all {
+        let .MessageEntityMentionName(m) = e else { out.push(e.clone()); continue }
+        if d.input_mention(m.user_id) is .Some(user_id) { out.push(.InputMessageEntityMentionName(tl.d.InputMessageEntityMentionName { offset: m.offset, length: m.length, user_id })) }
+    }
+    .Some(move out)
+}
+fn Store.reply_out(d: Store, r: tl.Opt<tl.InputReplyTo>) -> tl.Opt<tl.InputReplyTo> {
+    if r.get() is .Some(x) { if x is .InputReplyToMessage(m) { return tl.Opt.of(tl.InputReplyTo.InputReplyToMessage(tl.d.InputReplyToMessage { quote_entities: d.marks_out(m.quote_entities), ..m.clone() })) } }
+    r.clone()
+}
+fn Store.read_draft(d: Store, peer: PeerId, x: tl.d.DraftMessage) -> Draft {
+    let reply: Option<ReplyTo> = .None
+    if x.reply_to.get() is .Some(r) { if r is .InputReplyToMessage(m) { if m.reply_to_msg_id != 0 {
+        let from = match m.reply_to_peer_id.get() { .Some(p) => d.peer_of(p), .None => peer }
+        reply = .Some(ReplyTo { peer: from, id: m.reply_to_msg_id.to_i64(), quote: rich_of(m.quote_text, m.quote_entities), offset: m.quote_offset ?? 0 })
+    } } }
+    Draft { text: rich_of(.Some(x.message.clone()), x.entities), reply: move reply, link: link_of_draft(x), date: x.date }
+}
+fn rich_of(text: Option<tl.Str>, marks: Option<Vec<tl.MessageEntity>>) -> parts.text.Rich {
+    let .Some(t) = text else { return parts.text.Rich {} }
+    match marks { .Some(all) => parts.text.received(t.shown(), all), .None => parts.text.plain(t.shown()) }
+}
+/// `peerFromInputPeer`, or so: whom the server means by it.
+fn Store.peer_of(d: Store, p: tl.InputPeer) -> PeerId {
+    match p {
+        .InputPeerUser(x) => PeerId.user(x.user_id),
+        .InputPeerChat(x) => PeerId.chat(x.chat_id),
+        .InputPeerChannel(x) => PeerId.channel(x.channel_id),
+        .InputPeerUserFromMessage(x) => PeerId.user(x.user_id),
+        .InputPeerChannelFromMessage(x) => PeerId.channel(x.channel_id),
+        .InputPeerSelf | .InputPeerEmpty => d.me,
+    }
+}

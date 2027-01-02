@@ -1,0 +1,169 @@
+/// The line above the field: the message that is answered or changed, what will be forwarded, and before all of them the page behind
+/// a link in the text.
+namespace compose
+
+const BAR: f32 = 40.0
+const SIGN: f32 = 16.0
+const LINE: f32 = 18.0
+/// `st::historyReplyPreview`
+const PICTURE: f32 = 32.0
+/// `kDisplayEditTimeWarningMs`, in seconds
+const SOON: i32 = 300
+const DAY: i32 = 86_400
+
+pub struct Bar { key: Named, title: parts.text.Short, text: parts.text.Short }
+/// What the bar says. It is measured again only when this is new.
+@derive(Eq) struct Named { about: About, host: u64, width: f32, title: str, text: parts.text.Rich, left: str, picture: Option<(data.PeerId, i64)> }
+
+/// What the line is about. Where there is more than one thing, the first of these counts.
+@derive(Copy, Eq) enum About { Link, Edit, Forward, Answer }
+
+/// What the line is about below the page of a link, which only covers it.
+fn State.about(s: State, d: data.Store) -> Option<About> {
+    if s.edit != 0 { return .Some(.Edit) }
+    if d.forwarding(s.room()) is .Some(_) { return .Some(.Forward) }
+    if s.reply(d) is .Some(_) { .Some(.Answer) } else { .None }
+}
+/// The message in the line, and its chat.
+fn State.source(s: State, d: data.Store) -> Option<(data.PeerId, i64)> {
+    match s.about(d)? {
+        .Edit => .Some((s.peer, s.edit)),
+        .Forward => match d.forwarding(s.room()) { .Some(x) => .Some((x.from, x.ids[0])), .None => .None },
+        .Answer => match s.reply(d) { .Some(r) => .Some((r.peer, r.id)), .None => .None },
+        .Link => .None,
+    }
+}
+
+/// The message whose picture stands in the line. Of several that are forwarded there is none.
+fn State.pictured(s: State, d: data.Store) -> Option<(data.PeerId, i64)> {
+    let (peer, id) = s.source(d)?
+    if s.about(d) == .Some(.Forward) { if d.forwarding(s.room()) is .Some(x) { if x.ids.len() > 1 { return .None } } }
+    picture_of(d, peer, id)
+}
+fn picture_of(d: data.Store, peer: data.PeerId, id: i64) -> Option<(data.PeerId, i64)> {
+    let m = d.shown(peer, id)?
+    if d.unavailable(m).is_empty() && transfer.has_small(m) { .Some((peer, id)) } else { .None }
+}
+
+/// How long the message can still be changed, in seconds, or nothing if there is no end.
+fn State.left(s: State, d: data.Store, now: i32) -> Option<i32> {
+    if s.edit == 0 || s.desk == .Plans || d.edits_always(s.peer) { return .None }
+    match d.message(s.peer, s.edit) { .Some(m) => .Some(std.num.max(d.config.edit_limit - (now - m.date), 0)), .None => .None }
+}
+/// `paintEditHeader`: the last minutes are counted.
+fn State.watch(s: State, d: data.Store, mut out: app.Out) {
+    let .Some(n) = s.left(d, out.date) else { return }
+    if n > 0 { out.later("edit", (if n > SOON { std.num.min(n - SOON, DAY) } else { 1 }).to_u64() * 1000, .Compose(out.at, .Tick)) }
+}
+
+/// Whoever sees the bar has to know what the message says.
+pub fn seen(s: State, mut d: data.Store, mut out: app.Out) { if s.source(d) is .Some((peer, id)) { d.want(peer, id, mut out) } }
+
+// -- How it looks
+
+/// `updateReplyEditTexts`
+fn State.name(mut s: State, d: data.Store, pack: lng.Pack, host: u64, now: i32, window: f32) needs { parts.text.Shaper } {
+    if s.linked(d) is .Some(p) {
+        let (title, text) = words_of_page(pack, p, s.links.link)
+        let has_picture = match p.what.get() { .Some(w) => transfer.page_has_small(w), .None => false }
+        return s.put_bar(Named { about: .Link, host, width: window, title: move title, text: chatlist.line_of(parts.text.plain(text)), left: "", picture: if has_picture { .Some((s.peer, p.id)) } else { .None } })
+    }
+    let (.Some(about), .Some((peer, id))) = (s.about(d), s.source(d)) else {
+        s.bar = .None
+        return
+    }
+    let left = ""
+    let quote = if about != .Answer { parts.text.Rich {} } else { match d.draft(s.key()) { .Some(x) => match x.reply { .Some(r) => chatlist.line_of(r.quote), .None => parts.text.Rich {} }, .None => parts.text.Rich {} } }
+    let (title, text) = words_of(d, pack, peer, id, quote, now)
+    if about == .Edit {
+        title = lng.edit_message.now(pack).to_owned()
+        if s.left(d, now) is .Some(n) { if n <= SOON { left = clock(n) } }
+    } else if about == .Forward { if d.forwarding(s.room()) is .Some(x) {
+        title = names(d, pack, x)
+        // `DropCaptionsText`: what is left of a picture without its words.
+        if x.how == .Bare && x.ids.len() == 1 { if d.message(peer, id) is .Some(m) { if m.is_caption() {
+            text = chatlist.preview(d, pack, peer, data.Message { text: parts.text.Rich {}, ..m.to_owned() }, chatlist.Options { hide_sender: true, ignore_group: true }).text
+        } } }
+        if x.ids.len() > 1 { text = parts.text.plain(lng.ForwardMessages { count: lng.Count.of(x.ids.len().to_i64()) }.now(pack)) }
+    } }
+    let picture = s.pictured(d)
+    s.put_bar(Named { about, host, width: window, title: move title, text: move text, left: move left, picture })
+}
+/// Until now `width` is that of the window.
+fn State.put_bar(mut s: State, move named: Named) needs { parts.text.Shaper } {
+    let width = std.num.max(named.width - EDGE.left - EDGE.right - (SIGN + GAP) - (GAP + BUTTON) - if named.picture is .Some(_) { PICTURE + GAP } else { 0.0 }, 40.0)
+    let key = Named { width, ..move named }
+    if s.bar is .Some(b) { if b.key == key { return } }
+    s.bar = .Some(Bar.of(move key))
+}
+fn Bar.of(move key: Named) -> Bar needs { parts.text.Shaper } {
+    let title = parts.text.short(key.host, parts.text.plain(if key.left.is_empty() { key.title.clone() } else { "${key.title} ${key.left}" }), 13.0, key.width)
+    let text = parts.text.short(key.host, key.text, 13.0, key.width)
+    Bar { key: move key, title: move title, text: move text }
+}
+/// The name and the words of a message, or of a quote from it.
+fn words_of(d: data.Store, pack: lng.Pack, peer: data.PeerId, id: i64, quote: parts.text.Rich, now: i32) -> (str, parts.text.Rich) {
+    let .Some(m) = d.shown(peer, id) else { return ("", parts.text.plain(if d.is_missing(peer, id) { lng.deleted_message.now(pack).to_owned() } else { lng.profile_loading.now(pack).to_owned() })) }
+    let name = d.sender(pack, m.from)
+    if quote.text.is_empty() { (move name, message.in_reply(d, pack, peer, m, now).text) } else { (lng.PreviewReplyToQuote { name }.now(pack), quote.clone()) }
+}
+/// The line for an answer that stands in the box with the files. `room`: for all of it.
+pub fn Bar.answer(was: Option<Bar>, d: data.Store, pack: lng.Pack, r: data.ReplyTo, host: u64, now: i32, room: f32) -> Bar needs { parts.text.Shaper } {
+    let (title, text) = words_of(d, pack, r.peer, r.id, chatlist.line_of(r.quote), now)
+    let picture = picture_of(d, r.peer, r.id)
+    let width = std.num.max(room - (SIGN + GAP) - if picture is .Some(_) { PICTURE + GAP } else { 0.0 }, 40.0)
+    let key = Named { about: .Answer, host, width, title: move title, text: move text, left: "", picture }
+    if was is .Some(b) { if b.key == key { return b.clone() } }
+    Bar.of(move key)
+}
+/// `ForwardPanel::updateTexts`: from whom they are.
+fn names(d: data.Store, pack: lng.Pack, x: data.Forward) -> str {
+    if x.how != .Named { return lng.forward_sender_names_removed.now(pack).to_owned() }
+    let all = authors(d, x)
+    if all.len() == 1 { return all[0].clone() }
+    if all.len() == 2 { return lng.ForwardingFromTwo { user: all[0].clone(), second_user: all[1].clone() }.now(pack) }
+    lng.ForwardingFrom { user: all[0].clone(), count: lng.Count.of((all.len() - 1).to_i64()) }.now(pack)
+}
+fn authors(d: data.Store, x: data.Forward) -> Vec<str> {
+    let all: Vec<str> = []
+    for id in x.ids {
+        let who = d.author(x.from, id)
+        if !all.contains(who) { all.push(move who) }
+    }
+    all
+}
+fn clock(n: i32) -> str { "${n / 60}:${if n % 60 < 10 { "0" } else { "" }}${n % 60}" }
+
+fn draw_bar(b: Bar, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    v.row("bar", ui.Box { h: .Fixed(BAR), align: .Center, gap: GAP, pad: ui.Insets { top: 4.0, bottom: 0.0, ..EDGE } }) { mut v =>
+        // The messages are above it, and their pictures count only there.
+        seen.within(v)
+        v.row("to", ui.Box { h: .Fill, align: .Center, gap: GAP }) { mut v =>
+            // Before what is in it: later it would be for the words only.
+            v.on_click(.Compose(at, .Jump))
+            v.on_right_click(.Compose(at, if b.key.about == .Link { .Jump } else { .Turn }))
+            v.describe_label(b.label(a.pack))
+            b.draw_words(a, at, mut v, mut seen)
+        }
+        ui.kit.icon_button(mut v, "cancel", lng.cancel.now(a.pack), "xmark", .Md, .Ghost, a.look.kit(), .Compose(at, if b.key.about == .Link { .Unlink } else { .Cancel }))
+    }
+}
+/// For those who hear it.
+pub fn Bar.label(b: Bar, p: lng.Pack) -> str { "${match b.key.about { .Link | .Edit => b.key.title.clone(), .Forward => "${lng.selected_forward.now(p)}, ${b.key.title}", .Answer => lng.PreviewReplyTo { name: b.key.title.clone() }.now(p) }}, ${parts.text.spoken(b.key.text, "…", false)}" }
+/// The sign, the picture and two lines, in a row that is `BAR` high.
+pub fn Bar.draw_words(b: Bar, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let t = a.look.colors()
+    let clear = t.bg.with_alpha(0.0)
+    let strong = parts.text.Ink { text: a.look.tint(.Link), link: t.text, code: clear, quote: clear, selected: clear, cover: t.muted }
+    v.icon("sign", match b.key.about { .Link => "link", .Edit => "pencil", .Forward => "arrowshape.turn.up.right.fill", .Answer => "arrowshape.turn.up.left.fill" }, ui.Size { w: SIGN, h: SIGN }, ui.IconSpec { weight: 1, pt_size: 14.0, tint: .Color { color: a.look.tint(.Link) } })
+    v.decorative()
+    if b.key.picture is .Some((peer, id)) { if b.key.about == .Link { if a.data(at).page(id) is .Some(p) { if p.what.get() is .Some(w) { transfer.small_page(at, peer, w, "picture", PICTURE, mut v, mut seen) } } } else if a.data(at).message(peer, id) is .Some(m) {
+        transfer.small(a, at, peer, m, "picture", PICTURE, mut v, mut seen)
+        // Another file for the message that is changed.
+        if b.key.about == .Edit && a.field_at(at) is .Some(f) && a.data(at).fits(f).is_some() { v.on_click(.Files(at, .Attach)) }
+    } }
+    v.col("words", ui.Box {}) { mut v =>
+        v.row("title", ui.Box { h: .Fixed(LINE), align: .Center }) { mut v => b.title.draw(mut v, "line", strong) }
+        v.row("text", ui.Box { h: .Fixed(LINE), align: .Center }) { mut v => transfer.line(a, at, a.data(at).me, "line", b.text, parts.text.Ink { text: t.muted, ..strong }, mut v, mut seen) }
+    }
+}

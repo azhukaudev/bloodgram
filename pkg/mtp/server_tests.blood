@@ -1,0 +1,835 @@
+/// A server on this machine, for tests of the threads and sockets. It makes keys as fixtures/server.h does, and answers
+/// as the first number of a request tells it to.
+namespace mtp
+
+const SERVER_N: str = "b9544ed89986dbd40bf63c7f6b0bd9a24a72132a7a7f433c2d8f552c6d221a78cec7f5bd0d16697bc896602902ef9a9971e676d62c030722cfee582ccc257bcee5127ca9b172f6c53d8609edcb94db99c3c7d163ac76568f54a1d699049d07c6686d61695f529f603d3799ef945793f19935e3780ea2c10b28926ae5834dffee2abd2228ca7bf7cf8d749601bcfbaa7fa6c443a368f98a11e6fd00ec7506a04c8ecaa235242ef2346eb06a3d918fb08a9e685d13fb4bd9ca4eeb62bffd7aa6bc2813135f1a338cf033fb099a0c8d17e7373e692aa67da0e02ee7a4b89769ffdec165cfbf0695c5cd064362e67862397954a5e3cbf50e6013c9e145f14f1488df"
+/// Of a key made for these tests and used nowhere else, see fixtures/server.h.
+const SERVER_D: str = "1c8878632caff0a462fb143161dfbf30175a1ccd4b72d07d315e81f48710db16826f92cbfa79dadfadf048f9c773f04f7393d1f4036eabe8962ed1f083b5b9ac0ee49bc0dc8b20a71963cb9f8ada6e3cec4195614d2a23058a38287c0293d2a09f6f47b21b74f308b4241d551f77a4556c0b39ec40049ac8070513e426251a23e39f12eb84fae1e7b5932ad51b7eb5458993ecd5dbe20e656c539152a2aa9e85057b83d6632c1764d57b5f0b14bb59c91d8f1920eb27790d5d01bc1c4835db3d6ac5d7d2f744b907d937cf8eece33cadee52234a9d5e6c65f2e5b68621253cb13c9b8f37171de923affde846aad651aa9993175f6ce933e412a3a328b8946291"
+
+const NEW_SALT: u64 = 0x5a17_5a17_5a17_5a17
+
+// The first number of a request is 0x0a000000 and one of these. The answer to `ECHO` is 0x0b000000, the session, the number of the connection, and the last number of the request.
+const ECHO: u32 = 1
+/// Closes the connection once, and answers when the request comes again.
+const HANG_UP: u32 = 2
+/// Sends an update first.
+const UPDATE: u32 = 3
+/// Says once that the key is not known: transport error -404.
+const LOSE_KEY: u32 = 4
+
+/// Changes the salt of the key once, before it looks at the request.
+const NEXT_SALT: u32 = 5
+
+/// What the server saw.
+pub struct Seen {
+    pub town: Town = Town {}
+    /// The server has to end.
+    is_over: bool = false
+    keys: u64 = 0
+    binds: u64 = 0
+    connections: u64 = 0
+    salts: u64 = 0
+    hung_up: bool = false
+    lost: bool = false
+    salted: bool = false
+    /// Connections that came through each way.
+    tunnels: u64 = 0
+    hidden: u64 = 0
+    posts: u64 = 0
+    refused: u64 = 0
+    /// Closed before the proxy let them in, and without a wrong word: the client had a better connection already.
+    left_early: u64 = 0
+    /// Where the tunnels should lead.
+    targets: Vec<str> = []
+    asked_settings: u64 = 0
+}
+
+/// The proxy that the server plays. Behind it the server is the same.
+@derive(Copy, Eq)
+enum Door { Open, Socks5, Http }
+
+/// `user` and `password` are for a proxy of either kind, `secret` for MTProto. `holds_second`: the second connection
+/// hears nothing until the first one has a key. `settings` answers `help.getConfig`, and the first one hears an error.
+/// With `is_town` the server knows real calls instead of the numbers above, and is a SOCKS5 proxy for those who ask for one.
+pub struct Rules { pub is_town: bool = false, door: Door = .Open, user: Vec<u8> = [], password: Vec<u8> = [], pub secret: Vec<u8> = [], is_v6: bool = false, pub breaks_hello: bool = false, holds_second: bool = false, settings: Vec<u8> = [] }
+
+/// What a connection speaks after the proxy let it in.
+@derive(Copy, Eq)
+enum Talk { Unknown, Hidden, Tcp, Http }
+
+@derive(Copy)
+struct Held { key: [u8; 256], salt: u64 }
+
+/// One connection of a client.
+linear struct Guest {
+    number: u64
+    fd: std.os.Fd
+    /// As it came.
+    raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Without the disguise and the first encryption.
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How many answers of the proxy went out.
+    door_step: u64 = 0
+    is_inside: bool = false
+    talk: Talk = .Unknown
+    is_padded: bool = false
+    /// The key and the session of the last request over HTTP, if nobody answered it yet.
+    asked_by: Option<(u64, u64)> = .None
+    /// The session of the last request.
+    session: u64 = 0
+    started: bool = false
+    from_client: native.crypto.Ctr
+    to_client: native.crypto.Ctr
+}
+
+/// A key that is being made. Over HTTP each step comes through another connection.
+struct Making {
+    nonce: tl.Int128
+    server_nonce: tl.Int128 = tl.INT128_ZERO
+    new_nonce: Vec<u8> = []
+    aes: AesKey = AesKey { key: [0u8; 32], iv: [0u8; 32] }
+    a: Vec<u8> = []
+}
+
+linear struct Server {
+    listener: std.os.Fd
+    poller: std.sys.Poller
+    guests: Vec<Guest>
+    making: Vec<Making>
+    accepted: u64
+    /// By key id. The server never forgets one.
+    keys: Flat<Held>
+    last_id: u64
+    seen: Shared<Mutex<Seen>>
+    rules: Rules
+    /// Packets for sessions that speak HTTP and have no open request.
+    later: Vec<Later>
+    /// Key and session of who asked for the state last: `Town.news` goes there.
+    news_for: Option<(u64, u64)> = .None
+}
+
+struct Later { key: u64, session: u64, packet: Vec<u8> }
+
+fn int128_of(d: [u8]) -> tl.Int128 { tl.Int128 { lo: std.bytes.load_u64_le(d, 0), hi: std.bytes.load_u64_le(d, 8) } }
+
+pub fn boxed<T: tl.Object>(x: T) -> Vec<u8> {
+    let w = tl.Out.new()
+    x.write(mut w)
+    w.b.view_of().to_vec()
+}
+
+/// The answer to a request without a key. A key that is ready goes to `made`.
+fn Making.key_step(mut g: Making, body: [u8], mut made: Option<Held>) -> Vec<u8>
+    needs { std.sys.Random, std.sys.Clock, native.crypto.Sys } fails { native.crypto.CryptoFailed, std.Malformed, tl.Bad } {
+    let r = tl.In.new(body.to_vec())
+    match r.u32()? {
+        0x60469778 | 0xbe7e8ef1 => {
+            g.server_nonce = random_int128()
+            // 1229739323 * 1402015859
+            let pq = hex("17ed48941a08f981")?
+            boxed(tl.ResPQ {
+                nonce: g.nonce, server_nonce: g.server_nonce, pq: tl.Str.of_bytes(pq),
+                server_public_key_fingerprints: [RsaPublicKey.from_pem(SERVER_PEM)?.fingerprint.to_i64()],
+            })
+        },
+        0xd712e4be => {
+            let q = tl.rpc.ReqDHParams.read_body(mut r)?
+            let plain = native.crypto.mod_exp(tl.Str.bytes(q.encrypted_data), hex(SERVER_D)?, hex(SERVER_N)?)?
+            let sealed = plain[32..256].to_vec()
+            let hash = native.crypto.sha256(sealed)
+            let key: [u8; 32] = [0u8; 32]
+            for i in 0..32 { key[i] = plain[i] ^ hash[i] }
+            native.crypto.ige_decrypt(key, [0u8; 32], mut sealed.items.slice_mut(0, 224))?
+            let data = sealed[0..192].to_vec()
+            data.reverse()
+            let inner = tl.In.new(move data)
+            g.new_nonce = match tl.PQInnerData.read(mut inner)? {
+                .PQInnerDataDc(x) => boxed(x.new_nonce),
+                .PQInnerDataTempDc(x) => boxed(x.new_nonce),
+                _ => [],
+            }
+            let (nn, sn) = (g.new_nonce.clone(), boxed(g.server_nonce))
+            let a = native.crypto.sha1(concat([nn, sn]))
+            let b = native.crypto.sha1(concat([sn, nn]))
+            let c = native.crypto.sha1(concat([nn, nn]))
+            g.aes = aes_key([a, b[0..12]], [b[12..20], c, nn[0..4]])
+            g.a = random_bytes(256)
+            let answer = boxed(tl.ServerDHInnerData {
+                nonce: g.nonce, server_nonce: g.server_nonce, g: 3, dh_prime: tl.Str.of_bytes(GOOD_PRIME),
+                g_a: tl.Str.of_bytes(native.crypto.mod_exp([3u8], g.a, GOOD_PRIME)?), server_time: local(),
+            })
+            let out = concat([native.crypto.sha1(answer), answer])
+            while out.len() % 16 != 0 { out.push(0) }
+            native.crypto.ige_encrypt(g.aes.key, g.aes.iv, mut out.items.slice_mut(0, out.len()))?
+            boxed(tl.ServerDHParams.ServerDHParamsOk(tl.d.ServerDHParamsOk { nonce: g.nonce, server_nonce: g.server_nonce, encrypted_answer: tl.Str.of_bytes(out) }))
+        },
+        _ => {
+            let q = tl.rpc.SetClientDHParams.read_body(mut r)?
+            let data = tl.Str.bytes(q.encrypted_data)
+            native.crypto.ige_decrypt(g.aes.key, g.aes.iv, mut data.items.slice_mut(0, data.len()))?
+            let inner = tl.In.new(data[20..].to_vec())
+            let key = native.crypto.mod_exp(tl.Str.bytes(tl.ClientDHInnerData.read(mut inner)?.g_b), g.a, GOOD_PRIME)?
+            let hash = native.crypto.sha1(concat([g.new_nonce, [1u8], native.crypto.sha1(key)[0..8]]))
+            made = .Some(Held { key, salt: std.bytes.load_u64_le(g.new_nonce, 0) ^ g.server_nonce.lo })
+            boxed(tl.SetClientDHParamsAnswer.DhGenOk(tl.d.DhGenOk { nonce: g.nonce, server_nonce: g.server_nonce, new_nonce_hash1: int128_of(hash[4..20]) }))
+        },
+    }
+}
+
+/// The first 64 bytes hold both keys. False if they do not fit the secret.
+fn Guest.start(mut g: Guest, prefix: [u8], secret: [u8]) -> bool needs { native.crypto.Sys } fails { native.crypto.CryptoFailed } {
+    let back = prefix[8..56].to_vec()
+    back.reverse()
+    let protocol = TcpProtocol.create(secret)
+    g.from_client = native.crypto.Ctr.new(protocol.prepare_key(prefix[8..40]), prefix[40..56])
+    g.to_client = native.crypto.Ctr.new(protocol.prepare_key(back[0..32]), back[32..48])
+    let whole = prefix.to_vec()
+    g.from_client.xor(mut whole.items.slice_mut(0, 64))?
+    g.started = true
+    g.is_padded = protocol is .Padded { .. }
+    std.bytes.load_u32_le(whole, 56) == protocol.id()
+}
+
+fn Guest.write(g: Guest, d: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    if g.talk != .Hidden { return std.sys.Net.send(g.fd, d)? }
+    let r = Vec.new<u8>()
+    let at: u64 = 0
+    while at < d.len() {
+        let size = std.num.min(d.len() - at, 1000)
+        r.push_bytes([0x17u8, 0x03, 0x03])
+        r.push_u16_be(size.to_u16())
+        r.push_bytes(d[at..at + size])
+        at += size
+    }
+    std.sys.Net.send(g.fd, r)?
+}
+
+fn Guest.send(mut g: Guest, packet: [u8]) needs { std.sys.Net, native.crypto.Sys } fails { native.crypto.CryptoFailed, std.sys.IoError } {
+    if g.talk == .Http { return g.answer(packet)? }
+    let d = Vec.new<u8>()
+    let ints = (packet.len() / 4).to_u32()
+    if g.is_padded { d.push_u32_le(packet.len().to_u32()) } else if ints < 0x7f { d.push(ints.to_u8()) } else { d.push_u32_le(0x7f | (ints << 8)) }
+    d.push_bytes(packet)
+    g.to_client.xor(mut d.items.slice_mut(0, d.len()))?
+    g.write(d)?
+}
+
+/// Answers the request that is open, in the words of Telegram's server. It says that it closes and waits for the client.
+fn Guest.answer(mut g: Guest, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    g.asked_by = .None
+    let d = std.bytes.of_str("HTTP/1.0  200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: ${body.len()}\r\n\r\n")
+    d.push_bytes(body)
+    std.sys.Net.send(g.fd, d)?
+}
+
+/// Takes the next packet from what came.
+fn Guest.next(mut g: Guest) -> Option<Vec<u8>> {
+    if g.talk == .Http { return g.next_post() }
+    let d = g.input.view_of()
+    if !g.started || d.len() < 4 { return .None }
+    let (header, size): (u64, u64) = if g.is_padded {
+        (4, std.bytes.load_u32_le(d, 0).to_u64())
+    } else if d[0] < 0x7f {
+        (1, d[0].to_u64() * 4)
+    } else {
+        (4, (std.bytes.load_u32_le(d, 0) >> 8).to_u64() * 4)
+    }
+    if d.len() < header + size { return .None }
+    let r = d[header..header + size].to_vec()
+    g.input.consume(header + size)
+    .Some(move r)
+}
+
+fn Guest.next_post(mut g: Guest) -> Option<Vec<u8>> {
+    let d = g.input.view_of()
+    let end = std.bytes.find(d, 0, d.len(), std.bytes.of_str("\r\n\r\n"))
+    if end == d.len() { return .None }
+    let size: u64 = 0
+    for line in text_of(d[0..end]).lines() {
+        if line.starts_with("Content-Length: ") { size = (try std.num.parse_u64(line[16..line.len()])).ok() ?? 0 }
+    }
+    if d.len() < end + 4 + size { return .None }
+    let r = d[end + 4..end + 4 + size].to_vec()
+    g.input.consume(end + 4 + size)
+    .Some(move r)
+}
+
+/// Lets the client through the proxy. False if it has to go.
+fn Server.pass_door(mut s: Server, i: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let d = s.guests[i].raw.view_of().to_vec()
+    let is_socks = s.rules.is_town && (s.guests[i].door_step > 0 || d == [5, 1, 0])
+    match if is_socks { Door.Socks5 } else { s.rules.door } {
+        .Open => s.guests[i].is_inside = true,
+        .Socks5 => {
+            let wants_password = !s.rules.user.is_empty()
+            let step = s.guests[i].door_step + (if s.guests[i].door_step > 0 && !wants_password { 1 } else { 0 })
+            if step == 0 {
+                if d.len() < 3 { return true }
+                let method: u8 = if wants_password { 2 } else { 0 }
+                if d[0..3] != [5, 1, method] {
+                    s.see { mut x => x.refused += 1 }
+                    std.sys.Net.send(s.guests[i].fd, [5u8, 0xff])?
+                    return false
+                }
+                s.guests[i].raw.consume(3)
+                std.sys.Net.send(s.guests[i].fd, [5u8, method])?
+            } else if step == 1 {
+                let whole: Vec<u8> = [1, s.rules.user.len().to_u8()]
+                whole.push_bytes(s.rules.user)
+                whole.push(s.rules.password.len().to_u8())
+                whole.push_bytes(s.rules.password)
+                if d.len() < 2 || d.len() < 3 + d[1].to_u64() || d.len() < 3 + d[1].to_u64() + d[2 + d[1].to_u64()].to_u64() { return true }
+                if d != whole {
+                    s.see { mut x => x.refused += 1 }
+                    std.sys.Net.send(s.guests[i].fd, [1u8, 1])?
+                    return false
+                }
+                s.guests[i].raw.consume(whole.len())
+                std.sys.Net.send(s.guests[i].fd, [1u8, 0])?
+            } else {
+                if d.len() < 10 { return true }
+                let size: u64 = if d[3] == 4 { 16 } else { 4 }
+                if d.len() < size + 6 { return true }
+                let octets: [u8; 16] = [0u8; 16]
+                for k in 0..size { octets[k] = d[4 + k] }
+                let ip: std.sys.IpAddr = if size == 16 { .V6(std.sys.Ipv6Addr.from_octets(octets)) } else { .V4(std.sys.Ipv4Addr.from_octets([d[4], d[5], d[6], d[7]])) }
+                let to = std.sys.SocketAddr.from_ip(ip, d[4 + size].to_u16() * 256 + d[5 + size].to_u16()).text()
+                s.see { mut x =>
+                    x.town.tunnels += 1
+                    x.tunnels += 1
+                    x.targets.push(to.clone())
+                }
+                s.guests[i].raw.consume(size + 6)
+                // It counts as a tunnel now, also if the client has left and does not get the answer.
+                s.guests[i].is_inside = true
+                // In two pieces.
+                std.sys.Net.send(s.guests[i].fd, [5u8, 0, 0])?
+                std.sys.Net.send(s.guests[i].fd, [1u8, 0, 0, 0, 0, 0, 0])?
+            }
+            s.guests[i].door_step += 1
+            if !s.guests[i].is_inside { return s.pass_door(i)? }
+        },
+        .Http => {
+            let end = std.bytes.find(d, 0, d.len(), std.bytes.of_str("\r\n\r\n"))
+            if end == d.len() { return true }
+            let head = text_of(d[0..end])
+            if head.starts_with("CONNECT ") {
+                let to = head[8..(try head.find(" HTTP/1.1\r\n")).ok() ?? 8].clone()
+                s.see { mut x =>
+                    x.tunnels += 1
+                    x.targets.push(to.clone())
+                }
+                s.guests[i].raw.consume(end + 4)
+                s.guests[i].is_inside = true
+                // In two pieces.
+                std.sys.Net.send(s.guests[i].fd, std.bytes.of_str("HTTP/1.1 200 Connection est"))?
+                std.sys.Net.send(s.guests[i].fd, std.bytes.of_str("ablished\r\n\r\n"))?
+                return true
+            }
+            if !head.starts_with("POST http://") { return false }
+            let right = "\r\nProxy-Authorization: Basic ${std.enc.base64_str(joined([s.rules.user, s.rules.password]), .Standard)}"
+            if s.rules.user.is_empty() || head.ends_with(right) {
+                let to = head[12..(try head.find("/api")).ok() ?? 12].clone()
+                s.see { mut x => x.targets.push(to.clone()) }
+                s.guests[i].is_inside = true
+                return true
+            }
+            s.see { mut x => x.refused += 1 }
+            // The body of the request is there too: the client sends both at once.
+            s.guests[i].raw.clear()
+            std.sys.Net.send(s.guests[i].fd, std.bytes.of_str("HTTP/1.1 407 No\r\nProxy-Authenticate: Basic realm=\"x\"\r\nContent-Length: 2\r\n\r\nno"))?
+        },
+    }
+    true
+}
+
+/// Reads the hello of a disguised client and answers it. False if it is wrong.
+fn Server.greet_hidden(mut s: Server, i: u64) -> bool needs { std.sys.Net, std.sys.Random, native.crypto.Sys } fails { std.sys.IoError } {
+    let d = s.guests[i].raw.view_of().to_vec()
+    if d.len() < 5 { return true }
+    if d[0..3] != [0x16, 0x03, 0x01] {
+        s.see { mut x => x.refused += 1 }
+        return false
+    }
+    let size = 5 + d[3].to_u64() * 256 + d[4].to_u64()
+    if d.len() < size { return true }
+    let hello = d[0..size].to_vec()
+    for k in 0..32 { hello[HELLO_DIGEST_AT + k] = 0 }
+    let key = s.rules.secret[1..17].to_vec()
+    let digest = native.crypto.hmac_sha256(key, hello)
+    // The last four bytes also hold the time.
+    if d[HELLO_DIGEST_AT..HELLO_DIGEST_AT + 28] != digest[0..28] || s.rules.breaks_hello {
+        s.see { mut x => x.refused += 1 }
+        return false
+    }
+    let answer: Vec<u8> = [0x16, 0x03, 0x03, 0, 122]
+    answer.push_bytes(random_bytes(122))
+    answer.push_bytes([0x14u8, 0x03, 0x03, 0, 1, 1, 0x17, 0x03, 0x03, 0x01, 0x2c])
+    answer.push_bytes(random_bytes(300))
+    for k in 0..32 { answer[HELLO_DIGEST_AT + k] = 0 }
+    let mark = native.crypto.hmac_sha256(key, concat([d[HELLO_DIGEST_AT..HELLO_DIGEST_AT + 32], answer]))
+    for k in 0..32 { answer[HELLO_DIGEST_AT + k] = mark[k] }
+    std.sys.Net.send(s.guests[i].fd, answer)?
+    s.guests[i].raw.consume(size)
+    s.guests[i].talk = .Hidden
+    s.see { mut x => x.hidden += 1 }
+    true
+}
+
+/// Moves what came from `raw` to `input`. False if the connection has to go.
+fn Server.unwrap(mut s: Server, i: u64) -> bool needs { std.sys.Net, std.sys.Random, native.crypto.Sys } fails { native.crypto.CryptoFailed, std.sys.IoError } {
+    if !s.guests[i].is_inside && !s.pass_door(i)? { return false }
+    if !s.guests[i].is_inside || s.guests[i].raw.is_empty() { return true }
+    if s.guests[i].talk == .Unknown {
+        if is_tls_secret(s.rules.secret) {
+            if !s.greet_hidden(i)? { return false }
+            if s.guests[i].talk == .Unknown { return true }
+        } else {
+            if s.guests[i].raw.len() < 5 { return true }
+            s.guests[i].talk = if s.guests[i].raw.view_of()[0..5] == std.bytes.of_str("POST ") { .Http } else { .Tcp }
+        }
+    }
+    let fresh = Vec.new<u8>()
+    if s.guests[i].talk == .Hidden {
+        loop {
+            let d = s.guests[i].raw.view_of()
+            if d.len() < 5 { break }
+            let size = d[3].to_u64() * 256 + d[4].to_u64()
+            if d.len() < 5 + size { break }
+            if d[0] == 0x17 { fresh.push_bytes(d[5..5 + size]) }
+            s.guests[i].raw.consume(5 + size)
+        }
+    } else {
+        fresh.push_bytes(s.guests[i].raw.view_of())
+        s.guests[i].raw.clear()
+    }
+    let at = s.guests[i].input.len()
+    s.guests[i].input.push_bytes(fresh)
+    if s.guests[i].talk == .Http { return true }
+    if !s.guests[i].started {
+        if s.guests[i].input.len() < 64 { return true }
+        let prefix = s.guests[i].input.view_of()[0..64].to_vec()
+        let is_relayed = false
+        if !s.guests[i].start(prefix, s.rules.secret)? {
+            let secret = Shared.with_mutex(s.seen, { mut x => x.town.secret.clone() })
+            if secret.is_empty() || !s.guests[i].start(prefix, secret)? { return false }
+            is_relayed = true
+        }
+        let is_direct = !is_relayed && s.guests[i].door_step == 0
+        s.see { mut x => if is_relayed { x.town.relayed += 1 } else if is_direct { x.town.direct += 1 } }
+        s.guests[i].input.consume(64)
+        at = 0
+    }
+    let end = s.guests[i].input.len()
+    s.guests[i].from_client.xor(mut s.guests[i].input.slice_mut(at, end))?
+    true
+}
+
+fn Server.next_id(mut s: Server) -> u64 needs { std.sys.Clock } {
+    s.last_id = std.num.max(s.last_id + 4, (local().to_u32().to_u64() << 32) | 1)
+    s.last_id
+}
+
+/// A message under the key, from the server.
+fn Server.say(mut s: Server, i: u64, key: u64, session: u64, need_ack: bool, body: [u8])
+    needs { std.sys.Net, std.sys.Clock, native.crypto.Sys } fails { native.crypto.CryptoFailed, std.sys.IoError } {
+    let at = s.keys.find(key) ?? 0
+    let held = s.keys.values[at]
+    let k = AuthKey.new(.ReadFromFile, 0, held.key)
+    let plain = Vec.new<u8>()
+    plain.push_u64_le(held.salt)
+    plain.push_u64_le(session)
+    push_message(mut plain, s.next_id(), if need_ack { 1 } else { 0 }, body)
+    for _ in 0..12 { plain.push(7) }
+    while plain.len() % 16 != 0 { plain.push(7) }
+    let large = native.crypto.sha256(concat([k.part_for_msg_key(false), plain]))
+    let aes = k.prepare_aes(large[8..24], false)
+    let d = Vec.new<u8>()
+    d.push_u64_le(k.key_id)
+    d.push_bytes(large[8..24])
+    d.push_bytes(plain)
+    native.crypto.ige_encrypt(aes.key, aes.iv, mut d.items.slice_mut(24, d.len()))?
+    if s.guests[i].talk != .Http { return s.guests[i].send(d)? }
+    s.later.push(Later { key, session, packet: move d })
+}
+
+/// Gives open requests over HTTP what waits for their sessions.
+fn Server.flush_posts(mut s: Server) needs { std.sys.Net } fails { std.sys.IoError } {
+    for i in 0..s.guests.len_linear() {
+        let .Some((key, session)) = s.guests[i].asked_by else { continue }
+        if s.later.find_index({ x => x.key == key && x.session == session }) is .Some(at) {
+            if s.later.try_remove(at) is .Some(x) { s.guests[i].answer(x.packet)? }
+        }
+    }
+}
+
+fn Server.see(s: Server, f: (mut Seen) -> ()) { Shared.with_mutex(s.seen, { mut x => f(mut x) }) }
+
+/// One message of the client. False if the connection has to go.
+fn Server.hear(mut s: Server, i: u64, key: u64, session: u64, salt: u64, msg_id: u64, body: [u8]) -> bool
+    needs { std.sys.Net, std.sys.Clock, native.crypto.Sys } fails { native.crypto.CryptoFailed, std.sys.IoError } {
+    let kind = std.bytes.load_u32_le(body, 0)
+    if kind == 0x73f1f8dc {
+        let at: u64 = 8
+        while at < body.len() {
+            let size = std.bytes.load_u32_le(body, at + 12).to_u64()
+            if !s.hear(i, key, session, salt, std.bytes.load_u64_le(body, at), body[at + 16..at + 16 + size])? { return false }
+            at += 16 + size
+        }
+        return true
+    }
+    if kind == ID_MSGS_ACK { return true }
+    let answer = Vec.new<u8>()
+    // The request may be behind `invokeWithLayer` and `initConnection`.
+    let at: u64 = 0
+    while at < body.len() && std.bytes.load_u32_le(body, at) >> 8 != 0x0a0000 { at += 4 }
+    let what = if at < body.len() { std.bytes.load_u32_le(body, at) & 0xff } else { 0 }
+    let held = s.keys.find(key) ?? 0
+    if what == NEXT_SALT {
+        let first = Shared.with_mutex(s.seen, { mut x => !std.mem.replace(mut x.salted, true) })
+        if first { s.keys.values[held].salt = NEW_SALT }
+    }
+    if salt != s.keys.values[held].salt {
+        s.see { mut x => x.salts += 1 }
+        answer.push_u32_le(ID_BAD_SERVER_SALT)
+        answer.push_u64_le(msg_id)
+        answer.push_u32_le(0)
+        answer.push_u32_le(48)
+        answer.push_u64_le(s.keys.values[held].salt)
+        s.say(i, key, session, false, answer)?
+        return true
+    }
+    if kind is 0x7abe77ec | 0xf3427b8c {
+        s.see { mut x => x.town.pings += 1 }
+        answer.push_u32_le(ID_PONG)
+        answer.push_u64_le(msg_id)
+        answer.push_bytes(body[4..12])
+        s.say(i, key, session, false, answer)?
+        return true
+    }
+    answer.push_u32_le(ID_RPC_RESULT)
+    answer.push_u64_le(msg_id)
+    if s.rules.is_town {
+        let proxy: Option<str> = .None
+        let from = call_at(body, mut proxy) catch { tl.Bad { .. } => 0 }
+        if proxy is .Some(p) { s.see { mut x => x.town.begun.push(p.clone()) } }
+        let is_bind = kind == 0xcdd42a05
+        let call = body[from..].to_vec()
+        let name = std.bytes.load_u32_le(call, 0)
+        if name == tl.rpc.updates.GetState.ID || name == tl.rpc.updates.GetDifference.ID { s.news_for = .Some((key, session)) }
+        let said = Vec.new<u8>()
+        let hello: Option<(str, str)> = hello_of(body) catch { tl.Bad { .. } => .None }
+        if hello is .Some((language, device)) { s.see { mut x =>
+            x.town.languages.push(language.clone())
+            x.town.devices.push(device.clone())
+        } }
+        let (before, behind) = (Vec.new<Vec<u8>>(), Vec.new<Vec<u8>>())
+        let came = std.sys.Clock.now()
+        s.see { mut x =>
+            if !is_bind { x.town.came.push(came) }
+            said = if is_bind { x.town.bind(key, std.bytes.load_u64_le(body, 4)) } else { x.town.answer(key, call) }
+            before = std.mem.take(mut x.town.before)
+            behind = std.mem.take(mut x.town.behind)
+        }
+        for x in before { s.say(i, key, session, true, x)? }
+        answer.push_bytes(said)
+        s.say(i, key, session, true, answer)?
+        for x in behind { s.say(i, key, session, true, x)? }
+        return true
+    }
+    if kind == 0xcdd42a05 {
+        s.see { mut x => x.binds += 1 }
+        answer.push_u32_le(ID_BOOL_TRUE)
+        s.say(i, key, session, true, answer)?
+        return true
+    }
+    if std.bytes.load_u32_le(body, body.len() - 4) == tl.rpc.help.GetConfig.ID {
+        let count: u64 = 0
+        s.see { mut x =>
+            x.asked_settings += 1
+            count = x.asked_settings
+        }
+        answer.push_bytes(if count == 1 { failure(420, "FLOOD_WAIT_0") } else { s.rules.settings.clone() })
+        s.say(i, key, session, true, answer)?
+        return true
+    }
+    if what == 0 { return true }
+    let hang_up = false
+    let lose = false
+    s.see { mut x =>
+        if what == HANG_UP && !x.hung_up {
+            x.hung_up = true
+            hang_up = true
+        }
+        if what == LOSE_KEY && !x.lost {
+            x.lost = true
+            lose = true
+        }
+    }
+    if hang_up { return false }
+    if lose {
+        if s.guests[i].talk == .Http {
+            std.sys.Net.send(s.guests[i].fd, std.bytes.of_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"))?
+            s.guests[i].asked_by = .None
+            return true
+        }
+        s.guests[i].send([0x6cu8, 0xfe, 0xff, 0xff])?
+        return true
+    }
+    if what == UPDATE { s.say(i, key, session, true, [0x7eu8, 0xaf, 0x17, 0xe3])? }
+    answer.push_u32_le(0x0b000000)
+    answer.push_u64_le(session)
+    answer.push_u32_le(s.guests[i].number.to_u32())
+    answer.push_bytes(body[body.len() - 4..])
+    s.say(i, key, session, true, answer)?
+    true
+}
+
+fn Server.packet(mut s: Server, i: u64, packet: [u8]) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, native.crypto.Sys }
+    fails { native.crypto.CryptoFailed, std.sys.IoError, std.Malformed, tl.Bad } {
+    let id = std.bytes.load_u64_le(packet, 0)
+    if id == 0 {
+        let made: Option<Held> = .None
+        let nonce = int128_of(packet[24..40])
+        if s.making.find_index({ m => m.nonce == nonce }).is_none() { s.making.push(Making { nonce }) }
+        let at = s.making.find_index({ m => m.nonce == nonce }) ?? 0
+        let answer = s.making[at].key_step(packet[20..], mut made)?
+        if made is .Some(held) {
+            let _ = s.keys.insert(AuthKey.new(.ReadFromFile, 0, held.key).key_id, held)
+            s.see { mut x => x.keys += 1 }
+        }
+        let d = Vec.new<u8>()
+        d.push_u64_le(0)
+        d.push_u64_le(s.next_id())
+        d.push_u32_le(answer.len().to_u32())
+        d.push_bytes(answer)
+        s.guests[i].send(d)?
+        return true
+    }
+    let .Some(at) = s.keys.find(id) else { return false }
+    if Shared.with_mutex(s.seen, { mut x => x.town.dead.contains(x.town.lasting(id)) }) {
+        s.guests[i].send([0x6cu8, 0xfe, 0xff, 0xff])?
+        return true
+    }
+    let key = s.keys.values[at].key
+    // Behind it are the random bytes of the padded protocol.
+    let plain = packet[24..24 + (packet.len() - 24) / 16 * 16].to_vec()
+    let aes = AuthKey.new(.ReadFromFile, 0, key).prepare_aes(packet[8..24], true)
+    native.crypto.ige_decrypt(aes.key, aes.iv, mut plain.items.slice_mut(0, plain.len()))?
+    let size = std.bytes.load_u32_le(plain, 28).to_u64()
+    let session = std.bytes.load_u64_le(plain, 8)
+    s.guests[i].session = session
+    let is_post = s.guests[i].talk == .Http
+    if is_post {
+        s.see { mut x => x.posts += 1 }
+        s.guests[i].asked_by = .Some((id, session))
+    }
+    let before: u64 = 0
+    s.see { mut x => before = x.town.calls.len() }
+    if !s.hear(i, id, session, std.bytes.load_u64_le(plain, 0), std.bytes.load_u64_le(plain, 16), plain[32..32 + size])? { return false }
+    s.see { mut x => if x.town.calls.len() > before { x.town.packets.push(x.town.calls.len() - before) } }
+    if is_post {
+        s.flush_posts()?
+        // Only `http_wait` lets the server keep a request open.
+        let waits = false
+        for k in 0..size / 4 { if std.bytes.load_u32_le(plain, 32 + k * 4) == tl.HttpWait.ID { waits = true } }
+        if !waits && s.guests[i].asked_by.is_some() { s.guests[i].answer([])? }
+    }
+    true
+}
+
+/// False if the connection has to go.
+fn Server.read(mut s: Server, i: u64) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, native.crypto.Sys }
+    fails { native.crypto.CryptoFailed, std.sys.IoError, std.Malformed, tl.Bad } {
+    if s.rules.holds_second && s.guests[i].number == 2 && Shared.with_mutex(s.seen, { mut x => x.keys == 0 }) { return true }
+    let d = std.bytes.Bytes.new()
+    if std.sys.Net.recv_upto(s.guests[i].fd, mut d, 65536)? == 0 { return false }
+    s.guests[i].raw.push_bytes(d.view_of())
+    if !s.unwrap(i)? { return false }
+    while s.guests[i].next() is .Some(p) { if !s.packet(i, p)? { return false } }
+    true
+}
+
+fn Server.run(mut s: Server)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, native.crypto.Sys }
+    fails { native.crypto.CryptoFailed, std.sys.IoError, std.Malformed, tl.Bad } {
+    std.sys.Poll.register_fd(mut s.poller, s.listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let ready = Vec.new<std.sys.PollEvent>()
+    loop {
+        let _ = std.sys.Poll.wait(mut s.poller, mut ready, .None)?
+        for e in ready {
+            if e.token.raw == WAKE {
+                if Shared.with_mutex(s.seen, { mut x => x.is_over }) { return }
+                if s.is_away() { Vec.drain_with(std.mem.replace(mut s.guests, Vec.new_linear<Guest>()), { move g => Guest.close(move g) }) }
+                let news = Vec.new<Vec<u8>>()
+                s.see { mut x => news = std.mem.take(mut x.town.news) }
+                if s.news_for is .Some((key, session)) { if s.guests.find_index({ g => g.session == session }) is .Some(i) { for x in news {
+                    // A broken line is read as such later.
+                    s.say(i, key, session, true, x) catch { std.sys.IoError { .. } => break, _ => ? }
+                } } }
+                continue
+            }
+            if e.token.raw == 1 {
+                // The client may have closed it before it came here.
+                let fd = std.sys.Net.accept(s.listener) catch { std.sys.IoError { .. } => continue }
+                if s.is_away() {
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                s.accepted += 1
+                let ok = try std.sys.Poll.register_fd(mut s.poller, fd.borrow(), std.sys.Token { raw: s.accepted + 1 }, std.sys.Interest.of(.Readable))
+                s.guests.push_linear(Guest {
+                    number: s.accepted, fd: move fd,
+                    from_client: native.crypto.Ctr.new([0u8; 32], [0u8; 16]), to_client: native.crypto.Ctr.new([0u8; 32], [0u8; 16]),
+                })
+                ok?
+                s.see { mut x => x.connections += 1 }
+                continue
+            }
+            let .Some(i) = s.guests.find_index({ g => g.number + 1 == e.token.raw }) else { continue }
+            let kept = s.read(i) catch { std.sys.IoError { .. } => false, _ => ? }
+            if kept { continue }
+            if s.guests.try_remove(i) is .Some(g) {
+                let _ = try std.sys.Poll.deregister_fd(mut s.poller, g.fd.borrow())
+                s.see { mut x => x.count_end(g, s.rules) }
+                Guest.close(move g)
+            }
+        }
+    }
+}
+
+fn Server.is_away(s: Server) -> bool { Shared.with_mutex(s.seen, { mut x => x.town.is_away }) }
+
+/// The end of a connection. Each one came through the proxy, was refused, or left early.
+fn Seen.count_end(mut x: Seen, g: Guest, r: Rules) {
+    let is_through = if is_tls_secret(r.secret) { g.talk == .Hidden } else { g.is_inside }
+    if !is_through { x.left_early += 1 }
+}
+
+fn Guest.close(move g: Guest) needs { std.sys.Net } {
+    let Guest { fd, .. } = move g
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn Server.release(move s: Server) needs { std.sys.Net, std.sys.Poll } {
+    let Server { listener, poller, guests, seen, rules, .. } = move s
+    Vec.drain_with(move guests, { move g =>
+        Shared.with_mutex(seen, { mut x => x.count_end(g, rules) })
+        Guest.close(move g)
+    })
+    std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Poll.close(mut poller)
+    Shared.release_mutex(move seen)
+}
+
+/// The server in its thread.
+pub linear struct Host { pub port: u16, thread: std.sys.Thread<str>, waker: std.sys.Waker, seen: Shared<Mutex<Seen>> }
+
+pub fn Host.start(move rules: Rules = Rules {}) -> Host needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, native.crypto.Sys } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let listener = std.sys.Net.listen(if rules.is_v6 { std.sys.SocketAddr.localhost_v6(0) } else { std.sys.SocketAddr.localhost(0) }, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64, v6_only: .None })?
+    let port = (try std.sys.Net.local_port(listener)).ok() ?? 0
+    let waker = match move try poller.waker(std.sys.Token { raw: WAKE }) {
+        .Ok(w) => w,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    let seen = Shared.new_mutex(Seen { town: Town { port: port.to_i32() } })
+    let s = Server {
+        listener: move listener, poller: move poller, guests: Vec.new_linear<Guest>(), accepted: 0, keys: Flat.new<Held>(), last_id: 0, seen: seen.share(), rules: move rules,
+        later: [], making: [],
+    }
+    let started = std.sys.Thread.spawn(move s) { move x =>
+        let why = try {
+            x.run()?
+            ""
+        } catch {
+            native.crypto.CryptoFailed { op } => "the server failed in $op",
+            std.sys.IoError { kind, .. } => "the server's socket: $kind",
+            std.Malformed { .. } => "the server read bad hex",
+            tl.Bad { at, id } => "the server cannot read $id at $at",
+        }
+        Server.release(move x)
+        why
+    }
+    match move started {
+        .Ok(thread) => Host { port, thread: move thread, waker: move waker, seen: move seen },
+        .Err(e) => {
+            Server.release(move e.arg)
+            std.sys.Waker.release(move waker)
+            Shared.release_mutex(move seen)
+            fail e.error
+        },
+    }
+}
+
+/// Looks at what the server remembers, or changes it.
+pub fn Host.town(h: Host, f: (mut Town) -> ()) {
+    Shared.with_mutex(h.seen, { mut x => f(mut x.town) })
+    h.waker.wake()
+}
+
+/// What went wrong in the server, or nothing.
+pub fn Host.stop(move h: Host) -> str {
+    let (why, _) = Host.end(move h)
+    why
+}
+
+/// `Host.stop`, and what the server saw. It is read after the thread has ended, so every guest is counted.
+fn Host.end(move h: Host) -> (str, Seen) {
+    let Host { thread, waker, seen, .. } = move h
+    Shared.with_mutex(seen, { mut x => x.is_over = true })
+    waker.wake()
+    let why = std.sys.Thread.join(move thread)
+    let all = Shared.with_mutex(seen, { mut x => x.clone() })
+    std.sys.Waker.release(move waker)
+    Shared.release_mutex(move seen)
+    (why, all)
+}
+
+/// For threads and sockets that are real.
+fn pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000 }) }
+
+test "server: each guest of a proxy is counted once" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, native.crypto.Sys } {
+        for leaves in [false, true] {
+            let host = Host.start(Rules { door: .Socks5 })?
+            let fd = match move try std.sys.Net.connect(std.sys.SocketAddr.localhost(host.port), .None) {
+                .Ok(fd) => fd,
+                .Err(e) => {
+                    let _ = Host.stop(move host)
+                    fail e
+                },
+            }
+            // One is gone while the server answers it: the server cannot count while we look at what it saw. The byte
+            // that nobody read cuts the line at once. The other says nothing and stays to the end.
+            let rest: Option<std.os.Fd> = if leaves {
+                let _ = try {
+                    std.sys.Net.send(fd, [5u8, 1, 0])?
+                    let one = std.bytes.Bytes.new()
+                    std.sys.Net.recv_upto(fd, mut one, 1)?
+                }
+                Shared.with_mutex(host.seen, { mut _ =>
+                    let _ = try std.sys.Net.send(fd, [5u8, 1, 0, 1, 127, 0, 0, 1, 1, 187])
+                    pause(50)
+                    std.sys.Net.close_quiet(move fd)
+                    pause(50)
+                })
+                .None
+            } else { .Some(move fd) }
+            let end = now() + 20000
+            while Shared.with_mutex(host.seen, { mut x => if leaves { x.tunnels + x.left_early } else { x.connections } }) == 0 && now() < end { pause(1) }
+            let (why, seen) = Host.end(move host)
+            match move rest {
+                .Some(kept) => std.sys.Net.close_quiet(move kept),
+                .None => {},
+            }
+            assert why == "" && seen.connections == 1 && seen.tunnels + seen.left_early == 1
+            assert leaves || seen.left_early == 1
+        }
+    }
+}

@@ -1,0 +1,137 @@
+namespace keywords
+
+fn at() -> app.At { app.At {} }
+fn typed(mut d: app.Drive) needs { parts.text.Shaper } { d.say(.Keywords(at(), .Typed)) }
+fn word(key: str, emoji: Vec<str>) -> tl.EmojiKeyword { .EmojiKeyword(tl.d.EmojiKeyword { keyword: tl.Str.of(key), emoticons: [tl.Str.of(e) for e in emoji] }) }
+fn gone(key: str, emoji: Vec<str>) -> tl.EmojiKeyword { .EmojiKeywordDeleted(tl.d.EmojiKeywordDeleted { keyword: tl.Str.of(key), emoticons: [tl.Str.of(e) for e in emoji] }) }
+fn knows(mut d: app.Drive, languages: Vec<str>) -> bool needs { parts.text.Shaper } { d.answer { _q: tl.rpc.messages.GetEmojiKeywordsLanguages => [tl.EmojiLanguage { lang_code: tl.Str.of(x) } for x in languages] } }
+/// All words of the language that is asked for first, or "" if none is.
+fn gives(mut d: app.Drive, version: i32, words: Vec<tl.EmojiKeyword>) -> str needs { parts.text.Shaper } {
+    let id = ""
+    let _ = d.answer { q: tl.rpc.messages.GetEmojiKeywords =>
+        id = q.lang_code.shown()
+        tl.EmojiKeywordsDifference { lang_code: q.lang_code.clone(), from_version: 0, version, keywords: words.clone() }
+    }
+    id
+}
+/// What is new since a version, or 0 if nobody asks for it.
+fn renews(mut d: app.Drive, version: i32, words: Vec<tl.EmojiKeyword>) -> i32 needs { parts.text.Shaper } {
+    let from: i32 = 0
+    let _ = d.answer { q: tl.rpc.messages.GetEmojiKeywordsDifference =>
+        from = q.from_version
+        tl.EmojiKeywordsDifference { lang_code: q.lang_code.clone(), from_version: q.from_version, version, keywords: words.clone() }
+    }
+    from
+}
+fn found(d: app.Drive, query: str, is_exact: bool = true) -> str { std.text.join([e.text() for e in d.s.keywords.find(query, is_exact, emoji.usual())], " ") }
+
+test "the languages are asked for once, then their words, and what is new after an hour" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    assert d.asked<tl.rpc.messages.GetEmojiKeywordsLanguages>() is .None
+    typed(mut d)
+    assert d.asked<tl.rpc.messages.GetEmojiKeywordsLanguages>() is .Some((_, q)) && [x.shown() for x in q.lang_codes] == ["", "en", "en", "en-US"]
+    let n = d.waits()
+    typed(mut d)
+    assert d.waits() == n
+    assert knows(mut d, ["ru", "en"])
+    // In the order of the names.
+    let first = gives(mut d, 7, [word("кот", ["🐱"])])
+    let second = gives(mut d, 9, [word(" Cat ", ["🐱", "🐈"]), word("tm", ["\u{2122}"]), word("new", ["no emoji", "🆕"])])
+    assert (first == "ru" && second == "en") || (first == "en" && second == "ru")
+    typed(mut d)
+    assert d.asked<tl.rpc.messages.GetEmojiKeywordsDifference>() is .None
+    d.s.out.now += EACH
+    typed(mut d)
+    assert renews(mut d, 9, []) != 0 && renews(mut d, 9, []) != 0 && renews(mut d, 9, []) == 0
+} }
+
+/// English words are there.
+fn english(words: Vec<tl.EmojiKeyword>, version: i32 = 9) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(1)
+    typed(mut d)
+    assert knows(mut d, ["en"]) && gives(mut d, version, words) == "en"
+    d
+}
+
+test "which emoji a word finds" { provide { parts.text.Shaper.Fixed } {
+    let d = english([word("Cat ", ["🐱", "🐈"]), word("caterpillar", ["🐛", "🐱"]), word("love", ["💘", "😍", "❤"]), word("tm", ["\u{2122}"]), word("hi", ["👋"]), word("ab", ["🆎"]), word("7", ["🐱"]), word("10", ["🔟"]), word("new", ["no emoji", "🆕"])])
+    for (query, all) in [("cat", "🐱 🐈"), ("CAT", "🐱 🐈"), ("ca", ""), ("new", "🆕"), ("hi", "👋"), ("ab", ""), ("7", ""), ("10", ""), ("", "")] { std.test.assert_eq(query, found(d, query), all) }
+    // Those that everybody uses come first.
+    assert found(d, "love") == "❤️ 😍 💘"
+    // The start of a word, and codes behind it. No emoji comes twice.
+    assert found(d, "cat", false).starts_with("🐱 🐈 🐛")
+    assert found(d, "joy", false).starts_with("😂") && found(d, "joy") == ""
+    assert found(d, "no such", false) == ""
+    assert d.s.keywords.longest() == 11
+} }
+
+test "a difference adds and takes away, and a restart keeps it" { provide { parts.text.Shaper.Fixed } {
+    let d = english([word("cat", ["🐱", "🐈"]), word("dog", ["🐶"])])
+    d.s.out.now += EACH
+    typed(mut d)
+    assert renews(mut d, 12, [word("cat", ["🐆"]), gone("cat", ["🐱"]), gone("dog", ["🐶"]), gone("cow", ["🐮"]), word("fox", ["🦊"])]) == 9
+    assert found(d, "cat") == "🐈 🐆" && found(d, "dog") == "" && found(d, "fox") == "🦊"
+    let again = app.Drive.with_chats(1)
+    again.s.out.values = d.s.out.values.clone()
+    typed(mut again)
+    assert knows(mut again, ["en"])
+    // They are there before the server says anything, and it is asked only for what is new.
+    assert found(again, "cat") == "🐈 🐆" && found(again, "fox") == "🦊"
+    assert again.asked<tl.rpc.messages.GetEmojiKeywords>() is .None && renews(mut again, 12, []) == 12
+} }
+
+test "words of a language that is not used any more wait, and an answer for another one is not taken" { provide { parts.text.Shaper.Fixed } {
+    let d = english([word("cat", ["🐱"])])
+    d.s.pack.locale.language = "de-DE"
+    typed(mut d)
+    assert d.asked<tl.rpc.messages.GetEmojiKeywordsLanguages>() is .Some((_, q)) && q.lang_codes[1].shown() == "de-DE"
+    assert knows(mut d, ["de"]) && found(d, "cat") == ""
+    assert d.answer { _q: tl.rpc.messages.GetEmojiKeywords => tl.EmojiKeywordsDifference { lang_code: tl.Str.of("fr"), from_version: 0, version: 3, keywords: [word("chat", ["🐱"])] } }
+    assert found(d, "chat") == ""
+    d.s.pack.locale.language = "en-GB"
+    typed(mut d)
+    assert knows(mut d, ["en"]) && found(d, "cat") == "🐱"
+    // Those are still new enough.
+    assert d.asked<tl.rpc.messages.GetEmojiKeywordsDifference>() is .None
+} }
+
+test "the settings of the Mac and the last four keyboards say which languages somebody writes" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    d.s.out.languages = ["ru-RU", "ru"]
+    for (keyboard, all) in [("de", " de en en en-US ru ru-RU"), ("fr", " de en en en-US fr ru ru-RU"), ("de", " de en en en-US fr ru ru-RU"), ("it", " de en en en-US fr it ru ru-RU"), ("es", " de en en en-US es fr it ru ru-RU"), ("ru", " de en en en-US es it ru ru ru-RU")] {
+        d.s.out.typing = [keyboard.clone()]
+        typed(mut d)
+        let asked = match move d.asked<tl.rpc.messages.GetEmojiKeywordsLanguages>() { .Some((_, q)) => std.text.join([x.shown() for x in q.lang_codes], " "), .None => "-" }
+        std.test.assert_eq(keyboard, asked, all)
+    }
+} }
+
+test "when the account that asked is gone, the next one asks" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    typed(mut d)
+    let .Some((ticket, _)) = d.asked<tl.rpc.messages.GetEmojiKeywordsLanguages>() else { return assert false }
+    d.s.out.cancel(ticket)
+    assert d.asked<tl.rpc.messages.GetEmojiKeywordsLanguages>() is .None
+    typed(mut d)
+    assert knows(mut d, [])
+    // No language with words is an answer, too.
+    typed(mut d)
+    assert d.asked<tl.rpc.messages.GetEmojiKeywordsLanguages>() is .None
+} }
+
+test "after a restart the packs are read one by one" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    typed(mut d)
+    assert knows(mut d, ["de", "en", "fr"])
+    for _ in 0..3 { assert gives(mut d, 5, [word("cat", ["🐱"])]) != "" }
+    let again = app.Drive.with_chats(1)
+    again.s.out.values = d.s.out.values.clone()
+    typed(mut again)
+    assert knows(mut again, ["de", "en", "fr"]) && again.s.keywords.packs.len() == 1
+    for n in 2..4 {
+        again.wait(1)
+        assert again.s.keywords.packs.len() == n
+    }
+    again.wait(1)
+    assert again.s.keywords.packs.len() == 3 && [p.version for p in again.s.keywords.packs] == [5, 5, 5]
+} }

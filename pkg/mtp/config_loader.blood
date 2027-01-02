@@ -1,0 +1,203 @@
+/// mtproto/config_loader.cpp: asks one data centre after the other for the settings, and behind its back the addresses
+/// that `SpecialConfig` finds.
+namespace mtp
+
+const ENUMERATE_DC_TIMEOUT: i64 = 8000
+const SPECIAL_REQUEST_TIMEOUT: i64 = 6000
+
+/// What the loader wants from the sessions and from the program, in this order.
+enum LoaderOp {
+    /// `help.getConfig`
+    Send { id: i32, dc: i32 }
+    /// `Instance::cancel`: does nothing if the answer came.
+    Drop { id: i32 }
+    Kill { dc: i32 }
+    Web { op: WebOp }
+}
+
+/// The last numbers given to requests. Those for the sessions go down from the largest: the program counts its own up.
+@derive(Copy)
+struct LastIds { web: u64 = 0, request: i32 = std.i32.MAX }
+
+struct ConfigLoader {
+    phone: str
+    is_proxy_on: bool
+    enum_timer: Timer = Timer {}
+    enum_current: i32 = 0
+    enum_request: i32 = 0
+    /// At most one.
+    special: Vec<SpecialConfig> = []
+    /// Not tried yet.
+    endpoints: Vec<SpecialEndpoint> = []
+    tried: Vec<SpecialEndpoint> = []
+    special_timer: Timer = Timer {}
+    special_current: i32 = 0
+    special_request: i32 = 0
+    ops: Vec<LoaderOp> = []
+    /// Of timers for the same moment the one set first runs first.
+    timers_set: u64 = 0
+    enum_set: u64 = 0
+    special_set: u64 = 0
+    web_set: u64 = 0
+    key: str = SPECIAL_KEY
+}
+
+/// The instance as the loader sees it.
+struct LoaderPlace { main_dc: i32, is_test_mode: bool, ids: LastIds }
+
+fn ConfigLoader.new(phone: str, is_proxy_on: bool) -> ConfigLoader { ConfigLoader { phone: phone.clone(), is_proxy_on } }
+
+/// Without the case of the keys destroyer, which never loads the settings.
+fn ConfigLoader.load(mut c: ConfigLoader, mut p: LoaderPlace) needs { std.sys.Clock } {
+    let _ = c.send(p.main_dc, mut p)
+    c.enumerate_later()
+}
+
+fn ConfigLoader.send(mut c: ConfigLoader, dc: i32, mut p: LoaderPlace) -> i32 {
+    p.ids.request -= 1
+    c.ops.push(.Send { id: p.ids.request, dc })
+    p.ids.request
+}
+
+fn ConfigLoader.next_order(mut c: ConfigLoader) -> u64 {
+    c.timers_set += 1
+    c.timers_set
+}
+
+fn ConfigLoader.enumerate_later(mut c: ConfigLoader) needs { std.sys.Clock } {
+    c.enum_timer.once(ENUMERATE_DC_TIMEOUT)
+    c.enum_set = c.next_order()
+}
+
+fn ConfigLoader.special_later(mut c: ConfigLoader, ms: i64) needs { std.sys.Clock } {
+    c.special_timer.once(ms)
+    c.special_set = c.next_order()
+}
+
+fn ConfigLoader.terminate_request(mut c: ConfigLoader) {
+    if c.enum_request != 0 { c.ops.push(.Drop { id: std.mem.replace(mut c.enum_request, 0) }) }
+    if c.enum_current != 0 { c.ops.push(.Kill { dc: shift_dc_id(c.enum_current, CONFIG_DC_SHIFT) }) }
+}
+
+fn ConfigLoader.terminate_special_request(mut c: ConfigLoader) {
+    if c.special_request != 0 { c.ops.push(.Drop { id: std.mem.replace(mut c.special_request, 0) }) }
+    if c.special_current != 0 { c.ops.push(.Kill { dc: c.special_current }) }
+}
+
+/// `~ConfigLoader`. Its `ops` go out once more.
+fn ConfigLoader.close(mut c: ConfigLoader) {
+    c.terminate_request()
+    c.terminate_special_request()
+    c.drop_special()
+    c.enum_timer.cancel()
+    c.special_timer.cancel()
+}
+
+fn ConfigLoader.enumerate(mut c: ConfigLoader, o: DcOptions, mut p: LoaderPlace) needs { std.sys.Clock, std.sys.Random } {
+    c.terminate_request()
+    let current = if c.enum_current == 0 { p.main_dc } else { c.enum_current }
+    let ids = o.config_enum_dc_ids()
+    // Without any address the original stops here.
+    if !ids.is_empty() {
+        let next = match ids.find_index({ x => x == current }) { .Some(i) => i + 1, .None => 0 }
+        c.enum_current = ids[if next < ids.len() { next } else { 0 }]
+        c.enum_request = c.send(shift_dc_id(c.enum_current, CONFIG_DC_SHIFT), mut p)
+    }
+    c.enumerate_later()
+    c.refresh_special(mut p)
+}
+
+fn ConfigLoader.refresh_special(mut c: ConfigLoader, mut p: LoaderPlace) needs { std.sys.Clock, std.sys.Random } {
+    if c.is_proxy_on { return c.drop_special() }
+    if c.special.is_empty() || (c.special_request == 0 && c.endpoints.is_empty()) { c.create_special(mut p) }
+}
+
+fn ConfigLoader.create_special(mut c: ConfigLoader, mut p: LoaderPlace) needs { std.sys.Clock, std.sys.Random } {
+    c.tried.clear()
+    // The new one begins before the old one ends.
+    let made = SpecialConfig.new(false, p.is_test_mode, c.phone, mut p.ids.web)
+    made.key = c.key.clone()
+    c.take_web(mut made)
+    c.web_set = c.next_order()
+    c.drop_special()
+    c.special.push(move made)
+}
+
+fn ConfigLoader.drop_special(mut c: ConfigLoader) {
+    let .Some(old) = c.special.try_pop() else { return }
+    old.close()
+    c.take_web(mut old)
+}
+
+fn ConfigLoader.take_web(mut c: ConfigLoader, mut s: SpecialConfig) {
+    for op in std.mem.replace(mut s.ops, Vec.new<WebOp>()) { c.ops.push(.Web { op: op.clone() }) }
+}
+
+fn ConfigLoader.set_phone(mut c: ConfigLoader, phone: str, mut p: LoaderPlace) needs { std.sys.Clock, std.sys.Random } {
+    if c.phone == phone { return }
+    c.phone = phone.clone()
+    if !c.special.is_empty() { c.create_special(mut p) }
+}
+
+fn ConfigLoader.set_proxy_on(mut c: ConfigLoader, is_on: bool) {
+    c.is_proxy_on = is_on
+    if is_on { c.drop_special() }
+}
+
+/// False if the request was for somebody else.
+fn ConfigLoader.answered(mut c: ConfigLoader, id: u64, a: WebAnswer, u: UnixTime) -> bool needs { std.sys.Clock, native.crypto.Sys } {
+    if c.special.is_empty() || !c.special[0].answered(id, a, u) { return false }
+    for e in std.mem.replace(mut c.special[0].found, Vec.new<SpecialEndpoint>()) {
+        if c.endpoints.any({ x => x.same(e) }) || c.tried.any({ x => x.same(e) }) { continue }
+        c.endpoints.push(e.clone())
+        if !c.special_timer.is_active() { c.special_later(1) }
+    }
+    if c.special[0].is_done { c.drop_special() }
+    true
+}
+
+fn ConfigLoader.send_special(mut c: ConfigLoader, mut o: DcOptions, mut p: LoaderPlace) needs { std.sys.Clock, std.sys.Random } {
+    c.terminate_special_request()
+    if c.is_proxy_on { return c.drop_special() }
+    if c.endpoints.is_empty() { return c.refresh_special(mut p) }
+    let .Some(e) = c.endpoints.try_remove(random_below(c.endpoints.len())) else { return }
+    c.special_current = temporary_dc_id(e.dc)
+    let _ = o.add(bare_dc_id(c.special_current), Endpoint {
+        flags: OPTION_TCPO_ONLY | (if e.secret.is_empty() { 0 } else { OPTION_SECRET }), ip: e.ip.clone(), port: e.port, secret: e.secret.clone(),
+    })
+    c.special_request = c.send(c.special_current, mut p)
+    c.tried.push(move e)
+    c.special_later(SPECIAL_REQUEST_TIMEOUT)
+}
+
+fn ConfigLoader.next_timer(c: ConfigLoader) -> i64 {
+    sooner(sooner(c.enum_timer.next, c.special_timer.next), c.web_timer())
+}
+
+fn ConfigLoader.web_timer(c: ConfigLoader) -> i64 { if c.special.is_empty() { 0 } else { c.special[0].timer.next } }
+
+/// Runs the timers that are due.
+fn ConfigLoader.run_timers(mut c: ConfigLoader, mut o: DcOptions, mut p: LoaderPlace) needs { std.sys.Clock, std.sys.Random } {
+    loop {
+        let next = c.next_timer()
+        if next == 0 || next > now() { return }
+        let web = c.web_timer()
+        let first = std.u64.MAX
+        for (at, order) in [(c.enum_timer.next, c.enum_set), (c.special_timer.next, c.special_set), (web, c.web_set)] {
+            if at == next { first = std.num.min(first, order) }
+        }
+        if web == next && first == c.web_set {
+            let .Some(s) = c.special.try_pop() else { return }
+            s.send_next(mut p.ids.web)
+            c.web_set = c.next_order()
+            c.take_web(mut s)
+            c.special.push(move s)
+        } else if c.enum_timer.next == next && first == c.enum_set {
+            c.enum_timer.cancel()
+            c.enumerate(o, mut p)
+        } else {
+            c.special_timer.cancel()
+            c.send_special(mut o, mut p)
+        }
+    }
+}

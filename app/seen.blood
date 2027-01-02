@@ -1,0 +1,337 @@
+/// What is on the screen. `draw` says which box is which thing; where the box is, `ui` knows better, because it also
+/// moves and repeats boxes without a call of `draw`.
+namespace app
+
+/// Add a kind when something has to happen because a person can see it.
+@derive(Copy, Eq, Hash, Show)
+pub enum Thing {
+    /// Reads the message.
+    Read { peer: data.PeerId, id: i64 }
+    /// The reactions to the message. New ones count as read, and `is_new` tells of those that come while it can be seen.
+    Reactions { peer: data.PeerId, id: i64, is_new: bool = false }
+    /// Loads the picture. It is on the list only as long as not all its pixels are here; with `is_bare` there are none.
+    Picture { p: transfer.Picture, is_bare: bool }
+    /// Loads the file of something that moves. It is on the list only as long as the window does not have it.
+    Mover { m: Mover, is_known: bool }
+    /// The end of the list of people who reacted, with so many in it. The next ones are asked for.
+    LastVoter { count: u64 }
+    /// Plays the video.
+    Film(transfer.Clip)
+    /// Tells the server that all words of this advert were there.
+    Advert { peer: data.PeerId, id: i64 }
+}
+
+/// How much of the box has to be there: any of it, or the point at this part of its height.
+@derive(Copy) pub enum Part { Any, Point(f32) }
+
+/// `is_late`: the last turn did not find its box.
+@derive(Copy) struct Mark { thing: Thing, part: Part, is_late: bool = false }
+
+/// One for each window. It is not in `State`.
+pub struct Seen {
+    marks: Map<ui.Id, Mark> = Map.new<ui.Id, Mark>()
+    last: Vec<Thing> = []
+    /// Room for the next list of them.
+    spare: Vec<Thing> = []
+    active: bool = false
+    is_new: bool = true
+    /// Boxes that show only what lies inside of them, and whether the last turn did not find them.
+    areas: Map<ui.Id, bool> = Map.new<ui.Id, bool>()
+    /// The pixels of this window.
+    pictures: parts.pictures.Shelf<transfer.Picture> = parts.pictures.Shelf.new<transfer.Picture>(MOST_PIXELS)
+    /// On the screen after the last turn.
+    shown: Vec<transfer.Picture> = []
+    /// The videos of this window, by the numbers of their players.
+    films: Vec<Reel> = []
+    /// What moves: `moving.blood`. `movers` are on the screen after the last turn, and `moving` is what there is of each.
+    moving: Map<Mover, parts.pictures.Moving> = Map.new<Mover, parts.pictures.Moving>()
+    movers: Vec<Mover> = []
+    /// The window is in front, and no box lies over it. Else everything stands still.
+    plays: bool = false
+    /// Only what is in this box moves: the viewer lies over the rest. `lifted` is in it.
+    layer: Option<ui.Id> = .None
+    lifted: Vec<Mover> = []
+    /// A thread reads their files.
+    coming: Vec<(transfer.Picture, parts.pictures.Stage)> = []
+    /// Who has the keyboard, and whether the person was at the mouse last.
+    key: ui.Id = ui.NO_KEY
+    by_mouse: bool = false
+    /// Whoever had it is still there, and the person has clicked on empty space.
+    is_left: bool = false
+    /// Who got the keyboard from the program since the last click.
+    given: ui.Id = ui.NO_KEY
+    /// Who had it last in the window, in the first box with a shade over it, in one over that, and so on.
+    keys: Vec<ui.Id> = [ui.NO_KEY]
+    /// The program gives it the keyboard.
+    wanted: ui.Id = ui.NO_KEY
+    /// It was wanted and out of sight, and its page moves.
+    coming_up: ui.Id = ui.NO_KEY
+}
+/// `ui` draws the frame of the keyboard around whatever the program gives the keyboard to, also when a click led there. This takes it
+/// away until the next key. True when the window has to be drawn again.
+fn Seen.hide_frame<M>(mut s: Seen, mut scene: ui.Scene<M>) -> bool {
+    let (was, now) = (s.key, scene.focused())
+    let has_key = std.mem.replace(mut scene.key_handled, false)
+    s.key = now
+    // A page that the wheel moves takes it from a click beside its rows, and what can be pulled from any.
+    let is_nowhere = now.is_none() || (scene.eph.pointer_focus && now != s.given && (only_rolls(scene, now) || shell.is_grip(scene, now)))
+    s.is_left = is_nowhere && now != was && !has_key && s.wanted.is_none() && s.coming_up.is_none() && scene.rect_of(was) is .Some(_)
+    if now != s.given { s.given = ui.Id.none() }
+    if scene.eph.pointer_focus { s.by_mouse = true } else if has_key || now == was && !now.is_none() { s.by_mouse = false }
+    if !s.by_mouse || scene.eph.pointer_focus || now.is_none() { return false }
+    scene.eph.pointer_focus = true
+    s.given = now
+    true
+}
+/// It wants the wheel, and nothing from a press or from the keys. `ui` gives it the keyboard for a press all the same.
+fn only_rolls<M>(w: ui.Scene<M>, id: ui.Id) -> bool {
+    let d: view ui.engine.Decl = w.slab.v.decl
+    let .Some(node) = d.find(id) else { return false }
+    let k = node.to_u64()
+    let .Some(hit) = w.control(id) else { return false }
+    let it = hit.target.owner
+    d.msg[k] is .None && !ui.engine.field_flags(d, k).1 && !ui.engine.is_member_draggable(w.members, it) && ui.engine.member_wants_input(w.members, it, ui.InputMask.of(.Wheel)) && !ui.engine.member_wants_input(w.members, it, ui.InputMask.of(.Down).with(.Key))
+}
+/// The program gives it the keyboard, so it comes into view. After a click on empty space nothing moves: it only keeps what it had.
+fn Seen.want(mut s: Seen, id: ui.Id) { if !s.is_left || id != s.keys[s.keys.len() - 1] { s.wanted = id } }
+/// The person has clicked on what has the keyboard now.
+fn Seen.is_clicked<M>(s: Seen, scene: ui.Scene<M>) -> bool { !scene.focus_visible() && s.given.is_none() }
+/// A moving picture has a place of its own in the window, and every new one takes that of the last.
+@derive(Copy) struct Reel { id: u64, slot: ui.ExternalSlot, has_picture: bool = false }
+/// In bytes, for one window.
+const MOST_PIXELS: u64 = 64 << 20
+
+/// The open box hides what does not fit into it, for example a list. This counts for all that is in the box, and for nothing else.
+pub fn Seen.within<M>(mut s: Seen, v: ui.View<M>) { s.areas.insert(v.scope_id(), false) }
+
+/// The open box is this thing. A box has one mark.
+pub fn Seen.mark<M>(mut s: Seen, v: ui.View<M>, thing: Thing, part: Part = .Any) { s.marks.insert(v.scope_id(), Mark { thing, part }) }
+
+/// The open box is this picture. What is there of it goes to `parts.pictures`.
+pub fn Seen.picture(mut s: Seen, v: ui.View<Msg>, p: transfer.Picture) -> Option<parts.pictures.Shown> {
+    s.mark(v, .Picture { p, is_bare: true })
+    s.pictures.get(p)
+}
+
+/// The picture of this player, for the window that is drawn. None until the first one is there.
+pub fn Seen.film(mut s: Seen, id: u64) -> Option<ui.ImageId> {
+    if s.films.find_index({ x => x.id == id }) is .Some(i) { return if s.films[i].has_picture { .Some(ui.ImageId.external(s.films[i].slot)) } else { .None } }
+    for n in 1..=ui.MAX_EXTERNAL { if ui.ExternalSlot.new(n) is .Some(slot) { if !s.films.any({ x => x.slot == slot }) {
+        s.films.push(Reel { id, slot })
+        break
+    } } }
+    .None
+}
+/// Gives back the places of the videos that `is_there` does not know any more.
+fn Seen.end_films(mut s: Seen, mut w: ui.Window, is_there: |u64| -> bool) needs { ui.WindowHost } {
+    for x in s.films { if !is_there(x.id) { w.clear_external(x.slot) } }
+    s.films.retain({ x => is_there(x.id) })
+}
+
+/// The sides in which this window shows a picture and has nothing as good as this, or none.
+pub fn Seen.wants(mut s: Seen, account: u64, what: transfer.What, stage: parts.pictures.Stage) -> Vec<u32> {
+    let sides = Vec.new<u32>()
+    for p in s.shown { if p.account == account && p.what == what && s.pictures.lacks(p, stage) {
+        sides.push(p.side)
+        if !s.coming.contains((p, stage)) { s.coming.push((p, stage)) }
+    } }
+    sides
+}
+
+/// Takes what a thread has read, if this window waits for it. False if it waited and still has nothing to show.
+pub fn Seen.hang(mut s: Seen, mut w: ui.Window, x: transfer.Read, now: u64) -> bool needs { ui.WindowHost } {
+    for (side, picture) in x.pictures {
+        let p = transfer.Picture { account: x.account, what: x.what, side }
+        if s.coming.contains((p, x.stage)) { let _ = s.pictures.put(mut w, p, picture, x.stage, now) }
+    }
+    let is_whole = true
+    for (p, stage) in s.coming { if stage == x.stage && p.account == x.account && p.what == x.what && s.pictures.lacks(p, stage) { is_whole = false } }
+    s.coming.retain({ c => c.1 != x.stage || c.0.account != x.account || c.0.what != x.what })
+    is_whole
+}
+
+/// After `changed`: lets go of pixels that nobody has seen for the longest time.
+pub fn Seen.sweep(mut s: Seen, mut w: ui.Window, now: u64) needs { ui.WindowHost } { s.pictures.sweep(mut w, s.shown, now) }
+
+/// Instead of `changed` while nobody can see the window: nothing is there. The pixels stay for when it comes back.
+pub fn Seen.hide(mut s: Seen) -> Option<Vec<Thing>> {
+    if !s.is_new && s.last.is_empty() && !s.active { return .None }
+    s.is_new = false
+    s.last = []
+    s.active = false
+    .Some([])
+}
+
+/// Whether a box with its shade lies over this one: a question, or anything else of `ui.kit.dialog`. A menu and a note do not count.
+/// `MainWindow::contentShown`: nobody reads what is behind it.
+fn is_covered(w: ui.Scene<Msg>, id: ui.Id) -> bool {
+    if !w.slab.v.decl.has_overlay { return false }
+    let .Some(b) = w.rect_of(id) else { return false }
+    for k in 0..w.slab.v.decl.len() { if ui.engine.modal_backdrop_cover(w.slab.v.decl, w.slab.shown, k) is .Some(c) {
+        // The shade behind a menu is of the same kind, but the original counts on there. Only `ui.kit.dialog` has this child.
+        if w.rect_of(w.slab.v.decl.id[k].child("center")).is_none() { continue }
+        if c.x <= b.x + 1.0 && c.y <= b.y + 1.0 && c.x + c.w >= b.x + b.w - 1.0 && c.y + c.h >= b.y + b.h - 1.0 { return true }
+    } }
+    false
+}
+
+/// How many boxes with a shade lie over each other: questions, drawers and menus.
+fn shades(w: ui.Scene<Msg>) -> u64 {
+    if !w.slab.v.decl.has_overlay { return 0 }
+    let n: u64 = 0
+    for k in 0..w.slab.v.decl.len() { if ui.engine.modal_backdrop_cover(w.slab.v.decl, w.slab.shown, k) is .Some(_) { n += 1 } }
+    n
+}
+/// Of all that shades what is behind it, this lies above the rest.
+fn is_top(w: ui.Scene<Msg>, id: ui.Id) -> bool {
+    let top = ui.NO_KEY
+    for k in 0..w.slab.v.decl.len() { if ui.engine.modal_backdrop_cover(w.slab.v.decl, w.slab.shown, k) is .Some(_) { top = w.slab.v.decl.id[k] } }
+    top == id
+}
+/// `ui` takes the keyboard from everything below a shade and does not give it back. What had it there, once the shade has gone and
+/// nothing else has it: `NO_KEY` if that is gone too, or was only clicked and is no field. `.None` if the keyboard is not lost. After `hide_frame`.
+///
+/// `ui` also takes it away when somebody clicks on empty space. In the original nobody takes the keyboard there, so a field goes on.
+fn Seen.lost_keys(mut s: Seen, w: ui.Scene<Msg>) -> Option<ui.Id> {
+    let (n, now) = (shades(w), w.focused())
+    let is_less = n + 1 < s.keys.len()
+    while s.keys.len() > n + 1 { let _ = s.keys.pop() ?? ui.NO_KEY }
+    while s.keys.len() < n + 1 { s.keys.push(ui.NO_KEY) }
+    let is_there = w.rect_of(s.keys[n]) is .Some(_)
+    if s.is_left && is_there { return .Some(s.keys[n]) }
+    if !now.is_none() {
+        s.keys[n] = if n > 0 || !s.is_clicked(w) { now } else { ui.NO_KEY }
+        return .None
+    }
+    if !is_less { return .None }
+    if is_there { .Some(s.keys[n]) } else if n == 0 { .Some(ui.NO_KEY) } else { .None }
+}
+
+/// Tab stops only at what is in sight, and `ui` does not move a page after it. So what gets the keyboard in a `View.scroll` comes in with
+/// this much of what is beyond it, and the next Tab finds a row there.
+const BEYOND: f32 = 120.0
+/// What a key has reached, or what `app` gave the keyboard to, comes into view. True when something has moved, and with it what has to
+/// get the keyboard once more: `ui` forgets a wish for what is out of sight in the next picture. Before `hide_frame`.
+fn Seen.follow_keys(mut s: Seen, mut w: ui.Scene<Msg>) -> (bool, Option<ui.Id>) {
+    let now = w.focused()
+    if !s.coming_up.is_none() {
+        let id = s.coming_up
+        if !now.is_none() { s.coming_up = ui.NO_KEY } else if is_in_sight(w, id) {
+            s.coming_up = ui.NO_KEY
+            return (false, .Some(id))
+        }
+    }
+    if !s.wanted.is_none() && w.rect_of(s.wanted) is .Some(_) {
+        let id = std.mem.replace(mut s.wanted, ui.NO_KEY)
+        let is_far = !is_in_sight(w, id)
+        let has_moved = bring(mut w, id)
+        if is_far && has_moved { s.coming_up = id }
+        return (has_moved, .None)
+    }
+    (now != s.key && !now.is_none() && !w.eph.pointer_focus && bring(mut w, now), .None)
+}
+/// The page that this box moves with.
+fn area_of(w: ui.Scene<Msg>, id: ui.Id) -> ui.Id {
+    let k = w.slab.v.decl.find(id) ?? ui.NO_NODE
+    while k != ui.NO_NODE {
+        k = w.slab.v.decl.parent[k.to_u64()]
+        if k != ui.NO_NODE && w.slab.v.decl.kind[k.to_u64()] is .Scroll { return w.slab.v.decl.id[k.to_u64()] }
+    }
+    ui.NO_KEY
+}
+fn is_in_sight(w: ui.Scene<Msg>, id: ui.Id) -> bool {
+    let (.Some(out), .Some(r)) = (w.rect_of(area_of(w, id)), w.rect_of(id)) else { return true }
+    r.y >= out.y - 1.0 && r.y + r.h <= out.y + out.h + 1.0 || fills(out, r)
+}
+/// It is higher than the page, as the text of the terms is, and nothing else is in sight.
+fn fills(page: ui.Rect, r: ui.Rect) -> bool { r.y <= page.y + 1.0 && r.y + r.h >= page.y + page.h - 1.0 }
+fn bring(mut w: ui.Scene<Msg>, id: ui.Id) -> bool {
+    let area = area_of(w, id)
+    let (.Some(range), .Some(out), .Some(r)) = (w.scroll_range_of(area), w.rect_of(area), w.rect_of(id)) else { return false }
+    if fills(out, r) { return false }
+    // Of one that is too high, its beginning.
+    if r.h > out.h { return w.eph.scroll_by(area, r.y - out.y, range.most, w.now_ns) }
+    let more = std.num.min((out.h - r.h) / 2.0, BEYOND)
+    let (above, below) = (r.y - more - out.y, r.y + r.h + more - out.y - out.h)
+    let by = if below > 0.0 { below } else if above < 0.0 { above } else { return false }
+    w.eph.scroll_by(area, by, range.most, w.now_ns)
+}
+
+fn is_in(w: ui.Scene<Msg>, id: ui.Id, outer: ui.Id) -> bool {
+    let d: view ui.engine.Decl = w.slab.v.decl
+    let k = d.find(id) ?? ui.NO_NODE
+    while k != ui.NO_NODE {
+        if d.id[k.to_u64()] == outer { return true }
+        k = d.parent[k.to_u64()]
+    }
+    false
+}
+fn Seen.may_move(s: Seen, m: Mover) -> bool { s.plays && (s.layer.is_none() || s.lifted.contains(m)) }
+
+/// What can be seen of the window at the place of this box, from above to below: all areas around it leave that.
+fn Seen.room_of(s: Seen, w: ui.Scene<Msg>, id: ui.Id) -> (f32, f32) {
+    let (from, till): (f32, f32) = (0.0, w.vp().h)
+    let d: view ui.engine.Decl = w.slab.v.decl
+    let k = d.find(id) ?? ui.NO_NODE
+    while k != ui.NO_NODE {
+        let here = d.id[k.to_u64()]
+        if s.areas.contains(here) { if w.rect_of(here) is .Some(a) {
+            from = std.num.max(from, a.y)
+            till = std.num.min(till, a.y + a.h)
+        } }
+        k = d.parent[k.to_u64()]
+    }
+    (from, till)
+}
+
+/// After a turn: what is there, if it is not what was there before.
+pub fn Seen.changed(mut s: Seen, w: ui.Scene<Msg>, active: bool) -> Option<Vec<Thing>> {
+    // This runs in every turn, so the lists keep their memory.
+    let (now, gone) = (move std.mem.take(mut s.spare), Vec.new<ui.Id>())
+    let (shown, movers, lifted) = (move std.mem.take(mut s.shown), move std.mem.take(mut s.movers), move std.mem.take(mut s.lifted))
+    now.clear()
+    shown.clear()
+    movers.clear()
+    lifted.clear()
+    s.marks.for_each { id, m =>
+        let box = w.rect_of(id)
+        if box is .Some(b) {
+            let (from, till) = s.room_of(w, id)
+            let there = match m.part {
+                .Any => b.y < till && b.y + b.h > from,
+                .Point(p) => b.y + b.h * p >= from && b.y + b.h * p <= till,
+            }
+            if !there { return }
+            if m.thing is .Picture { p, .. } {
+                if !shown.contains(p) { shown.push(p) }
+                if s.pictures.lacks(p, .Whole) && !s.coming.contains((p, parts.pictures.Stage.Whole)) { now.push(.Picture { p, is_bare: s.pictures.lacks(p, .Tiny) }) }
+                return
+            }
+            if m.thing is .Mover { m, is_known } {
+                if s.layer is .Some(layer) { if is_in(w, id, layer) { lifted.push(m) } }
+                if movers.contains(m) { return }
+                movers.push(m)
+                // One that does not move is a picture like others.
+                if !shown.contains(m.p) { shown.push(m.p) }
+                if !s.moving.contains(m) && s.pictures.lacks(m.p, .Whole) { now.push(.Mover { m, is_known }) }
+                return
+            }
+            now.push(m.thing)
+        } else { gone.push(id) }
+    }
+    s.shown = move shown
+    s.movers = move movers
+    s.lifted = move lifted
+    // What is drawn as the answer to an event gets its place only in the next turn.
+    for id in gone { match s.marks.lookup(id) { .Some(m) if !m.is_late => s.marks.insert(id, Mark { is_late: true, ..m }), _ => { let _ = s.marks.remove(id) } } }
+    let closed = [(id, s.areas.lookup(id) == .Some(true)) for id in s.areas.keys_view() if w.rect_of(id).is_none()]
+    for (id, is_late) in closed { if is_late { let _ = s.areas.remove(id) } else { s.areas.insert(id, true) } }
+    if !s.is_new && now == s.last && active == s.active {
+        s.spare = move now
+        return .None
+    }
+    s.is_new = false
+    s.last = now.clone()
+    s.active = active
+    .Some(move now)
+}

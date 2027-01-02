@@ -1,0 +1,135 @@
+namespace data
+
+/// What the server is asked for, the oldest first. Each request has to wait for the one before.
+fn told_server(d: app.Drive) -> str {
+    let all: Vec<str> = []
+    let last: u64 = 0
+    for e in d.s.out.effects {
+        let .Ask(a) = e else { continue }
+        if !d.s.out.waiting.contains(a.ticket) { continue }
+        let r = tl.In.new(a.call.clone())
+        let id = std.bytes.load_u32_le(a.call, 0)
+        let what = if id == tl.rpc.messages.UpdateDialogFilter.ID {
+            match (try tl.rpc.messages.UpdateDialogFilter.read(mut r)).ok() { .Some(q) => if q.filter.get().is_none() { "-${q.id}" } else { "${q.id}" }, .None => "?" }
+        } else if id == tl.rpc.chatlists.LeaveChatlist.ID {
+            match (try tl.rpc.chatlists.LeaveChatlist.read(mut r)).ok() { .Some(q) => "leave ${q.chatlist.filter_id} ${q.peers.len()}", .None => "?" }
+        } else if id == tl.rpc.messages.UpdateDialogFiltersOrder.ID {
+            match (try tl.rpc.messages.UpdateDialogFiltersOrder.read(mut r)).ok() { .Some(q) => "order ${std.text.join(["$x" for x in q.order], " ")}", .None => "?" }
+        } else { continue }
+        assert a.after == last
+        last = a.ticket
+        all.push(what)
+    }
+    std.text.join(all, ", ")
+}
+fn called(id: i32, title: str, people: Vec<i64>) -> Folder { Folder { id, title: parts.text.plain(title.clone()), always: [PeerId.user(p) for p in people] } }
+fn plan(mut d: app.Drive) {
+    d.s.out.at = app.At {}
+    d.s.accounts[0].data.begin_folder_plan(mut d.s.out)
+}
+
+test "leaving the page sends all of it: first what goes, then what is new, then the order" { provide { parts.text.Shaper.Fixed } {
+    let d = with_shared()
+    tell_folders(mut d, [filter(2, 0, [], [1]), .DialogFilterDefault, shared(5), filter(4, 0, [], [2]), shared(6)])
+    plan(mut d)
+    // Nothing has changed.
+    d.say(.Woke)
+    assert told_server(d) == "" && !d.s.accounts[0].data.has_folder_plan()
+    plan(mut d)
+    let same = d.s.accounts[0].data.planned_folder(4) ?? called(0, "", [])
+    assert d.s.accounts[0].data.put_folder_plan(same)
+    d.s.accounts[0].data.drop_folder_plan(2, [])
+    assert d.s.accounts[0].data.restore_folder_plan(2)
+    d.say(.Woke)
+    assert told_server(d) == ""
+    plan(mut d)
+    assert d.s.accounts[0].data.put_folder_plan(called(0, "One", [1])) && d.s.accounts[0].data.put_folder_plan(called(0, "Two", [2])) && d.s.accounts[0].data.put_folder_plan(called(0, "Three", [3]))
+    assert d.s.accounts[0].data.put_folder_plan(called(4, "Four", [3])) && d.s.accounts[0].data.put_folder_plan(called(-3, "Drei", [3]))
+    d.s.accounts[0].data.drop_folder_plan(6, [channel(102)])
+    d.s.accounts[0].data.drop_folder_plan(2, [])
+    d.s.accounts[0].data.drop_folder_plan(-2, [])
+    // Nobody hears of it before.
+    assert told_server(d) == "" && folder_ids(d) == [2, 0, 5, 4, 6]
+    d.say(.Woke)
+    // The number of a folder that goes is not given again: the server may refuse to remove it.
+    assert told_server(d) == "-2, leave 6 1, 4, 3, 7, order 0 5 4 3 7"
+    assert folder_ids(d) == [0, 5, 4, 3, 7] && store_owes(d)
+    assert d.s.accounts[0].data.folder(7) is .Some(f) && f.title.text == "Drei"
+    // Another order takes the place of that one, and waits for the same change.
+    act(mut d) { mut s, mut out => s.order_folders([0, 7, 5, 4, 3], mut out) }
+    assert told_server(d) == "-2, leave 6 1, 4, 3, 7, order 0 7 5 4 3"
+    // A refusal: the server tells how it is.
+    assert d.refuse<tl.rpc.messages.UpdateDialogFilter>(400, "X") && d.asked<tl.rpc.messages.GetDialogFilters>().is_some()
+} }
+
+test "without anything new there is no order, and the end of the program saves the page" { provide { parts.text.Shaper.Fixed } {
+    let d = with_shared()
+    plan(mut d)
+    d.s.accounts[0].data.drop_folder_plan(4, [])
+    d.s.out.at = app.At {}
+    d.s.accounts[0].data.part(mut d.s.out)
+    assert told_server(d) == "-4" && store_owes(d)
+} }
+
+test "the page follows another device, but for what the person has changed" { provide { parts.text.Shaper.Fixed } {
+    let d = with_shared()
+    plan(mut d)
+    assert d.s.accounts[0].data.put_folder_plan(called(4, "Mine", [2]))
+    d.s.accounts[0].data.set_folder(called(4, "Theirs", [2]))
+    d.s.accounts[0].data.set_folder(called(2, "Theirs", [1]))
+    d.s.accounts[0].data.drop_folder(5)
+    std.test.assert_eq("rows", std.text.join([r.folder.title.text.clone() for r in d.s.accounts[0].data.folder_plan_rows()], ", "), "Theirs, Mine")
+    // One that is gone there does not come back.
+    d.s.accounts[0].data.drop_folder(4)
+    d.say(.Woke)
+    assert told_server(d) == "" && folder_ids(d) == [0, 2]
+} }
+
+test "after any work on the page the server and we have the same folders" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let r = std.rand.seeded(seed)
+    let d = with_shared()
+    // What the server has.
+    let truth = folder_ids(d)
+    for _ in 0..12 {
+        plan(mut d)
+        for _ in 0..r.below(10) {
+            let rows = d.s.accounts[0].data.folder_plan_rows()
+            let i = if rows.is_empty() { 0 } else { r.below(rows.len()) }
+            match r.below(5) {
+                0 | 1 => {
+                    let kept = rows.filter({ x => !x.is_gone }).len()
+                    assert d.s.accounts[0].data.put_folder_plan(called(0, "New ${r.below(1000)}", [1])) == (kept < 10)
+                },
+                2 | 3 => if !rows.is_empty() {
+                    let id = rows[i].folder.id
+                    if rows[i].is_gone { let _ = d.s.accounts[0].data.restore_folder_plan(id) } else { d.s.accounts[0].data.drop_folder_plan(id, if r.below(2) == 0 && id > 0 { [channel(102)] } else { [] }) }
+                },
+                _ => if !rows.is_empty() { assert d.s.accounts[0].data.put_folder_plan(called(rows[i].folder.id, "Other ${r.below(1000)}", [2])) },
+            }
+        }
+        let kept = d.s.accounts[0].data.folder_plan_rows().filter({ x => !x.is_gone }).len()
+        d.say(.Woke)
+        let said = told_server(d)
+        if !said.is_empty() { for part in said.split(", ") {
+            let x = part.clone()
+            if x.starts_with("order ") {
+                let order: Vec<i32> = []
+                for n in x.replace("order ", "").split(" ") { order.push(((try std.num.parse_i64(n)).ok() ?? 0).to_i32()) }
+                assert order.len() == truth.len() && order.all({ id => truth.contains(id) })
+                truth = move order
+                continue
+            }
+            let is_gone = x.starts_with("-") || x.starts_with("leave ")
+            let word = if x.starts_with("-") { x[1..].clone() } else if is_gone { x.split(" ")[1].clone() } else { x.clone() }
+            let id = ((try std.num.parse_i64(word)).ok() ?? 0).to_i32()
+            assert id > 1
+            if is_gone { truth.retain({ y => y != id }) } else if !truth.contains(id) { truth.push(id) }
+        } }
+        assert folder_ids(d) == truth && truth.len() == kept + 1 && truth.len() <= 11
+        loop {
+            let is_told = (d.answer { _q: tl.rpc.messages.UpdateDialogFilter => true }) || (d.answer { _q: tl.rpc.chatlists.LeaveChatlist => nothing() }) || (d.answer { _q: tl.rpc.messages.UpdateDialogFiltersOrder => true })
+            if !is_told { break }
+        }
+        assert folder_ids(d) == truth
+    }
+} }

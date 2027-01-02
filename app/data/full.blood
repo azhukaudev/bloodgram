@@ -1,0 +1,246 @@
+/// The full info of a chat: what the list of chats does not say. One request for each chat at a time.
+/// `want_full` asks when a chat is opened, but not within 5 seconds of the last answer: `PeerData::updateFull`.
+/// `ask_full` does not look at the time: `updateFullForced`. After an error the next one who wants it asks at once.
+/// Nothing asks by a clock. A section that needs more of the answer adds a field to `Full` and fills it in `got_full`.
+/// Still to come: to ask again when the wallpaper changes.
+namespace data
+
+pub enum FullThen {
+    Chat(net.For<tl.messages.ChatFull>, PeerId)
+    Person(net.For<tl.users.UserFull>, PeerId)
+    /// Of `Store.block`, and what it wanted.
+    Block(net.For<bool>, PeerId, bool)
+    /// Of `Store.report_spam`. Nobody waits for it.
+    Reported(net.For<bool>)
+    Bar(net.For<tl.messages.PeerSettings>, PeerId)
+    /// Of `Store.make_link`.
+    Link(net.For<tl.ExportedChatInvite>, PeerId)
+    /// Of `Store.start_bot`, and the word that went with it.
+    Started(net.For<tl.Updates>, PeerId, str)
+    /// Of `Store.renew_link`.
+    Renewed(net.For<tl.messages.ExportedChatInvite>, PeerId)
+    /// Of `Store.migrate`.
+    Moved(net.For<tl.Updates>, PeerId)
+}
+
+pub struct Full {
+    /// What the person says about themselves, or the description. Its links are not marked.
+    pub about: str = ""
+    /// The request on its way, or 0.
+    ticket: u64 = 0
+    /// The server refused it the last time.
+    has_failed: bool = false
+    /// `_lastFullUpdate`: when the answer came, in nanoseconds. 0: never.
+    at: u64 = 0
+    pub reactions: Allowed = .Some([])
+    /// How many kinds of reactions a message can have. 0: as many as everywhere.
+    pub kinds: i32 = 0
+    /// The newest pinned message, or 0.
+    pinned: i64 = 0
+    /// See `blocked.blood`, also for the request on its way.
+    is_blocked: Option<bool> = .None
+    blocking: Option<(u64, bool)> = .None
+    /// A bot that is started again as soon as it may write.
+    restarts: bool = false
+    /// Of a bot. See `bots.blood`: the word from an address, the request on its way, and what the bot can do.
+    start: str = ""
+    starting: u64 = 0
+    can_do: str = ""
+    /// Of a bot, or of the bots of a group. See `bots.blood`.
+    commands: Vec<Command> = []
+    /// See `strangers.blood`.
+    stranger: Stranger = Stranger {}
+    /// `inviteLink`: the main one, and the request for another.
+    link: str = ""
+    linking: u64 = 0
+    /// `CanSetUsername`
+    can_set_name: bool = false
+    /// See `migrate.blood`.
+    migrating: u64 = 0
+    /// `adminsCount`
+    admins: i32 = 0
+    /// `kickedCount`
+    removed: i32 = 0
+    /// What we wrote about a contact, for ourselves.
+    note: parts.text.Rich = parts.text.Rich {}
+    /// `commonChatsCount`: how many groups both of us are in.
+    common: i32 = 0
+    /// Of a person. `CanPinMessages`: we may pin in the chat with them.
+    takes_pins: bool = false
+    /// `VoiceMessagesForbidden`: they take no voice messages and no round videos.
+    takes_no_voice: bool = false
+    /// `ReadDatesPrivate`
+    hides_reads: bool = false
+    /// `discussionLink`: the group for the posts of this channel, or the channel of this group.
+    linked: Option<PeerId> = .None
+    /// `canViewMembers`: the server names them to everybody, or only to admins. None: it has not said.
+    shows_members: Option<bool> = .None
+    hides_members: bool = false
+    /// `slowmodeSeconds`, and when our last message went out. See `slow.blood`.
+    pause: i32 = 0
+    wrote: i32 = 0
+    /// `boostsApplied`, `boostsUnrestrict`: ours, and how many lift the limits of the group.
+    boosts: i32 = 0
+    boosts_needed: i32 = 0
+}
+/// `Data::AllowedReactions`. Without an answer it is none.
+pub enum Allowed {
+    Some(Vec<tl.Reaction>)
+    /// All that are not custom emoji.
+    Default
+    All
+}
+
+/// `kUpdateFullPeerTimeout`
+const FULL_AGAIN: u64 = 5000 * MS
+
+/// A chat is opened, or something needs what is in it. An old answer stays until the new one is here.
+pub fn Store.want_full(mut d: Store, peer: PeerId, mut out: app.Out) {
+    if d.full.get(peer) is .Some(f) { if f.at != 0 && out.now <= f.at + FULL_AGAIN { return } }
+    d.ask_full(peer, mut out)
+}
+/// `updateFullForced`: something in it is another now.
+fn Store.ask_full(mut d: Store, peer: PeerId, mut out: app.Out) {
+    let i = d.full_of(peer)
+    if d.full.items[i].ticket != 0 { return }
+    d.full.items[i].has_failed = false
+    d.full.items[i].ticket = if peer.is_user() { out.ask(tl.rpc.users.GetFullUser { id: d.input_user(peer) }) { f => .Data(.Full(.Person(f, peer))) } }
+        else if peer.is_channel() { out.ask(tl.rpc.channels.GetFullChannel { channel: d.input_channel(peer) }) { f => .Data(.Full(.Chat(f, peer))) } }
+        else { out.ask(tl.rpc.messages.GetFullChat { chat_id: peer.bare() }) { f => .Data(.Full(.Chat(f, peer))) } }
+}
+
+/// Its place in the table. In a chat with one person all reactions are allowed.
+fn Store.full_of(mut d: Store, peer: PeerId) -> u64 { d.full.find(peer) ?? d.full.put(peer, Full { reactions: if peer.is_user() { .All } else { .Some([]) } }) }
+
+fn Store.got_full(mut d: Store, t: FullThen, a: net.Answer, mut out: app.Out) {
+    match t {
+      .Block(f, peer, is_on) => d.did_block(f, peer, is_on, a, mut out),
+      .Reported(_) => {},
+      .Started(f, bot, word) => d.started(f, bot, word, a, mut out),
+      .Bar(f, peer) => d.got_bar(f, peer, a),
+      .Link(f, peer) => d.got_invite(f, peer, a),
+      .Renewed(f, peer) => d.got_renewed(f, peer, a),
+      .Moved(f, peer) => d.got_moved(f, peer, a, mut out),
+      .Person(f, peer) => {
+        let i = d.full_of(peer)
+        d.full.items[i].ticket = 0
+        let .Some(x) = (try a.read(f)).ok() else {
+            d.full.items[i].has_failed = true
+            return
+        }
+        d.add_people(x.users, x.chats)
+        d.take_person(peer, x.full_user, mut out)
+        d.full.items[i].at = out.now
+      },
+      .Chat(f, peer) => {
+        let i = d.full.find(peer) ?? return
+        d.full.items[i].ticket = 0
+        // After an error the next one who wants it asks again.
+        let .Some(x) = (try a.read(f)).ok() else { return }
+        d.lower_versions(x.chats)
+        d.add_people(x.users, x.chats)
+        d.full.items[i].about = match x.full_chat { .ChatFull(c) => c.about.shown(), .ChannelFull(c) => c.about.shown(), .CommunityFull(_) => "" }
+        match x.full_chat {
+            .ChatFull(c) => {
+                let _ = d.know_face(peer, c.chat_photo())
+                d.know_timer(peer, c.ttl_period ?? 0)
+                d.full.items[i].link = invite_of(c.exported_invite.get())
+                d.full.items[i].commands = commands_of(c.bot_info ?? [])
+                d.full.items[i].can_set_name = c.is_can_set_username()
+                d.full.items[i].allow(c.available_reactions.get(), c.reactions_limit ?? 0)
+                if PeerId.chat(c.id) == peer { d.take_members(c.participants, mut out) }
+                if c.pinned_msg_id is .Some(id) { d.pin_hint(peer, id.to_i64(), mut out) }
+            },
+            .ChannelFull(c) => {
+                let _ = d.know_face(peer, .Some(c.chat_photo))
+                d.set_toll(peer, c.send_paid_messages_stars ?? 0, mut out)
+                d.know_timer(peer, c.ttl_period ?? 0)
+                d.full.items[i].link = invite_of(c.exported_invite.get())
+                d.full.items[i].commands = commands_of(c.bot_info)
+                d.full.items[i].can_set_name = c.is_can_set_username()
+                if c.migrated_from_chat_id is .Some(id) { d.join_groups(PeerId.chat(id), peer) }
+                if c.available_min_id is .Some(id) { d.clear_till(peer, id.to_i64()) }
+                d.full.items[i].allow(c.available_reactions.get(), c.reactions_limit ?? 0)
+                d.full.items[i].linked = match c.linked_chat_id { .Some(id) => .Some(PeerId.channel(id)), .None => .None }
+                d.full.items[i].shows_members = .Some(c.is_can_view_participants() && !c.is_participants_hidden())
+                d.full.items[i].hides_members = c.is_can_view_participants() && c.is_participants_hidden()
+                d.full.items[i].pause = c.slowmode_seconds ?? 0
+                if c.slowmode_next_send_date is .Some(next) { d.wrote_at(peer, next - d.full.items[i].pause) }
+                d.full.items[i].boosts = c.boosts_applied ?? 0
+                d.full.items[i].boosts_needed = c.boosts_unrestrict ?? 0
+                d.full.items[i].admins = c.admins_count ?? 0
+                d.full.items[i].removed = c.kicked_count ?? 0
+                if c.participants_count is .Some(n) { if d.peers.find(peer) is .Some(k) { d.peers.items[k].about.members = n } }
+                // Older ones are not ours to see.
+                if c.pinned_msg_id is .Some(id) { if id > (c.available_min_id ?? 0) { d.pin_hint(peer, id.to_i64(), mut out) } }
+                d.set_send_as(peer, match c.default_send_as { .Some(p) => .Some(PeerId.of(p)), .None => .None })
+                d.set_flat(peer, c.is_view_forum_as_messages())
+                d.fill_entry(peer, c, mut out)
+            },
+            .CommunityFull(_) => {},
+        }
+        d.full.items[i].at = out.now
+      },
+    }
+}
+/// `ApplyUserUpdate`
+fn Store.take_person(mut d: Store, peer: PeerId, x: tl.UserFull, mut out: app.Out) {
+    let i = d.full_of(peer)
+    d.full.items[i].about = match x.about { .Some(t) => t.shown(), .None => "" }
+    d.full.items[i].can_do = match x.bot_info() { .Some(b) => match b.description { .Some(t) => t.shown(), .None => "" }, .None => "" }
+    d.full.items[i].commands = match x.bot_info() { .Some(b) => commands_of([tl.BotInfo { user_id: .Some(peer.bare()), ..b.to_owned() }]), .None => [] }
+    d.full.items[i].common = x.common_chats_count
+    d.full.items[i].takes_pins = x.is_can_pin_message()
+    d.full.items[i].takes_no_voice = x.is_voice_messages_forbidden()
+    d.full.items[i].hides_reads = x.is_read_dates_private()
+    d.know_faces(peer, x)
+    d.set_bar(peer, x.settings)
+    d.set_toll(peer, x.send_paid_messages_stars ?? 0, mut out)
+    d.full.items[i].note = match x.note.get() { .Some(t) => parts.text.received(t.text.shown(), t.entities), .None => parts.text.Rich {} }
+    d.set_blocked(peer, x.is_blocked(), mut out)
+    d.set_no_forwards(peer, x.is_noforwards_my_enabled(), x.is_noforwards_peer_enabled())
+    if d.peers.find(peer) is .Some(k) { d.peers.items[k].about.rights.know_premium(x.is_contact_require_premium()) }
+    d.take_notify(peer, x.notify_settings, mut out)
+    d.know_timer(peer, x.ttl_period ?? 0)
+    if x.pinned_msg_id is .Some(id) { d.pin_hint(peer, id.to_i64(), mut out) }
+}
+/// `setNoForwardsFlags`: each of the two can switch it off for both.
+fn Store.set_no_forwards(mut d: Store, peer: PeerId, by_us: bool, by_them: bool) {
+    let .Some(k) = d.peers.find(peer) else { return }
+    d.peers.items[k].about.has_no_forwards = by_us || by_them
+    d.peers.items[k].about.is_off_by_us = by_us
+}
+/// `readDatesPrivate`
+fn Store.hides_reads(d: Store, peer: PeerId) -> bool { match d.full.get(peer) { .Some(f) => f.hides_reads, .None => false } }
+/// `ApplyChannelUpdate`: the numbers of the chat list. They are only right for the same state of the channel. Otherwise its entry is asked for.
+fn Store.fill_entry(mut d: Store, peer: PeerId, c: tl.d.ChannelFull, mut out: app.Out) {
+    let i = d.chats.find(peer) ?? return
+    let place = d.chats.items[i].place
+    // `folderLoaded`: we know that there is an archive.
+    if c.folder_id == .Some(FOLDER) && place != .Archive && (d.archived.is_told || !d.archive.is_empty()) {
+        d.refresh(peer)
+        return d.ask_archive_row(mut out)
+    }
+    if place == .Unknown || d.counters.items[d.counter(peer)].current() != c.pts { return d.refresh(peer) }
+    // The state is the same, so all that it counts is here.
+    d.fill_read(i, c.unread_count, c.read_inbox_max_id.to_i64(), d.chats.items[i].counted)
+    d.others_read(peer, c.read_outbox_max_id.to_i64())
+}
+/// The group where people talk about the posts of a channel.
+pub fn Store.discussion(d: Store, peer: PeerId) -> Option<PeerId> {
+    if d.about(peer).kind != .Channel { return .None }
+    match d.full.get(peer) { .Some(f) => f.linked, .None => .None }
+}
+/// `discussionLink`: one of them is the channel and the other one its group.
+pub fn Store.is_linked(d: Store, a: PeerId, b: PeerId) -> bool {
+    match d.full.get(a) { .Some(f) => f.linked == .Some(b), .None => false } || match d.full.get(b) { .Some(f) => f.linked == .Some(a), .None => false }
+}
+/// `Data::Parse`
+fn Full.allow(mut f: Full, x: Option<view tl.ChatReactions>, kinds: i32) {
+    f.kinds = kinds
+    f.reactions = match x {
+        .Some(.ChatReactionsAll(a)) => if a.is_allow_custom() { .All } else { .Default },
+        .Some(.ChatReactionsSome(s)) => .Some(s.reactions.clone()),
+        _ => .Some([]),
+    }
+}

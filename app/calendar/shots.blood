@@ -1,0 +1,117 @@
+/// The photo or video behind each day: `Api::SearchCalendarController`. The server tells which days have some, from the end of a
+/// month back, with a few messages for each part.
+namespace calendar
+
+/// What is known of one month.
+struct Shots {
+    first: std.time.Date
+    is_done: bool = false
+    /// It waits as long as a newer month is on its way: `deferred`.
+    waits: bool = false
+    ticket: u64 = 0
+    /// Where the next part begins. 0: at the end of the month.
+    from_id: i32 = 0
+    from_date: i32 = 0
+    /// The message whose picture stands behind a day.
+    days: Vec<(std.time.Date, i64)> = []
+}
+
+/// The message whose picture stands behind this day.
+fn Box.shot(b: Box, day: std.time.Date) -> Option<i64> {
+    for x in b.shots { for (at, id) in x.days { if at == day { return .Some(id) } } }
+    .None
+}
+fn Box.pictured(b: Box) -> Vec<std.time.Date> {
+    let all: Vec<std.time.Date> = []
+    for x in b.shots { for (day, _) in x.days { all.push(day) } }
+    all
+}
+fn Box.leave_shots(mut b: Box, mut out: app.Out) {
+    for x in b.shots { if x.ticket != 0 { out.cancel(x.ticket) } }
+    b.shots = []
+}
+
+/// `CalendarBox::Inner::loadDynamicImages`: the month that is seen and those beside it. The original has none for a topic.
+fn Box.want_shots(mut b: Box, d: data.Store, p: lng.Pack, mut out: app.Out) {
+    if b.room.part != .Whole || !b.month.has_days() { return }
+    let (from, to) = limits(d, p, b.room, out.date)
+    for shift in [0i64, -1, 1] {
+        let first = std.time.add_months(b.month.first, shift)
+        if first > to || std.time.add_months(first, 1) <= from || b.shots.any({ x => x.first == first }) { continue }
+        // `requestingNewest`
+        let waits = b.shots.any({ x => x.ticket != 0 && x.first > first })
+        b.shots.push(Shots { first, waits })
+        if !waits { b.ask_shots(b.shots.len() - 1, d, p, mut out) }
+    }
+}
+/// `performMonthRequest`
+fn Box.ask_shots(mut b: Box, i: u64, d: data.Store, p: lng.Pack, mut out: app.Out) {
+    let x = b.shots[i]
+    let offset_date = if x.from_date != 0 { x.from_date } else { (midnight(p, std.time.add_months(x.first, 1)) - 1).to_i32() }
+    let q = tl.rpc.messages.GetSearchResultsCalendar { peer: d.input(b.room.peer), filter: .InputMessagesFilterPhotoVideo, offset_id: x.from_id, offset_date }
+    b.shots[i].ticket = out.ask(q) { f => .Calendar(.Shots(f, offset_date)) }
+}
+/// `sendDeferredRequests`
+fn Box.ask_waiting(mut b: Box, d: data.Store, p: lng.Pack, mut out: app.Out) {
+    let all: Vec<std.time.Date> = [x.first for x in b.shots if x.waits && !x.is_done]
+    all.sort()
+    for first in all { if b.shots.find_index({ x => x.first == first }) is .Some(i) {
+        b.shots[i].waits = false
+        b.ask_shots(i, d, p, mut out)
+    } }
+}
+
+fn Box.got_shots(mut b: Box, mut d: data.Store, p: lng.Pack, f: net.For<tl.messages.SearchResultsCalendar>, till: i32, a: net.Answer, mut out: app.Out) {
+    let .Some(i) = b.shots.find_index({ x => x.ticket == f.id }) else { return }
+    b.shots[i].ticket = 0
+    let .Ok(x) = try a.read(f) else {
+        b.shots[i].is_done = true
+        return b.ask_waiting(d, p, mut out)
+    }
+    // `collectDayMedia`: the first of each day.
+    let pictures: Vec<(std.time.Date, i64)> = []
+    for (peer, id, _) in d.keep_single(x.messages, x.users, x.chats) {
+        if peer != b.room.peer { continue }
+        let .Some(m) = d.message(peer, id) else { continue }
+        let day = day_of(p, m.date)
+        if d.unavailable(m).is_empty() && transfer.has_small(m) && !pictures.any({ y => y.0 == day }) { pictures.push((day, id)) }
+    }
+    let first = b.shots[i].first
+    let is_last = x.min_msg_id == 0 || (x.min_msg_id == b.shots[i].from_id && x.min_date == b.shots[i].from_date)
+    b.shots[i].from_id = x.min_msg_id
+    b.shots[i].from_date = x.min_date
+    b.shots[i].fill(p, x.periods, pictures)
+    if !is_last && (x.min_date == 0 || day_of(p, x.min_date) >= first) { return b.ask_shots(i, d, p, mut out) }
+    b.shots[i].is_done = true
+    // `fillCoveredMonths`: the answer went on into older months. All of them are known but the last one.
+    let months: Vec<std.time.Date> = []
+    for y in x.periods {
+        let m = parts.month.Month.of(day_of(p, y.date)).first
+        if !months.contains(m) { months.push(m) }
+    }
+    months.sort()
+    for k in 0..months.len() {
+        let m = months[k]
+        if m == first || (k == 0 && !is_last) || midnight(p, std.time.add_months(m, 1)) > till.to_i64() { continue }
+        let at = match b.shots.find_index({ y => y.first == m }) { .Some(at) => at, .None => {
+            b.shots.push(Shots { first: m })
+            b.shots.len() - 1
+        } }
+        if b.shots[at].is_done || b.shots[at].ticket != 0 { continue }
+        b.shots[at].fill(p, x.periods, pictures)
+        b.shots[at].is_done = true
+    }
+    b.ask_waiting(d, p, mut out)
+}
+/// `fillMonth`: only a day that the server counts has a picture.
+fn Shots.fill(mut s: Shots, p: lng.Pack, periods: [tl.SearchResultsCalendarPeriod], pictures: [(std.time.Date, i64)]) {
+    for y in periods {
+        let day = day_of(p, y.date)
+        if y.max_msg_id == 0 || day.year != s.first.year || day.month != s.first.month || s.days.any({ z => z.0 == day }) { continue }
+        for (at, id) in pictures { if at == day { s.days.push((day, id)) } }
+    }
+}
+
+fn day_of(p: lng.Pack, date: i32) -> std.time.Date { p.locale.moment(date.to_i64()).date }
+/// The moment when a day begins.
+fn midnight(p: lng.Pack, day: std.time.Date) -> i64 { p.locale.unix(std.time.DateTime { date: day, time: std.time.TimeOfDay { hour: 0, minute: 0, second: 0, nano: 0 } }) }

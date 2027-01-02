@@ -1,0 +1,101 @@
+/// Numbers in phrases (lang/lang_tag.cpp). They look as the system wants, whatever the language of the interface is.
+namespace lng
+
+/// The whole part, and at most six digits after the point without the zeros at the end.
+priv struct Digital { whole: i64, part: str }
+
+/// `x` without its sign.
+priv fn digital(x: f64) -> Digital {
+    if x != x { return Digital { whole: 0, part: "" } }
+    let text = std.text.fmt_f64_fixed_ties_even(std.f64.min(std.f64.abs(x), 9000000000000000000.0), 6)
+    let point = text.len() - 7
+    let size = text.len()
+    while text.byte(size - 1) == '0' { size -= 1 }
+    Digital { whole: std.num.parse_i64(text[..point]) ?? 0, part: text[point + 1..std.num.max(size, point + 1)].clone() }
+}
+
+/// `text`, which has only the digits 0 to 9, as this locale writes them.
+priv fn digits(r: Locale, text: str) -> str {
+    if r.zero == "0" { return text.clone() }
+    let zero: u32 = std.text.decode_char(r.zero, 0).c
+    let out = ""
+    for c in std.bytes.of_str(text) {
+        let digit = (c - '0').to_u32()
+        // The digits of Suzhou are U+3007, U+3021, U+3022 and so on.
+        out.push_scalar(if digit > 0 && zero == 0x3007 { 0x3020 + digit } else { zero + digit })
+    }
+    out
+}
+
+/// Digits in groups. `n` is not below zero.
+priv fn Locale.grouped(r: Locale, n: i64) -> str {
+    let text = "$n"
+    let split = text.len().to_i64() - r.least
+    if r.least == 0 || split < r.first { return digits(r, text) }
+    let out = ""
+    for i in 0..text.len() {
+        let at = i.to_i64()
+        if at > 0 && at <= split && (split - at) % r.higher == 0 { out.push(r.group) }
+        out.push(digits(r, text[i..i + 1].clone()))
+    }
+    out
+}
+
+/// `FormatCountDecimal`: 1,234,567.
+pub fn Locale.count(r: Locale, n: i64) -> str { if n < 0 { "${r.minus}${r.grouped(0 - std.num.max(n, 0 - std.i64.MAX))}" } else { r.grouped(n) } }
+
+/// `FormatExactCountDecimal` and `FormatCreditsAmountDecimal`: 1,234.5, with at most six digits after the point.
+pub fn Locale.exact(r: Locale, x: f64) -> str {
+    let d = digital(x)
+    let sign = if x < 0.0 && (d.whole != 0 || !d.part.is_empty()) { r.minus.clone() } else { "" }
+    let part = if d.part.is_empty() { "" } else { "${r.point}${digits(r, d.part)}" }
+    "$sign${r.grouped(d.whole)}$part"
+}
+
+/// `FormatCreditsAmountRounded`
+pub fn Locale.credits_rounded(r: Locale, x: f64) -> str { r.exact(std.f64.round(x * 100.0) / 100.0) }
+
+/// `FormatCreditsAmountToShort`: 12.3K, or the exact number when it is small.
+pub fn Locale.credits_short(r: Locale, x: f64) -> str {
+    // `CreditsAmount` keeps -1.5 as -2 and a half.
+    let short = shorten(digital(std.f64.floor(x)).whole * (if x < 0.0 { -1 } else { 1 }))
+    if short.shortened { short.text } else { r.exact(x) }
+}
+
+pub struct Shortened { pub number: i64 = 0, pub text: str = "", pub shortened: bool = false }
+
+/// `FormatCountToShort`: 12345 becomes 12.3K. `number` is what the text says, 12300, and picks the plural form. The
+/// original has 123000 there by mistake.
+pub fn shorten(number: i64, only_k: bool = false) -> Shortened {
+    let size = if number < 0 { 0 - std.num.max(number, 0 - std.i64.MAX) } else { number }
+    let (div, mark): (i64, str) = if !only_k && size >= 1000000000 { (1000000000, "B") } else if !only_k && size >= 1000000 { (1000000, "M") } else if size >= 10000 { (1000, "K") } else {
+        return Shortened { number, text: "$number" }
+    }
+    let rounded = size / (div / 10)
+    let sign = if number < 0 { "-" } else { "" }
+    let part = if rounded % 10 != 0 { ".${rounded % 10}" } else { "" }
+    Shortened { number: rounded * (div / 10), text: "$sign${rounded / 10}$part$mark", shortened: true }
+}
+
+/// A whole number for the rules, which stop at the ends of 32 bits.
+priv fn small(x: f64) -> i32 {
+    if x >= 2147483647.0 { 2147483647 } else if x <= -2147483648.0 { -2147483648 } else if x != x { 0 } else { x.to_i32() }
+}
+
+/// `Plural`: the form that `rule` picks and the text of the number.
+priv fn plural(r: Locale, rule: Rule, c: Count) -> (u8, str) {
+    let round = small(std.f64.round(c.n))
+    let short = if c.form == .Short { shorten(round.to_i64()) } else { Shortened {} }
+    let n = std.f64.abs(if short.number != 0 { short.number.to_f64() } else { c.n })
+    let i = small(std.f64.floor(n))
+    if small(std.f64.ceil(n)) == i {
+        let form = rule.form(Digits { n: i, i, v: 0, w: 0, f: 0, t: 0 })
+        return (form, match c.form { .Short => short.text.clone(), .Decimal => r.count(round.to_i64()), .Plain => "$round" })
+    }
+    let d = digital(n)
+    let v = d.part.len().to_i32()
+    let f = (std.num.parse_i64(d.part) ?? 0).to_i32()
+    let sign = if c.n < 0.0 && (d.whole != 0 || v > 0) { "-" } else { "" }
+    let part = if v > 0 { "${r.point}${d.part}" } else { "" }
+    (rule.form(Digits { n: -1, i, v, w: v, f, t: f }), "$sign${d.whole}$part")
+}

@@ -1,0 +1,371 @@
+/// How long the posts of channels are on the screen, and how much of them: `HistoryView::ReadMetricsTracker`, `Api::ReadMetrics`.
+/// The loop says in every turn what each open chat shows (`Store.watch_posts`), and the server hears it some seconds later.
+/// Still to come: the marks of a post that was recommended, with the news.
+namespace data
+
+/// `kGracePeriod`: a post that comes back so soon was not away. `kMinReportThreshold`: less than this does not count.
+const GRACE: u64 = 300 * MS
+/// `kActivityTimeout`: for so long after a touch the person counts as active.
+const ACTIVE_FOR: u64 = 15_000 * MS
+/// `kMaxTrackingDuration`: then a new view begins.
+const LONGEST_VIEW: u64 = 300_000 * MS
+/// `kSendTimeout`, in milliseconds
+const SEND_VIEWS: u64 = 5000
+/// `kMaxPerRequest`
+const VIEWS_AT_ONCE: u64 = 100
+/// `kMaxEventAge`, in seconds: the server takes nothing older.
+const VIEW_AGE: i32 = 3600
+
+/// A row of the chat: where it begins below the top of the window, and its height.
+@derive(Copy, Eq, Show) pub struct Strip { pub id: i64, pub y: f32, pub h: f32 }
+
+pub enum ViewMsg {
+    Send
+    /// The oldest view that is on its way has become too old.
+    Age
+}
+
+/// `Seen`: a post of which enough is there. `from` and `till` are in the post, in points.
+@derive(Copy) struct Sight { id: i64, from: i32, till: i32, h: i32, peer: PeerId, post: i32 }
+/// `TrackedItem`
+struct View {
+    id: i64
+    /// The number that the server knows it by.
+    number: i64
+    peer: PeerId
+    post: i32
+    /// Counted up to this moment.
+    at: u64
+    /// Out of sight since then, or 0.
+    left: u64 = 0
+    total: u64 = 0
+    active: u64 = 0
+    /// What was seen of it: in order, and none touches another.
+    parts: Vec<(i32, i32)> = []
+    h: i32 = 0
+    room: i32 = 0
+}
+/// What one window shows.
+struct Watch {
+    window: u64
+    peer: PeerId
+    surface: str
+    views: Vec<View> = []
+    sights: Vec<Sight> = []
+    /// Room for the next ones.
+    spare: Vec<Sight> = []
+    /// They were there for `LONGEST_VIEW` and nobody touched anything: they begin again with the next touch.
+    parked: Vec<i64> = []
+    room: i32 = 0
+    /// When the person did something last.
+    touched: u64
+    is_paused: bool = false
+    /// The time for which the loop is asked to come back, or 0.
+    due: u64 = 0
+}
+/// On its way. `list` goes again if the server wants us to wait.
+struct SentViews { ticket: u64, peer: PeerId, until: i32, list: Vec<tl.InputMessageReadMetric> }
+struct Views {
+    watches: Vec<Watch> = []
+    waiting: Vec<(PeerId, Vec<tl.InputMessageReadMetric>)> = []
+    sent: Vec<SentViews> = []
+    is_timed: bool = false
+    /// `_floodUntil`
+    pause: u64 = 0
+}
+
+// -- What is on the screen
+
+/// Of the window `out.at`. `is_active`: the person looks at it (`countingReads`). `room` is the height of the list.
+/// The original hears of each touch of the list. We know when somebody touched the Mac last, which is the same while the window is in front.
+pub fn Store.watch_posts(mut d: Store, peer: PeerId, parts: Vec<Strip>, room: f32, is_active: bool, mut out: app.Out) {
+    // `end_views` has closed everything.
+    if out.is_over { return }
+    for p in parts { d.want_factcheck(peer, p.id, mut out) }
+    for p in parts { d.want_results(peer, p.id, mut out) }
+    let i = d.views.watches.find_index({ w => w.window == out.at.window }) ?? d.views.watches.len()
+    if i == d.views.watches.len() { d.views.watches.push(Watch { window: out.at.window, peer, surface: d.surface(peer), touched: out.now, is_paused: !is_active }) }
+    let sights = move std.mem.take(mut d.views.watches[i].spare)
+    sights.clear()
+    if is_active { d.add_sights(peer, parts, round(room), mut sights) }
+    if d.views.watches[i].is_paused && !is_active { return }
+    let done: Vec<(PeerId, tl.InputMessageReadMetric)> = []
+    let touched = out.now.saturating_sub(out.idle)
+    if touched > d.views.watches[i].touched {
+        // The time before this touch was not active.
+        if d.views.watches[i].touched + ACTIVE_FOR < touched { d.views.watches[i].count(touched, mut done, mut out) }
+        d.views.watches[i].touched = touched
+        d.views.watches[i].parked = []
+    }
+    d.views.watches[i].count(out.now, mut done, mut out)
+    if !is_active {
+        // `refreshPaused`: they are sent now, not when the person is back.
+        d.views.watches[i].end(mut done, out.date)
+        d.views.watches[i].is_paused = true
+        d.add_views(move done, mut out)
+        return d.send_views(mut out)
+    }
+    d.views.watches[i].is_paused = false
+    for p in parts { d.count_view(peer, p.id, mut out) }
+    d.views.watches[i].spare = move std.mem.replace(mut d.views.watches[i].sights, move sights)
+    d.views.watches[i].room = round(room)
+    d.views.watches[i].look(mut out)
+    d.add_views(move done, mut out)
+    let due = d.views.watches[i].next()
+    if due == d.views.watches[i].due { return }
+    d.views.watches[i].due = due
+    // The next turn does the rest.
+    if due == 0 { out.never("views") } else { out.later("views", (due.saturating_sub(out.now) + MS - 1) / MS, .Woke) }
+}
+/// The window shows this chat no more.
+pub fn Store.unwatch_posts(mut d: Store, mut out: app.Out) {
+    let .Some(i) = d.views.watches.find_index({ w => w.window == out.at.window }) else { return }
+    d.end_watch(i, mut out)
+    // `removeIncremented`
+    if d.views.watches.try_remove(i) is .Some(w) { let _ = d.counts.counted.remove(w.peer) }
+    d.send_views(mut out)
+}
+/// The program ends: `isQuitPrevent`.
+fn Store.end_views(mut d: Store, mut out: app.Out) {
+    for i in 0..d.views.watches.len() { d.end_watch(i, mut out) }
+    d.send_views(mut out)
+}
+/// `finalizeAll`
+fn Store.end_watch(mut d: Store, i: u64, mut out: app.Out) {
+    let done: Vec<(PeerId, tl.InputMessageReadMetric)> = []
+    if !d.views.watches[i].is_paused { d.views.watches[i].count(out.now, mut done, mut out) }
+    d.views.watches[i].end(mut done, out.date)
+    d.add_views(move done, mut out)
+}
+
+/// `ChatReadSurface`
+fn Store.surface(d: Store, peer: PeerId) -> str {
+    match d.about(peer).kind { .Channel => "channel", .Bot => "bot", .Person => if peer == d.me { "saved" } else { "chat" }, _ => "group" }
+}
+/// `ReadSource`: a post of this channel, or the one that a message was forwarded from.
+fn Store.viewed_post(d: Store, peer: PeerId, m: Message) -> Option<(PeerId, i32)> {
+    if peer == d.me || !m.is_regular() || m.is_service() { return .None }
+    if d.about(peer).kind == .Channel { return .Some((peer, m.id.to_i32())) }
+    let f = m.fwd()?
+    let from = PeerId.of(f.from_id?)
+    let post = f.channel_post?
+    if d.about(from).kind == .Channel && post > 0 { .Some((from, post)) } else { .None }
+}
+/// `ReadMetricsTracker::push`: half of the post is there, or it fills half of the window.
+fn Store.add_sights(d: Store, peer: PeerId, parts: Vec<Strip>, room: i32, mut all: Vec<Sight>) {
+    for p in parts {
+        let (y, h) = (round(p.y), round(p.h))
+        let (from, till) = (std.num.max(0 - y, 0), std.num.min(h, room - y))
+        if till <= from || 2 * (till - from) < std.num.min(h, room) { continue }
+        let .Some(m) = d.message(peer, p.id) else { continue }
+        if d.viewed_post(peer, m) is .Some((channel, post)) { all.push(Sight { id: p.id, from, till, h, peer: channel, post }) }
+    }
+}
+fn round(x: f32) -> i32 { std.f32.round(x).to_i32() }
+
+// -- Counting
+
+fn Watch.sight(w: Watch, id: i64) -> Option<Sight> { for s in w.sights { if s.id == id { return .Some(s) } }; .None }
+
+/// `sync`: the time up to now.
+fn Watch.count(mut w: Watch, now: u64, mut done: Vec<(PeerId, tl.InputMessageReadMetric)>, mut out: app.Out) {
+    let active_till = w.touched + ACTIVE_FOR
+    let i: u64 = 0
+    while i < w.views.len() {
+        if w.views[i].left != 0 {
+            if now >= w.views[i].left + GRACE {
+                w.views[i].close(w.surface, mut done, out.date)
+                let _ = w.views.try_remove(i)
+            } else { i += 1 }
+            continue
+        }
+        let is_parked = false
+        loop {
+            let from = w.views[i].at
+            let till = std.num.min(now, from + LONGEST_VIEW - w.views[i].total)
+            w.views[i].add(till, active_till)
+            if w.views[i].total < LONGEST_VIEW { break }
+            w.views[i].close(w.surface, mut done, out.date)
+            let sight: Option<Sight> = if active_till <= till { .None } else { w.sight(w.views[i].id) }
+            // Somebody is there: the next view begins at once.
+            let .Some(s) = sight else {
+                is_parked = true
+                break
+            }
+            w.views[i] = View { id: s.id, number: view_number(mut out), peer: s.peer, post: s.post, at: till }
+            w.views[i].see(s, w.room)
+        }
+        if is_parked {
+            w.parked.push(w.views[i].id)
+            let _ = w.views.try_remove(i)
+        } else { i += 1 }
+    }
+}
+/// `addElapsed`
+fn View.add(mut v: View, till: u64, active_till: u64) {
+    if till <= v.at { return }
+    v.total += till - v.at
+    if active_till > v.at { v.active += std.num.min(till, active_till) - v.at }
+    v.at = till
+}
+/// `NewRandomId`
+fn view_number(mut out: app.Out) -> i64 {
+    loop {
+        let x = out.random()
+        if x != 0 { return x }
+    }
+}
+
+/// `apply`: what is in sight now.
+fn Watch.look(mut w: Watch, mut out: app.Out) {
+    for i in 0..w.views.len() { if w.views[i].left == 0 && w.sight(w.views[i].id).is_none() { w.views[i].left = out.now } }
+    // One that has left is a new view when it comes back.
+    w.parked.retain({ id => w.sights.any({ s => s.id == id }) })
+    for k in 0..w.sights.len() {
+        let s = w.sights[k]
+        let i = w.views.find_index({ v => v.id == s.id }) ?? w.views.len()
+        if i == w.views.len() {
+            if w.parked.contains(s.id) { continue }
+            w.views.push(View { id: s.id, number: view_number(mut out), peer: s.peer, post: s.post, at: out.now })
+        } else if w.views[i].left != 0 {
+            // The time in between does not count.
+            w.views[i].left = 0
+            w.views[i].at = out.now
+        }
+        w.views[i].see(s, w.room)
+    }
+}
+/// `see`
+fn View.see(mut v: View, s: Sight, room: i32) {
+    let (from, till) = (s.from, s.till)
+    v.h = std.num.max(v.h, s.h)
+    v.room = std.num.max(v.room, room)
+    if v.parts.any({ x => x.0 <= from && x.1 >= till }) { return }
+    let rest: Vec<(i32, i32)> = []
+    for (a, b) in v.parts { if b < from || a > till { rest.push((a, b)) } else {
+        from = std.num.min(from, a)
+        till = std.num.max(till, b)
+    } }
+    rest.push((from, till))
+    v.parts = move rest
+}
+
+/// `restartTimer`: when something ends by itself, or 0.
+fn Watch.next(w: Watch) -> u64 {
+    let due: u64 = 0
+    for v in w.views {
+        let t = if v.left != 0 { v.left + GRACE } else { v.at + LONGEST_VIEW - v.total }
+        if due == 0 || t < due { due = t }
+    }
+    due
+}
+
+fn Watch.end(mut w: Watch, mut done: Vec<(PeerId, tl.InputMessageReadMetric)>, date: i32) {
+    for v in w.views { v.close(w.surface, mut done, date) }
+    w.views = []
+    w.parked = []
+    w.due = 0
+}
+/// `finalize`
+fn View.close(v: View, surface: str, mut done: Vec<(PeerId, tl.InputMessageReadMetric)>, date: i32) {
+    if v.total < GRACE { return }
+    let seen: i32 = 0
+    for (a, b) in v.parts { seen += b - a }
+    done.push((v.peer, tl.InputMessageReadMetric {
+        msg_id: v.post, view_id: v.number, time_in_view_ms: (v.total / MS).to_i32(), active_time_in_view_ms: (v.active / MS).to_i32()
+        height_to_viewport_ratio_permille: if v.h > 0 && v.room > 0 { permille(v.h, v.room) } else { 0 }
+        seen_range_ratio_permille: if v.h > 0 { std.num.clamp(permille(seen, v.h), 0, 1000) } else { 0 }
+        surface: .Some(tl.Str.of(surface)), event_time: .Some(date)
+    }))
+}
+fn permille(a: i32, b: i32) -> i32 { std.f64.round(a.to_f64() * 1000.0 / b.to_f64()).to_i32() }
+
+// -- What the server hears
+
+fn Store.add_views(mut d: Store, move done: Vec<(PeerId, tl.InputMessageReadMetric)>, mut out: app.Out) {
+    if done.is_empty() { return }
+    for (peer, x) in done {
+        let k = d.views.waiting.find_index({ q => q.0 == peer }) ?? d.views.waiting.len()
+        if k == d.views.waiting.len() { d.views.waiting.push((peer, [])) }
+        d.views.waiting[k].1.push(x.clone())
+    }
+    d.time_views(SEND_VIEWS, mut out)
+}
+/// A timer that runs already stays.
+fn Store.time_views(mut d: Store, ms: u64, mut out: app.Out, is_new: bool = false) {
+    if d.views.is_timed && !is_new { return }
+    d.views.is_timed = true
+    out.later("send views", ms, .Data(out.at, .Views(.Send)))
+}
+
+fn Store.on_views(mut d: Store, m: ViewMsg, mut out: app.Out) {
+    match m {
+        .Send => {
+            d.views.is_timed = false
+            d.send_views(mut out)
+        },
+        .Age => d.drop_old_views(mut out),
+    }
+}
+
+/// `ReadMetrics::send`: one request for each channel at a time.
+fn Store.send_views(mut d: Store, mut out: app.Out) {
+    let oldest = out.date - VIEW_AGE
+    for i in 0..d.views.waiting.len() { d.views.waiting[i].1.retain({ x => (x.event_time ?? 0) > oldest }) }
+    d.views.waiting.retain({ q => !q.1.is_empty() })
+    if d.views.pause > out.now { return d.time_views(wait_ms(d.views.pause, out), mut out, true) }
+    for i in 0..d.views.waiting.len() {
+        let peer = d.views.waiting[i].0
+        if d.views.sent.any({ s => s.peer == peer }) { continue }
+        let n = std.num.min(d.views.waiting[i].1.len(), VIEWS_AT_ONCE)
+        let list = d.views.waiting[i].1.slice(0, n)
+        d.views.waiting[i].1 = d.views.waiting[i].1.slice(n, d.views.waiting[i].1.len())
+        let first = std.i32.MAX
+        for x in list { first = std.num.min(first, x.event_time ?? 0) }
+        let ticket = out.ask_once(tl.rpc.messages.ReportReadMetrics { peer: d.input(peer), metrics: list.clone() }) { f => .Data(.Views(f)) }
+        d.owe(ticket, out)
+        d.views.sent.push(SentViews { ticket, peer, until: first + VIEW_AGE, list: move list })
+    }
+    d.views.waiting.retain({ q => !q.1.is_empty() })
+    d.drop_old_views(mut out)
+}
+/// At most an hour: the original waits longer in parts.
+fn wait_ms(until: u64, out: app.Out) -> u64 { std.num.min((until.saturating_sub(out.now) + MS - 1) / MS, 3_600_000) }
+
+/// A view is sent at most once. Only when the server wants us to wait it goes again, before those that came since.
+fn Store.sent_views(mut d: Store, f: net.For<bool>, a: net.Answer, mut out: app.Out) {
+    let .Some(i) = d.views.sent.find_index({ s => s.ticket == f.id }) else { return }
+    let .Some(s) = move d.views.sent.try_remove(i) else { return }
+    if a.read(f) catch { e => {
+        if flood_wait(e) is .Some(seconds) && !out.is_over {
+            let k = d.views.waiting.find_index({ q => q.0 == s.peer }) ?? d.views.waiting.len()
+            if k == d.views.waiting.len() { d.views.waiting.push((s.peer, [])) }
+            let list = s.list.clone()
+            for x in d.views.waiting[k].1 { list.push(x.clone()) }
+            d.views.waiting[k].1 = move list
+            d.views.pause = std.num.max(d.views.pause, out.now + seconds * 1000 * MS)
+            return d.time_views(wait_ms(d.views.pause, out), mut out, true)
+        }
+        false
+    } } {}
+    d.go_on_with_views(mut out)
+}
+/// `finished`
+fn Store.go_on_with_views(mut d: Store, mut out: app.Out) {
+    if out.is_over { d.send_views(mut out) } else if !d.views.waiting.is_empty() { d.time_views(SEND_VIEWS, mut out) }
+}
+/// `FloodUntil`: the seconds of `FLOOD_WAIT_X` and `FLOOD_PREMIUM_WAIT_X`.
+fn flood_wait(e: net.Error) -> Option<u64> {
+    for start in ["FLOOD_WAIT_", "FLOOD_PREMIUM_WAIT_"] { if e.what.starts_with(start) { return .Some((try std.num.parse_u64(e.what[start.len()..])).ok() ?? 0) } }
+    .None
+}
+
+/// `dropAged`: without a connection a request waits, and nobody wants it after an hour.
+fn Store.drop_old_views(mut d: Store, mut out: app.Out) {
+    let next = std.i32.MAX
+    let was = d.views.sent.len()
+    for s in d.views.sent { if s.until <= out.date { out.cancel(s.ticket) } else { next = std.num.min(next, s.until) } }
+    d.views.sent.retain({ s => s.until > out.date })
+    if next != std.i32.MAX { out.later("old views", std.num.min(next - out.date, VIEW_AGE).to_u64() * 1000, .Data(out.at, .Views(.Age))) }
+    if d.views.sent.len() != was { d.go_on_with_views(mut out) }
+}

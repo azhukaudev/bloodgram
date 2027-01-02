@@ -1,0 +1,63 @@
+#!/bin/zsh
+# tools/sanitize [asan|ubsan|tsan]...    our Objective-C, C and C++ under the sanitizers of Clang, one after the other. Before each
+# release, on a Mac with the lab: its files are among those that are broken here.
+# Each one must first find the faults that are made for it. If it does not, it does not look at our code, and its silence says nothing.
+# `native/doors` and the libraries behind it are built for this in ~/.cache/bloodgram/sanitized, about ten minutes the first time; the
+# program never links them. UBSan looks at them in the run of ASan. Not looked at: assembly, which the shipped libraries use and these
+# do not, and recording, which would open the microphone.
+cd ${0:a:h}/..
+export PATH="$HOME/.blood/bin:$PATH"
+log=$(mktemp); work=$(mktemp -d); trap 'rm -rf $log $work' EXIT
+typeset -A words=(end heap-buffer-overflow freed heap-use-after-free library "in av_crc" sum "signed integer overflow" threads "data race")
+typeset -A ours=(asan "end freed" ubsan "sum" tsan "threads")
+typeset -A doors=(asan "end freed library sum" tsan "threads")
+report="runtime error:|WARNING: ThreadSanitizer|ERROR: AddressSanitizer"
+all=($@); (( $#all )) || all=(asan ubsan tsan)
+bad=0
+
+# faults <sanitizer> <test file> <fault>...
+faults() {
+    for f in ${@:3}; do
+        if STRANGE_FAULT=$f tools/turn blood test --$1 $2 -k "a fault for the sanitizers" --show-output >$log 2>&1 || ! grep -q $words[$f] $log
+        then echo "$1: DOES NOT SEE the fault \"$f\" in $2"; tail -20 $log; bad=1
+        else echo "$1: sees the fault \"$f\" in $2"; fi
+    done
+}
+
+# quiet <name> <command>...
+quiet() {
+    if ${@:2} >$log 2>&1 && ! grep -qE $report $log
+    then echo "$1: clean, $(tail -1 $log)"
+    else echo "$1: FOUND"; grep -vE "^ *(ok|pass) " $log | grep -E -A12 "$report|^  fail|^listed|rerun" | head -200; bad=1; fi
+}
+
+# broken <sanitizer> <rounds>: each file as it is and then so many times with something broken, in a process of its own.
+broken() {
+    tools/turn blood build native.proof.main --$1 -o $work/proof >$log 2>&1 || { tail $log; bad=1; return; }
+    native/proof/media_corpus.sh $work/media
+    for what in media image lottie; do
+        native/proof/files.sh $what $work/media > $work/list
+        tr '\n' '\0' < $work/list | tools/turn xargs -0 -n 1 -P 5 native/proof/broken.sh $work/proof $what $2 >$log 2>/dev/null
+        if [[ -s $work/list && ! -s $log ]]; then echo "$1: clean, $(wc -l < $work/list | tr -d ' ') files of $what, each broken $2 times"
+        else echo "$1: FOUND in $what"; head -80 $log; bad=1; fi
+    done
+}
+
+for s in $all; do
+    [[ -n $ours[$s] ]] || { echo "no such sanitizer: $s"; exit 2; }
+    # UBSan only prints, unless it is told to stop.
+    export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1:suppressions=$PWD/native/proof/ubsan.supp
+    export TSAN_OPTIONS=halt_on_error=1:suppressions=$PWD/native/proof/tsan.supp
+    faults $s tools/strange_try/strange_tests.blood ${=ours[$s]}
+    quiet "$s, pkg/mac" tools/turn blood test --$s --timeout 300 --show-output pkg/mac tools/strange_try
+    [[ -n $doors[$s] ]] || continue
+    native/build.sh --sanitize $s >$log 2>&1 || { tail $log; bad=1; continue; }
+    (
+        export BLOOD_CC=$HOME/.cache/bloodgram/sanitized/$s/bin/blood-cc
+        faults $s pkg/native/proof/damaged_tests.blood ${=doors[$s]}
+        quiet "$s, native/doors" tools/turn blood test --$s --skip-tag assembly --timeout 600 --show-output pkg/native
+        [[ $s != asan ]] || broken $s 6
+        exit $bad
+    ) || bad=1
+done
+exit $bad

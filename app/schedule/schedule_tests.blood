@@ -1,0 +1,203 @@
+namespace schedule
+
+fn at() -> app.At { app.At {} }
+fn person(id: u64) -> data.PeerId { data.PeerId { raw: id } }
+fn write(mut d: app.Drive, t: str) needs { parts.text.Shaper } { d.say(.Compose(at(), .Field(.Text { text: t.clone() }))) }
+fn box_of(d: app.Drive) -> Option<view Box> from { d } { if d.s.schedule.boxes.is_empty() { .None } else { .Some(d.s.schedule.boxes[0].s) } }
+fn time(d: app.Drive) -> str { match box_of(d) { .Some(b) => b.time.value.clone(), .None => "-" } }
+fn day(d: app.Drive) -> str { match box_of(d) { .Some(b) => std.time.format_date(b.day), .None => "-" } }
+fn is_wrong(d: app.Drive) -> bool { match box_of(d) { .Some(b) => b.is_wrong, .None => false } }
+fn last_note(d: app.Drive) -> str { if d.s.notes.all.is_empty() { "" } else { d.s.notes.all[d.s.notes.all.len() - 1].note.text.clone() } }
+fn set(mut d: app.Drive, text: str) needs { parts.text.Shaper } {
+    let f = ui.TextField {}
+    f.set(text)
+    d.s.schedule.boxes[0].s.time = move f
+}
+fn rows(d: app.Drive) -> Vec<str> { match d.s.open[0].field.menu { .Some(m) => [match x { .Action { label, .. } => label.clone(), _ => "" } for x in compose.entries(d.s.accounts[0].data, d.s.pack, d.s.open[0].field.room(), m.all)], .None => [] } }
+
+/// A chat with words in its field, at 14:07 on Thursday, 2026-12-31.
+fn opened(peer: u64) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(5)
+    d.s.out.date = 1798726020
+    d.say(.Chatlist(at(), .Chosen(person(peer))))
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    let _ = d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, peer.to_i64(), 1000) }
+    write(mut d, "Happy new year")
+    d
+}
+
+test "a message goes out at the chosen time" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened(2)
+    defer d.close()
+    d.say(.Compose(at(), .Ways))
+    d.save(.Main, "schedule-menu")
+    d.say(.Compose(at(), .Picked(1)))
+    // Ten minutes from now, and the keyboard is in the field with its text selected.
+    std.test.assert_eq("first", "${day(d)} ${time(d)}", "2026-12-31 14:17")
+    d.save(.Main, "schedule-dark")
+    assert d.press(.Main, month_id().child("head").child("after").child("action"))
+    assert d.press(.Main, parts.month.day_id(month_id(), std.time.Date { year: 2027, month: 1, day: 20 }))
+    d.typed(.Main, "930")
+    std.test.assert_eq("typed", "${day(d)} ${time(d)}", "2027-01-20 930")
+    d.light()
+    d.save(.Main, "schedule-light")
+    assert d.clean(.Main) == ""
+    d.key(.Main, 13)
+    assert box_of(d) is .None && d.s.open[0].field.field.text.text.is_empty()
+    assert d.asked<tl.rpc.messages.SendMessage>() is .Some((_, q)) && q.schedule_date == .Some(1800437400) && q.schedule_repeat_period is .None && q.flags & tl.rpc.messages.SendMessage.SILENT == 0 && q.message.shown() == "Happy new year"
+} }
+
+test "where silence is the rule the box begins without a sound" { provide { parts.text.Shaper.Fixed } {
+    let d = opened(2)
+    d.s.out.keep(data.SILENCE, true)
+    d.say(.Compose(at(), .Ways))
+    std.test.assert_eq("ways", rows(d), ["Just send", "Schedule message"])
+    d.say(.Compose(at(), .Picked(1)))
+    assert box_of(d) is .Some(b) && b.quiet
+    d.say(.Schedule(at(), .Hush))
+    d.say(.Schedule(at(), .Done { has_cmd: false }))
+    assert d.asked<tl.rpc.messages.SendMessage>() is .Some((_, q)) && q.schedule_date is .Some(_) && q.flags & tl.rpc.messages.SendMessage.SILENT == 0
+} }
+
+test "the menu of the button offers what the chat allows" { provide { parts.text.Shaper.Fixed } {
+    let d = opened(2)
+    let i = d.s.accounts[0].data.peers.find(person(2)) ?? 0
+    d.s.accounts[0].data.peers.items[i].about.seen = .Recently
+    d.say(.Compose(at(), .Ways))
+    std.test.assert_eq("hidden", rows(d), ["Send without sound", "Schedule message"])
+    d.say(.Compose(at(), .Away))
+    d.s.accounts[0].data.peers.items[i].about.seen = .Till(1798720000)
+    d.say(.Compose(at(), .Ways))
+    std.test.assert_eq("seen", rows(d), ["Send without sound", "Schedule message", "Send when online"])
+    d.say(.Compose(at(), .Picked(2)))
+    assert d.asked<tl.rpc.messages.SendMessage>() is .Some((_, q)) && q.schedule_date == .Some(data.UNTIL_ONLINE)
+    // To ourselves it is a reminder, and nobody would hear it.
+    let me = opened(2)
+    me.s.accounts[0].data.me = person(2)
+    me.say(.Compose(at(), .Ways))
+    std.test.assert_eq("me", rows(me), ["Set a reminder"])
+    // A bot is never online, and an empty field sends nothing.
+    d.s.accounts[0].data.peers.items[i].about.kind = .Bot
+    // The list of what goes out later has opened, and its field has no menu.
+    write(mut d, "in the list")
+    d.say(.Compose(at(), .Ways))
+    assert rows(d).is_empty()
+    d.say(.Chat(at(), .Unlist))
+    write(mut d, "again")
+    d.say(.Compose(at(), .Ways))
+    std.test.assert_eq("bot", rows(d), ["Send without sound", "Schedule message"])
+    let empty = opened(2)
+    for _ in 0.."Happy new year".len() { empty.say(.Compose(at(), .Field(.Key { key: .Backspace, mods: ui.Mods {} }))) }
+    empty.say(.Compose(at(), .Ways))
+    assert rows(empty).is_empty()
+} }
+
+test "a time that is not allowed stays in the box" { provide { parts.text.Shaper.Fixed } {
+    let d = opened(2)
+    d.say(.Compose(at(), .Ways))
+    d.say(.Compose(at(), .Picked(1)))
+    // The clock says 14:07:00. The next minute is the first one.
+    for text in ["", "x", "24:00", "9:60", "14:07", "0:00"] {
+        set(mut d, text)
+        d.say(.Schedule(at(), .Done { has_cmd: false }))
+        assert is_wrong(d) && time(d) == text
+    }
+    // A year from now is one second too late.
+    d.s.schedule.boxes[0].s.day = std.time.Date { year: 2027, month: 12, day: 31 }
+    set(mut d, "14:07")
+    d.say(.Schedule(at(), .Done { has_cmd: false }))
+    assert is_wrong(d) && d.asked<tl.rpc.messages.SendMessage>() is .None
+    // Cmd sends without a sound.
+    set(mut d, "14:06")
+    d.say(.Schedule(at(), .Done { has_cmd: true }))
+    assert d.asked<tl.rpc.messages.SendMessage>() is .Some((_, q)) && q.schedule_date == .Some(1830261960) && q.flags & tl.rpc.messages.SendMessage.SILENT != 0
+} }
+
+test "Escape leaves the words in the field" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened(2)
+    defer d.close()
+    d.say(.Compose(at(), .Ways))
+    d.say(.Compose(at(), .Picked(1)))
+    // Up in the field is an hour, and behind the colon ten minutes.
+    d.key(.Main, ui.engine.HOST_KEY_UP)
+    std.test.assert_eq("up", time(d), "14:27")
+    d.key(.Main, 27)
+    assert box_of(d) is .None && d.s.open[0].field.field.text.text == "Happy new year" && d.asked<tl.rpc.messages.SendMessage>() is .None
+} }
+
+test "only Premium repeats a message" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened(2)
+    defer d.close()
+    d.say(.Compose(at(), .Ways))
+    d.say(.Compose(at(), .Picked(1)))
+    d.say(.Schedule(at(), .Periods))
+    d.save(.Main, "schedule-repeat")
+    // Escape closes the list and not the box. The arrows go through it.
+    d.key(.Main, 27)
+    assert box_of(d) is .Some(b) && b.marked is .None
+    d.key(.Main, 13)
+    for _ in 0..3 { d.key(.Main, ui.engine.HOST_KEY_DOWN) }
+    d.key(.Main, ui.engine.HOST_KEY_UP)
+    d.key(.Main, 13)
+    std.test.assert_eq("note", last_note(d), "Subscribe to Telegram Premium to schedule repeating messages.")
+    let me = d.s.accounts[0].data.me
+    d.s.accounts[0].data.put_person(data.Peer { id: me, name: "Me", access_hash: 0, about: data.About { is_premium: true } })
+    d.say(.Schedule(at(), .Every(2)))
+    d.say(.Schedule(at(), .Hush))
+    std.test.assert_eq("bell", last_note(d), "Recipients will receive a silent notification.")
+    d.say(.Schedule(at(), .Done { has_cmd: false }))
+    assert d.asked<tl.rpc.messages.SendMessage>() is .Some((_, q)) && q.schedule_repeat_period == .Some(604800) && q.flags & tl.rpc.messages.SendMessage.SILENT != 0
+} }
+
+test "what counts as a time" {
+    for (text, want) in [("9:30", "9:30"), ("09:30", "9:30"), ("930", "9:30"), ("0930", "9:30"), ("9", "9:00"), ("23", "23:00"), (" 0:05 ", "0:05"), ("24", ""), ("9:3", ""), ("9:", ""), (":30", ""), ("1:2:3", ""), ("12345", ""), ("9:30 am", ""), ("٣", ""), ("é:30", "")] {
+        std.test.assert_eq(text, match time_of(text) { .Some(t) => clock(t.hour.to_u64(), t.minute.to_u64()), .None => "" }, want)
+    }
+}
+
+/// Any steps, in zones with and without a change of the clock: what stands in the box can always be sent.
+test "steps never leave what is allowed" (seed: u64) { provide { std.sys.SystemFs } {
+    let r = std.rand.seeded(seed)
+    let p = lng.Pack.english()
+    p.locale.zone = time.load_system(["Europe/Berlin", "America/New_York", "Asia/Kolkata", "Australia/Lord_Howe", "UTC"][r.below(5)])?
+    let now = (1700000000 + r.below(200000000)).to_i32()
+    let (from, to) = limits(p, now)
+    let b = Box { peer: person(2), day: p.locale.moment(from).date, month: parts.month.Month.of(p.locale.moment(from).date), time: ui.TextField {} }
+    b.set(p, now.to_i64() + FIRST)
+    for _ in 0..300 {
+        if r.below(20) == 0 { b.day = std.time.add_days(p.locale.moment(now.to_i64()).date, r.below(360).to_i64() + 1) }
+        b.time.selection.caret = r.below(b.time.value.len() + 1)
+        b.step(p, r.below(2) == 0, from, to)
+        let at = b.moment(p) ?? 0
+        assert at >= from && at <= to && b.month.first <= b.day
+    }
+    // One way all the time gets to the end, over every change of the clock.
+    for is_later in [true, false] {
+        for _ in 0..9000 {
+            b.time.selection.caret = 0
+            b.step(p, is_later, from, to)
+        }
+        let at = b.moment(p) ?? 0
+        assert if is_later { to - at < 60 } else { at - from < 60 }
+    }
+} }
+
+test "a click on the button with Cmd held sends without a sound, once" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    for held in [0u32, app.CMD] {
+        let d = opened(2)
+        defer d.close()
+        d.say(.Compose(at(), .Ways))
+        d.say(.Compose(at(), .Picked(1)))
+        let _ = d.turn()
+        let go = d.middle(.Main, box_id().child("buttons").child("go"))
+        assert go is .Some(_)
+        let (x, y) = go ?? (0, 0)
+        d.click(.Main, x, y, held)
+        assert box_of(d) is .None
+        let .Some((ticket, q)) = d.asked<tl.rpc.messages.SendMessage>() else { return std.test.fail_msg("nothing was sent") }
+        assert q.schedule_date is .Some(_)
+        std.test.assert_eq("quiet", q.flags & tl.rpc.messages.SendMessage.SILENT != 0, held == app.CMD)
+        d.done(ticket)
+        assert d.asked<tl.rpc.messages.SendMessage>() is .None
+    }
+} }

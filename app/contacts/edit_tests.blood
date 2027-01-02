@@ -1,0 +1,188 @@
+/// The box that changes a contact, and the end of one.
+namespace contacts
+
+const ANN: data.PeerId = data.PeerId.user(41)
+
+fn someone(first: str, last: str, phone: str, flags: u64 = tl.d.User.CONTACT) -> tl.User {
+    .User(tl.d.User { flags, id: 41, access_hash: .Some(287), first_name: .Some(tl.Str.of(first)), last_name: .Some(tl.Str.of(last)), phone: if phone.is_empty() { .None } else { .Some(tl.Str.of(phone)) } })
+}
+/// The page of somebody, with what the server says about them.
+fn page_of(who: tl.User, note: Option<tl.TextWithEntities>, needs_number: bool = false) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(2)
+    d.s.accounts[0].data.add_people([who.clone()], [])
+    d.say(.Profile(HERE, .Asked(data.Room.whole(ANN))))
+    assert d.answer { _q: tl.rpc.users.GetFullUser =>
+        let x = app.fake.full(41)
+        x.full_user.note = match note { .Some(t) => tl.Opt.of(t.clone()), .None => .None }
+        x.full_user.settings.flags = tl.PeerSettings.REPORT_SPAM | if needs_number { tl.PeerSettings.NEED_CONTACTS_EXCEPTION } else { 0 }
+        x
+    }
+    d
+}
+fn bold(text: str) -> tl.TextWithEntities { tl.TextWithEntities { text: tl.Str.of(text), entities: [.MessageEntityBold(tl.d.MessageEntityBold { offset: 0, length: 3 })] } }
+fn box_of(d: app.Drive) -> view Editing from { d } {
+    let assert .Some(x) = d.s.contacts.editing
+    x
+}
+fn updates(users: Vec<tl.User>) -> tl.Updates { .Updates(tl.d.Updates { updates: [], users: users.clone(), chats: [], date: 1_700_003_000, seq: 0 }) }
+fn names(mut d: app.Drive, first: str, last: str) needs { parts.text.Shaper } {
+    if move std.mem.replace(mut d.s.contacts.editing, .None) is .Some(x) { d.s.contacts.editing = .Some(Editing { first: filled(first), last: filled(last), ..x }) }
+    d.say(.Woke)
+}
+fn write_note(mut d: app.Drive, text: parts.text.Rich) {
+    let note = parts.writing.State {}
+    note.set(text)
+    if move std.mem.replace(mut d.s.contacts.editing, .None) is .Some(x) { d.s.contacts.editing = .Some(Editing { note: move note, ..x }) }
+}
+
+test "a contact gets another name, and the note stays" { provide { parts.text.Shaper.Fixed } {
+    let d = page_of(someone("Ann", "Lee", "12025550147"), .Some(bold("Met at sea")))
+    let all = chatlist.page_deeds(d.s.data(HERE), ANN)
+    assert all.contains(.EditContact) && !all.contains(.AddContact) && all[all.len() - 1] == .DeleteContact
+    tell(mut d, .Edit { peer: ANN })
+    assert box_of(d).first.value == "Ann" && box_of(d).last.value == "Lee" && box_of(d).note.text.text == "Met at sea"
+    names(mut d, " ", "")
+    tell(mut d, .Save)
+    assert box_of(d).is_wrong && d.asked<tl.rpc.contacts.AddContact>() is .None
+    names(mut d, " Anna ", "Lee")
+    tell(mut d, .Save)
+    tell(mut d, .Save)
+    assert d.answer { q: tl.rpc.contacts.AddContact =>
+        assert q.flags == 0 && q.note.get() is .None && q.id is .InputUser(u) && u.user_id == 41
+        assert q.first_name.shown() == "Anna" && q.last_name.shown() == "Lee" && q.phone.shown() == "12025550147"
+        updates([someone("Anna", "Lee", "12025550147")])
+    }
+    assert d.asked<tl.rpc.contacts.AddContact>() is .None && d.s.contacts.editing is .None && d.s.notes.all.is_empty()
+    assert d.s.data(HERE).name(ANN) == "Anna Lee" && d.s.data(HERE).note(ANN).text == "Met at sea" && !d.s.data(HERE).offers_report(ANN)
+} }
+
+test "the note goes out with its styles, and empty when it is deleted" { provide { parts.text.Shaper.Fixed } {
+    let d = page_of(someone("Ann", "", "12025550147"), .None)
+    tell(mut d, .Edit { peer: ANN, on_note: true })
+    write_note(mut d, parts.text.received("Met at sea", bold("Met at sea").entities))
+    tell(mut d, .Save)
+    assert d.answer { q: tl.rpc.contacts.AddContact =>
+        let assert .Some(t) = q.note.get()
+        assert t.text.shown() == "Met at sea" && t.entities.len() == 1 && t.entities[0] is .MessageEntityBold(_)
+        updates([])
+    }
+    assert d.s.data(HERE).note(ANN).marks.len() == 1
+    tell(mut d, .Edit { peer: ANN, on_note: true })
+    write_note(mut d, parts.text.Rich {})
+    tell(mut d, .Save)
+    assert d.answer { q: tl.rpc.contacts.AddContact =>
+        let assert .Some(t) = q.note.get()
+        assert t.text.shown() == "" && t.entities.is_empty()
+        updates([])
+    }
+    assert d.s.data(HERE).note(ANN).text == ""
+    // One that is too long does not go out.
+    tell(mut d, .Edit { peer: ANN })
+    let long = ""
+    for _ in 0..129 { long.push("a") }
+    write_note(mut d, parts.text.plain(long))
+    tell(mut d, .Save)
+    assert d.asked<tl.rpc.contacts.AddContact>() is .None && d.s.notes.all.len() == 1 && box_of(d).ticket == 0
+} }
+
+test "somebody becomes a contact" { provide { parts.text.Shaper.Fixed } {
+    let d = page_of(someone("Ann", "Lee", "", 0), .None, true)
+    let all = chatlist.page_deeds(d.s.data(HERE), ANN)
+    assert all.contains(.AddContact) && !all.contains(.EditContact) && !all.contains(.DeleteContact)
+    tell(mut d, .Edit { peer: ANN })
+    tell(mut d, .Save)
+    assert d.refuse<tl.rpc.contacts.AddContact>(420, "FLOOD_WAIT_600")
+    assert box_of(d).ticket == 0
+    tell(mut d, .Save)
+    assert d.answer { q: tl.rpc.contacts.AddContact =>
+        assert q.flags == tl.rpc.contacts.AddContact.ADD_PHONE_PRIVACY_EXCEPTION && q.phone.shown() == "" && q.note.get() is .None
+        updates([someone("Ann", "Lee", "")])
+    }
+    assert d.s.contacts.editing is .None && d.s.data(HERE).about(ANN).is_contact
+    tell(mut d, .Edit { peer: ANN })
+    tell(mut d, .Share)
+    tell(mut d, .Save)
+    assert d.answer { q: tl.rpc.contacts.AddContact =>
+        assert q.flags == 0
+        updates([])
+    }
+} }
+
+test "a contact is deleted after a question" { provide { parts.text.Shaper.Fixed } {
+    let d = page_of(someone("Ann", "Lee", "12025550147"), .None)
+    tell(mut d, .Edit { peer: ANN })
+    tell(mut d, .Delete(ANN))
+    tell(mut d, .Leave(false))
+    // Back in the box.
+    assert box_of(d).peer == ANN && d.asked<tl.rpc.contacts.DeleteContacts>() is .None
+    tell(mut d, .Delete(ANN))
+    tell(mut d, .Leave(true))
+    assert d.s.contacts.editing is .None && d.s.contacts.leaving is .None
+    assert d.answer { q: tl.rpc.contacts.DeleteContacts =>
+        assert q.id.len() == 1 && q.id[0] is .InputUser(u) && u.user_id == 41
+        updates([someone("Ann", "Lee", "", 0)])
+    }
+    assert !d.s.data(HERE).about(ANN).is_contact
+} }
+
+test "bots, oneself and people who are gone have no such rows" { provide { parts.text.Shaper.Fixed } {
+    for flags in [tl.d.User.BOT, tl.d.User.DELETED, tl.d.User.SELF] {
+        let d = app.Drive.with_chats(1)
+        d.s.accounts[0].data.add_people([someone("Ann", "", "", flags)], [])
+        let all = chatlist.page_deeds(d.s.data(HERE), ANN)
+        assert !all.contains(.AddContact) && !all.contains(.EditContact)
+        tell(mut d, .Edit { peer: ANN })
+        assert d.s.contacts.editing is .None
+    }
+} }
+
+test "with the mouse and keys, from the note on the page" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = page_of(someone("Ann", "Lee", "12025550147"), .Some(bold("Met at sea, likes long walks and does not eat fish")), true)
+    defer d.close()
+    let _ = d.turn()
+    d.save(.Main, "page-with-note")
+    let details = profile.page_id(false).index(1).child("page").child("middle").child("all").child("details")
+    assert d.press(.Main, details.child("note").child("edit"))
+    for _ in 0..3 { let _ = d.turn() }
+    assert box_of(d).note.focus
+    d.typed(.Main, "!")
+    assert box_of(d).note.text.text.ends_with("fish!")
+    d.save(.Main, "edit")
+    d.light()
+    let _ = d.turn()
+    d.save(.Main, "edit-light")
+    d.key(.Main, 0x61, app.CMD)
+    d.key(.Main, 0x69, app.CMD)
+    assert box_of(d).note.text.marks.any({ m => m.kind == .Italic })
+    // Enter in the note saves.
+    d.key(.Main, 13)
+    assert d.answer { q: tl.rpc.contacts.AddContact =>
+        assert q.note.get().is_some()
+        updates([])
+    }
+    assert d.s.contacts.editing is .None
+    tell(mut d, .Edit { peer: ANN })
+    for _ in 0..3 { let _ = d.turn() }
+    // The last name is what most people change.
+    d.typed(.Main, "s")
+    assert box_of(d).last.value == "Lees" && !box_of(d).note.focus
+    for _ in 0..70 { d.typed(.Main, "é") }
+    assert folders.letters(box_of(d).last.value) == 64
+    assert d.press(.Main, edit_panel().child("buttons").child("delete"))
+    let _ = d.turn()
+    d.save(.Main, "delete")
+    d.key(.Main, 27)
+    assert d.s.contacts.leaving is .None && d.s.contacts.editing is .Some(_)
+    d.key(.Main, 27)
+    assert d.s.contacts.editing is .None
+} }
+
+test "the box of somebody whose number is hidden" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = page_of(someone("Wolfeschlegelsteinhausenbergerdorff", "", "", 0), .None, true)
+    defer d.close()
+    tell(mut d, .Edit { peer: ANN })
+    let _ = d.turn()
+    d.save(.Main, "add-hidden")
+    assert d.press(.Main, edit_panel().child("buttons").child("save"))
+    assert d.asked<tl.rpc.contacts.AddContact>().is_some()
+} }

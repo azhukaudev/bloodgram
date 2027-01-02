@@ -1,0 +1,96 @@
+/// An e-mail for the codes, when the server demands one (intro/intro_email.cpp), and the code that proves it
+/// (`CodeWidget::isEmailVerification`).
+namespace intro
+
+pub enum EmailThen {
+    Sent(net.For<tl.account.SentEmailCode>)
+    Verified(net.For<tl.account.EmailVerified>)
+}
+
+fn email_id() -> ui.Id { page().child("email").child("typed") }
+
+fn Code.purpose(c: Code) -> tl.EmailVerifyPurpose { .EmailVerifyPurposeLoginSetup(tl.d.EmailVerifyPurposeLoginSetup { phone_number: tl.Str.of(c.phone), phone_code_hash: c.hash.clone() }) }
+
+/// `EmailWidget::submit`
+fn State.send_email(mut s: State, mut out: app.Out) {
+    if s.asked != 0 || s.user.is_some() { return }
+    let email = s.email.value.trim()
+    if email.is_empty() { return out.focus(.Main, email_id()) }
+    // The original lets a flood pass by itself here.
+    s.wait_for(out.ask(tl.rpc.account.SendVerifyEmailCode { purpose: s.code.purpose(), email: tl.Str.of(email) }) { f => .Intro(.Email(.Sent(f))) }, mut out)
+}
+
+fn State.got_email(mut s: State, all: Vec<app.Account>, then: EmailThen, a: net.Answer, mut out: app.Out) {
+    s.answered(mut out)
+    match then {
+        .Sent(f) => match move try a.read(f) {
+            .Ok(x) => {
+                s.code = Code { phone: s.code.phone.clone(), hash: s.code.hash.clone(), is_setup: true, way: .Email(x.email_pattern.shown()), length: std.num.clamp(x.length, 1, DIGITS_MAX).to_u64() }
+                s.go(.Code, mut out)
+            },
+            .Err(e) => match e.what {
+                "PHONE_NUMBER_INVALID" | "PHONE_CODE_EXPIRED" | "PHONE_NUMBER_BANNED" | "EMAIL_HASH_EXPIRED" => s.back_to_number(e, mut out),
+                _ => {
+                    s.wrong = match e.what {
+                        "EMAIL_NOT_ALLOWED" => .Some(.Phrase(lng.settings_error_email_not_alowed)),
+                        "EMAIL_INVALID" => .Some(.Phrase(lng.cloud_password_bad_email)),
+                        _ => told(e),
+                    }
+                    s.email.select(0, s.email.value.len())
+                    out.focus(.Main, email_id())
+                },
+            },
+        },
+        // `CodeWidget::emailVerifyDone`
+        .Verified(f) => match move try a.read(f) {
+            .Ok(.EmailVerifiedLogin(x)) => {
+                // Behind the code that comes now is the number, not the e-mail.
+                let phone = s.code.phone.clone()
+                if x.sent_code is .SentCode(_) { while s.step() == .Code || s.step() == .Email { let _ = s.steps.pop() catch { NotFound { .. } => break } } }
+                s.sent(all, x.sent_code, phone, mut out)
+            },
+            .Ok(.EmailVerified(_)) => s.bad_code(.Server(app.SERVER_ERROR), mut out),
+            .Err(e) => match e.what {
+                "SESSION_PASSWORD_NEEDED" => s.ask_password(mut out),
+                "CODE_INVALID" => s.bad_code(.Phrase(lng.bad_code), mut out),
+                _ => s.code_failed(e, mut out),
+            },
+        },
+    }
+}
+
+/// What the server says to a number: a code is on its way, an e-mail is needed first, or the person is in.
+fn State.sent(mut s: State, all: Vec<app.Account>, answer: tl.auth.SentCode, phone: str, mut out: app.Out) {
+    match answer {
+        .SentCode(x) => {
+            s.drop_code(mut out)
+            s.code = Code { phone: phone.clone(), hash: x.phone_code_hash.clone() }
+            if x.r#type is .SentCodeTypeSetUpEmailRequired(_) { return s.go(.Email, mut out) }
+            s.code.fill(x)
+            s.call_in(x, mut out)
+            s.go(.Code, mut out)
+        },
+        .SentCodeSuccess(x) => s.finish(all, x.authorization, mut out),
+        // The original only logs this: it sells no codes.
+        _ => {},
+    }
+}
+
+fn email(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let t = a.look.colors()
+    let p = a.pack
+    title(lng.intro_email_setup_title.now(p), a, mut v)
+    v.text_box("about", lng.settings_cloud_login_email_about.now(p), .Fixed(WIDTH), .Hug, v.style(centered(13.0, ui.FACE_REGULAR, t.muted)))
+    v.col("email", ui.Box { w: .Fixed(WIDTH), h: .Hug, gap: 8.0 }) { mut v =>
+        line("typed", lng.settings_cloud_login_email_placeholder.now(p), s.email, a, mut v) { move x => .Intro(at, .Email(move x)) }
+        v.on_key(.Enter, ui.Mods {}, .Intro(at, .Next))
+        wrong(s, a, mut v)
+        main_button(s, a, at, lng.intro_next.now(p), mut v)
+    }
+}
+
+/// The field of a page.
+fn line(key: str, label: str, f: ui.TextField, a: app.State, mut v: ui.View<app.Msg>, send: |move ui.FieldChange| -> app.Msg) {
+    let look = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), bg: .Some(a.look.colors().surface), radius: 6.0, pad: ui.Insets.xy(12.0, 0.0), focus_for: v.scope_id().child(key) })
+    v.text_field(key, label, f, ui.FieldSpec { h: .Fixed(FIELD), style: look }) { move x => send(move x) }
+}

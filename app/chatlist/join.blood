@@ -1,0 +1,58 @@
+/// Joining a group or a channel that is not ours yet: `Filler::addJoinChat`, `ApiWrap::joinChannel`.
+/// Still to come: the bot that some groups ask to look at a person first (M5), and channels like this one.
+namespace chatlist
+
+@derive(Copy) struct Joining { account: u64, peer: data.PeerId }
+
+/// `kJoinErrorDuration`
+const JOIN_NOTE: u64 = 5000
+/// `kInitTimer`
+const FOLDER_NOTE: u64 = 3000
+
+fn State.join(mut s: State, d: data.Store, peer: data.PeerId, mut out: app.Out) {
+    let me = out.at.account
+    if d.about(peer).is_in() || s.joining.any({ x => x.account == me && x.peer == peer }) { return }
+    s.joining.push(Joining { account: me, peer })
+    let _ = out.ask(tl.rpc.channels.JoinChannel { channel: d.input_channel(peer) }) { f => .Chatlist(.Joined(f, peer)) }
+}
+fn State.joined(mut s: State, mut d: data.Store, peer: data.PeerId, move x: Result<tl.messages.ChatInviteJoinResult, net.Error>, pack: lng.Pack, mut out: app.Out) {
+    let me = out.at.account
+    s.joining.retain({ x => x.account != me || x.peer != peer })
+    match move x {
+        .Ok(.ChatInviteJoinResultOk(x)) => {
+            d.apply(x.updates, mut out)
+            offer_folder(d, peer, pack, mut out)
+        },
+        .Ok(.ChatInviteJoinResultWebView(_)) => links.refuse(pack, mut out),
+        .Err(e) => {
+            let is_channel = d.about(peer).kind == .Channel
+            let text = match e.what {
+                "CHANNELS_TOO_MUCH" => {
+                    s.full = .Groups
+                    return
+                },
+                "INVITE_REQUEST_SENT" => if is_channel { lng.group_request_sent_channel } else { lng.group_request_sent },
+                "CHANNEL_PRIVATE" | "CHANNEL_PUBLIC_GROUP_NA" | "USER_BANNED_IN_CHANNEL" => if is_channel { lng.channel_not_accessible } else { lng.group_not_accessible },
+                "USERS_TOO_MUCH" => lng.group_full,
+                _ => return,
+            }
+            out.note_with(app.Note { text: words(pack, text), ms: JOIN_NOTE })
+        },
+    }
+}
+
+/// `SelfForwardsTagger::showChannelFilterToast`: only for a chat that is open.
+fn offer_folder(d: data.Store, peer: data.PeerId, pack: lng.Pack, mut out: app.Out) {
+    if d.folders.all.len() < 2 || !d.watched.contains(peer) { return }
+    let text = if d.about(peer).kind == .Channel { lng.add_channel_to_filter_selector } else { lng.add_group_to_filter_selector }
+    out.note_with(app.Note { text: words(pack, text), key: "folder", ms: FOLDER_NOTE, button: .Some((words(pack, lng.filters_menu_add), .Chatlist(out.at, .Filing { peer }))) })
+}
+
+/// `ChannelsLimitBox`, without the list of those that one could leave.
+fn too_many(d: data.Store, pack: lng.Pack) -> str {
+    let (most, more) = (d.config.int("channels_limit_default", 500), d.config.int("channels_limit_premium", 1000))
+    let is_premium = d.about(d.me).is_premium
+    let first = lng.ChannelsLimit1 { count: lng.Count.of(if is_premium { more } else { most }) }.now(pack)
+    let second = if is_premium { words(pack, lng.channels_limit2_final) } else { lng.ChannelsLimit2 { count: lng.Count.of(more) }.now(pack) }
+    "$first $second".replace("**", "")
+}

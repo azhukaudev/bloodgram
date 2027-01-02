@@ -1,0 +1,341 @@
+/// Files, frames, sound and encoders are compared with the original in native.proof. Here: sources that Blood
+/// feeds, and what callers can get wrong.
+namespace native.media
+
+const FILE: str = "pkg/native/proof/fixtures/media/turned.mp4"
+const OPEN: OpenOptions = OpenOptions { plain: false, ignore_edit_list: false, seekable: true }
+
+/// What a reader waits for: `amount` bytes from `offset`.
+@derive(Copy)
+struct Want { offset: i64, amount: i32 }
+
+/// Called by FFmpeg inside a read, so it only passes the wish on.
+fn want(token: u64, offset: i64, amount: i32) {
+    let sink = std.hot.box_take<std.sync.Sink<Want>>(token)
+    let _ = sink.try_send(Want { offset, amount })
+    std.hot.box_put(token, move sink)
+}
+
+/// All packets of a file that arrives on demand, one thread reading and one giving. After `limit` pieces the
+/// source stops, as when the user closes the player.
+fn load(data: [u8], limit: u64) -> str needs { Sys, std.tasks.Tasks } {
+    let wants = std.sync.Channel.new<Want>(0)
+    let token = match move std.hot.try_box_new_shared(wants.sink()) {
+        .Ok(token) => token
+        .Err(sink) => {
+            std.sync.Sink.release(move sink)
+            0
+        }
+    }
+    let source = Source.remote(Sys.remote(data.len.to_i64(), 1, token, want))
+    let line = scope {
+        let reader = fork {
+            let line = read_all(source) catch { MediaError { code } => "not opened, $code" }
+            std.sync.Sink.release(std.hot.box_into_inner<std.sync.Sink<Want>>(token))
+            line
+        }
+        let given: u64 = 0
+        loop {
+            let w = wants.recv() catch { std.sync.ChannelClosed => break }
+            if given == limit {
+                source.stop()
+            } else {
+                let from = w.offset.to_u64()
+                assert source.give(data[from..from + w.amount.to_u64()])
+                given += 1
+            }
+        }
+        std.tasks.Task.join_ok(move reader)
+    }
+    source.free()
+    std.sync.Channel.release(move wants)
+    line
+}
+
+fn read_all(source: Source) -> str needs { Sys } fails { MediaError } {
+    let input = Input.open(source, OPEN)?
+    defer input.free()
+    input.find_info()?
+    let sum: u64 = 0
+    let count: u64 = 0
+    loop {
+        let packet = input.read() catch { MediaError { code } => return "${input.streams} streams, $count packets, $sum, end $code" }
+        for b in packet.bytes() { sum = (sum * 31 + b.to_u64()) % 1000000007 }
+        count += 1
+        packet.free()
+    }
+}
+
+test "a file that Blood feeds gives the same packets as one in memory" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, Sys } {
+        let data = std.sys.Fs.read(FILE)?
+        let source = Source.bytes(data)
+        let want_line = read_all(source)?
+        source.free()
+        let file = Source.file(FILE)?
+        assert read_all(file)? == want_line
+        file.free()
+        assert load(data, std.u64.MAX) == want_line
+        assert want_line.starts_with("2 streams, 5")
+    }
+}
+
+test "a stopped source ends the reading with an error" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, Sys } {
+        let data = std.sys.Fs.read(FILE)?
+        assert load(data, 0) == "not opened, $EXTERNAL"
+        assert load(data, 5).ends_with("end $EXTERNAL")
+    }
+}
+
+/// Made by a stranger, 30 KB each: the first lets FFmpeg jump around and never gives a packet, the second gives the same 8000 bytes 3000 times.
+const ENDLESS: str = "pkg/native/media/fixtures/endless.mp4"
+const CIRCLE: str = "pkg/native/media/fixtures/circle.mp4"
+test "a file that leads its reader around in a circle ends with an error, and so does all that comes later" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, Sys } {
+        for path in [ENDLESS, CIRCLE] {
+            let data = std.sys.Fs.read(path)?
+            assert load(data, std.u64.MAX).ends_with("$EXTERNAL")
+            for source in [Source.bytes(data), Source.file(path)?] {
+                // Whoever opens it again gets the same.
+                for _ in 0..2 {
+                    let input = Input.open(source, OPEN)?
+                    assert (try input.find_info()).is_ok() == (path == CIRCLE)
+                    let count: u64 = 0
+                    let why: i32 = 0
+                    while why == 0 { match try input.read() {
+                        .Ok(p) => {
+                            p.free()
+                            count += 1
+                        },
+                        .Err(e) => why = e.code,
+                    } }
+                    assert why == EXTERNAL && (count > 0) == (path == CIRCLE)
+                    assert (try input.seek(-1, 0, SEEK_BACKWARD)).is_err() && (try input.rewind(0)).is_err() && (try input.read()).is_err()
+                    input.free()
+                }
+                source.free()
+            }
+        }
+    }
+}
+
+test "in a good file with its index at the end a person may search for long, and one second may play for an hour" {
+    provide { std.sys.SystemFs, Sys } {
+        let source = Source.file(FILE)?
+        let input = Input.open(source, OPEN)?
+        input.find_info()?
+        let film = input.best(VIDEO) ?? -1
+        let first = input.read()?
+        let (size, pts) = (first.info.size, first.info.pts)
+        first.free()
+        for i in 0..20_000 {
+            input.seek(film, if i % 2 == 0 { 100_000 } else { 0 }, SEEK_BACKWARD)?
+            let p = input.read()?
+            p.free()
+        }
+        let count: u64 = 0
+        for _ in 0..3600 {
+            input.rewind(film)?
+            let p = input.read()?
+            assert p.info.size == size && p.info.pts == pts
+            loop {
+                p.free()
+                count += 1
+                p = input.read() catch { MediaError { code } => {
+                    assert code == END
+                    break
+                } }
+            }
+        }
+        assert count % 3600 == 0 && count / 3600 > 50
+        input.free()
+        source.free()
+    }
+}
+
+test "one reader of a file is stopped, and the other goes on" {
+    provide { std.sys.SystemFs, Sys } {
+        for from in [Source.file(FILE)?, Source.bytes(std.sys.Fs.read(FILE)?)] {
+            let (one, other) = (from.share(), from.share())
+            from.free()
+            let (a, b) = (Input.open(one, OPEN)?, Input.open(other, OPEN)?)
+            a.find_info()?
+            b.find_info()?
+            one.stop()
+            let .Err(e) = try a.read() else { assert false; return }
+            assert e.code == EXTERNAL && (try Input.open(one, OPEN)).is_err()
+            b.read()?.free()
+            let again = Input.open(other, OPEN)?
+            again.free()
+            a.free()
+            b.free()
+            one.free()
+            other.free()
+        }
+    }
+}
+
+test "freed handles and wrong ones are refused" {
+    provide { std.sys.SystemFs, Sys } {
+        let source = Source.file(FILE)?
+        let input = Input.open(source, OPEN)?
+        source.free()
+        input.find_info()?
+        assert (try Input.open(source, OPEN)).is_err()
+        let index = input.best(VIDEO) ?? -1
+        let .Some(info) = input.stream(index) else {
+            assert false
+            return
+        }
+        assert info.rotation == 270 && info.width == 98 && info.height == 54 && info.codec == H264
+        assert (input.stream(9)).is_none() && (input.stream(-1)).is_none()
+        let decoder = Decoder.new(input, index, DecoderOptions { hw: false, threads: .None, max_area: 0 })?
+        let small = try Decoder.new(input, index, DecoderOptions { hw: false, threads: .None, max_area: 0 })
+        assert small.is_ok()
+        let packet = input.read()?
+        packet.free()
+        assert (try decoder.send(packet)).is_err()
+        input.free()
+        assert (try input.read()).is_err()
+        decoder.free()
+        assert (try decoder.receive()).is_err()
+        assert (try Frame.picture(4, 4, [0u32, 0, 0])).is_err()
+        assert (try Frame.sound(S16, 48000, 2, [1u8, 2, 3])).is_err()
+        assert (try Source.file("pkg/native/no such file")).is_err()
+    }
+}
+
+test "errors have FFmpeg's words, and its warnings are kept" {
+    provide { Sys } {
+        assert MediaError { code: END }.text() == "End of file"
+        assert MediaError { code: AGAIN }.text() == "Resource temporarily unavailable"
+        assert rescale(std.i64.MAX, 3, 9, .Down) == std.i64.MAX / 3
+        start_log(true)
+        let source = Source.bytes(std.bytes.of_str("not a media file at all, only text\n"))
+        let opened = try Input.open(source, OPEN)
+        source.free()
+        assert opened.is_err()
+        start_log(false)
+        assert logged().len() == 0
+        assert (try Output.memory("no such format")).is_err()
+    }
+}
+
+/// A picture of 96x64: red and green above, blue and white below.
+const CORNERS: str = "pkg/native/media/fixtures/corners.mp4"
+/// The same in ten bits with the colours of a phone's HDR.
+const CORNERS_HLG: str = "pkg/native/media/fixtures/corners_hlg.mp4"
+
+/// The first picture of a file. The caller frees it.
+fn first_frame(path: str, hw: bool) -> Frame needs { Sys } fails { MediaError } {
+    let source = Source.file(path) catch { std.NotFound => fail MediaError { code: EXTERNAL } }
+    defer source.free()
+    let input = Input.open(source, OPEN)?
+    defer input.free()
+    input.find_info()?
+    let index = input.best(VIDEO) ?? -1
+    let decoder = Decoder.new(input, index, DecoderOptions { hw, threads: .None, max_area: 0 })?
+    defer decoder.free()
+    loop {
+        let packet = input.read() catch { MediaError { .. } => break }
+        defer packet.free()
+        if packet.info.stream != index { continue }
+        decoder.send(packet)?
+        if (try decoder.receive()) is .Ok(frame) { return frame }
+    }
+    decoder.finish()?
+    decoder.receive()?
+}
+
+/// The names of the colours in the middle of the four quarters: top left, top right, bottom left, bottom right.
+/// `far` is how much a channel may miss.
+fn quarters(s: Surface, far: u32) -> str needs { Sys } {
+    let pixels = s.pixels()
+    let w = s.width.to_u64()
+    let h = s.height.to_u64()
+    let out = ""
+    for at in [(1u64, 1u64), (3, 1), (1, 3), (3, 3)] {
+        let c = pixels[h * at.1 / 4 * w + w * at.0 / 4]
+        let name = "?"
+        for i in 0..4 {
+            let known = [0xffff0000u32, 0xff00ff00, 0xff0000ff, 0xffffffff][i]
+            let near = true
+            for shift in [0u32, 8, 16, 24] {
+                let a = c >> shift & 255
+                let b = known >> shift & 255
+                if std.num.max(a, b) - std.num.min(a, b) > far { near = false }
+            }
+            if near { name = "RGBW"[i..i + 1] }
+        }
+        out.push(name)
+    }
+    out
+}
+
+test "a video picture comes out in the size asked for, the right way up and in its colours" (seed: u64) {
+    provide { Sys } {
+        let random = std.rand.seeded(seed)
+        for hw in [false, true] {
+            let frame = first_frame(CORNERS, hw)?
+            defer frame.free()
+            assert (frame.info.hw == 1) == hw
+            let presenter = Presenter.new()
+            defer presenter.free()
+            for want in [(0i32, "RGBW"), (90, "BRWG"), (180, "WBGR"), (270, "GWRB")] {
+                let w = 16 + random.below(400).to_i32()
+                let h = 16 + random.below(400).to_i32()
+                let s = presenter.run(frame, w, h, want.0)?
+                defer s.free()
+                assert s.pixels().len() == (w * h).to_u64()
+                let got = quarters(s, 6)
+                if got != want.1 { dbg("hw $hw ${w}x$h ${want.0}: $got") }
+                assert got == want.1
+            }
+        }
+    }
+}
+
+test "the HDR of a phone is not pale" {
+    provide { Sys } {
+        let frame = first_frame(CORNERS_HLG, true)?
+        defer frame.free()
+        assert frame.info.hw == 1
+        let presenter = Presenter.new()
+        defer presenter.free()
+        let s = presenter.run(frame, 96, 64, 0)?
+        defer s.free()
+        let pixels = s.pixels()
+        let red = pixels[16 * 96 + 24]
+        let white = pixels[48 * 96 + 72]
+        // With the primaries left alone it is 181, 68, 33. White is three quarters of the range in this kind of HDR.
+        assert red >> 16 & 255 > 210 && red >> 8 & 255 < 40 && red & 255 < 40
+        assert white >> 8 & 255 > 186 && white >> 8 & 255 < 198
+    }
+}
+
+test "a surface keeps its picture until it is freed, and wrong wishes are refused" {
+    provide { Sys } {
+        let frame = first_frame(CORNERS, true)?
+        let presenter = Presenter.new()
+        let first = presenter.run(frame, 48, 32, 0)?
+        for _ in 0..20 {
+            let next = presenter.run(frame, 48, 32, 180)?
+            assert next.pixel_buffer() != first.pixel_buffer()
+            next.free()
+        }
+        assert quarters(first, 6) == "RGBW"
+        for wrong in [(0i32, 32i32, 0i32), (48, -1, 0), (16385, 32, 0), (48, 32, 45)] {
+            assert (try presenter.run(frame, wrong.0, wrong.1, wrong.2)).is_err()
+        }
+        let sound = Frame.sound(S16, 48000, 2, [1u8, 2, 3, 4])?
+        assert (try presenter.run(sound, 48, 32, 0)).is_err()
+        sound.free()
+        frame.free()
+        assert (try presenter.run(frame, 48, 32, 0)).is_err()
+        presenter.free()
+        assert quarters(first, 6) == "RGBW"
+        first.free()
+        assert first.pixel_buffer() == 0 && first.pixels().len() == 0
+    }
+}

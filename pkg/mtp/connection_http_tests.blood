@@ -1,0 +1,205 @@
+/// fixtures/http.txt holds what the original does with the same proxies and servers, see fixtures/http.cpp.
+namespace mtp
+
+/// The sockets of one connection. `tunnels` has one for each socket that was opened, in this order.
+struct HttpWorld { http: HttpConnection, proxy: ProxyData, to: std.sys.SocketAddr, tunnels: Vec<Socks5>, said: Vec<str>, last_body: Vec<u8> }
+
+fn HttpWorld.new(proxy: ProxyData, to: std.sys.SocketAddr) -> HttpWorld needs { std.sys.Random } {
+    HttpWorld { http: HttpConnection.new(to, proxy, "en-XX", false), proxy: proxy.clone(), to, tunnels: [], said: [], last_body: [] }
+}
+
+/// Does what the connection wants from its sockets, and writes down what the server sees.
+fn HttpWorld.settle(mut w: HttpWorld) {
+    while w.http.next_op() is .Some(op) {
+        match op {
+            .Open { lane } => {
+                w.said.push("open $lane")
+                w.tunnels.push(Socks5.new(w.proxy, w.to))
+                if w.proxy.kind == .Http { w.http.lane_opened(lane) } else { w.said.push("in $lane ${show(w.tunnels[lane - 1].hello())}") }
+            },
+            .Send { lane, data } => {
+                let end = std.bytes.find(data, 0, data.len(), std.bytes.of_str("\r\n\r\n"))
+                w.last_body = data[end + 4..data.len()].to_vec()
+                w.said.push("request $lane ${w.last_body.len()}")
+                for line in (text_of(data[0..end])).lines() { w.said.push("| $line") }
+            },
+            .Close { .. } => {},
+        }
+    }
+    while w.http.next_event() is .Some(e) {
+        match e {
+            .Connected => w.said.push("connected"),
+            .Error { code } => w.said.push("error $code"),
+            .ReceivedData { packet } => {
+                w.said.push("packet ${packet.len()}")
+                w.said.push("wait ${if w.http.needs_wait() { "1" } else { "0" }}")
+            },
+            .ReceivedSome => w.said.push("some"),
+        }
+    }
+}
+
+fn text_of(d: [u8]) -> str { (try std.text.from_utf8_slice(d)).ok() ?? "no text" }
+
+fn HttpWorld.feed(mut w: HttpWorld, lane: u64, d: [u8]) needs { std.sys.Clock, std.sys.Random } {
+    if w.proxy.kind == .Http || w.tunnels[lane - 1].is_open() { return w.http.feed(lane, d) }
+    let answer = w.tunnels[lane - 1].feed(d)
+    if !answer.is_empty() { w.said.push("in $lane ${show(answer)}") }
+    if w.tunnels[lane - 1].is_failed() { w.http.lane_closed(lane) }
+    if w.tunnels[lane - 1].is_open() {
+        w.http.lane_opened(lane)
+        let rest = w.tunnels[lane - 1].take_rest()
+        if !rest.is_empty() { w.http.feed(lane, rest) }
+    }
+}
+
+/// The same in pieces of `size` bytes.
+fn HttpWorld.feed_pieces(mut w: HttpWorld, lane: u64, d: [u8], size: u64) needs { std.sys.Clock, std.sys.Random } {
+    let at: u64 = 0
+    while at < d.len() {
+        let n = std.num.min(size, d.len() - at)
+        w.feed(lane, d[at..at + n])
+        at += n
+    }
+}
+
+/// The answer to a fake `req_pq` with this body.
+fn pq_answer(body: [u8]) -> Vec<u8> {
+    let d = Vec.new<u8>()
+    d.push_u64_le(0)
+    d.push_u64_le(0x60000000_00000001)
+    d.push_u32_le(64)
+    d.push_u32_le(0x05162463)
+    d.push_bytes(body[24..40])
+    for _ in 0..16 { d.push('s') }
+    d.push_bytes([8u8, 0x17, 0xed, 0x48, 0x94, 0x1a, 0x08, 0xf9, 0x81, 0, 0, 0, 0x15, 0xc4, 0xb5, 0x1c, 1, 0, 0, 0])
+    for _ in 0..8 { d.push('f') }
+    let r = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${d.len()}\r\n\r\n")
+    r.push_bytes(d)
+    r
+}
+
+fn replay_http(piece: u64) needs { std.sys.Fs, std.sys.Clock, Uptime, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
+    let lines = std.sys.Fs.read_text("pkg/mtp/fixtures/http.txt")?.lines()
+    let u = UnixTime.new(5)
+    defer { UnixTime.release(move u) }
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < lines.len() {
+        let f = lines[at].split(" ")
+        assert f[0] == "case"
+        count += 1
+        at += 1
+        let proxy = ProxyData {
+            kind: if f[3] == "http" { .Http } else { .Socks5 }, host: std.bytes.of_str("127.0.0.1"), port: 1,
+            user: if f[4] == "-" { [] } else { hex(f[4])? }, password: if f[5] == "-" { [] } else { hex(f[5])? },
+        }
+        let draws = script(number(f[2])?, [])
+        defer { Shared.release_mutex(move draws) }
+        provide { Replay(draws.share()) } {
+            let start = lines[at].split(" ")
+            assert start[1] == "start"
+            let w = HttpWorld.new(proxy, std.sys.SocketAddr.parse_ip(start[2], FORCE_HTTP_PORT)?)
+            while at < lines.len() && !lines[at].starts_with("case ") {
+                let from = at
+                let g = lines[at].split(" ")
+                assert g[0] == ">"
+                at += 1
+                let expected = Vec.new<str>()
+                while at < lines.len() && !(lines[at].starts_with("case ") || lines[at].starts_with("> ")) {
+                    expected.push(lines[at].clone())
+                    // Of its own random numbers Qt tells only the hash.
+                    if lines[at].contains("cnonce=\"") {
+                        let i = lines[at].find("cnonce=\"")? + 8
+                        let cnonce = hex(lines[at][i..i + 32])?
+                        Shared.with_mutex(draws, { mut d => d.first.push(cnonce.clone()) })
+                    }
+                    at += 1
+                }
+                match g[1] {
+                    "start" => w.http.start(u),
+                    "send" => w.http.send_data(Vec.filled<u8>(number(g[2])?, 0)),
+                    "out" => w.feed_pieces(number(g[2])?, hex(g[3])?, piece),
+                    "pq" => w.feed_pieces(number(g[2])?, pq_answer(w.last_body), piece),
+                    "close" => w.http.lane_closed(number(g[2])?),
+                    _ => std.test.fail_msg("what is ${lines[from]}"),
+                }
+                w.settle()
+                // Telegram's test data centre writes two spaces before the status. Qt gives up on it, we do not.
+                if f[1] == "two-spaces" && expected == ["error -499"] { expected = ["packet 40", "wait 1"] }
+                same("${f[1]}, line ${from + 1}: ${g[1]}", std.text.join(std.mem.replace(mut w.said, Vec.new<str>()), "\n"), std.text.join(expected, "\n"))
+            }
+        }
+    }
+    assert count == 42
+}
+
+test "http: as the original over proxies" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, Mach, MacUptime } {
+        replay_http(65536)?
+        replay_http(1)?
+        replay_http(7)?
+    }
+}
+
+test "http: a packed answer" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let body = std.bytes.of_str("a packet of 20 bytes")
+        let packed = std.compress.deflate.deflate_zlib(body)
+        let d = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: ${packed.len()}\r\n\r\n")
+        d.push_bytes(packed)
+        let r = HttpReply {}
+        assert r.feed(d, false) == .Done && r.unpacked() == .Some(body)
+    }
+}
+
+test "socks5: an IPv6 address, and bytes of the server behind the answer" {
+    let s = Socks5.new(ProxyData { kind: .Socks5 }, std.sys.SocketAddr.parse_ip("2001:67c:4e8:f002::a", 443)?)
+    assert s.hello() == [5, 1, 0]
+    same("request", show(s.feed([5u8, 0])), "050100042001067c04e8f002000000000000000a01bb")
+    assert s.feed([5u8, 0, 0, 1, 1, 2, 3, 4, 0, 80, 7, 8, 9]).is_empty() && s.is_open()
+    assert s.take_rest() == [7, 8, 9]
+}
+
+fn replay_tunnels(piece: u64) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
+    let count: u64 = 0
+    for line in std.sys.Fs.read_text("pkg/mtp/fixtures/tunnel.txt")?.trim().lines() {
+        count += 1
+        let f = line.split(" ")
+        let to = std.sys.SocketAddr.parse_ip(f[1], 443) catch { _ => fail std.NotFound {} }
+        let .Some(t) = Tunnel.new(ProxyData { kind: .Http }, to) else { fail std.NotFound {} }
+        let said = text_of(t.hello())
+        // Qt asks once more after a "forbidden", for no reason. And it forgets the brackets of IPv6.
+        let theirs = text_of(hex(f[3])?)
+        let once = theirs[..theirs.find("\r\n\r\n")? + 4].clone()
+        let expected = once.replace(f[1], if f[1].contains(":") { "[${f[1]}]" } else { f[1].clone() })
+        same("${f[0]}: request", said, expected)
+        let answer = hex(f[2])?
+        let at: u64 = 0
+        let rest = Vec.new<u8>()
+        while at < answer.len() && !t.is_failed() {
+            let n = std.num.min(piece, answer.len() - at)
+            if t.is_open() { rest.push_bytes(answer[at..at + n]) } else {
+                let (next, out) = Tunnel.feed(move t, answer[at..at + n])
+                assert out.is_empty()
+                t = move next
+            }
+            at += n
+        }
+        let end = if t.is_open() { "open" } else if t.is_failed() { "failed" } else { "waits" }
+        if t.is_open() { rest = concat([Tunnel.take_rest(move t), rest]) }
+        // We refuse a length that is no number, and a "forbidden" ends it.
+        let is_ours = f[0] == "odd-length" || f[0] == "forbidden"
+        same("${f[0]}: end", end, if is_ours { "failed" } else { f[4].clone() })
+        same("${f[0]}: what the server said", if rest.is_empty() { "-" } else { show(rest) }, if is_ours { "-" } else { f[5].clone() })
+    }
+    assert count == 21
+}
+
+test "tunnel: through an HTTP proxy as Qt goes" {
+    provide { std.sys.SystemFs } {
+        replay_tunnels(65536)?
+        replay_tunnels(1)?
+        replay_tunnels(7)?
+    }
+}

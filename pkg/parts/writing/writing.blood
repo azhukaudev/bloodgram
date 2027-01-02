@@ -1,0 +1,597 @@
+/// The field for writing a message, with styles, quotes, code and custom emoji. It knows no chat: what has to happen
+/// outside it goes into a list of `Ask`.
+namespace parts.writing
+
+/// The styles that a letter can have while one writes. Quotes and blocks of code belong to lines.
+pub const STYLES: [parts.text.Kind; 6] = [.Bold, .Italic, .Underline, .Strike, .Spoiler, .Code]
+
+@derive(Eq, Show)
+pub enum Ask {
+    Copy { text: parts.text.Rich }
+    /// Answer with `State.paste`. `plain` leaves out the styles.
+    Paste { plain: bool }
+    /// The key for sending. The text stays until `State.set`, because the message may be refused.
+    Send
+    /// Ask for the text and the address of a link and answer with `State.link`.
+    Link { text: parts.text.Rich, address: str }
+    /// Ask for the language of a block of code and answer with `State.language`.
+    Language { at: u64, name: str }
+    /// Ask for a moment and answer with `State.date`. `at`: the one that is there already, or 0.
+    Date { at: i32 }
+    /// A right click.
+    Menu { x: f32, y: f32 }
+    /// A key for the list of suggestions.
+    Suggest { key: ui.KeyIn }
+}
+
+@derive(Copy, Eq)
+pub enum SendKey { Enter, CmdEnter }
+
+/// What the settings say.
+@derive(Copy)
+pub struct Habits {
+    pub send: SendKey = .Enter
+    /// `:-)` becomes an emoji.
+    pub emoji: bool = true
+}
+
+@derive(Copy, Eq)
+enum Step { None, Type, Delete, Other }
+
+struct Past { text: parts.text.Rich, from: u64, to: u64 }
+
+/// `was` stood where `from..to` is now, before it was replaced on its own.
+struct Turned { from: u64, to: u64, was: parts.text.Rich }
+
+@derive(std.Default)
+pub struct State {
+    pub text: parts.text.Rich = parts.text.Rich {}
+    /// The selection goes from `from` to the caret at `to`.
+    pub from: u64 = 0
+    pub to: u64 = 0
+    pub habits: Habits = Habits {}
+    /// A list of suggestions is open: arrows, Enter, Tab and Escape are for it.
+    pub suggesting: bool = false
+    /// It has several beside each other, so the arrows to the left and to the right are for it, too.
+    pub is_across: bool = false
+    pub focus: bool = false
+    pub size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    /// Text the input method has not finished, shown at the caret.
+    half: str = ""
+    half_caret: u64 = 0
+    /// Styles for the next letter, when they differ from those of the letter before.
+    next: Option<Vec<parts.text.Kind>> = .None
+    past: Vec<Past> = []
+    future: Vec<Past> = []
+    last: Step = .None
+    turned: Option<Turned> = .None
+    // What `settle` works out.
+    host: u64 = 0
+    shown: parts.text.Rich = parts.text.Rich {}
+    laid: parts.text.Laid = parts.text.Laid { editing: true }
+    open: Vec<u32> = []
+    scroll: f32 = 0.0
+    follow: bool = true
+    /// Where the caret wants to be on its line, while it moves up and down.
+    goal: Option<f32> = .None
+    dragging: bool = false
+    unit: parts.text.Unit = .Letter
+}
+
+@derive(Eq)
+pub enum Msg {
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Text { text: str }
+    Half { text: str, caret: u64 }
+    Down { x: f32, y: f32, clicks: u32, extend: bool }
+    Move { x: f32, y: f32 }
+    Up
+    Right { x: f32, y: f32 }
+    Wheel { dy: f32 }
+    Focus
+    Blur
+    Style { kind: parts.text.Kind }
+    Plain
+}
+
+/// The selected bytes.
+pub fn State.span(s: State) -> (u64, u64) { if s.from < s.to { (s.from, s.to) } else { (s.to, s.from) } }
+
+/// The word before the caret and where it begins, for suggestions. None while something is selected or half typed.
+pub fn State.word(s: State) -> Option<(u64, str)> {
+    if s.from != s.to || s.half.len() > 0 { return .None }
+    let a = s.to
+    while a > 0 && s.text.text.byte(a - 1) > 32 { a -= 1 }
+    if a == s.to { .None } else { .Some((a, s.text.text[a..s.to].clone())) }
+}
+
+/// The line up to the caret and where it begins. None while something is selected or half typed.
+pub fn State.before(s: State) -> Option<(u64, str)> {
+    if s.from != s.to || s.half.len() > 0 { return .None }
+    let a = line_of(s.text.text, s.to).0
+    .Some((a, s.text.text[a..s.to].clone()))
+}
+
+/// Remembers the text before a change. Letters typed in a row are one step.
+priv fn State.keep(mut s: State, step: Step) {
+    if step is .Other || step != s.last { s.past.push(Past { text: s.text.clone(), from: s.from, to: s.to }) }
+    if s.past.len() > 200 { let _ = s.past.remove(0) ?? return }
+    s.future.clear()
+    s.last = step
+    s.turned = .None
+}
+
+priv fn State.put(mut s: State, with: parts.text.Rich, grow: bool) {
+    let (a, b) = s.span()
+    s.to = put(mut s.text, a, b, with, grow)
+    s.from = s.to
+}
+
+/// The styles of the selection, or those that a letter typed now would get.
+pub fn State.styles(s: State) -> Vec<parts.text.Kind> {
+    if s.next is .Some(n) { return n.clone() }
+    let (a, b) = s.span()
+    // At the caret the letter before gives the style, as in the original.
+    let from = if a < b || a == 0 { a } else { std.text.prev_grapheme(s.text.text, a) }
+    let out: Vec<parts.text.Kind> = []
+    for k in STYLES { if if a < b { covered(s.text, a, b, k) } else { s.text.has(from, b, k) } { out.push(k) } }
+    out
+}
+
+priv fn State.type_in(mut s: State, t: str) {
+    let (a, b) = s.span()
+    s.keep(if a == b && t != " " && t != "\n" { .Type } else { .Other })
+    let want = s.styles()
+    let forced = s.next is .Some(_) || a < b
+    s.put(parts.text.plain(t), true)
+    if forced {
+        for k in STYLES { if want.contains(k) { s.text.mark(a, s.to, k) } else { s.text.unmark(a, s.to, k) } }
+        tidy(mut s.text)
+    }
+    s.next = .None
+}
+
+/// What turns into something else once it is typed: `:-)`, `--`.
+priv fn State.turn_typed(mut s: State, t: str) {
+    if s.from != s.to || std.text.next_grapheme(t, 0) != t.len() { return }
+    let line = line_of(s.text.text, s.to).0
+    let r = emoji.typed(s.text.text[line..s.to], s.habits.emoji) ?? return
+    let from = s.to - r.cut
+    if std.slice.any(s.text.marks, { m => (m.kind is .Code || m.kind is .Pre) && m.from < s.to && m.to >= s.to }) { return }
+    let was = s.text.slice(from, s.to)
+    s.keep(.Other)
+    s.from = from
+    s.put(parts.text.plain(r.text), true)
+    s.turned = .Some(Turned { from, to: s.to, was: move was })
+}
+/// The same for a suggestion that was taken: `commitInstantReplacement`.
+pub fn State.turn(mut s: State, from: u64, to: u64, with: str) {
+    let was = s.text.slice(from, to)
+    s.replace(from, to, parts.text.plain(with))
+    s.turned = .Some(Turned { from, to: s.to, was: move was })
+}
+
+/// Backspace right after such a turn brings back what was typed.
+priv fn State.turn_back(mut s: State) -> bool {
+    let .Some(r) = std.mem.take(mut s.turned) else { return false }
+    if s.from != s.to || s.to != r.to { return false }
+    s.keep(.Other)
+    s.from = r.from
+    s.put(r.was, false)
+    true
+}
+
+/// Bold on or off, for the selection or for the next letter. A quote and a block of code need a selection.
+priv fn State.style(mut s: State, kind: parts.text.Kind) {
+    let (a, b) = s.span()
+    if a < b {
+        let t = s.text.text
+        if t.byte(a) == '\n' { a += 1 }
+        if b > a && t.byte(b - 1) == '\n' { b -= 1 }
+        if a >= b { return }
+        s.keep(.Other)
+        let (x, y) = toggle(mut s.text, a, b, kind)
+        s.select(x, y)
+        return
+    }
+    if block(kind) || in_pre(s.text, a) { return }
+    let now = s.styles()
+    // Code has no other style.
+    now = if now.contains(kind) { [x for x in now if x != kind] } else if kind is .Code { [kind] } else {
+        let more = [x for x in now if !(x is .Code)]
+        more.push(kind)
+        more
+    }
+    s.next = .Some(move now)
+}
+
+/// Selects `a..b` and leaves the caret at the side it was.
+priv fn State.select(mut s: State, a: u64, b: u64) {
+    if s.from <= s.to { s.from = a; s.to = b } else { s.from = b; s.to = a }
+}
+
+priv fn State.plain(mut s: State) {
+    let (a, b) = s.span()
+    if a == b { s.next = .Some([]); return }
+    s.keep(.Other)
+    plain(mut s.text, a, b)
+}
+
+/// Puts a text in the place of the selection, from the clipboard for example.
+pub fn State.paste(mut s: State, t: parts.text.Rich) {
+    s.finish()
+    s.keep(.Other)
+    s.put(t, false)
+    s.next = .None
+    s.follow = true
+}
+
+/// Puts `with` in the place of `from..to`: a suggestion instead of the word it is for.
+pub fn State.replace(mut s: State, from: u64, to: u64, with: parts.text.Rich) {
+    s.finish()
+    s.keep(.Other)
+    s.from = from
+    s.to = to
+    s.put(with, true)
+    s.follow = true
+}
+
+/// Starts over with a text: a draft, a message to edit, nothing.
+pub fn State.set(mut s: State, t: parts.text.Rich) {
+    s.text = t.clone()
+    tidy(mut s.text)
+    s.from = s.text.text.len()
+    s.to = s.from
+    s.half = ""
+    s.next = .None
+    s.past.clear()
+    s.future.clear()
+    s.last = .None
+    s.turned = .None
+    s.goal = .None
+    s.follow = true
+}
+
+/// Another text comes from elsewhere while a person may be writing. Undo brings back what stood here.
+pub fn State.swap(mut s: State, t: parts.text.Rich) {
+    let new = t.clone()
+    tidy(mut new)
+    s.half = ""
+    if new == s.text { return }
+    s.keep(.Other)
+    s.text = move new
+    s.from = s.text.text.len()
+    s.to = s.from
+    s.next = .None
+    s.goal = .None
+    s.follow = true
+}
+
+/// Whether something of the selection could be cleared.
+pub fn State.has_marks(s: State) -> bool {
+    let (a, b) = s.span()
+    std.slice.any(s.text.marks, { m => m.from < b && m.to > a && !(m.kind is .Emoji { .. }) })
+}
+/// The address of the link that the selection or the caret is in, or nothing.
+pub fn State.address(s: State) -> str { match s.link_at() { .Some(i) => s.text.marks[i].data.clone(), .None => "" } }
+/// The moment that the selection or the caret is in, or 0.
+pub fn State.moment(s: State) -> i32 {
+    let i = s.link_at() ?? return 0
+    match s.text.marks[i].kind { .Date { at, .. } => at, _ => 0 }
+}
+
+/// The link or the moment that the selection or the caret is in. One text cannot be both.
+priv fn State.link_at(s: State) -> Option<u64> {
+    let (a, b) = s.span()
+    s.text.marks.find_index({ m => is_link(m.kind) && m.from <= a && b <= m.to })
+}
+priv fn is_link(k: parts.text.Kind) -> bool { match k { .Link | .Date { .. } => true, _ => false } }
+/// What a change of it is about. Without one, the selection.
+priv fn State.link_span(s: State) -> (u64, u64) { match s.link_at() { .Some(i) => (s.text.marks[i].from, s.text.marks[i].to), .None => s.span() } }
+
+/// `link` with the text that a person gave it. A text without a dot, a colon or a "#" at its start is no address.
+pub fn State.link(mut s: State, t: parts.text.Rich, address: str) {
+    if t.text.is_empty() || !(address.contains(".") || address.contains(":")) { return }
+    s.finish()
+    s.keep(.Other)
+    let (a, b) = s.link_span()
+    let with = if t.text == s.text.text[a..b] { s.text.slice(a, b) } else { t.clone() }
+    s.put_link(a, b, with, .Link, address)
+}
+/// Makes the selection a moment, or changes the one that is there. That keeps the way it is shown.
+pub fn State.date(mut s: State, at: i32) {
+    s.finish()
+    let (a, b) = s.link_span()
+    if at <= 0 || a == b { return }
+    s.keep(.Other)
+    let flags: u32 = match s.link_at() { .Some(i) => match s.text.marks[i].kind { .Date { flags, .. } => flags, _ => 0 }, .None => 0 }
+    s.put_link(a, b, s.text.slice(a, b), .Date { at, flags }, "")
+}
+priv fn State.put_link(mut s: State, a: u64, b: u64, t: parts.text.Rich, kind: parts.text.Kind, data: str) {
+    let with = t.clone()
+    with.marks.retain({ m => !is_link(m.kind) })
+    with.mark(0, with.text.len(), kind, data)
+    s.from = a
+    s.to = b
+    // A new link gets a space after it, so that one can write on.
+    if a == b { with.splice(with.text.len(), with.text.len(), parts.text.plain(" ")) }
+    s.put(with, false)
+    s.follow = true
+}
+
+/// Names the language of the block of code at a byte.
+pub fn State.language(mut s: State, at: u64, name: str) {
+    let i = home(s.text, at) ?? return
+    if !(s.text.marks[i].kind is .Pre) { return }
+    s.keep(.Other)
+    s.text.marks[i].data = name.clone()
+}
+
+priv fn State.undo(mut s: State, back: bool) {
+    let p = try { if back { s.past.pop()? } else { s.future.pop()? } } catch { std.NotFound {} => return }
+    let now = Past { text: std.mem.take(mut s.text), from: s.from, to: s.to }
+    if back { s.future.push(move now) } else { s.past.push(move now) }
+    s.from = p.from
+    s.to = p.to
+    s.text = p.text.clone()
+    s.last = .None
+    s.next = .None
+    s.turned = .None
+}
+
+fn State.go(mut s: State, to: u64, extend: bool) {
+    s.to = to
+    if !extend { s.from = to }
+    s.next = .None
+    s.last = .None
+    s.turned = .None
+}
+
+/// Where a step from the caret leads. A line is one on the screen.
+priv fn State.step(s: State, right: bool, unit: ui.CaretUnit) -> u64 {
+    if unit is .Line && s.laid.lines.len() > 0 {
+        let l = s.laid.lines[s.laid.caret(s.to).0]
+        return s.laid.shaped.byte(if right { l.to } else { l.from })
+    }
+    ui.edit_step(s.text.text, 0, s.text.text.len(), s.to, right, unit)
+}
+
+/// Moves by a line. The caret keeps its place from the left over short lines.
+priv fn State.line(mut s: State, down: bool, extend: bool, goal: Option<f32>) {
+    if s.laid.lines.is_empty() { return }
+    let (k, r) = s.laid.caret(s.to)
+    let x = goal ?? r.x
+    let last = s.laid.lines.len() - 1
+    let n = s.text.text.len()
+    if down && k == last {
+        if s.to == n && s.from == n && !extend && home(s.text, n) is .Some(_) { s.outside(n); return }
+        s.go(n, extend)
+    } else if !down && k == 0 {
+        if s.to == 0 && s.from == 0 && !extend && home(s.text, 0) is .Some(_) { s.outside(0); return }
+        s.go(0, extend)
+    } else {
+        s.go(s.laid.hit(x, s.laid.lines[if down { k + 1 } else { k - 1 }].y + 2.0).at, extend)
+    }
+    s.goal = .Some(x)
+}
+
+/// A new line before or after a block at the edge of the text, to write beside the block.
+priv fn State.outside(mut s: State, at: u64) {
+    s.keep(.Other)
+    s.text.splice(at, at, parts.text.plain("\n"))
+    s.to = if at == 0 { 0 } else { at + 1 }
+    s.from = s.to
+}
+
+/// The style a key is for. Those of the original on macOS.
+priv fn style_of(c: u32, shift: bool) -> Option<parts.text.Kind> {
+    if !shift { return match c { 'b' => .Some(.Bold), 'i' => .Some(.Italic), 'u' => .Some(.Underline), _ => .None } }
+    match c {
+        'x' => .Some(.Strike)
+        'm' => .Some(.Code)
+        'p' => .Some(.Spoiler)
+        '.' | '>' => .Some(.Quote { folded: false })
+        _ => .None
+    }
+}
+
+priv fn letter(key: ui.KeyIn) -> u32 {
+    if key is .Char { ch } { if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch } } else { 0 }
+}
+
+/// Whether Enter sends. Cmd+Shift+Enter always does.
+priv fn State.sends(s: State, mods: ui.Mods) -> bool {
+    let cmd = mods.cmd || mods.ctrl
+    if cmd { mods.shift || s.habits.send is .CmdEnter } else { !mods.shift && s.habits.send is .Enter }
+}
+
+/// The keys the field takes. The others go on to the window: Up in an empty field edits the last message there.
+fn State.wants(s: State, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    // With Option they lead to other chats (`shortcuts.cpp`), whatever stands in the field.
+    if mods.opt && (mods.cmd || key is .Up | .Down) { return false }
+    match key {
+        .Enter => return true
+        .Up | .Down => return s.suggesting || (!mods.ctrl && s.text.text.len() > 0)
+        .Escape | .Tab => return s.suggesting
+        _ => {}
+    }
+    let c = letter(key)
+    if mods.cmd && !mods.opt && !mods.ctrl {
+        if style_of(c, mods.shift) is .Some(_) { return true }
+        if mods.shift && (c == 'n' || c == 'v' || c == 'd') { return true }
+        if !mods.shift && c == 'k' { return true }
+    }
+    match ui.edit_key(key, mods) {
+        .Pass => false
+        // Nothing is selected here, so it is for whoever has a selection.
+        .Copy | .Cut => s.from != s.to
+        _ => true
+    }
+}
+
+priv fn State.key(mut s: State, key: ui.KeyIn, mods: ui.Mods, mut out: Vec<Ask>) {
+    if s.suggesting && !mods.shift && !mods.cmd && (key is .Up || key is .Down || key is .Enter || key is .Tab || key is .Escape || (s.is_across && (key is .Left || key is .Right))) {
+        out.push(.Suggest { key })
+        return
+    }
+    let goal = std.mem.take(mut s.goal)
+    let c = letter(key)
+    if mods.cmd && !mods.opt && !mods.ctrl && c != 0 {
+        if style_of(c, mods.shift) is .Some(k) { s.style(k); return }
+        if mods.shift && c == 'n' { s.plain(); return }
+        if mods.shift && c == 'v' { out.push(.Paste { plain: true }); return }
+        if mods.shift && c == 'd' { s.ask_date(mut out); return }
+        if !mods.shift && c == 'k' { s.ask_link(mut out); return }
+    }
+    match key {
+        .Enter => { if s.sends(mods) { out.push(.Send) } else { s.enter() }; return }
+        // With Cmd to the start and the end of the text.
+        .Up => { if mods.cmd { s.go(0, mods.shift) } else { s.line(false, mods.shift, goal) }; return }
+        .Down => { if mods.cmd { s.go(s.text.text.len(), mods.shift) } else { s.line(true, mods.shift, goal) }; return }
+        _ => {}
+    }
+    let (a, b) = s.span()
+    match ui.edit_key(key, mods) {
+        .Move { unit, right, extend } => {
+            let over = a < b && !extend && unit is .Grapheme
+            s.go(if over { if right { b } else { a } } else { s.step(right, unit) }, extend)
+        }
+        .Delete { unit, right } => s.delete(unit, right)
+        .SelectAll => { s.from = 0; s.to = s.text.text.len(); s.last = .None }
+        .Copy => if a < b { out.push(.Copy { text: s.text.slice(a, b) }) }
+        .Cut => if a < b {
+            out.push(.Copy { text: s.text.slice(a, b) })
+            s.keep(.Other)
+            s.put(parts.text.Rich {}, false)
+        }
+        .Paste => out.push(.Paste { plain: false })
+        .Undo => s.undo(true)
+        .Redo => s.undo(false)
+        .Pass => {}
+    }
+}
+
+priv fn State.enter(mut s: State) {
+    s.type_in("\n")
+    if leave(mut s.text, s.to) is .Some(at) { s.to = at; s.from = at }
+}
+
+priv fn State.delete(mut s: State, unit: ui.CaretUnit, right: bool) {
+    let (a, b) = s.span()
+    if a == b && !right {
+        if unit is .Grapheme && s.turn_back() { return }
+        // At the start of a block the caret steps out of it. The first block of the text becomes plain.
+        if home(s.text, a) is .Some(i) && s.text.marks[i].from == a {
+            if a > 0 { s.go(a - 1, false); return }
+            s.keep(.Other)
+            s.text.marks = [s.text.marks[k].clone() for k in 0..s.text.marks.len() if k != i]
+            return
+        }
+    }
+    let to = if a == b { s.step(right, unit) } else { a }
+    if a == b && to == a { return }
+    s.keep(if a == b { .Delete } else { .Other })
+    if a == b { s.from = to }
+    s.put(parts.text.Rich {}, false)
+}
+
+priv fn State.ask_link(mut s: State, mut out: Vec<Ask>) {
+    if s.moment() != 0 { return s.ask_date(mut out) }
+    let (a, b) = s.link_span()
+    out.push(.Link { text: s.text.slice(a, b), address: s.address() })
+}
+priv fn State.ask_date(s: State, mut out: Vec<Ask>) {
+    let (a, b) = s.link_span()
+    if a != b { out.push(.Date { at: s.moment() }) }
+}
+
+/// Takes the unfinished word as it stands. The bytes are then those that are laid out, so places found on the screen fit
+/// the text.
+priv fn State.finish(mut s: State) {
+    if s.half.is_empty() { return }
+    let t = std.mem.take(mut s.half)
+    s.type_in(t)
+}
+
+/// After this and after every other call that changes the field, call `settle`.
+pub fn State.on(mut s: State, msg: Msg, mut out: Vec<Ask>) {
+    match msg { .Text { .. } | .Half { .. } | .Wheel { .. } | .Up | .Focus => {}, _ => s.finish() }
+    match msg { .Wheel { .. } | .Up | .Focus | .Blur | .Right { .. } => {}, _ => { s.follow = true } }
+    match msg {
+        .Key { key, mods } => s.key(key, mods, mut out)
+        .Text { text } => {
+            s.half = ""
+            s.goal = .None
+            let t = text.replace("\r\n", "\n").replace("\r", "\n")
+            if t.is_empty() { return }
+            s.type_in(t)
+            s.turn_typed(t)
+        }
+        .Half { text, caret } => {
+            // The first half of a word takes the place of what is selected.
+            let (a, b) = s.span()
+            if s.half.is_empty() && a < b && text.len() > 0 {
+                let styles = s.styles()
+                s.keep(.Other)
+                s.put(parts.text.Rich {}, false)
+                s.next = .Some(move styles)
+            }
+            s.half = text.clone()
+            s.half_caret = std.num.min(caret, text.len())
+        }
+        .Down { x, y, clicks, extend } => s.down(x, y, clicks, extend, mut out)
+        .Move { x, y } => if s.dragging { s.drag(s.at(x, y)) }
+        .Up => { s.dragging = false }
+        .Right { x, y } => {
+            // As in other fields of the Mac: a right click beside the selection takes the word.
+            let h = s.at(x, y)
+            let (a, b) = s.span()
+            if h.on < a || h.on >= b {
+                let (f, t) = parts.text.around(s.text.text, h.on, .Word)
+                s.go(t, false)
+                s.from = f
+            }
+            out.push(.Menu { x, y })
+        }
+        .Wheel { dy } => { s.scroll += dy }
+        .Focus => { s.focus = true }
+        .Blur => { s.focus = false; s.dragging = false }
+        .Style { kind } => s.style(kind)
+        .Plain => s.plain()
+    }
+}
+
+priv fn State.at(s: State, x: f32, y: f32) -> parts.text.Hit { s.laid.hit(x - PAD_X, y - PAD_Y + s.scroll) }
+
+/// The mark in the text for a panel on the screen. What is shown has one mark more while a word is being composed.
+priv fn State.block_of(s: State, mark: u32) -> Option<u64> { home(s.text, s.shown.marks[mark.to_u64()].from) }
+
+priv fn State.down(mut s: State, x: f32, y: f32, clicks: u32, extend: bool, mut out: Vec<Ask>) {
+    s.goal = .None
+    let (lx, ly) = (x - PAD_X, y - PAD_Y + s.scroll)
+    if s.laid.head(ly) is .Some(mark) {
+        if s.block_of(mark) is .Some(k) { out.push(.Language { at: s.text.marks[k].from, name: s.text.marks[k].data.clone() }) }
+        return
+    }
+    if s.laid.arrow(lx, ly) is .Some(mark) {
+        let k = s.block_of(mark) ?? return
+        s.keep(.Other)
+        s.text.marks[k].kind = .Quote { folded: s.text.marks[k].kind is .Quote { folded: false } }
+        return
+    }
+    let h = s.at(x, y)
+    s.unit = parts.text.Unit.of_clicks(clicks)
+    s.dragging = true
+    if extend { s.go(h.at, true); return }
+    let (a, b) = parts.text.around(s.text.text, if clicks > 1 { h.on } else { h.at }, s.unit)
+    s.go(b, false)
+    s.from = a
+}
+
+/// Dragging after a double click takes whole words.
+priv fn State.drag(mut s: State, h: parts.text.Hit) {
+    if s.unit is .Letter { s.to = h.at; return }
+    let (a, b) = parts.text.around(s.text.text, h.on, s.unit)
+    let (f, t) = parts.text.around(s.text.text, std.num.min(s.from, s.to), s.unit)
+    if a < f { s.from = std.num.max(s.from, t); s.to = a } else { s.from = f; s.to = std.num.max(b, t) }
+}

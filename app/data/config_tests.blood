@@ -1,0 +1,103 @@
+namespace data
+
+test "the settings of the server" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.open()
+    // The first answer was empty.
+    assert d.s.accounts[0].data.config.int("quote_length_max", 1024) == 1024
+    d.wait(3_599_999)
+    assert d.asked<tl.rpc.help.GetAppConfig>().is_none()
+    d.wait(1)
+    assert d.answer { q: tl.rpc.help.GetAppConfig =>
+        assert q.hash == 1
+        app.fake.config([("n", app.fake.json_number(2.6)), ("huge", app.fake.json_number(1.0e30)), ("text", app.fake.json("a")), ("list", app.fake.json_list(["x", "y"])), ("mixed", .JsonArray(tl.d.JsonArray { value: [app.fake.json("x"), .JsonNull] }))])
+    }
+    let c = d.s.accounts[0].data.config
+    assert c.int("n", 1) == 3 && c.int("text", 1) == 1 && c.int("huge", 1) == 1
+    assert c.texts("list", []) == ["x", "y"] && c.texts("mixed", ["z"]) == ["z"] && c.texts("none", ["z"]) == ["z"]
+    // Nothing new keeps what is there, and a refusal too.
+    d.wait(3_600_000)
+    assert d.answer { _q: tl.rpc.help.GetAppConfig => tl.help.AppConfig.AppConfigNotModified }
+    d.wait(3_600_000)
+    assert d.refuse<tl.rpc.help.GetAppConfig>(500, "INTERNAL")
+    assert d.s.accounts[0].data.config.int("n", 1) == 3
+    d.wait(3_600_000)
+    assert d.asked<tl.rpc.help.GetAppConfig>().is_some()
+} }
+
+test "the server says that its settings changed" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    let changed = tl.Updates.UpdateShort(tl.d.UpdateShort { update: .UpdateConfig, date: 1 })
+    d.take(.Updates { account: 0, updates: changed.clone() })
+    assert d.s.out.effects.find_index({ e => e is .Settings { account: 0 } }).is_some()
+    // Once more while the request is on its way: what comes back may be old already.
+    d.take(.Updates { account: 0, updates: changed.clone() })
+    assert d.waits() == 1
+    assert d.answer { _q: tl.rpc.help.GetAppConfig => app.fake.config([]) }
+    assert d.answer { _q: tl.rpc.help.GetAppConfig => app.fake.config([]) }
+    assert d.waits() == 0
+} }
+
+test "the server says where else its data centres are" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    let more = [tl.DcOption { id: 3, ip_address: tl.Str.of("10.0.0.3"), port: 443 }]
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateDcOptions(tl.d.UpdateDcOptions { dc_options: more.to_vec() }), date: 1 }) })
+    assert d.s.out.effects.find_index({ e => match e { .Addresses { account: 0, list } => list.len() == 1 && list[0].id == 3, _ => false } }).is_some()
+} }
+
+test "another main data centre is asked for the settings again" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    d.take(.Moved { account: 0 })
+    assert d.asked<tl.rpc.help.GetAppConfig>().is_some() && d.waits() == 1
+    // The first one is given up.
+    d.take(.Moved { account: 0 })
+    assert d.waits() == 1 && d.answer { _q: tl.rpc.help.GetAppConfig => app.fake.config([("n", app.fake.json("a"))]) }
+    assert d.waits() == 0
+} }
+
+test "a frozen account asks at most once an hour" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    let steps: Vec<(u64, bool)> = [(0, true), (1000, false), (3_600_000, true)]
+    for (wait, asks) in steps {
+        d.wait(wait)
+        // The question of every hour.
+        while d.answer({ _q: tl.rpc.help.GetAppConfig => app.fake.config([]) }) {}
+        d.say(.Search(app.At {}, .Typed { text: "ann$wait" }))
+        d.wait(900)
+        assert d.refuse<tl.rpc.contacts.Search>(420, "FROZEN_METHOD_INVALID")
+        assert d.asked<tl.rpc.help.GetAppConfig>().is_some() == asks
+        while d.answer({ _q: tl.rpc.help.GetAppConfig => app.fake.config([]) }) {}
+    }
+} }
+
+test "an account that nobody has signed in with asks too, and again afterwards" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.signed_out()
+    assert d.s.accounts[0].data.config.hash == 1
+    d.take(.SignedIn { account: 0, user: app.fake.me(5, "Me") })
+    assert d.asked<tl.rpc.help.GetAppConfig>().is_some()
+} }
+
+fn changes(mut d: app.Drive) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for n in d.s.accounts[0].data.take_news() { if n is .Changed { peer, id } { if peer == PeerId.user(2) { out.push(id) } } }
+    out
+}
+fn closed(id: i32, why: str) -> tl.Message { .Message(tl.d.Message { id, from_id: .Some(app.fake.peer(2)), peer_id: app.fake.peer(2), date: id, message: tl.Str.of("x"), restriction_reason: .Some([tl.RestrictionReason { platform: tl.Str.of("all"), reason: tl.Str.of(why), text: tl.Str.of("No.") }]) }) }
+test "what a new list of reasons touches is drawn again, and what quotes it" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    let pin: tl.Message = .MessageService(tl.d.MessageService { id: 13, from_id: .Some(app.fake.peer(2)), peer_id: app.fake.peer(2), date: 13, action: .MessageActionPinMessage
+        reply_to: tl.Opt.of(tl.MessageReplyHeader.MessageReplyHeader(tl.d.MessageReplyHeader { reply_to_msg_id: .Some(11) })) })
+    d.s.accounts[0].data.add_messages(PeerId.user(2), [pin, closed(12, "terms"), closed(11, "porn"), app.fake.message(2, 10, "x")], [], [], .Older(0))
+    let _ = changes(mut d)
+    let steps: Vec<(str, Vec<i64>)> = [("porn", [11, 13]), ("porn", []), ("terms", [11, 12, 13]), ("other terms", []), ("", [12])]
+    for (list, touched) in steps {
+        d.s.accounts[0].data.got_config(.Some(app.fake.config([("ignore_restriction_reasons", app.fake.json_list(list.split(" ")))])), mut d.s.out)
+        std.test.assert_eq(list, changes(mut d), touched)
+    }
+    // A list that the server does not send at all hides nothing.
+    d.s.accounts[0].data.got_config(.Some(app.fake.config([("ignore_restriction_reasons", app.fake.json_list(["porn"]))])), mut d.s.out)
+    let _ = changes(mut d)
+    d.s.accounts[0].data.got_config(.Some(.AppConfigNotModified), mut d.s.out)
+    assert changes(mut d).is_empty()
+    d.s.accounts[0].data.got_config(.Some(app.fake.config([])), mut d.s.out)
+    assert changes(mut d) == [11, 13]
+} }

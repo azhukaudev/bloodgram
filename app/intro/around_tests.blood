@@ -1,0 +1,148 @@
+namespace intro
+
+fn from_service(text: str, link: str = "") -> tl.Updates {
+    let entities: Vec<tl.MessageEntity> = if link.is_empty() { [] } else { [.MessageEntityTextUrl(tl.d.MessageEntityTextUrl { offset: place(text, link), length: link.len().to_i32(), url: tl.Str.of("https://example.org/a") })] }
+    let update: tl.Update = .UpdateServiceNotification(tl.d.UpdateServiceNotification { r#type: tl.Str.of("NEWS"), message: tl.Str.of(text), media: .MessageMediaEmpty, entities })
+    .UpdateShort(tl.d.UpdateShort { update, date: 5 })
+}
+fn link_is(mut d: app.Drive, is_online: bool) needs { parts.text.Shaper } { d.take(.Online { account: d.s.active, is_online }) }
+fn say_around(mut d: app.Drive, m: AroundMsg) needs { parts.text.Shaper } { d.say(.Intro(app.At { account: d.s.active }, .Around(m))) }
+
+test "a lost connection shows after a second" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.signed_out()
+    assert d.s.intro.network == .On
+    link_is(mut d, false)
+    d.wait(999)
+    assert d.s.intro.network == .Lost
+    link_is(mut d, true)
+    d.wait(5000)
+    assert d.s.intro.network == .On
+    // Trying again and again does not begin the second anew.
+    link_is(mut d, false)
+    d.wait(600)
+    link_is(mut d, false)
+    d.wait(400)
+    assert d.s.intro.network == .Away
+    link_is(mut d, false)
+    assert d.s.intro.network == .Away
+    link_is(mut d, true)
+    assert d.s.intro.network == .On
+    // The program starts without one: three seconds.
+    d.s.accounts[0].is_online = false
+    d.s.out.at = app.At { account: 0 }
+    start(mut d.s.intro, d.s.accounts, .None, d.s.countries, "", mut d.s.out)
+    d.wait(2999)
+    assert d.s.intro.network == .Lost
+    d.wait(1)
+    assert d.s.intro.network == .Away
+} }
+
+test "messages of the service wait for each other" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_code(sms())
+    defer d.close()
+    let _ = d.turn()
+    d.take(.Updates { account: 0, updates: from_service("Your number was used to sign in from somewhere else. Read more about it.", "Read more") })
+    d.take(.Updates { account: 0, updates: from_service("And one more thing.") })
+    d.save(.Main, "intro-news")
+    say_around(mut d, .Link(0))
+    assert browsed(mut d) == "https://example.org/a" && d.s.intro.news.len() == 2
+    // Esc and Enter close the message and leave the page alone.
+    d.key(.Main, 27)
+    assert d.s.intro.news.len() == 1 && d.s.intro.step() == .Code && d.s.intro.news[0].text.text == "And one more thing."
+    d.key(.Main, 13)
+    assert d.s.intro.news.is_empty() && d.s.intro.step() == .Code && d.asked<tl.rpc.auth.SignIn>().is_none()
+    // The page has the keyboard again.
+    d.typed(.Main, "12")
+    assert d.s.intro.code.digits.value == "12"
+    d.s.intro.question = .Some(.Flood)
+    d.say(.Woke)
+    d.key(.Main, 27)
+    d.typed(.Main, "3")
+    assert d.s.intro.question.is_none() && d.s.intro.code.digits.value == "123"
+} }
+
+test "the first page of one more account leads back" { provide { parts.text.Shaper.Fixed } {
+    let d = with_qr(2)
+    assert d.s.active == 2 && d.s.intro.can_go_back()
+    d.say(.Intro(app.At { account: 2 }, .Next))
+    d.say(.Intro(app.At { account: 2 }, .Back))
+    assert d.s.active == 2 && d.s.intro.steps == [Step.Qr]
+    d.say(.Intro(app.At { account: 2 }, .Back))
+    assert d.s.active == 0 && d.s.accounts[2].stage == .Gone && d.asked<tl.rpc.auth.ExportLoginToken>().is_none()
+    // The one of before has signed out: then to the other.
+    let d = with_qr(2)
+    d.take(.SignedOut { account: 0 })
+    d.say(.Intro(app.At { account: 2 }, .Back))
+    assert d.s.active == 1
+    // Nobody is there any more: the first page.
+    let d = with_qr(1)
+    d.take(.SignedOut { account: 0 })
+    d.say(.Intro(app.At { account: 1 }, .Back))
+    assert d.s.active == 1 && d.s.intro.steps == [Step.Start] && !d.s.intro.can_go_back() && d.asked<tl.rpc.auth.ExportLoginToken>().is_none()
+    // Alone there is nothing to go back to.
+    let d = app.Drive.signed_out()
+    d.say(.Intro(at(), .Back))
+    assert d.s.active == 0 && d.s.intro.steps == [Step.Start] && d.s.accounts[0].stage == .New
+} }
+
+test "nothing around the pages gets lost" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let r = std.rand.seeded(seed)
+    let others = r.below(4)
+    let d = if others == 0 { app.Drive.signed_out() } else { with_qr(others) }
+    let at = app.At { account: others }
+    let since: Option<u64> = .None
+    let texts = Vec.new<str>()
+    for i in 0..200 {
+        let (can, pages) = (d.s.intro.can_go_back(), d.s.intro.steps.len())
+        match r.below(10) {
+            0 | 1 => {
+                let is_online = r.below(2) == 0
+                d.take(.Online { account: others, is_online })
+                if is_online { since = .None } else if since.is_none() { since = .Some(d.s.out.now) }
+            },
+            2 | 3 => d.wait(r.below(1500)),
+            4 => {
+                texts.push("Message $i")
+                d.take(.Updates { account: others, updates: from_service("Message $i") })
+            },
+            5 => {
+                say_around(mut d, .Read)
+                let _ = texts.try_remove(0)
+            },
+            6 => if others > 0 && r.below(5) == 0 { d.take(.SignedOut { account: r.below(others) }) },
+            7 => {
+                d.say(.Intro(at, .Back))
+                if can && pages == 1 && d.s.shown() > 0 {
+                    assert d.s.accounts[d.s.active].stage == .In && d.s.accounts[others].stage == .Gone && d.s.intro.news.is_empty()
+                    return
+                }
+            },
+            _ => d.say(.Intro(at, .Next)),
+        }
+        assert d.s.active == others && d.s.accounts[others].stage == .New
+        let is_away = match since { .Some(t) => d.s.out.now - t >= LOST * 1_000_000, .None => false }
+        assert (d.s.intro.network == .Away) == is_away
+        assert [n.text.text.clone() for n in d.s.intro.news] == texts
+    }
+} }
+
+test "what is around the pages: dark, light and in the smallest window" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_qr(1)
+    defer d.close()
+    d.take(.Online { account: 1, is_online: false })
+    d.wait(1000)
+    assert d.s.intro.network == .Away
+    d.save(.Main, "intro-connecting")
+    d.light()
+    d.save(.Main, "intro-connecting-light")
+    d.take(.Updates { account: 1, updates: from_service("Your number was used to sign in from somewhere else. Read more about it.", "Read more") })
+    d.save(.Main, "intro-news-light")
+    let e = with_qr(1)
+    defer e.close()
+    e.say(.Shell(.Sized { win: .Main, w: 380.0, h: 480.0 }))
+    e.take(.Online { account: 1, is_online: false })
+    e.wait(1000)
+    e.save(.Main, "intro-connecting-small")
+    e.take(.Updates { account: 1, updates: from_service("One more thing that has to be said here. ".repeat(60)) })
+    e.save(.Main, "intro-news-small")
+} }

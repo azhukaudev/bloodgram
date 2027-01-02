@@ -1,0 +1,435 @@
+/// The video in the viewer: what a person does with it, and the bar below it. `PlaybackControls`, and the part of `OverlayWidget`
+/// that has `_streamed`.
+namespace viewer
+
+/// For all videos: `videoVolume`. `loud` is what it goes back to: `_lastPositiveVolume`.
+@derive(Copy, std.Json) struct Loudness { volume: f64 = 0.9, loud: f64 = 0.9 }
+const LOUDNESS: disk.Kept<Loudness> = disk.Kept { name: "video_volume", of: .Program, first: Loudness {} }
+/// `videoPlaybackSpeed`
+const PACE: disk.Kept<player.Pace> = disk.Kept { name: "video_speed", of: .Program, first: player.Pace {} }
+/// Who drags the slider to the left end passes these, and does not mean them.
+const QUIET: f64 = 0.05
+
+/// Times are in milliseconds.
+@derive(Copy) struct Film {
+    /// Of its player: `transfer.play_video`.
+    id: u64
+    at: i64 = 0
+    /// It is loaded up to here.
+    till: i64 = 0
+    length: i64
+    /// It begins again when it is over, and has no sound and no bar: `streamingRequiresControls`.
+    is_gif: bool = false
+    /// By the word of the file.
+    size: Option<ui.Size> = .None
+    has_sound: bool = false
+    is_paused: bool = false
+    is_over: bool = false
+    is_broken: bool = false
+    is_waiting: bool = false
+    /// It waits for so long that the person hears of it.
+    is_slow: bool = false
+    /// Somebody holds the slider at this time.
+    held: Option<i64> = .None
+    /// And it stands still only because of that: `pausedBySeek`.
+    goes_on: bool = false
+    /// The box with the speed is there, and its slider stands here.
+    is_choosing: bool = false
+    wish: Option<f64> = .None
+    hold: Hold = .No
+    /// Nobody has moved the pointer for a while.
+    is_calm: bool = false
+    /// The pixels on the screen that it has.
+    width: i32 = 0
+    height: i32 = 0
+}
+
+@derive(Copy) pub enum FilmMsg {
+    /// Plays, stands still, begins again.
+    Toggled
+    Skipped { by: i64 }
+    /// The slider is held at this part of the video, from 0 to 1.
+    Slid { to: f32 }
+    Released
+    Loud { volume: f32 }
+    Muted
+    /// A click on a time in the words below: to this millisecond, and on from there.
+    Jumped { to: i64 }
+    /// To so many tenths of it.
+    Tenth { n: i64 }
+    /// One picture on with 1, or back with -1.
+    Framed { by: i64 }
+    /// Space or the mouse is down, and the pointer is at `x`.
+    Pressed { x: f32 }
+    Dragged { x: f32 }
+    /// Space is up again.
+    Spaced
+    /// Long enough for the double speed.
+    Held
+    /// The mouse is up again, or the window has lost the keyboard.
+    LetGo
+    /// The box with the speed comes, or goes.
+    Choosing
+    /// A speed of the list.
+    Paced { speed: f64 }
+    /// The slider of the speed is there.
+    Slowed { to: f64 }
+    Settled
+    /// The pointer moved.
+    Stirred
+    Slow
+    Calm
+}
+
+/// `kWaitingShowDelay`
+const SLOW_MS: u64 = 500
+/// `mediaviewWaitHide`
+const CALM_MS: u64 = 1100
+/// `kSeekTimeMs`: the arrows in full screen.
+const SKIP_SHORT: i64 = 5_000
+/// `kSeekTimeMsLong`
+const SKIP: i64 = 10_000
+/// A screen has at most two pixels for a point.
+const SCALE: f32 = 2.0
+
+/// `mediaviewSpeedBoostDragPerUnit`
+const HOLD_DRAG: f32 = 300.0
+
+/// Space or the mouse is down on a video: `_speedBoostActive`. `x`: where the pointer was last.
+@derive(Copy) enum Hold { No, Waits { x: f32 }, Fast { speed: f64, x: f32 } }
+
+fn Film.plays(f: Film) -> bool { !f.is_paused && !f.is_over && !f.is_broken }
+fn Film.has_controls(f: Film) -> bool { !f.is_calm || f.is_choosing || !f.plays() || f.held.is_some() }
+
+/// Where its sender wants it to begin.
+fn begin_new(mut x: Shown, mut a: app.Account, mut out: app.Out) {
+    let at = match x.message_in(a.data) { .Some(m) => transfer.begins_at(m), .None => 0 }
+    begin(mut x, mut a, at, mut out)
+}
+/// Plays the video of the message that is shown, if it is one: `initStreaming`.
+fn begin(mut x: Shown, mut a: app.Account, at: i64, mut out: app.Out) {
+    let .Message(message) = x.what else { return }
+    let (length, is_gif) = match a.data.message(x.peer, message) { .Some(m) => match a.transfer.playable(m) { .Some(v) => (v.duration_ms, v.is_gif), .None => return }, .None => return }
+    let (width, height) = match x.film { .Some(f) => (f.width, f.height), .None => (0i32, 0i32) }
+    end(mut x, mut a, mut out)
+    let options = media.Options { from_ms: at, volume: out.kept(LOUDNESS).volume, speed: if is_gif { 1.0 } else { pace(out) }, is_loop: is_gif, width, height }
+    let .Some(id) = transfer.play_video(mut a, x.peer, message, options, mut out) else { return }
+    let f = Film { id, at, length, is_gif, width, height }
+    f.wait(true, mut out)
+    f.stir(mut out)
+    x.film = .Some(f)
+}
+/// `clearStreaming`
+fn end(mut x: Shown, mut a: app.Account, mut out: app.Out) {
+    if x.film is .Some(f) { a.transfer.stop_video(f.id, mut out) }
+    x.film = .None
+}
+
+fn Film.say(f: Film, move call: media.Call, mut out: app.Out) { out.effects.push(.Media { id: f.id, call: move call }) }
+
+/// `waitingChange`
+fn Film.wait(mut f: Film, on: bool, mut out: app.Out) {
+    if on && !f.is_waiting { out.later("film-slow", SLOW_MS, .Viewer(.Film(.Slow))) }
+    if !on { f.is_slow = false }
+    f.is_waiting = on
+}
+/// `activateControls`
+fn Film.stir(mut f: Film, mut out: app.Out) {
+    f.is_calm = false
+    if f.plays() { out.later("film-calm", CALM_MS, .Viewer(.Film(.Calm))) }
+}
+/// `startStreamingAt`
+fn Film.seek(mut f: Film, at: i64, mut out: app.Out, step: i64 = 0) {
+    f.at = std.num.clamp(at, 0, std.num.max(f.length, 0))
+    f.is_over = false
+    f.say(.Play(media.Options { from_ms: f.at, volume: out.kept(LOUDNESS).volume, speed: f.speed(out), is_paused: f.is_paused, step, width: f.width, height: f.height }), mut out)
+    f.wait(true, mut out)
+    f.stir(mut out)
+}
+
+fn on_film(mut x: Shown, mut a: app.Account, m: FilmMsg, mut out: app.Out) {
+    let .Some(f) = x.film else { return }
+    match m {
+        // `playbackPauseResume`
+        .Toggled => if f.is_broken { return begin(mut x, mut a, f.at, mut out) } else if f.is_over {
+            f.is_paused = false
+            f.seek(0, mut out)
+        } else {
+            f.is_paused = !f.is_paused
+            f.say(if f.is_paused { .Pause } else { .Resume }, mut out)
+            f.stir(mut out)
+        },
+        .Skipped { by } => if f.is_broken { return begin(mut x, mut a, f.at + by, mut out) } else { f.seek(f.at + by, mut out) },
+        // `playbackControlsSeekProgress`
+        .Slid { to } => {
+            if f.held.is_none() {
+                f.goes_on = f.plays()
+                if f.goes_on { f.say(.Pause, mut out) }
+            }
+            f.held = .Some((std.num.clamp(to, 0.0f32, 1.0).to_f64() * f.length.to_f64()).to_i64())
+        },
+        // `playbackControlsSeekFinished`
+        .Released => if f.held is .Some(at) {
+            f.held = .None
+            if f.is_broken {
+                x.film = .Some(f)
+                return begin(mut x, mut a, at, mut out)
+            }
+            f.is_paused = !f.goes_on && !f.is_over
+            f.seek(at, mut out)
+        },
+        .Loud { volume } => f.set_volume(volume.to_f64(), mut out),
+        // `playbackControlsVolumeToggled`
+        .Muted => {
+            let l = out.kept(LOUDNESS)
+            f.set_volume(if l.volume > 0.0 { 0.0 } else { l.loud }, mut out)
+        },
+        .Jumped { to } => if f.is_broken { return begin(mut x, mut a, to, mut out) } else {
+            f.is_paused = false
+            f.seek(to, mut out)
+        },
+        .Tenth { n } => if f.is_broken { return begin(mut x, mut a, f.length * n / 10, mut out) } else { f.seek(f.length * n / 10, mut out) },
+        // `flushPendingFrameStep`
+        .Framed { by } => if !f.plays() && !f.is_broken && !f.is_waiting && f.held.is_none() {
+            f.is_paused = true
+            f.seek(f.at, mut out, by)
+        },
+        .Pressed { x: px } => {
+            f.let_go(mut out)
+            f.hold = .Waits { x: px }
+            out.later("film-hold", player.HOLD_MS, .Viewer(.Film(.Held)))
+        },
+        .Dragged { x: px } => f.drag(px, mut out),
+        // `handleKeyRelease`
+        .Spaced => {
+            let was = f.hold
+            f.let_go(mut out)
+            if was is .Waits { .. } {
+                x.film = .Some(f)
+                return on_film(mut x, mut a, .Toggled, mut out)
+            }
+        },
+        // `startSpeedBoost`
+        .Held => if f.hold is .Waits { x: px } && f.plays() {
+            f.hold = .Fast { speed: player.BOOST, x: px }
+            f.say(.Speed(player.BOOST), mut out)
+        },
+        .LetGo => f.let_go(mut out),
+        .Choosing => {
+            f.is_choosing = !f.is_choosing
+            f.stir(mut out)
+        },
+        .Paced { speed } => f.set_pace(speed, mut out),
+        .Slowed { to } => {
+            f.wish = .Some(player.rounded(std.num.clamp(to, player.SLOWEST, player.FASTEST)))
+            out.later("film-speed", player.SLIDE_MS, .Viewer(.Film(.Settled)))
+        },
+        .Settled => if f.wish is .Some(speed) { f.set_pace(speed, mut out) },
+        .Stirred => f.stir(mut out),
+        .Slow => f.is_slow = f.is_waiting,
+        .Calm => f.is_calm = true,
+    }
+    x.film = .Some(f)
+}
+fn Film.set_volume(mut f: Film, volume: f64, mut out: app.Out) {
+    let l = out.kept(LOUDNESS)
+    out.keep(LOUDNESS, Loudness { volume, loud: if volume > QUIET { volume } else { l.loud } })
+    f.say(.Volume(volume), mut out)
+    f.stir(mut out)
+}
+
+fn Film.speed(f: Film, out: app.Out) -> f64 { if f.hold is .Fast { speed, .. } { speed } else { pace(out) } }
+/// The pointer moves, and something is down: a drag to the side changes the double speed.
+fn Film.drag(mut f: Film, x: f32, mut out: app.Out) {
+    match f.hold {
+        .No => {},
+        .Waits { .. } => f.hold = .Waits { x },
+        .Fast { speed, x: was } => {
+            let to = std.num.clamp(speed + ((x - was) / HOLD_DRAG).to_f64(), player.SLOWEST, player.FASTEST)
+            f.hold = .Fast { speed: to, x }
+            if to != speed { f.say(.Speed(to), mut out) }
+        },
+    }
+}
+/// `stopSpeedBoost`
+fn Film.let_go(mut f: Film, mut out: app.Out) {
+    if f.hold is .Fast { .. } { f.say(.Speed(pace(out)), mut out) }
+    f.hold = .No
+}
+
+fn pace(out: app.Out) -> f64 { let p = out.kept(PACE); if p.is_on { p.speed } else { 1.0 } }
+/// `playbackControlsSpeedChanged`: the last speed that is not 1 is kept, too.
+fn Film.set_pace(mut f: Film, speed: f64, mut out: app.Out) {
+    let is_on = !player.is_same(speed, 1.0)
+    out.keep(PACE, player.Pace { speed: if is_on { speed } else { out.kept(PACE).speed }, is_on })
+    f.wish = .None
+    f.say(.Speed(pace(out)), mut out)
+    f.stir(mut out)
+}
+
+/// What the player of the video says: `handleStreamingUpdate`, `handleStreamingError`.
+pub fn played(mut s: State, id: u64, e: media.Event, mut out: app.Out) {
+    let .Some(x) = s.shown else { return }
+    let .Some(f) = x.film else { return }
+    if f.id != id { return }
+    out.at = x.at
+    match e {
+        .Told(.Opened(a)) => {
+            f.has_sound = a.has_sound
+            if a.duration_ms > 0 { f.length = a.duration_ms }
+            if a.width > 0 && a.height > 0 { f.size = .Some(ui.Size { w: a.width.to_f32(), h: a.height.to_f32() }) }
+        },
+        .Told(.At { ms, till_ms }) => {
+            f.at = if f.is_gif { 0 } else { std.num.min(ms, f.length) }
+            f.till = till_ms
+        },
+        .Told(.Waits(on)) => f.wait(on, mut out),
+        .Told(.Over) => {
+            f.is_over = true
+            f.at = f.length
+            f.wait(false, mut out)
+        },
+        .Told(.Broken) | .Trouble(_) => {
+            f.is_broken = true
+            f.wait(false, mut out)
+        },
+        .Told(.Shown(_)) | .Wish(_) | .Gone => {},
+    }
+    x.film = .Some(f)
+    s.shown = .Some(x)
+}
+
+/// A video plays now, so the display stays on: `updatePowerSaveBlocker`. A GIF never ends.
+pub fn State.is_playing(s: State) -> bool { if s.shown is .Some(x) && x.film is .Some(f) { f.plays() && f.held.is_none() && !f.is_gif } else { false } }
+
+/// Somebody hears a video, so nothing else plays: `playbackPauseMusic`.
+pub fn State.has_sound(s: State) -> bool { s.is_playing() && s.shown is .Some(x) && x.film is .Some(f) && f.has_sound }
+
+/// The player makes no more pixels than can be seen.
+fn Film.with_room(f: Film, size: ui.Size, mut out: app.Out) -> Film {
+    let (width, height) = (std.f32.ceil(size.w * SCALE).to_i32(), std.f32.ceil(size.h * SCALE).to_i32())
+    if (width, height) == (f.width, f.height) { return f }
+    f.say(.Fit { width, height }, mut out)
+    Film { width, height, ..f }
+}
+
+fn draw_film(f: Film, a: app.State, x: Shown, m: data.Message, size: ui.Size, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    v.stack("film", ui.Box.fixed(size.w, size.h)) { mut v =>
+        v.describe_image(if f.is_gif { "GIF" } else { lng.media_video.now(a.pack).to_owned() })
+        if seen.film(f.id) is .Some(image) { v.image("picture", size, image) } else { transfer.still(a, x.at, x.peer, m, "still", size, ui.CornerRadii.new(0.0, 0.0, 0.0, 0.0), .None, mut v, mut seen) }
+    }
+}
+
+const BAR: f32 = 44.0
+/// Below it.
+const BAR_LOW: f32 = 8.0
+const BAR_MOST: f32 = 640.0
+const BUTTON: f32 = 26.0
+const GAP: f32 = 8.0
+const GAP_LEAST: f32 = 6.0
+const LOUD_W: f32 = 80.0
+const PACE_W: f32 = 36.0
+/// In a narrower window the slider for the loudness gives its room to that of the time, and so do the gaps.
+const LOUD_FROM: f32 = 480.0
+const THUMB: f32 = 12.0
+const TRACK_H: f32 = 4.0
+const SIGN: f32 = 56.0
+
+/// What lies over the video.
+fn draw_controls(f: Film, a: app.State, window: ui.Size, is_full: bool, mut v: ui.View<app.Msg>) {
+    // The viewer is always dark.
+    let c = app.Look {}.colors()
+    let label = if f.plays() { lng.mac_menu_player_pause.now(a.pack) } else { lng.mac_menu_player_resume.now(a.pack) }
+    v.key(.Char { ch: 'k' }, ui.Mods {}, .Viewer(.Film(.Toggled)))
+    if !f.is_gif {
+        v.key(.Char { ch: 'j' }, ui.Mods {}, .Viewer(.Film(.Skipped { by: -SKIP })))
+        v.key(.Char { ch: 'l' }, ui.Mods {}, .Viewer(.Film(.Skipped { by: SKIP })))
+        v.key(.Char { ch: '.' }, ui.Mods {}, .Viewer(.Film(.Framed { by: 1 })))
+        v.key(.Char { ch: ',' }, ui.Mods {}, .Viewer(.Film(.Framed { by: -1 })))
+        if is_full { for n in 0..10 { v.key(.Char { ch: '0' + n.to_u32() }, ui.Mods {}, .Viewer(.Film(.Tenth { n: n.to_i64() }))) } }
+        if f.hold is .Fast { speed, .. } { draw_fast(speed, mut v) }
+    }
+    if f.is_slow || f.is_broken {
+        v.col("sign", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.row("disc", ui.Box { w: .Fixed(SIGN), h: .Fixed(SIGN), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(c.bg.with_alpha(0.6)), radius: SIGN / 2.0 }) }) { mut v =>
+                if f.is_broken { v.system_symbol("again", "arrow.clockwise", 28.0, 22.0, ui.FACE_MEDIUM, .Color { color: c.text }) } else { ui.kit.spinner(mut v, "wait", 24.0, c.text) }
+            }
+        }
+    }
+    if f.is_gif || !f.has_controls() { return }
+    let w = std.num.min(window.w - 2.0 * 16.0, BAR_MOST)
+    let gap = if window.w >= LOUD_FROM { GAP } else { GAP_LEAST }
+    let time = if f.length >= 3_600_000 { 56.0f32 } else { 40.0 }
+    let has_slider = f.has_sound && window.w >= LOUD_FROM
+    let line = w - 2.0 * gap - 2.0 * (BUTTON + gap) - (PACE_W + gap) - 2.0 * (time + gap) - (if f.has_sound { BUTTON + gap } else { 0.0 }) - (if has_slider { LOUD_W + gap } else { 0.0 })
+    let bar = v.style(ui.Style { bg: .Some(c.surface.with_alpha(0.92)), radius: 12.0, pad: ui.Insets.xy(gap, 0.0), blocks_input: true })
+    let number = v.style(ui.Style { color: .Some(c.text), font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO) })
+    let at = f.held ?? f.at
+    v.col("below", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(0.0, BAR_LOW) }) { mut v =>
+        v.row("bar", ui.Box { w: .Fixed(w), h: .Fixed(BAR), gap, align: .Center, style: bar }) { mut v =>
+            ui.kit.icon_button(mut v, "play", label, if f.is_broken || f.is_over { "arrow.clockwise" } else if f.plays() { "pause.fill" } else { "play.fill" }, .Sm, .Ghost, .Dark, .Viewer(.Film(.Toggled)))
+            v.row("at", ui.Box { w: .Fixed(time), justify: .End }) { mut v => v.text("time", lng.duration(at / 1000), number) }
+            draw_line(f, a, at, line, c, mut v)
+            v.row("left", ui.Box { w: .Fixed(time) }) { mut v => v.text("time", "-${lng.duration(std.num.max(f.length - at, 0) / 1000)}", number) }
+            let volume = a.out.kept(LOUDNESS).volume
+            if f.has_sound { ui.kit.icon_button(mut v, "mute", if volume > 0.0 { lng.call_mute_audio.now(a.pack) } else { lng.call_unmute_audio.now(a.pack) }, if volume > 0.0 { "speaker.wave.2.fill" } else { "speaker.slash.fill" }, .Sm, .Ghost, .Dark, .Viewer(.Film(.Muted))) }
+            if has_slider { ui.kit.slider(mut v, "volume", lng.ringtones_box_volume.now(a.pack), volume.to_f32(), ui.kit.SliderSpec { width: LOUD_W }, .Dark) { x => .Viewer(.Film(.Loud { volume: x })) } }
+            let speed = f.wish ?? pace(a.out)
+            v.button_box("pace", player.written(speed), .Fixed(PACE_W), .Fixed(BUTTON), v.style(ui.Style { color: .Some(if player.is_same(speed, 1.0) { c.text } else { app.Look {}.tint(.Link) }), hover_bg: .Some(c.text.with_alpha(0.14)), bg: .Some(ui.Color.clear()), radius: 6.0, pad: ui.Insets.all(0.0), text_align: .Some(.Center), font: ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD, tabular_digits: true } }), .Viewer(.Film(.Choosing)))
+            v.describe_label(lng.MediaviewPlaybackSpeed { speed: player.written(speed) }.now(a.pack))
+            ui.kit.icon_button(mut v, "full", lng.mac_menu_fullscreen.now(a.pack), if is_full { "arrow.down.right.and.arrow.up.left" } else { "arrow.up.left.and.arrow.down.right" }, .Sm, .Ghost, .Dark, .Viewer(.Filled))
+        }
+        v.on_input_masked(ui.InputMask.of(.Move)) { move _e => .Send(.Viewer(.Film(.Stirred))) }
+    }
+}
+/// `paintSpeedBoost`
+fn draw_fast(speed: f64, mut v: ui.View<app.Msg>) {
+    v.col("fast", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(0.0, EDGE_TOP) }) { mut v =>
+        v.row("pill", ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, gap: 6.0, style: v.style(ui.Style { bg: .Some(parts.pictures.PLATE), radius: 16.0, pad: ui.Insets.xy(12.0, 0.0) }) }) { mut v =>
+            v.text("speed", player.written(speed), v.style(ui.Style { color: .Some(WHITE), font: ui.Font { size_pt: 15.0, face: ui.FACE_SEMIBOLD, tabular_digits: true } }))
+            v.system_symbol("sign", "forward.fill", 18.0, 13.0, ui.FACE_MEDIUM, .Color { color: WHITE })
+        }
+    }
+}
+/// Over the bar, at its right end. A click beside it takes it away, and reaches nothing else.
+fn draw_paces(f: Film, a: app.State, window: ui.Size, mut v: ui.View<app.Msg>) {
+    if !f.is_choosing { return }
+    let c = app.Look {}.colors()
+    let side = (window.w - std.num.min(window.w - 2.0 * 16.0, BAR_MOST)) / 2.0
+    v.rect("away", ui.Box.fill())
+    v.on_input_masked(ui.InputMask.of(.Down)) { move _e => .Send(.Viewer(.Film(.Choosing))) }
+    v.decorative()
+    v.col("paces", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: side, bottom: BAR_LOW + BAR + 6.0 } }) { mut v =>
+        let panel = v.style(ui.Style { bg: .Some(c.surface), border_w: 1.0, border: .Some(c.subtle.with_alpha(0.35)), radius: 8.0, pad: ui.Insets.all(6.0), blocks_input: true })
+        v.col("box", ui.Box { w: .Fixed(player.BOX), gap: 2.0, style: panel }) { mut v => player.draw_speeds(f.wish ?? pace(a.out), .Film, a.pack, c, .Dark, mut v) }
+        v.on_input_masked(ui.InputMask.of(.Move)) { move _e => .Pass }
+    }
+}
+/// From 0 to 1.
+fn Film.part(f: Film, at: i64) -> f32 { if f.length <= 0 { 0.0 } else { std.num.clamp((at.to_f64() / f.length.to_f64()).to_f32(), 0.0f32, 1.0) } }
+/// The slider of the time. That of `ui.kit` does not say when somebody lets it go, nor does it show what is loaded.
+fn draw_line(f: Film, a: app.State, at: i64, w: f32, c: ui.Theme, mut v: ui.View<app.Msg>) {
+    let (done, loaded, travel) = (f.part(at), f.part(std.num.max(f.till, at)), w - THUMB)
+    v.stack("line", ui.Box.fixed(w, 24.0)) { mut v =>
+        v.describe_label(lng.mac_touchbar_seek_bar.now(a.pack))
+        v.describe_range(done, 0.0, 1.0)
+        for (key, width, color) in [("track", travel, c.subtle.with_alpha(0.3)), ("loaded", travel * loaded, c.subtle.with_alpha(0.5)), ("done", travel * done, c.accent)] {
+            v.row(key, ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(THUMB / 2.0, 0.0) }) { mut v =>
+                v.row("line", ui.Box { w: .Fixed(width), h: .Fixed(TRACK_H), style: v.style(ui.Style { bg: .Some(color), corners: .Capsule }) }) { mut _v => }
+            }
+        }
+        v.row("thumb", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: travel * done, specified: true } }) { mut v =>
+            v.row("disc", ui.Box { w: .Fixed(THUMB), h: .Fixed(THUMB), style: v.style(ui.Style { bg: .Some(c.text), corners: .Circle }) }) { mut _v => }
+        }
+    }
+    let is_held = f.held.is_some()
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel)) { move e =>
+        let to = (e.x - THUMB / 2.0) / std.num.max(e.rect.w - THUMB, 1.0f32)
+        match e.kind {
+            .Down { button: .Left, .. } => .Send(.Viewer(.Film(.Slid { to }))),
+            .Move => if is_held { .Send(.Viewer(.Film(.Slid { to }))) } else { .Pass },
+            .Up { button: .Left } | .Cancel => .Send(.Viewer(.Film(.Released))),
+            _ => .Pass,
+        }
+    }
+}

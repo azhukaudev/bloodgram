@@ -1,0 +1,116 @@
+/// Signing in with a code that a phone scans (`QrWidget`).
+namespace intro
+
+/// The token in the picture lets anybody in who confirms it, so it lives nowhere but in the squares.
+struct Qr {
+    /// Nothing while the first one is on its way.
+    code: Option<parts.qr.Code> = .None
+    /// The request for a token, for its move to another data centre, or for the password.
+    asked: u64 = 0
+    /// Somebody scanned while a request was on its way: `_forceRefresh`.
+    is_old: bool = false
+    /// No code comes until the person asks for one.
+    has_failed: bool = false
+}
+pub enum QrThen {
+    Token(net.For<tl.auth.LoginToken>)
+    Password(net.For<tl.account.Password>)
+}
+
+/// `QrWidget::activate`
+fn State.show_qr(mut s: State, mut out: app.Out) {
+    out.cancel(s.nearest)
+    s.nearest = 0
+    s.leave_qr(mut out)
+    s.new_token(mut out)
+}
+/// `QrWidget::finished`
+fn State.leave_qr(mut s: State, mut out: app.Out) {
+    out.cancel(s.qr.asked)
+    out.never("qr")
+    s.qr = Qr {}
+}
+
+/// `QrWidget::refreshCode`
+fn State.new_token(mut s: State, mut out: app.Out) {
+    if s.step() != .Qr || s.qr.asked != 0 || s.user.is_some() { return }
+    out.never("qr")
+    if s.qr.has_failed {
+        s.qr.has_failed = false
+        s.wrong = .None
+    }
+    if s.qr.code.is_none() { out.later("slow", PATIENCE, .Intro(out.at, .Slow)) }
+    let q = tl.rpc.auth.ExportLoginToken { api_id: out.api.id, api_hash: tl.Str.of(out.api.hash), except_ids: [] }
+    s.qr.asked = out.ask(q) { f => .Intro(.Qr(.Token(f))) }
+}
+
+fn State.got_qr(mut s: State, all: Vec<app.Account>, then: QrThen, a: net.Answer, mut out: app.Out) {
+    s.qr.asked = 0
+    match then {
+        .Token(f) => match move try a.read(f) {
+            .Ok(.LoginToken(x)) => {
+                // `QByteArray::Base64UrlEncoding` keeps the padding.
+                s.qr.code = parts.qr.encode("tg://login?token=${std.enc.base64_str(x.token, .Url)}", .Quartile)
+                if s.qr.code.is_none() { return s.no_qr(.Some(.Server(app.SERVER_ERROR)), mut out) }
+                s.answered(mut out)
+                if std.mem.replace(mut s.qr.is_old, false) { return s.new_token(mut out) }
+                out.later("qr", std.num.max(x.expires.to_i64() - out.date.to_i64(), 1).to_u64() * 1000, .Intro(out.at, .QrAgain))
+            },
+            // `QrWidget::importTo`
+            .Ok(.LoginTokenMigrateTo(x)) => {
+                out.effects.push(.Home { account: out.at.account, dc: x.dc_id, is_forced: true })
+                s.qr.asked = out.ask(tl.rpc.auth.ImportLoginToken { token: x.token.clone() }) { f => .Intro(.Qr(.Token(f))) }
+            },
+            .Ok(.LoginTokenSuccess(x)) => {
+                s.qr = Qr {}
+                s.answered(mut out)
+                s.finish(all, x.authorization, mut out)
+                s.qr.has_failed = s.user.is_none()
+            },
+            .Err(e) => if e.what == "SESSION_PASSWORD_NEEDED" {
+                s.qr.asked = out.ask(tl.rpc.account.GetPassword {}) { f => .Intro(.Qr(.Password(f))) }
+            } else { s.qr_failed(e, mut out) },
+        },
+        .Password(f) => match move try a.read(f) {
+            .Ok(x) => match s.check_password(x, mut out) {
+                .Good => {},
+                .Old => s.no_qr(.None, mut out),
+                // The original asks for a new token at once, and that can go round for ever.
+                .Missing => s.no_qr(.Some(.Server(app.SERVER_ERROR)), mut out),
+            },
+            .Err(e) => s.qr_failed(e, mut out),
+        },
+    }
+}
+
+/// `QrWidget::showTokenError`
+fn State.qr_failed(mut s: State, e: net.Error, mut out: app.Out) {
+    if std.mem.replace(mut s.qr.is_old, false) { s.new_token(mut out) } else { s.no_qr(told(e), mut out) }
+}
+/// The code of before is of no use, so it goes away too.
+fn State.no_qr(mut s: State, move w: Option<Wrong>, mut out: app.Out) {
+    s.leave_qr(mut out)
+    s.answered(mut out)
+    s.qr.has_failed = true
+    s.wrong = move w
+}
+
+/// What the server tells an account that nobody has signed in with.
+pub fn heard(mut s: State, x: tl.Updates, mut out: app.Out) {
+    match x {
+        .UpdateShort(u) => s.hear(u.update, mut out),
+        .Updates(u) => for one in u.updates { s.hear(one, mut out) },
+        .UpdatesCombined(u) => for one in u.updates { s.hear(one, mut out) },
+        _ => {},
+    }
+}
+fn State.hear(mut s: State, u: tl.Update, mut out: app.Out) {
+    match u {
+        // Somebody has scanned the code: the next token is the way in.
+        .UpdateLoginToken => if s.step() == .Qr { if s.qr.asked != 0 { s.qr.is_old = true } else { s.new_token(mut out) } },
+        .UpdateConfig => out.effects.push(.Settings { account: out.at.account }),
+        .UpdateDcOptions(x) => out.effects.push(.Addresses { account: out.at.account, list: x.dc_options.clone() }),
+        .UpdateServiceNotification(x) => s.news.push(Sheet { text: parts.text.received(x.message.text, x.entities) }),
+        _ => {},
+    }
+}

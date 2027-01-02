@@ -1,0 +1,106 @@
+namespace data
+
+const NOW: i32 = 1_700_000_000
+
+fn made(flags: u64, media: Option<tl.MessageMedia>, age: i32 = 0) -> Message {
+    let m = tl.d.Message { flags, id: 50, peer_id: app.fake.peer(2), date: NOW - age, message: tl.Str.of("x"), media: match media { .Some(x) => tl.Opt.of(x.clone()), .None => .None } }
+    Message.of(.Message(m)) ?? Message { id: 0, date: 0, from: PeerId.user(0), flags: 0, text: parts.text.plain("") }
+}
+fn may(d: app.Drive, peer: PeerId, m: Message) -> bool { d.s.accounts[0].data.can_edit(peer, m, NOW) }
+
+test "which messages can be changed" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(2)
+    let ann = PeerId.user(2)
+    let out = tl.d.Message.OUT
+    assert may(d, ann, made(out, .None)) && !may(d, ann, made(0, .None))
+    // `edit_time_limit`
+    assert may(d, ann, made(out, .None, 172_799)) && !may(d, ann, made(out, .None, 172_800))
+    assert may(d, d.s.accounts[0].data.me, made(0, .None, 900_000))
+    assert may(d, ann, made(out, .Some(app.fake.photo())))
+    let sticker = tl.DocumentAttribute.DocumentAttributeSticker(tl.d.DocumentAttributeSticker { alt: tl.Str.of(""), stickerset: .InputStickerSetEmpty })
+    assert may(d, ann, made(out, .Some(app.fake.document("text/plain", [])))) && !may(d, ann, made(out, .Some(app.fake.document("image/webp", [sticker]))))
+    assert !may(d, ann, made(out, .Some(.MessageMediaDice(tl.d.MessageMediaDice { value: 1, emoticon: tl.Str.of("🎲") }))))
+    assert !may(d, ann, made(out | tl.d.Message.LEGACY, .None)) && !may(d, ann, made(out | tl.d.Message.PAID_SUGGESTED_POST_STARS, .None))
+    let sent = made(out, .None)
+    sent.more = tl.Opt.of(More { via_bot_id: .Some(5) })
+    assert !may(d, ann, sent)
+    // One that the server does not have.
+    sent.more = .None
+    sent.id = END + 1
+    assert !may(d, ann, sent)
+} }
+
+fn as_admin(mut d: app.Drive, base: tl.d.Channel, flags: u32) needs { parts.text.Shaper } {
+    d.s.accounts[0].data.add_people([], [.Channel(tl.d.Channel { admin_rights: tl.Opt.of(tl.ChatAdminRights { flags }), ..base.clone() })])
+}
+
+test "changing posts, and old messages of a group" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(2)
+    let id = PeerId.channel(7)
+    let base = tl.d.Channel { flags: tl.d.Channel.BROADCAST, id: 7, title: tl.Str.of("x"), photo: .ChatPhotoEmpty, date: 0 }
+    let post = tl.d.Message.POST
+    // Who only posts changes what is theirs, for two days.
+    as_admin(mut d, base, 0x2)
+    assert may(d, id, made(post | tl.d.Message.OUT, .None)) && !may(d, id, made(post, .None)) && !may(d, id, made(post | tl.d.Message.OUT, .None, 900_000))
+    as_admin(mut d, base, 0x4)
+    assert may(d, id, made(post, .None, 900_000))
+    // In a group those who may pin have no end.
+    let group = tl.d.Channel { flags: tl.d.Channel.MEGAGROUP, ..base.clone() }
+    let old = made(tl.d.Message.OUT, .None, 900_000)
+    d.s.accounts[0].data.add_people([], [.Channel(group.clone())])
+    assert may(d, id, old) && !may(d, id, made(0, .None))
+    d.s.accounts[0].data.add_people([], [.Channel(tl.d.Channel { default_banned_rights: tl.Opt.of(tl.ChatBannedRights { flags: 0x20000, until_date: 0 }), ..group.clone() })])
+    assert !may(d, id, old) && may(d, id, made(tl.d.Message.OUT, .None))
+    d.s.accounts[0].data.add_people([], [.Channel(tl.d.Channel { username: .Some(tl.Str.of("open")), ..group })])
+    assert !may(d, id, old)
+} }
+
+/// Changes a message with this text and media to `to`.
+fn change(mut d: app.Drive, id: i32, text: str, media: tl.Opt<tl.MessageMedia>, to: str) -> Option<tl.rpc.messages.EditMessage> needs { parts.text.Shaper } {
+    let m = tl.d.Message { flags: tl.d.Message.OUT, id, peer_id: app.fake.peer(2), date: d.s.out.date, message: tl.Str.of(text), media: media.clone() }
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateNewMessage(tl.d.UpdateNewMessage { message: .Message(m), pts: id - 1498, pts_count: 1 }), date: 0 }) })
+    d.s.out.at = app.At {}
+    let peer = PeerId.user(2)
+    assert d.s.accounts[0].data.begin_edit(Room.whole(peer), id.to_i64(), mut d.s.out)
+    d.s.accounts[0].data.set_edit(Room.whole(peer).field(), parts.text.plain(to), 0, 0, mut d.s.out)
+    let _ = d.s.accounts[0].data.save_edit(Room.whole(peer).field(), mut d.s.out)
+    let q = d.asked<tl.rpc.messages.EditMessage>()
+    d.s.accounts[0].data.end_edit(Room.whole(peer).field(), mut d.s.out)
+    // Nobody waits for the answer any more.
+    assert d.asked<tl.rpc.messages.EditMessage>() is .None
+    match q { .Some((_, q)) => .Some(q.clone()), .None => .None }
+}
+
+test "a change keeps what is around the words" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(2)
+    // Below a picture there may be nothing.
+    assert change(mut d, 1500, "x", tl.Opt.of(app.fake.photo()), "") is .Some(q) && q.message is .Some(t) && t.shown() == ""
+    assert change(mut d, 1501, "x", .None, " ") is .None
+    // Its preview was taken away, and stays away.
+    assert change(mut d, 1502, "see example.org", .None, "look: example.org") is .Some(q) && q.is_no_webpage()
+    assert change(mut d, 1503, "see", .None, "see example.org") is .Some(q) && !q.is_no_webpage() && !q.media.is_some()
+    // One that the person chose is not in the words.
+    let page = tl.WebPage.WebPageEmpty(tl.d.WebPageEmpty { id: 1 })
+    assert change(mut d, 1504, "see example.org", tl.Opt.of(tl.MessageMedia.MessageMediaWebPage(tl.d.MessageMediaWebPage { webpage: page })), "example.org") is .Some(q) && !q.is_no_webpage()
+    let small: str = "a".repeat(1025)
+    assert change(mut d, 1505, "x", tl.Opt.of(app.fake.photo()), small) is .None && change(mut d, 1506, "x", .None, small) is .Some(_)
+} }
+
+test "a change that was begun is there after a restart" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(2)
+    d.s.out.at = app.At {}
+    let peer = PeerId.user(2)
+    d.take(.Updates { account: 0, updates: app.fake.update(2, 1500, 2, "in") })
+    let m = tl.d.Message { flags: tl.d.Message.OUT, id: 1501, peer_id: app.fake.peer(2), date: d.s.out.date, message: tl.Str.of("One") }
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateNewMessage(tl.d.UpdateNewMessage { message: .Message(m), pts: 3, pts_count: 1 }), date: 0 }) })
+    d.s.out.at = app.At {}
+    assert !d.s.accounts[0].data.begin_edit(Room.whole(peer), 1500, mut d.s.out) && d.s.accounts[0].data.begin_edit(Room.whole(peer), 1501, mut d.s.out)
+    d.s.accounts[0].data.set_edit(Room.whole(peer).field(), parts.text.plain("One and two"), 4, 7, mut d.s.out)
+    // The program starts again.
+    d.s.accounts[0].data.drafts.clear()
+    d.s.accounts[0].data.edits.clear()
+    assert d.s.accounts[0].data.edited(Room.whole(peer).field()) == 0
+    d.s.accounts[0].data.load_drafts(d.s.out)
+    let after = d.s.accounts[0].data
+    assert after.edited(Room.whole(peer).field()) == 1501 && after.edit_draft(Room.whole(peer).field()) is .Some(x) && x.text.text == "One and two" && x.from == 4 && x.to == 7 && after.draft(Room.whole(peer).field()) is .None
+} }

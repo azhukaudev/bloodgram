@@ -1,0 +1,116 @@
+/// The ends of names that make a word such as `telegram.org` a link, and the pages of the program that a `tg:` address
+/// can open.
+namespace gen.parse
+
+const DIR: str = "pkg/parse/gen"
+
+pub fn run(src: str) -> gen.Output needs { std.sys.Fs } fails { gen.Bad, std.sys.IoError, std.Malformed } {
+    let path = "$src/lib_ui/ui/text/text_entity.cpp"
+    let text = std.sys.Fs.read_text(path)?
+    let from = text.find("CreateValidTopDomains() {") ?? fail gen.Bad { at: path.clone(), why: "no list of top domains" }
+    let body = text[from..text.find_from("return result;", from) ?? text.len()].clone()
+    let names: Vec<str> = []
+    for t in gen.lang.lex(path, body) { if t.t is .Text(name) { names.push(name.clone()) } }
+    if names.len() < 300 { fail gen.Bad { at: path.clone(), why: "only ${names.len()} top domains" } }
+    names.sort()
+    let w = gen.Writer.single(DIR, "domains", "namespace parse")
+    w.line("/// In the order of their bytes.\npriv const TOP_DOMAINS: [str; ${names.len()}] = [")
+    let row = "   "
+    for name in names {
+        row.push(" \"$name\",")
+        if row.len() > 110 {
+            w.line(row)
+            row = "   "
+        }
+    }
+    if row.len() > 3 { w.line(row) }
+    w.line("]")
+    let files: Vec<gen.File> = []
+    w.finish(mut files)
+    let found = pages(src)?
+    let w = gen.Writer.single(DIR, "pages", "namespace parse")
+    w.line("/// In the order of the original, where the first page that fits wins.\npriv const PAGES: [Known; ${found.len()}] = [")
+    for x in found { w.line("    Known { path: \"${x.path}\", page: \"${x.page}\", signed_out: ${x.signed_out} },") }
+    w.line("]")
+    w.finish(mut files)
+    gen.Output { dirs: [DIR], files, note: "${names.len()} top domains, ${found.len()} pages" }
+}
+
+/// `page` is `path`, or what it is another name for.
+priv struct Page { path: str, page: str, signed_out: bool }
+
+/// Every `router.add(section, { .path, .action, .requiresAuth })` of `core/deep_links`.
+priv fn pages(src: str) -> Vec<Page> needs { std.sys.Fs } fails { gen.Bad, std.sys.IoError, std.Malformed } {
+    let out: Vec<Page> = []
+    // In the order of `Router::Router()`.
+    for name in ["settings", "contacts", "chats", "new"] {
+        let file = "$src/SourceFiles/core/deep_links/deep_links_$name.cpp"
+        let t = gen.lang.lex(file, std.sys.Fs.read_text(file)?)
+        let calls: u64 = 0
+        let paths: Vec<str> = []
+        for i in 0..t.len() {
+            // `for (const auto &path : { QString(), u"photo"_q })` stands before a call that uses `path`.
+            if is_name(t, i, "for") { paths = texts(t, i, close(t, i + 1)) }
+            if !(is_name(t, i, "router") && is_name(t, i + 2, "add") && is_sign(t, i + 3, '(')) { continue }
+            calls += 1
+            let end = close(t, i + 3)
+            let section = texts(t, i, end).get(0) ?? fail gen.Bad { at: file.clone(), why: "a page without a section" }
+            let here: Vec<str> = [""]
+            let page = ""
+            let signed_out = false
+            for k in i + 4..end {
+                if !is_sign(t, k, '.') || !is_sign(t, k + 2, '=') { continue }
+                if is_name(t, k + 1, "path") { here = if is_name(t, k + 3, "path") { paths.clone() } else { texts(t, k + 3, k + 5) } }
+                if is_name(t, k + 1, "action") && is_name(t, k + 3, "AliasTo") {
+                    let to = texts(t, k + 3, close(t, k + 4))
+                    page = joined(to[0], to[1])
+                }
+                if is_name(t, k + 1, "requiresAuth") { signed_out = is_name(t, k + 3, "false") }
+            }
+            for path in here {
+                let path = joined(section, path)
+                // Three names with one function in the original.
+                if path == "settings/experiment" || path == "settings/exp" { page = "settings/experimental" }
+                out.push(Page { path: path.clone(), page: if page.is_empty() { path } else { page.clone() }, signed_out })
+            }
+        }
+        if calls == 0 { fail gen.Bad { at: file, why: "no pages" } }
+    }
+    // Another name can stand for another name.
+    let ends: Vec<Page> = []
+    for x in out {
+        let page = x.page.clone()
+        let signed_out = x.signed_out
+        for _ in 0..4 { for y in out { if y.path == page { page = y.page.clone(); signed_out = y.signed_out } } }
+        if !out.any({ y => y.path == page && y.page == page }) { fail gen.Bad { at: x.path.clone(), why: "stands for $page, which is no page" } }
+        ends.push(Page { path: x.path.clone(), page, signed_out })
+    }
+    ends
+}
+
+priv fn joined(section: str, path: str) -> str { if path.is_empty() { section.clone() } else { "$section/$path" } }
+priv fn is_name(t: Vec<gen.lang.Token>, at: u64, name: str) -> bool { at < t.len() && t[at].t is .Name(n) && n == name }
+priv fn is_sign(t: Vec<gen.lang.Token>, at: u64, sign: u8) -> bool { at < t.len() && t[at].t is .Sign(s) && s == sign }
+/// Where the bracket at `at` closes.
+priv fn close(t: Vec<gen.lang.Token>, at: u64) -> u64 {
+    let depth: u64 = 0
+    for i in at..t.len() {
+        if t[i].t is .Sign(s) {
+            if s == '(' || s == '{' { depth += 1 }
+            if s == ')' || s == '}' {
+                if depth <= 1 { return i }
+                depth -= 1
+            }
+        }
+    }
+    t.len()
+}
+/// Texts, and `QString()` as an empty one.
+priv fn texts(t: Vec<gen.lang.Token>, from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..std.num.min(to, t.len()) {
+        if t[i].t is .Text(x) { out.push(x.clone()) }
+        if is_name(t, i, "QString") { out.push("") }
+    }
+    out
+}

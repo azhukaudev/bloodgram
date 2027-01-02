@@ -1,0 +1,203 @@
+#!/usr/bin/python3 -I
+"""Makes Bloodgram.app, for a person to start and sign in with. `tools/certificate` signs it.
+
+    tools/bundle [OUT.app]     without OUT it is build.noindex/Bloodgram.app, a folder that Spotlight leaves out
+    tools/bundle --zip [DIR]   packs one for other people: Bloodgram-VERSION.zip, its checksum in Bloodgram-VERSION.zip.sha256, and the
+                               cask bloodgram.rb with both. The pair is in the ZIP, so it never goes into the repository
+    tools/bundle --plist       only prints its Info.plist
+    tools/bundle --check APP   says if one that is there is closed to the code of other programs, as all that this makes are
+
+It needs the pair of the program from https://my.telegram.org in ~/.config/bloodgram/telegram-api: `api_id` and `api_hash`, a line
+each, readable by nobody else. BLOODGRAM_API names another file. The pair is a secret: it goes from that file into the bundle, and
+never to the compiler, whose cache keeps everything, nor into an argument or a message.
+"""
+import argparse, filecmp, hashlib, os, pathlib, plistlib, re, shutil, stat, subprocess, sys, tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+IDENT = "io.github.bloodgram.app"
+# net.API_ID, the pair for tests
+TESTS = "17349"
+
+
+def version():
+    return re.search(r'^pub const VERSION: str = "([\d.]+)"', (ROOT / "app/app.blood").read_text(), re.M)[1]
+
+
+def info(links):
+    p = {
+        "CFBundleIdentifier": IDENT,
+        "CFBundleName": "Bloodgram",
+        "CFBundleExecutable": "Bloodgram",
+        "CFBundleIconFile": "Bloodgram",
+        "CFBundlePackageType": "APPL",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleShortVersionString": version(),
+        "CFBundleVersion": version(),
+        "CFBundleDevelopmentRegion": "en",
+        "LSApplicationCategoryType": "public.app-category.social-networking",
+        "LSMinimumSystemVersion": "15.0",
+        "NSPrincipalClass": "NSApplication",
+        "NSHighResolutionCapable": True,
+        # macOS marks each file that the program makes as one from the net (`com.apple.quarantine`), and asks before a program among them
+        # starts, also one out of a ZIP
+        "LSFileQuarantineEnabled": True,
+        # macOS shows it when the first file is saved, and asks the person
+        "NSDownloadsFolderUsageDescription": "Files that you save go here.",
+        # and this one with the first voice message. Without a reason macOS ends the program that asks
+        "NSMicrophoneUsageDescription": "Voice messages are recorded with it.",
+    }
+    if links:
+        p["CFBundleURLTypes"] = [{"CFBundleTypeRole": "Viewer", "CFBundleURLName": IDENT, "CFBundleURLSchemes": ["tg", "tonsite", "ton"]}]
+    return plistlib.dumps(p, sort_keys=False)
+
+
+def pair():
+    """What `net.Api.read` takes. No message may say what stands in the file."""
+    path = pathlib.Path(os.environ.get("BLOODGRAM_API") or "~/.config/bloodgram/telegram-api").expanduser()
+    if not path.is_file():
+        sys.exit(f"bundle: {path} is missing. Write api_id and api_hash from https://my.telegram.org into it, a line each.")
+    if path.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+        sys.exit(f"bundle: others can read {path}. Run: chmod 600 '{path}'")
+    lines = path.read_text(errors="replace").split()
+    if len(lines) != 2 or not re.fullmatch(r"[1-9]\d{0,9}", lines[0]) or int(lines[0]) >= 2**31 or not re.fullmatch(r"[0-9a-f]{32}", lines[1]):
+        sys.exit(f"bundle: {path} has to be api_id and then api_hash, a line each and nothing else.")
+    if lines[0] == TESTS:
+        sys.exit(f"bundle: {path} has the pair for tests, which the server limits.")
+    return "\n".join(lines) + "\n"
+
+
+def is_ours(app):
+    try:
+        return plistlib.loads((app / "Contents/Info.plist").read_bytes())["CFBundleIdentifier"] == IDENT
+    except Exception:
+        return False
+
+
+def fill(app, secret, a):
+    inside = app / "Contents"
+    (inside / "MacOS").mkdir(parents=True)
+    (inside / "Resources").mkdir()
+    program = inside / "MacOS/Bloodgram"
+    if a.binary:
+        shutil.copy(a.binary, program)
+    else:
+        subprocess.run([ROOT / "native/build.sh"], cwd=ROOT, check=True)
+        env = {**os.environ, "PATH": f"{pathlib.Path.home()}/.blood/bin:{os.environ['PATH']}"}
+        subprocess.run([ROOT / "tools/heavy", "blood", "build", "app.main", "-o", program], cwd=ROOT, env=env, check=True)
+    # The linker leaves a note for debuggers with the path of each object file, and `strings` does not show those. The names of the
+    # functions stay, for the reports of macOS.
+    subprocess.run(["strip", "-S", program], check=True, stderr=subprocess.DEVNULL)
+    # Whoever built it: the name of the account is in the path.
+    paths = [b"/Users/", os.fsencode(pathlib.Path.home()) + b"/", os.fsencode(ROOT) + b"/"]
+    if any(p in program.read_bytes() for p in paths):
+        sys.exit("bundle: the program has paths of this Mac in it. See them with: grep -a /Users/ PROGRAM")
+    (inside / "Info.plist").write_bytes(info(a.links))
+    shutil.copy(ROOT / "tools/icon/Bloodgram.icns", inside / "Resources")
+    (inside / "Resources/Licences").mkdir()
+    for name, text in [("LEGAL.txt", "LEGAL"), ("LICENSE.txt", "LICENSE"), ("Libraries.txt", "native/licences.txt")]:
+        shutil.copy(ROOT / text, inside / "Resources/Licences" / name)
+    with open(os.open(inside / "Resources/telegram-api", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        f.write(secret)
+    signer = subprocess.run([ROOT / "tools/certificate", "--sign", app], check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+    check(app)
+    return signer
+
+
+def check(app):
+    """Refuses one into which another program could put code: that code would have the accounts and the microphone."""
+    def told(*how):
+        return subprocess.run(["/usr/bin/codesign", "--display", *how, app], check=True, capture_output=True, text=True)
+
+    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", app], check=True)
+    flags = re.search(r"^CodeDirectory .* flags=0x[0-9a-f]+\((.*?)\)", told("--verbose=2").stderr, re.M)[1].split(",")
+    if "runtime" not in flags:
+        sys.exit(f"bundle: {app.name} is signed without the hardened runtime")
+    rights = told("--entitlements", "-", "--xml").stdout
+    rights = plistlib.loads(rights.encode()) if rights else {}
+    if rights != {"com.apple.security.device.audio-input": True}:
+        sys.exit(f"bundle: {app.name} may do something else than hear the microphone: {rights}")
+
+
+def files(app):
+    """All that is in it, with what is a program and who may read it."""
+    return {str(f.relative_to(app)): f.stat().st_mode for f in app.rglob("*")}
+
+
+def pack(app, folder):
+    """The three files for a release. They come into the folder only when all of them are right."""
+    name = f"Bloodgram-{version()}.zip"
+    # Everybody on the other Mac may start it, also when files made here are private.
+    for f in [app, *app.rglob("*")]:
+        f.chmod(0o755 if f.is_dir() or f.parent.name == "MacOS" else 0o644)
+    with tempfile.TemporaryDirectory(dir=app.parent) as t:
+        t = pathlib.Path(t)
+        subprocess.run(["ditto", "-c", "-k", "--norsrc", "--noextattr", "--noacl", "--keepParent", app, t / name], check=True)
+        # As the other Mac gets it.
+        subprocess.run(["ditto", "-x", "-k", t / name, t / "there"], check=True)
+        there = t / "there/Bloodgram.app"
+        check(there)
+        inside = files(app)
+        same = files(there) == inside and all(filecmp.cmp(app / f, there / f, shallow=False) for f in inside if (app / f).is_file())
+        if not same or os.listdir(t / "there") != ["Bloodgram.app"]:
+            sys.exit("bundle: what comes out of the ZIP is not what went in")
+        checksum = hashlib.sha256((t / name).read_bytes()).hexdigest()
+        # As `shasum -a 256 -c` reads it.
+        (t / f"{name}.sha256").write_text(f"{checksum}  {name}\n")
+        cask = (ROOT / "tools/cask/bloodgram.rb").read_text()
+        (t / "bloodgram.rb").write_text(cask.replace('"VERSION"', f'"{version()}"').replace('"SHA256"', f'"{checksum}"'))
+        for f in [name, f"{name}.sha256", "bloodgram.rb"]:
+            (t / f).replace(folder / f)
+    return folder / name
+
+
+def main():
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    a.add_argument("out", nargs="?", type=pathlib.Path)
+    a.add_argument("--zip", action="store_true")
+    a.add_argument("--plist", action="store_true")
+    a.add_argument("--check", metavar="APP", type=pathlib.Path)
+    a.add_argument("--links", action="store_true", help="claim tg:, tonsite: and ton:. macOS may take them from Telegram as soon as it sees the bundle")
+    a.add_argument("--binary", type=pathlib.Path, help="a program that is built already")
+    a = a.parse_args()
+    if a.plist:
+        sys.stdout.buffer.write(info(a.links))
+        return
+    if a.check:
+        check(a.check)
+        print(f"ok: {a.check}")
+        return
+    if a.zip:
+        folder = (a.out or ROOT / "build.noindex").absolute()
+        # Nobody packs the pair where the next `git add` takes it.
+        if folder.is_relative_to(ROOT) and subprocess.run(["git", "check-ignore", "-q", folder / "x"], cwd=ROOT).returncode != 0:
+            sys.exit(f"bundle: git does not ignore {folder}, and the ZIP has a secret in it")
+        secret = pair()
+        folder.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".bundle-", suffix=".noindex", dir=folder) as t:
+            app = pathlib.Path(t) / "Bloodgram.app"
+            signer = fill(app, secret, a)
+            if not signer.startswith("signed with the certificate"):
+                sys.exit("bundle: a ZIP for other people needs the certificate. Run tools/certificate first.")
+            print(f"ok: {pack(app, folder)}, {signer}")
+        return
+    out = (a.out or ROOT / "build.noindex/Bloodgram.app").absolute()
+    if out.suffix != ".app":
+        sys.exit("bundle: say where, as OUT.app")
+    if (out.exists() or out.is_symlink()) and not is_ours(out):
+        sys.exit(f"bundle: {out} is there and was not made here.")
+    secret = pair()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # Beside its place, so that a build that fails leaves the old one as it was.
+    with tempfile.TemporaryDirectory(prefix=".bundle-", suffix=".noindex", dir=out.parent) as t:
+        new = pathlib.Path(t) / "Bloodgram.app"
+        signer = fill(new, secret, a)
+        if out.exists():
+            out.rename(pathlib.Path(t) / "old.app")
+        new.rename(out)
+    print(f"ok: {out}, {signer}")
+
+
+try:
+    main()
+except subprocess.CalledProcessError as e:
+    sys.exit(f"bundle: {pathlib.Path(e.cmd[0]).name} failed")

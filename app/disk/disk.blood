@@ -1,0 +1,150 @@
+/// What Bloodgram keeps on this computer: accounts with their keys, and the values of the sections. The main thread has a `Disk`
+/// and never waits for a file: one thread writes, in the order asked.
+namespace disk
+
+pub linear struct Disk {
+    lock: std.sys.Fs.Lock
+    thread: std.sys.Thread<()>
+    jobs: std.sync.Sink<Job>
+    done: std.sync.Shared<std.sync.Mutex<Vec<Done>>>
+    /// The folders of `State.accounts`, in that order. 0 for an account that has none yet, or none any more.
+    numbers: Vec<u64>
+    /// The highest number of a folder.
+    top: u64
+    path: str
+    key: Key
+}
+
+linear struct Hand { folder: Folder, jobs: std.sync.Channel<Job>, done: std.sync.Shared<std.sync.Mutex<Vec<Done>>>, bell: u64 }
+
+/// Opens the folder and reads everything in it. A new one is made if there is none. `bell` is for `mtp.MainThread`, which
+/// tells that `next` has something.
+pub fn open(path: str, bell: u64, passcode: str = "") -> (Disk, Start)
+    needs { std.sys.Fs, std.sys.Threads, std.sys.Random, native.crypto.Sys, mtp.MainThread } fails { std.sys.IoError, Refused } {
+    let (lock, folder, start) = take(path, passcode)?
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let sink = jobs.sink()
+    let done = std.sync.Shared.new_mutex(Vec.new<Done>())
+    let numbers = Vec.new<u64>()
+    for x in start.logins { numbers.push(x.0) }
+    let key = folder.key.clone()
+    let hand = Hand { folder: move folder, jobs: move jobs, done: done.share(), bell }
+    let started = std.sys.Thread.spawn(move hand, std.sys.Thread.Options { name: .Some("Files") }) { move h => Hand.run(move h) }
+    match move started {
+        .Ok(thread) => (Disk { lock: move lock, thread: move thread, jobs: move sink, done: move done, numbers, top: start.top, path: path.clone(), key: move key }, move start),
+        .Err(e) => {
+            Hand.release(move e.arg)
+            std.sync.Sink.release(move sink)
+            std.sync.Shared.release_mutex(move done)
+            std.sys.Fs.Lock.release(move lock)
+            fail std.sys.io_of(std.os.EAGAIN, path)
+        },
+    }
+}
+/// The folder with its lock. The lock goes with the process, however it ends.
+fn take(path: str, passcode: str) -> (std.sys.Fs.Lock, Folder, Start) needs { std.sys.Fs, std.sys.Random, native.crypto.Sys } fails { std.sys.IoError, Refused } {
+    if !std.sys.Fs.exists(path)? {
+        let (parent, name) = try { (std.path.parent(path)?, std.path.file_name(path)?) } catch { NotFound { .. } => fail std.sys.io(.NotFound, path) }
+        std.sys.Fs.make_dir_all(parent)?
+        make_dir(parent, name)?
+    }
+    let .Some(lock) = move std.sys.Fs.try_lock_path("$path/key")? else { fail .Busy }
+    errdefer std.sys.Fs.Lock.release(move lock)
+    let (folder, start) = Folder.read(path, passcode)?
+    (move lock, move folder, move start)
+}
+
+fn Hand.run(move h: Hand) needs { std.sys.Fs, std.sys.Random, native.crypto.Sys, mtp.MainThread } {
+    loop {
+        let .Ok(j) = move try h.jobs.recv() else { break }
+        if move h.folder.perform(j) is .Some(d) {
+            std.sync.Shared.with_mutex(h.done, { mut v => v.push(move d) })
+            mtp.MainThread.notify(h.bell)
+        }
+    }
+    Hand.release(move h)
+}
+fn Hand.release(move h: Hand) {
+    let Hand { jobs, done, .. } = move h
+    std.sync.Channel.release(move jobs)
+    std.sync.Shared.release_mutex(move done)
+}
+
+fn Disk.ask(d: Disk, move j: Job) { let _ = d.jobs.send(move j) }
+
+/// Writes who an account is, and makes its folder the first time. `next` says when it is on the disk. With `alone` everything
+/// else that the account has goes: values and cache.
+pub fn Disk.login(mut d: Disk, account: u64, x: Login, ticket: u64, alone: bool = false) {
+    while d.numbers.len() <= account { d.numbers.push(0) }
+    if d.numbers[account] == 0 {
+        d.top += 1
+        d.numbers[account] = d.top
+    }
+    d.ask(.Login { ticket, number: d.numbers[account], login: x.clone(), alone })
+}
+/// Removes an account from the disk. Call `Values.forget` too.
+pub fn Disk.forget(mut d: Disk, account: u64) {
+    if account >= d.numbers.len() || d.numbers[account] == 0 { return }
+    d.ask(.Forget { number: d.numbers[account] })
+    d.numbers[account] = 0
+}
+
+/// The folder for files that the server can give again, and the key for them. None while the account has no folder. Nobody made it
+/// yet. `login` with `alone` removes it, so nothing may write there any more by then.
+pub fn Disk.cache(d: Disk, account: u64) -> Option<(str, Key)> needs { native.crypto.Sys } {
+    if account >= d.numbers.len() || d.numbers[account] == 0 { return .None }
+    .Some(("${d.path}/${d.numbers[account]}/cache", d.key.sub("cache")))
+}
+
+/// Writes a file that another program is to open. `next` has its path once it is there, and nothing if the disk did not take it.
+/// `name` is one of `is_plain_name`.
+pub fn Disk.plain(d: Disk, account: u64, window: u64, name: str, text: str) {
+    if account >= d.numbers.len() || d.numbers[account] == 0 { return }
+    d.ask(.Plain { number: d.numbers[account], account, window, name: name.clone(), text: text.clone() })
+}
+
+/// Puts lines at the end of a file that is no part of the folder, in the order of the calls. `close` waits for them.
+pub fn Disk.add_lines(d: Disk, path: str, text: str) { if !text.is_empty() { d.ask(.Lines { path: path.clone(), text: text.clone() }) } }
+
+/// Writes the values whose time has come, or all of them. One of an account without a folder waits until it has one.
+pub fn Disk.write(d: Disk, mut v: Values, now: u64, all: bool = false) {
+    let i: u64 = 0
+    while i < v.changed.len() {
+        let number: Option<u64> = match v.changed[i].account { .Some(a) => if a < d.numbers.len() { .Some(d.numbers[a]) } else { .Some(0) }, .None => .None }
+        let has_place = number != .Some(0)
+        if v.changed[i].due == NO_PLACE && has_place { v.changed[i].due = now }
+        if !has_place { v.changed[i].due = NO_PLACE }
+        if !has_place || (!all && v.changed[i].due > now) {
+            i += 1
+            continue
+        }
+        let .Some(Change { account, name, .. }) = move v.changed.try_remove(i) else { return }
+        if v.text(account, name) is .Some(t) { d.ask(.Value { number, account, name: name.clone(), text: t.to_owned() }) }
+    }
+}
+/// How long a value waits that the disk did not take.
+const AGAIN: u64 = 30_000_000_000
+
+/// What the disk has to say. Values that it did not take are written again later.
+pub fn Disk.next(d: Disk, mut v: Values, now: u64) -> Vec<Done> {
+    let all = std.sync.Shared.with_mutex(d.done, { mut x => std.mem.replace(mut x, Vec.new<Done>()) })
+    let r = Vec.new<Done>()
+    for x in move all { match move x {
+        .Unwritten { account, name } => if v.text(account, name).is_some() && v.changed.find_index({ c => c.account == account && c.name == name }).is_none() {
+            v.changed.push(Change { account, name, due: now + AGAIN })
+        },
+        y => r.push(move y),
+    } }
+    r
+}
+
+/// Writes what is left and waits for it.
+pub fn Disk.close(move d: Disk, mut v: Values) needs { std.sys.Fs } {
+    d.write(mut v, 0, true)
+    let Disk { lock, thread, jobs, done, .. } = move d
+    std.sync.Sink.close(jobs)
+    std.sys.Thread.join(move thread)
+    std.sync.Sink.release(move jobs)
+    std.sync.Shared.release_mutex(move done)
+    std.sys.Fs.Lock.release(move lock)
+}

@@ -1,0 +1,203 @@
+/// The part of the server for tests that knows people: it signs them in and out, and remembers the keys that it has seen.
+namespace mtp
+
+pub struct Town {
+    /// How often a client asked whether the server is still there.
+    pub pings: u64 = 0
+    pub port: i32 = 0
+    /// The person of a lasting key.
+    pub people: Map<u64, i64> = Map.new()
+    /// Lasting keys that the server does not know any more.
+    pub dead: Vec<u64> = []
+    /// Who comes with a key that nobody has, or 0. The real server answers such a key with a 401.
+    pub heir: i64 = 0
+    /// The lasting key and the first number of each call.
+    pub calls: Vec<(u64, u32)> = []
+    /// When each of them came, in nanoseconds of the clock of the computer. Who empties `calls` empties this.
+    pub came: Vec<u64> = []
+    /// What the server sends just before its next answer, and just behind it.
+    pub before: Vec<Vec<u8>> = []
+    pub behind: Vec<Vec<u8>> = []
+    /// The bot of `crowd`, if there is one.
+    pub robot: Option<crowd.Robot> = .None
+    /// How many of them each packet had, without those that had none.
+    pub packets: Vec<u64> = []
+    /// What the server says to these calls, by the number of the call, before it looks further.
+    pub answers: Map<u32, Vec<u8>> = Map.new()
+    /// The language and the kind of texts of each `initConnection`.
+    pub languages: Vec<str> = []
+    /// What each `initConnection` called the device.
+    pub devices: Vec<str> = []
+    /// Nobody can reach the server.
+    pub is_away: bool = false
+    /// So many times `auth.logOut` fails for a reason that passes.
+    pub busy: u64 = 0
+    /// The next answers to these calls are errors: the number of the call, the code and the name.
+    pub failures: Vec<(u32, i32, str)> = []
+    /// The person who has scanned the QR code with a telephone, or 0.
+    pub scanned: i64 = 0
+    /// The main data centre for people from here.
+    pub nearest: i32 = 4
+    /// The town is an MTProto proxy too for those who know this.
+    pub secret: Vec<u8> = []
+    /// Connections straight to the server, through SOCKS5, and through MTProto.
+    pub direct: u64 = 0
+    pub tunnels: u64 = 0
+    pub relayed: u64 = 0
+    /// The proxy that each `initConnection` named, or nothing.
+    pub begun: Vec<str> = []
+    /// The parts of files that people sent.
+    pub parts: Vec<tl.rpc.upload.SaveFilePart> = []
+    /// The person has the large account of `crowd`.
+    pub is_crowded: bool = false
+    /// Updates for the session that asked for the state last. They are lost while nobody is there.
+    pub news: Vec<Vec<u8>> = []
+    /// For `crowd`: how many things have happened, when that began, what the person has sent, and files by name.
+    pub tick: i64 = 0
+    pub begun_at: i32 = 0
+    pub sent: i64 = 0
+    pub files: Map<str, Vec<u8>> = Map.new()
+    /// Calls that nobody could answer.
+    pub unknown: Map<u32, u64> = Map.new()
+    /// The lasting key of a temporary one.
+    bound: Map<u64, u64> = Map.new()
+}
+
+/// How often this was called.
+pub fn Town.count(t: Town, id: u32) -> u64 {
+    let n: u64 = 0
+    for c in t.calls { if c.1 == id { n += 1 } }
+    n
+}
+
+fn Town.lasting(t: Town, key: u64) -> u64 { t.bound.lookup(key) ?? key }
+fn Town.bind(mut t: Town, key: u64, lasting: u64) -> Vec<u8> {
+    if t.dead.contains(lasting) { return failure(400, "ENCRYPTED_MESSAGE_INVALID") }
+    t.bound.insert(key, lasting)
+    boxed(true)
+}
+
+fn signed_in(id: i64, phone: str) -> tl.auth.Authorization {
+    .Authorization(tl.d.auth.Authorization { user: .User(tl.d.User { flags: tl.d.User.SELF, id, first_name: .Some(tl.Str.of("Ann")), phone: .Some(tl.Str.of(phone)) }) })
+}
+
+/// Any number of five digits signs in the person whose id are the last five digits of the phone number.
+fn Town.answer(mut t: Town, key: u64, call: Vec<u8>) -> Vec<u8> {
+    let r = tl.In.new(call.clone())
+    let id = (try r.u32()).ok() ?? 0
+    t.calls.push((t.lasting(key), id))
+    let me = t.lasting(key)
+    if t.failures.find_index({ x => x.0 == id }) is .Some(i) { if t.failures.try_remove(i) is .Some(x) { return failure(x.1, x.2) } }
+    if t.answers.lookup(id) is .Some(x) { return x }
+    if id == tl.rpc.help.GetConfig.ID {
+        return config([tl.DcOption { id: dc, ip_address: tl.Str.of("127.0.0.1"), port: t.port } for dc in [1i32, 2, 3, 4, 5]], 2_000_000_000)
+    }
+    if id == tl.rpc.help.GetNearestDc.ID { return boxed(tl.NearestDc { country: tl.Str.of("CH"), this_dc: 2, nearest_dc: t.nearest }) }
+    if id == tl.rpc.help.GetCountriesList.ID { return boxed(tl.help.CountriesList.CountriesListNotModified) }
+    if id == tl.rpc.auth.SendCode.ID {
+        return boxed(tl.auth.SentCode.SentCode(tl.d.auth.SentCode { r#type: .SentCodeTypeApp(tl.d.auth.SentCodeTypeApp { length: 5 }), phone_code_hash: tl.Str.of("hash") }))
+    }
+    if id == tl.rpc.auth.SignIn.ID {
+        let .Some(q) = move (try tl.rpc.auth.SignIn.read_body(mut r)).ok() else { return failure(400, "INPUT_REQUEST_INVALID") }
+        let phone = q.phone_number.text
+        let user = (try std.num.parse_i64(phone[phone.len() - 5..])).ok() ?? 1
+        t.people.insert(me, user)
+        return boxed(signed_in(user, phone))
+    }
+    if id == tl.rpc.auth.ExportLoginToken.ID {
+        let token = std.bytes.of_str("token")
+        return if t.scanned == 0 { boxed(tl.auth.LoginToken.LoginToken(tl.d.auth.LoginToken { expires: 2_000_000_000, token })) } else {
+            boxed(tl.auth.LoginToken.LoginTokenMigrateTo(tl.d.auth.LoginTokenMigrateTo { dc_id: t.nearest, token }))
+        }
+    }
+    if id == tl.rpc.auth.ImportLoginToken.ID {
+        t.people.insert(me, t.scanned)
+        return boxed(tl.auth.LoginToken.LoginTokenSuccess(tl.d.auth.LoginTokenSuccess { authorization: signed_in(t.scanned, "9996600001") }))
+    }
+    if id == tl.rpc.auth.LogOut.ID {
+        if t.busy > 0 {
+            t.busy -= 1
+            return failure(500, "INTERNAL")
+        }
+        return if t.people.remove(me).is_some() { boxed(tl.auth.LoggedOut {}) } else { failure(401, "AUTH_KEY_UNREGISTERED") }
+    }
+    if id == tl.rpc.auth.ImportAuthorization.ID {
+        let .Some(q) = move (try tl.rpc.auth.ImportAuthorization.read_body(mut r)).ok() else { return failure(400, "INPUT_REQUEST_INVALID") }
+        t.people.insert(me, q.id)
+        return boxed(signed_in(q.id, "9996600001"))
+    }
+    if id == tl.rpc.DestroyAuthKey.ID {
+        let _ = t.people.remove(me)
+        t.dead.push(me)
+        return boxed(tl.DestroyAuthKeyRes.DestroyAuthKeyOk)
+    }
+    if t.heir != 0 && !t.people.contains(me) { t.people.insert(me, t.heir) }
+    let .Some(person) = t.people.lookup(me) else { return failure(401, "AUTH_KEY_UNREGISTERED") }
+    if id == tl.rpc.auth.ExportAuthorization.ID { return boxed(tl.auth.ExportedAuthorization { id: person, bytes: std.bytes.of_str("pass") }) }
+    if t.is_crowded { if move crowd.answer(mut t, call) is .Some(x) { return x } }
+    let state = tl.updates.State { pts: 1, qts: 1, date: 1_700_002_000, seq: 1, unread_count: 0 }
+    if id == tl.rpc.updates.GetState.ID { return boxed(state) }
+    if id == tl.rpc.messages.GetDialogFilters.ID { return boxed(tl.messages.DialogFilters { filters: [] }) }
+    if id == tl.rpc.messages.GetDialogs.ID { return boxed(tl.messages.Dialogs.Dialogs(tl.d.messages.Dialogs { dialogs: [], messages: [], chats: [], users: [] })) }
+    if id == tl.rpc.messages.GetPinnedDialogs.ID { return boxed(tl.messages.PeerDialogs { dialogs: [], messages: [], chats: [], users: [], state }) }
+    if id == tl.rpc.upload.SaveFilePart.ID { if move (try tl.rpc.upload.SaveFilePart.read_body(mut r)).ok() is .Some(q) {
+        t.parts.push(move q)
+        return boxed(true)
+    } }
+    t.unknown.insert(id, (t.unknown.lookup(id) ?? 0) + 1)
+    failure(400, "INPUT_METHOD_INVALID")
+}
+
+/// Where the call begins behind `invokeWithLayer`, `initConnection` and the like. `proxy` is what `initConnection` says.
+fn call_at(body: [u8], mut proxy: Option<str>) -> u64 fails { tl.Bad } {
+    let r = tl.In.new(body.to_vec())
+    loop {
+        let at = body.len() - r.left()
+        match r.u32()? {
+            // invokeWithLayer
+            0xda9b0d0d => { let _ = r.u32()? },
+            // invokeWithoutUpdates
+            0xbf9459b7 => {},
+            // invokeAfterMsg
+            0xcb9f372d => { let _ = r.u64()? },
+            // initConnection
+            0xc1cd5ea9 => {
+                let flags = r.u32()?
+                let _ = r.u32()?
+                for _ in 0..6 { let _ = tl.Str.read(mut r)? }
+                proxy = .Some("")
+                if flags & 1 != 0 {
+                    let p = tl.InputClientProxy.read(mut r)?
+                    proxy = .Some("${p.address.text}:${p.port}")
+                }
+                if flags & 2 != 0 { let _ = tl.JSONValue.read(mut r)? }
+            },
+            _ => return at,
+        }
+    }
+}
+
+/// The language and the kind of texts in the `initConnection` around a call, if there is one.
+fn hello_of(body: [u8]) -> Option<(str, str)> fails { tl.Bad } {
+    let r = tl.In.new(body.to_vec())
+    loop {
+        match r.u32()? {
+            // invokeWithLayer
+            0xda9b0d0d => { let _ = r.u32()? },
+            // invokeWithoutUpdates
+            0xbf9459b7 => {},
+            // invokeAfterMsg
+            0xcb9f372d => { let _ = r.u64()? },
+            // initConnection
+            0xc1cd5ea9 => {
+                for _ in 0..2 { let _ = r.u32()? }
+                let device = tl.Str.read(mut r)?
+                for _ in 0..3 { let _ = tl.Str.read(mut r)? }
+                let pack = tl.Str.read(mut r)?
+                let code = tl.Str.read(mut r)?
+                return .Some(("${code.text} ${pack.text}", device.text.clone()))
+            },
+            _ => return .None,
+        }
+    }
+}

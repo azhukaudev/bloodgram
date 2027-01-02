@@ -1,0 +1,138 @@
+/// The proxy of all accounts, as `proxies.PROXIES` says: `Application::setCurrentProxy`, `Account::watchProxyChanges`. New
+/// sessions get it from `Ground.how`, so the first connection already goes through it.
+namespace net
+
+/// A setup file of macOS may have to be loaded first. The program cannot end while it waits.
+const SCRIPT_WAIT: i64 = 5000
+
+/// The proxy of macOS. The original asks for an address of HTTP with its path, see `HttpConnection::url`.
+pub layer MacProxies: mtp.SystemProxies needs { mac.ProxySys } {
+    fn find(q: mtp.SystemQuery) -> mtp.SystemAnswer {
+        let query = mac.ProxyQuery { host: q.host.clone(), port: q.port, used: if q.is_http { .Http } else { .Tcp }, path: if q.is_http { "/api" } else { "/" } }
+        let found = mac.system_proxy(query, SCRIPT_WAIT) catch { mac.ProxyScriptError.TooLate | mac.ProxyScriptError.MainThread => return .Unknown }
+        match found {
+            .Some(p) => .Through(mtp.ProxyData {
+                kind: match p.kind { .Socks5 => .Socks5, .Http => .Http }
+                host: std.bytes.of_str(p.host), port: p.port.to_u32(), user: std.bytes.of_str(p.user), password: std.bytes.of_str(p.password)
+            }),
+            .None => .Direct,
+        }
+    }
+}
+
+/// A check that is under way.
+struct Trial { ticket: u64, account: u64, id: u64, proxy: mtp.ProxyData }
+
+/// What the program knows of proxies while it runs.
+struct Known {
+    /// The addresses that names have, each in a proxy of its own.
+    hosts: Vec<mtp.ProxyData> = []
+    trials: Vec<Trial> = []
+}
+
+/// The same proxy with the addresses that are known by now.
+fn Known.fill(k: Known, move p: mtp.ProxyData) -> mtp.ProxyData {
+    if !p.try_custom_resolve() { return move p }
+    for x in k.hosts { if x.host == p.host {
+        p.resolved_ips = x.resolved_ips.clone()
+        p.resolved_expire_at = x.resolved_expire_at
+    } }
+    move p
+}
+/// `applyDomainResolve`
+fn Known.learn(mut k: Known, host: Vec<u8>, ips: Vec<Vec<u8>>, expire_at: i64) {
+    let i = k.hosts.find_index({ x => x.host == host }) ?? k.hosts.len()
+    if i == k.hosts.len() { k.hosts.push(mtp.ProxyData { kind: .Socks5, host: host.clone(), port: 1 }) }
+    let _ = k.hosts[i].apply_ips(host, ips, expire_at)
+}
+
+/// For sessions that begin from now on. The page of a proxy of type "Web" has to be there before them.
+fn Wire.obey(mut w: Wire, x: proxies.Settings) needs { Engine } {
+    let h = w.ground.how.clone()
+    w.ground.how = mtp.SessionOptions.of(h.system_lang_code, h.cloud_lang_code, h.lang_pack_name, w.known.fill(x.now()), x.try_ipv6)
+    w.bridge.page.use_proxy(w.ground.how.proxy)
+}
+
+/// The server is told of these in `initConnection`.
+fn told(p: mtp.ProxyData) -> (Vec<u8>, u32) { if p.is_mtproto() { (p.host.clone(), p.port) } else { ([], 0) } }
+
+fn Wire.wish(mut w: Wire, x: proxies.Wish, out: app.Out) needs { Engine } {
+    match x {
+        .Use => {
+            let was = told(w.ground.how.proxy)
+            w.obey(out.values.get(proxies.PROXIES, 0))
+            let how = w.ground.how.clone()
+            let is_other = told(how.proxy) != was
+            for i in 0..w.lines.len_linear() {
+                let home = w.lines[i].home
+                w.lines[i].s.change { mut o, mut h =>
+                    o.use_options(how.clone(), mut h)
+                    o.restart_all(mut h)
+                    if is_other { o.re_init(home, mut h) }
+                }
+            }
+            for i in 0..w.reapers.len_linear() { w.reapers[i].s.change { mut o, mut h =>
+                o.use_options(how.clone(), mut h)
+                o.restart_all(mut h)
+            } }
+        },
+        .Reconnect { account } => {
+            w.obey(out.values.get(proxies.PROXIES, 0))
+            w.spread()
+            w.lines[account].s.change { mut o, mut h => o.restart_all(mut h) }
+        },
+        .Check { account, ticket, proxy } => {
+            let p = proxy.data()
+            let id = w.check(account, p)
+            w.known.trials.push(Trial { ticket, account, id, proxy: move p })
+        },
+        .Browser(proxy) => w.bridge.page.open_browser(proxy.data()),
+        .Drop { ticket } => {
+            let .Some(i) = w.known.trials.find_index({ t => t.ticket == ticket }) else { return }
+            let .Some(t) = w.known.trials.try_remove(i) else { return }
+            w.lines[t.account].s.change { mut o, mut h => o.cancel_check(t.id, mut h) }
+        },
+    }
+}
+/// Tells all sessions how to connect. They do it with their next connection.
+fn Wire.spread(mut w: Wire) needs { Engine } {
+    let how = w.ground.how.clone()
+    for i in 0..w.lines.len_linear() { w.lines[i].s.change { mut o, mut h => o.use_options(how.clone(), mut h) } }
+    for i in 0..w.reapers.len_linear() { w.reapers[i].s.change { mut o, mut h => o.use_options(how.clone(), mut h) } }
+}
+fn Wire.check(mut w: Wire, account: u64, proxy: mtp.ProxyData) -> u64 needs { Engine } {
+    w.lines[account].s.check_proxy(w.known.fill(proxy.clone()), w.ground.how.use_ipv6)
+}
+/// The account has new sessions, and those that checked for it are gone.
+fn Wire.check_again(mut w: Wire, account: u64) needs { Engine } {
+    for i in 0..w.known.trials.len() { if w.known.trials[i].account == account {
+        let p = w.known.trials[i].proxy.clone()
+        w.known.trials[i].id = w.check(account, p)
+    } }
+}
+
+/// True if the state heard of it.
+fn Wire.heard_of_proxy(mut w: Wire, account: u64, e: mtp.Event, mut s: app.State) -> bool needs { Engine, parts.text.Shaper } {
+    match e {
+        .ProxyChecked { id, result } => {
+            let .Some(i) = w.known.trials.find_index({ t => t.account == account && t.id == id }) else { return false }
+            let .Some(t) = w.known.trials.try_remove(i) else { return false }
+            app.take(mut s, .Proxies(.Checked { ticket: t.ticket, result }))
+        },
+        .BadConfiguration { proxy } => app.take(mut s, .Proxies(.Bad(proxies.Proxy.of(proxy)))),
+        .ProxyResolved { host, ips, expire_at } => {
+            w.known.learn(host, ips, expire_at)
+            w.ground.how.proxy = w.known.fill(w.ground.how.proxy.clone())
+            w.spread()
+            return false
+        },
+        .GoodProxyDomain { host, ip } => {
+            for i in 0..w.known.hosts.len() { let _ = w.known.hosts[i].prefer_ip(host, ip) }
+            w.ground.how.proxy = w.known.fill(w.ground.how.proxy.clone())
+            w.spread()
+            return false
+        },
+        _ => return false,
+    }
+    true
+}

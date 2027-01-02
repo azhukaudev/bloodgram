@@ -1,0 +1,173 @@
+/// Cuts a square out of a picture, for the photo of a person, a group or a channel. It is shown round, as it will be.
+namespace parts.pictures
+
+/// `kProfilePhotoSize`: a smaller piece is made larger.
+const LEAST: u32 = 640
+/// In points: how near a corner the pointer takes it, and the smallest square (`photoEditorCropMinSize`).
+const REACH: f32 = 14.0
+const SMALLEST: f32 = 20.0
+/// In points: how far an arrow key goes.
+const KEY_STEP: f32 = 10.0
+
+/// Where the square lies. All in pixels of the picture, from its upper left corner. The state of the caller holds it.
+@derive(Copy, Eq)
+pub struct Square {
+    pub width: f32
+    pub height: f32
+    pub x: f32
+    pub y: f32
+    pub side: f32
+    priv held: Option<Held> = .None
+}
+/// The square when the pointer took it, and which way its corner goes: 0 and 0 for the whole square.
+@derive(Copy, Eq)
+struct Held { x: f32, y: f32, side: f32, right: f32, down: f32 }
+
+@derive(Copy, Eq)
+pub enum Cutting {
+    /// The pointer goes down here. `reach` is how near a corner counts.
+    Hold { x: f32, y: f32, reach: f32 }
+    /// So far from there. `least` is the smallest side.
+    Drag { dx: f32, dy: f32, least: f32 }
+    Drop
+    /// The keys move the square, and make it larger or smaller around its middle.
+    Move { dx: f32, dy: f32 }
+    Grow { by: f32, least: f32 }
+}
+
+/// The largest square, in the middle. Nothing for a stripe, which `lng.bad_photo` refuses.
+pub fn Square.of(width: u32, height: u32) -> Option<Square> {
+    let (w, h) = (width.to_u64(), height.to_u64())
+    if w == 0 || h == 0 || w > 10 * h || h > 10 * w { return .None }
+    let side = std.num.min(width, height).to_f32()
+    .Some(Square { width: width.to_f32(), height: height.to_f32(), x: (width.to_f32() - side) / 2.0, y: (height.to_f32() - side) / 2.0, side })
+}
+
+pub fn Square.act(mut s: Square, act: Cutting) { match act {
+    .Hold { x, y, reach } => {
+        s.held = .None
+        // Something is left in the middle to move it by.
+        let reach = std.num.min(reach, s.side / 3.0)
+        for (right, down) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let (cx, cy) = (s.x + if right > 0.0 { s.side } else { 0.0 }, s.y + if down > 0.0 { s.side } else { 0.0 })
+            if (x - cx).abs() <= reach && (y - cy).abs() <= reach { s.held = .Some(Held { x: s.x, y: s.y, side: s.side, right, down }) }
+        }
+        if s.held is .None && x >= s.x && y >= s.y && x < s.x + s.side && y < s.y + s.side { s.held = .Some(Held { x: s.x, y: s.y, side: s.side, right: 0.0, down: 0.0 }) }
+    },
+    .Drag { dx, dy, least } => if s.held is .Some(h) {
+        if h.right == 0.0 {
+            s.place(h.x + dx, h.y + dy)
+        } else {
+            // The other corner stays. Of the two ways the one that makes it larger counts, as in `Crop::performCrop`.
+            let room = std.num.min(if h.right > 0.0 { s.width - h.x } else { h.x + h.side }, if h.down > 0.0 { s.height - h.y } else { h.y + h.side })
+            s.side = std.num.clamp(h.side + std.num.max(dx * h.right, dy * h.down), std.num.min(least, h.side), room)
+            s.x = if h.right > 0.0 { h.x } else { h.x + h.side - s.side }
+            s.y = if h.down > 0.0 { h.y } else { h.y + h.side - s.side }
+        }
+    },
+    .Drop => s.held = .None,
+    .Move { dx, dy } => s.place(s.x + dx, s.y + dy),
+    .Grow { by, least } => {
+        let side = std.num.clamp(s.side + by, std.num.min(least, s.side), std.num.min(s.width, s.height))
+        let (x, y) = (s.x + (s.side - side) / 2.0, s.y + (s.side - side) / 2.0)
+        s.side = side
+        s.place(x, y)
+    },
+} }
+fn Square.place(mut s: Square, x: f32, y: f32) {
+    s.x = std.num.clamp(x, 0.0f32, s.width - s.side)
+    s.y = std.num.clamp(y, 0.0f32, s.height - s.side)
+}
+
+/// The piece, on white, with sides of 640 pixels or more. Slow for a large picture, so call it on a worker. `p` is the
+/// picture that `Square.of` got the size of, or the same one in another size.
+pub fn Square.cut(s: Square, p: native.image.Picture) -> native.image.Picture {
+    let k = p.width.to_f32() / s.width
+    let most = std.num.min(p.width, p.height)
+    let side = std.num.clamp(std.f32.round(s.side * k).to_u32(), 1u32, most)
+    let left = std.num.min(std.f32.round(s.x * k).to_u32(), p.width - side).to_u64()
+    let top = std.num.min(std.f32.round(s.y * k).to_u32(), p.height - side).to_u64()
+    let n = side.to_u64()
+    let piece = Vec.with_capacity<u8>(n * n * 4)
+    for y in top..top + n {
+        for x in left..left + n {
+            let i = (y * p.width.to_u64() + x) * 4
+            let a = p.rgba[i + 3].to_u32()
+            for c in 0..3 { piece.push(((p.rgba[i + c].to_u32() * a + 255 * (255 - a) + 127) / 255).to_u8()) }
+            piece.push(255)
+        }
+    }
+    if side >= LEAST { return native.image.Picture { width: side, height: side, opaque: true, rgba: move piece } }
+    let out = Vec.with_capacity<u8>(LEAST.to_u64() * LEAST.to_u64() * 4)
+    for y in 0..LEAST {
+        let (y0, y1, ty) = beside(y, side)
+        for x in 0..LEAST {
+            let (x0, x1, tx) = beside(x, side)
+            for c in 0..4 {
+                let upper = mixed(piece[(y0 * n + x0) * 4 + c].to_f32(), piece[(y0 * n + x1) * 4 + c].to_f32(), tx)
+                let lower = mixed(piece[(y1 * n + x0) * 4 + c].to_f32(), piece[(y1 * n + x1) * 4 + c].to_f32(), tx)
+                out.push(std.f32.round(mixed(upper, lower, ty)).to_u8())
+            }
+        }
+    }
+    native.image.Picture { width: LEAST, height: LEAST, opaque: true, rgba: move out }
+}
+/// The two of `side` pixels that the pixel `at` of `LEAST` lies between, and how near to the second.
+fn beside(at: u32, side: u32) -> (u64, u64, f32) {
+    let x = std.num.clamp((at.to_f32() + 0.5) * side.to_f32() / LEAST.to_f32() - 0.5, 0.0f32, side.to_f32() - 1.0)
+    let first = std.f32.floor(x)
+    (first.to_u64(), std.num.min(first.to_u64() + 1, side.to_u64() - 1), x - first)
+}
+fn mixed(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// The whole picture as large as `room` lets it be, dark around the piece. The pointer moves the piece and pulls its
+/// corners. So do the arrow keys, with Shift for its size. `label` is for VoiceOver.
+pub fn cutter<Msg>(mut v: ui.View<Msg>, key: str, s: Square, image: ui.ImageId, room: ui.Size, label: str, send: |Cutting| -> Msg) {
+    // Points for a pixel.
+    let k = std.num.min(room.w / s.width, room.h / s.height)
+    let size = ui.Size { w: s.width * k, h: s.height * k }
+    let (least, step) = (SMALLEST / k, KEY_STEP / k)
+    for (arrow, x, y) in [(ui.KeyIn.Left, -1.0f32, 0.0f32), (.Right, 1.0, 0.0), (.Up, 0.0, -1.0), (.Down, 0.0, 1.0)] {
+        v.key(arrow, ui.Mods {}, send(.Move { dx: x * step, dy: y * step }))
+        v.key(arrow, ui.Mods { shift: true }, send(.Grow { by: (x - y) * step * 2.0, least }))
+    }
+    v.stack(key, ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: v.style(ui.Style { bg: .Some(ui.Color.srgb(255, 255, 255, 1.0)), clip_children: true }) }) { mut v =>
+        v.describe_image(label)
+        v.on_drag { e => .Some(send(match e.kind {
+            .Start => .Hold { x: (e.start_x - e.rect.x) / k, y: (e.start_y - e.rect.y) / k, reach: REACH / k },
+            .Move => .Drag { dx: e.dx / k, dy: e.dy / k, least },
+            .End | .Cancel => .Drop,
+        })) }
+        v.image("picture", size, image)
+        v.canvas_static("frame", size) { mut c => frame(mut c, size, s.x * k, s.y * k, s.side * k, s.held is .Some(_)) }
+    }
+}
+
+fn frame(mut c: ui.canvas.Ctx, size: ui.Size, x: f32, y: f32, side: f32, is_held: bool) {
+    let white = ui.Color.srgb(255, 255, 255, 1.0)
+    let r = side / 2.0
+    let (mx, my) = (x + r, y + r)
+    // All around the round in one piece. Of several, the seams show.
+    let wide = size.w + size.h
+    c.set_clip(ui.Rect { x: 0.0, y: 0.0, w: size.w, h: size.h })
+    c.arc(point(mx, my), r + wide / 2.0, 0.0, TURN, ui.canvas.StrokeStyle { width: wide, ink: ui.Color.srgb(0, 0, 0, 0.55), caps: 0 })
+    c.clear_clip()
+    if is_held {
+        let thin = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(255, 255, 255, 0.6), caps: 0 }
+        // A third from the edge the round is this wide.
+        let half = r * 0.942809
+        for at in [-r / 3.0, r / 3.0] {
+            c.line(point(mx - half, my + at), point(mx + half, my + at), thin)
+            c.line(point(mx + at, my - half), point(mx + at, my + half), thin)
+        }
+    }
+    c.arc(point(mx, my), r - 1.0, 0.0, TURN, ui.canvas.StrokeStyle { width: 2.0, ink: white, caps: 0 })
+    let long = std.num.min(16.0f32, r / 2.0)
+    let thick = ui.canvas.StrokeStyle { width: 3.0, ink: white, caps: ui.CAP_ROUND }
+    for (right, down) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let (cx, cy) = (mx + right * (r - 1.5), my + down * (r - 1.5))
+        c.line(point(cx, cy), point(cx - right * long, cy), thick)
+        c.line(point(cx, cy), point(cx, cy - down * long), thick)
+    }
+}
+fn point(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }

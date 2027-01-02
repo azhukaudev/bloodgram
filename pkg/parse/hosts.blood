@@ -1,0 +1,191 @@
+/// What a person has to see before an address of a stranger opens (`HiddenUrlClickHandler::Open`, `UrlClickHandler` of
+/// lib_ui). A name such as "аррӏе.com" looks like another one.
+namespace parse
+
+/// Bytes `lo` to `hi` of a text.
+@derive(Copy, Eq, Show) pub struct Span { pub lo: u64, pub hi: u64 }
+
+/// The text for "Do you want to open this link?".
+@derive(Eq, Show)
+pub struct Shown {
+    pub text: str
+    /// Letters that can fool the eye: in the colour of danger, with `lng_open_link_suspicious_chars` below.
+    pub marks: Vec<Span>
+    /// The name of the site, in bold when there are no marks.
+    pub host: Span
+}
+
+/// What opens without a question, until the server names others (`whitelisted_domains` of the app's config).
+pub fn trusted_sites() -> Vec<str> {
+    ["telegram.dog", "telegram.me", "telegram.org", "t.me", "telegra.ph", "te.legra.ph", "graph.org", "telesco.pe", "fragment.com"]
+}
+
+/// Whether to ask before an address of `.Web` opens whose text says something else. Addresses of t.me that mean nothing
+/// here are always asked about. An address that stands in the text as it is opens at once, unless `suspicious` marks it.
+pub fn asks(url: str, trusted: [str]) -> bool {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return true }
+    !trusted.any({ x => is_below(u.host, x) }) || is_below(u.host, "t.me") || is_below(u.host, "telegram.me") || is_below(u.host, "telegram.dog")
+}
+priv fn is_below(host: str, site: str) -> bool {
+    if site.is_empty() || host.len() < site.len() { return false }
+    let start = host.len() - site.len()
+    std.bytes.eq_ignore_ascii_case(host, start, host.len(), site) && (start == 0 || host.byte(start - 1) == '.')
+}
+
+/// `url` is one of `.Web`. The name of the site stands there in its own letters, not as "xn--..".
+pub fn shown(url: str) -> Shown {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return Shown { text: url.clone(), marks: [], host: Span { lo: 0, hi: 0 } } }
+    let options = std.url.IdnaOptions { verify_dns_length: false, use_std3_ascii_rules: false, check_hyphens: false }
+    let host = std.url.domain_to_unicode_with(u.host, options) ?? u.host.clone()
+    // What does not lead back to the same site must not stand for it.
+    if (std.url.domain_to_ascii_with(host, options) ?? "") != u.host || turns(host) { host = u.host.clone() }
+    let out = shown_with(u, host)
+    let honest = out.marks.all({ m => every(out.text[m.lo..m.hi], { c => is_visible(c) }) })
+    if honest { return out }
+    let plain = shown_with(u, u.host)
+    plain.marks = []
+    plain
+}
+priv fn shown_with(u: std.url.Url, host: str) -> Shown {
+    // The password stays out, as in the original.
+    let text = "${u.scheme}://${if u.username().is_empty() { "" } else { "${u.username()}@" }}"
+    let lo = text.len()
+    text.push(host)
+    let hi = text.len()
+    if u.port is .Some(port) { text.push(":$port") }
+    push_readable(mut text, u.path)
+    if u.query is .Some(query) {
+        text.push("?")
+        push_readable(mut text, query)
+    }
+    if u.fragment is .Some(fragment) {
+        text.push("#")
+        push_readable(mut text, fragment)
+    }
+    let marks = suspicious(text)
+    Shown { text, marks, host: Span { lo: if host.starts_with("www.") { lo + 4 } else { lo }, hi } }
+}
+/// The first rule of RFC 5893: beside a name that is written from right to left, a digit or a sign at the start of
+/// another one would move, and the person would see another site.
+priv fn turns(host: str) -> bool {
+    !every(host, { c => !((c >= 0x590 && c <= 0x8ff) || (c >= 0xfb1d && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfefc) || (c >= 0x10800 && c <= 0x10fff) || (c >= 0x1e800 && c <= 0x1efff)) }) &&
+        host.split(".").any({ x => !x.is_empty() && !std.text.is_alphabetic(char_at(x, 0)) })
+}
+/// A mark, a space or a joiner can stand in a name without being seen.
+priv fn is_visible(c: std.text.Char) -> bool { !is_blank(c) && std.text.mark_kind(c) is .None && c != 0x200c && c != 0x200d }
+/// Letters of other alphabets instead of "%D0%BF". Everything else stays, so that no space or sign can hide.
+priv fn push_readable(mut out: str, text: str) {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = at
+        while end + 2 < text.len() && text.byte(end) == '%' && text.byte(end + 1) >= '8' { end += 3 }
+        if end == at {
+            let next = at + std.text.scalar_len(text.byte(at))
+            out.push(text[at..next])
+            at = next
+            continue
+        }
+        let word = ""
+        let good = (try std.enc.push_percent_decode(mut word, text[at..end])).is_ok()
+        if good && every(word, { c => std.text.is_alphanumeric(c) }) { out.push(word) } else { out.push(text[at..end]) }
+        at = end
+    }
+}
+
+/// `UrlClickHandler::SuspiciousRanges`: characters in the name of a site that do not belong to the alphabet of its end,
+/// or to the Latin one. `url` may be any text that looks like an address.
+pub fn suspicious(url: str) -> Vec<Span> {
+    let start: u64 = 0
+    for x in ["http://", "https://", "ftp://", "sftp://"] { if after(url, x) is .Some(_) { start = x.len() } }
+    let end = start
+    while end < url.len() && !"/#:?".contains(url[end..end + std.text.scalar_len(url.byte(end))]) { end += std.text.scalar_len(url.byte(end)) }
+    let domain = url[start..end].clone()
+    let labels = domain.split(".")
+    let top = labels[labels.len() - 1]
+    let latin = labels.len() > 1 && !top.is_empty() && every(top, { c => is_letter(c) })
+    if !latin && every(domain, { c => c < 128 }) { return [] }
+    let script = if latin { 0 } else { script_of_label(top) }
+    let out: Vec<Span> = []
+    let at = start
+    for label in labels {
+        let plain = script != 0 && every(label, { c => is_plain(c) && c != '_' || c == '-' })
+        for c in label.chars() {
+            let size = std.text.scalar_len(url.byte(at))
+            if !plain && !(c == '-' || (c >= '0' && c <= '9')) && !(if script == 0 { is_letter(c) } else { script_of(c) == script }) {
+                if !out.is_empty() && out[out.len() - 1].hi == at { out[out.len() - 1].hi += size } else { out.push(Span { lo: at, hi: at + size }) }
+            }
+            at += size
+        }
+        at += 1
+    }
+    out
+}
+priv fn every(text: str, fits: (std.text.Char) -> bool) -> bool {
+    for c in text.chars() { if !fits(c) { return false } }
+    true
+}
+
+/// `DomainLabelScript`, and 0 when only Latin letters are good.
+priv fn script_of_label(label: str) -> u8 {
+    let out: u8 = 0
+    for c in label.chars() {
+        if c == '-' || (c >= '0' && c <= '9') { continue }
+        let script = script_of(c)
+        if script == 0 || (out != 0 && out != script) { return 0 }
+        out = script
+    }
+    out
+}
+
+/// The alphabet of a letter, or 0 for Latin and those that no top-level domain has. The numbers mean nothing else.
+priv fn script_of(c: u32) -> u8 {
+    for (script, lo, hi) in SCRIPTS { if c >= lo && c <= hi { return script } }
+    0
+}
+/// `QChar::script`, with the holes between two letters of one alphabet closed.
+priv const SCRIPTS: [(u8, u32, u32); 88] = [
+    // Greek
+    (1, 0x370, 0x373), (1, 0x375, 0x37d), (1, 0x37f, 0x384), (1, 0x386, 0x386), (1, 0x388, 0x3e1), (1, 0x3f0, 0x3ff), (1, 0x1d26, 0x1d2a), (1, 0x1d5d, 0x1d61), (1, 0x1d66, 0x1d6a), (1, 0x1dbf, 0x1dbf), (1, 0x1f00, 0x1ffe), (1, 0x2126, 0x2126), (1, 0xab65, 0xab65),
+    // Cyrillic
+    (2, 0x400, 0x484), (2, 0x487, 0x52f), (2, 0x1c80, 0x1c8a), (2, 0x1d2b, 0x1d2b), (2, 0x1d78, 0x1d78), (2, 0x2de0, 0x2dff), (2, 0xa640, 0xa69f), (2, 0xfe2e, 0xfe2f),
+    // Armenian
+    (3, 0x531, 0x58f), (3, 0xfb13, 0xfb17),
+    // Hebrew
+    (4, 0x591, 0x5f4), (4, 0xfb1d, 0xfb4f),
+    // Arabic
+    (5, 0x600, 0x604), (5, 0x606, 0x60b), (5, 0x60d, 0x61a), (5, 0x61c, 0x61e), (5, 0x620, 0x63f), (5, 0x641, 0x64a), (5, 0x656, 0x66f), (5, 0x671, 0x6dc), (5, 0x6de, 0x6ff), (5, 0x750, 0x77f), (5, 0x870, 0x8e1), (5, 0x8e3, 0x8ff), (5, 0xfb50, 0xfd3d), (5, 0xfd40, 0xfdff), (5, 0xfe70, 0xfefc),
+    // Devanagari
+    (6, 0x900, 0x950), (6, 0x955, 0x963), (6, 0x966, 0x97f), (6, 0xa8e0, 0xa8ff),
+    // Bengali
+    (7, 0x980, 0x9fe),
+    // Gurmukhi
+    (8, 0xa01, 0xa76),
+    // Gujarati
+    (9, 0xa81, 0xaff),
+    // Oriya
+    (10, 0xb01, 0xb77),
+    // Tamil
+    (11, 0xb82, 0xbfa),
+    // Telugu
+    (12, 0xc00, 0xc7f),
+    // Kannada
+    (13, 0xc80, 0xcf3),
+    // Malayalam
+    (14, 0xd00, 0xd7f),
+    // Sinhala
+    (15, 0xd81, 0xdf4),
+    // Thai
+    (16, 0xe01, 0xe3a), (16, 0xe40, 0xe5b),
+    // Lao
+    (17, 0xe81, 0xedf),
+    // Georgian
+    (18, 0x10a0, 0x10fa), (18, 0x10fc, 0x10ff), (18, 0x1c90, 0x1cbf), (18, 0x2d00, 0x2d2d),
+    // Hangul
+    (19, 0x1100, 0x11ff), (19, 0x302e, 0x302f), (19, 0x3131, 0x318e), (19, 0x3200, 0x321e), (19, 0x3260, 0x327e), (19, 0xa960, 0xa97c), (19, 0xac00, 0xd7fb), (19, 0xffa0, 0xffdc),
+    // Hiragana
+    (20, 0x3041, 0x3096), (20, 0x309d, 0x309f),
+    // Katakana
+    (21, 0x30a1, 0x30fa), (21, 0x30fd, 0x30ff), (21, 0x31f0, 0x31ff), (21, 0x32d0, 0x32fe), (21, 0x3300, 0x3357), (21, 0xff66, 0xff6f), (21, 0xff71, 0xff9d),
+    // Han
+    (22, 0x2e80, 0x2fd5), (22, 0x3005, 0x3005), (22, 0x3007, 0x3007), (22, 0x3021, 0x3029), (22, 0x3038, 0x303b), (22, 0x3400, 0x4dbf), (22, 0x4e00, 0x9fff), (22, 0xf900, 0xfad9), (22, 0x16fe2, 0x16fe3), (22, 0x16ff0, 0x16ff6), (22, 0x20000, 0x33479),
+]

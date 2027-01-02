@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Lists what Telegram Desktop asks of the server and understands from it, and Bloodgram does not yet.
+
+  tools/coverage                      what is missing, in sections
+  tools/coverage --section Update     one section: a namespace of requests or a type of the API
+  tools/coverage --under calls/       only what the original uses in these files
+  tools/coverage --places             every place in the original, not only the first
+  tools/coverage --from DIR           checkout of the original, default ~/.config/bloodgram/original
+
+A request counts when the original names it (`MTPmessages_GetHistory`, `mtpc_ping`), and is ours when we
+name it (`tl.rpc.messages.GetHistory`). A value of a type with several constructors counts when the original
+takes it apart or makes it (`mtpc_updateConfig`, `MTPDupdateConfig`, `c_updateConfig`, `MTP_updateConfig`).
+It is ours when we write `tl.Update.UpdateConfig` or `tl.d.UpdateConfig`, or `.UpdateConfig` in a file
+that names `tl.Update`. Comments, tests and the files of Windows and Linux do not count.
+
+tools/coverage.txt names what we leave out, and why.
+"""
+import argparse, collections, pathlib, re, sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+NOT_MAC = re.compile(r'(^|/)(win|linux|tests?)/|_(win|linux|test)\.|^mtproto/scheme/')
+CPP_NOISE = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"', re.S)
+BLOOD_NOISE = re.compile(r'//[^\n]*')
+
+
+def blank(noise, text):
+    """The text without comments and strings, with its lines where they were."""
+    return noise.sub(lambda m: '\n' * m[0].count('\n'), text)
+
+
+def read_scheme(folder):
+    """Requests as {name}, constructors as {name: type}, the latter only where a type has several."""
+    requests, values = [], {}
+    for file in 'mtproto.tl', 'api.tl':
+        functions = False
+        for line in (folder / file).read_text().splitlines():
+            if line.startswith('---'):
+                functions = 'functions' in line
+            elif m := re.match(r'([\w.]+)(?:#[0-9a-f]+)? (?:.* )?= ([\w.]+);', line):
+                if functions: requests.append(m[1])
+                else: values[m[1]] = m[2]
+    count = collections.Counter(values.values())
+    return requests, {name: type for name, type in values.items() if count[type] > 1}
+
+
+def upper(name):
+    """auth.sendCode: auth.SendCode"""
+    space, dot, leaf = name.rpartition('.')
+    return space + dot + leaf[0].upper() + leaf[1:]
+
+
+def ours_name(name):
+    """The name tools/gen gives: req_pq_multi: ReqPqMulti, messages.getHistory: messages.GetHistory"""
+    space, dot, leaf = name.rpartition('.')
+    return space + dot + ''.join(part[0].upper() + part[1:] for part in leaf.split('_') if part)
+
+
+def places_in_original(sources):
+    """{word: [file:line]} for every word that begins like a name of the API, .cpp files first."""
+    found = collections.defaultdict(list)
+    files = [p for p in sources.rglob('*') if p.suffix in ('.cpp', '.mm', '.h')]
+    for path in sorted(files, key=lambda p: (p.suffix == '.h', p)):
+        name = path.relative_to(sources).as_posix()
+        if NOT_MAC.search(name): continue
+        for number, line in enumerate(blank(CPP_NOISE, path.read_text(errors='replace')).splitlines(), 1):
+            for word in dict.fromkeys(re.findall(r'\b(?:MTP|mtpc_|c_)\w+', line)):
+                found[word].append(f'{name}:{number}')
+    return found
+
+
+def read_ours(root):
+    """The sources of the program and its packages, without tests and generated types."""
+    for part in 'app', 'pkg':
+        for path in (root / part).rglob('*.blood'):
+            name = path.relative_to(root).as_posix()
+            if not name.startswith('pkg/tl/') and not name.endswith('_tests.blood'):
+                yield blank(BLOOD_NOISE, path.read_text())
+
+
+def main():
+    args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    args.add_argument('--section')
+    args.add_argument('--under', default='')
+    args.add_argument('--places', action='store_true')
+    args.add_argument('--from', dest='original', type=pathlib.Path,
+                      default=pathlib.Path.home() / '.config/bloodgram/original')
+    args = args.parse_args()
+    sources = args.original / 'Telegram/SourceFiles'
+    if not sources.is_dir(): sys.exit(f'tools/coverage: no checkout of the original in {args.original}')
+
+    requests, values = read_scheme(sources / 'mtproto/scheme')
+    found = places_in_original(sources)
+    names, types = set(), {}  # paths we write in full, and {type: names written short in files that name it}
+    for text in read_ours(HERE.parent):
+        names.update(re.findall(r'\btl\.([\w.]+)', text))
+        short = set(re.findall(r'(?<![\w)\]])\.([A-Z]\w*)', text))
+        for type in re.findall(r'\btl\.([\w.]+)', text): types.setdefault(type, set()).update(short)
+
+    left_out = {}
+    for line in (HERE / 'coverage.txt').read_text().splitlines():
+        if line and not line.startswith('#'):
+            name, _, reason = line.partition(' ')
+            left_out[name] = reason.strip()
+
+    sections = collections.OrderedDict()  # name: [kind, [(name, places, have)]]
+    def add(kind, section, name, words, have):
+        places = [p for word in words for p in found.get(word, []) if p.startswith(args.under)]
+        if places: sections.setdefault(section, [kind, []])[1].append((name, places, have))
+    for name in requests:
+        flat = name.replace('.', '_')
+        add('requests', name.rpartition('.')[0] or 'main', name, ['MTP' + upper(name).replace('.', '_'), 'mtpc_' + flat],
+            'rpc.' + ours_name(name) in names)
+    for name, type in values.items():
+        flat, leaf, path = name.replace('.', '_'), ours_name(name).rpartition('.')[2], ours_name(type)
+        add('values', type, name, [start + flat for start in ('mtpc_', 'MTPD', 'c_', 'MTP_')],
+            'd.' + ours_name(name) in names or f'{path}.{leaf}' in names or leaf in types.get(path, ()))
+
+    everything = {row[0]: row[2] for _, rows in sections.values() for row in rows}
+    wrong = [f'{n}: {"we have it" if n in everything else "the original does not use it"}'
+             for n in left_out if everything.get(n, True) and not args.under]
+    wrong += [f'{n}: no reason' for n, reason in left_out.items() if not reason]
+    if wrong: sys.exit('tools/coverage.txt is out of date\n  ' + '\n  '.join(wrong))
+
+    wanted = [s for s in sections if not args.section or s.lower() == args.section.lower()]
+    if not wanted: sys.exit(f'tools/coverage: the original has no section {args.section or args.under}')
+    totals = collections.defaultdict(lambda: [0, 0, 0])
+    for section in wanted:
+        kind, rows = sections[section]
+        have = sum(row[2] for row in rows)
+        out = sum(row[0] in left_out for row in rows)
+        for i, n in enumerate((have, len(rows) - out, out)): totals[kind][i] += n
+        print(f'\n{section}  {kind}, {have} of {len(rows) - out}' + (f', {out} left out' if out else ''))
+        for name, places, ours in rows:
+            if ours or name in left_out: continue
+            more = f' +{len(places) - 1}' if len(places) > 1 else ''
+            print(f'  {name:<48} {(chr(10) + " " * 51).join(places) if args.places else places[0] + more}')
+    print()
+    for kind, (have, total, out) in totals.items():
+        print(f'{kind}: {have} of {total}, {total - have} missing, {out} left out')
+
+
+main()

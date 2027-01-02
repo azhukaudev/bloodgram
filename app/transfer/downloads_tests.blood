@@ -1,0 +1,374 @@
+/// Files that are saved, with a folder that belongs to the test. Nothing here knows the folder of a person.
+namespace transfer
+
+/// `out.saving` is this folder, and the thread that writes there is `carry`.
+linear struct Shelf { d: app.Drive, files: Files, dir: std.r#test.TempDir, folder: str }
+
+/// The chat with Ann has this video, which plays only when all of it is here.
+fn shelf(m: tl.MessageMedia) -> Shelf needs { std.sys.Env, std.sys.Fs, ui.WindowHost, parts.text.Shaper } fails { std.sys.IoError } { shelf_of([sent_photo(2, m)])? }
+fn shelf_of(all: Vec<tl.Message>, chat: data.PeerId = ANN, flags: u64 = tl.d.Channel.MEGAGROUP) -> Shelf needs { std.sys.Env, std.sys.Fs, ui.WindowHost, parts.text.Shaper } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("redgram-save-")?
+    let folder = "${dir.path()}/Downloads/Bloodgram"
+    let d = chat_of(all, chat, flags, NOTHING)
+    d.s.out.saving.path = folder.clone()
+    Shelf { d: move d, files: Files.new(), dir: move dir, folder: move folder }
+}
+fn Shelf.close(move x: Shelf) needs { std.sys.Fs, ui.WindowHost } {
+    let Shelf { d, files, dir, .. } = move x
+    d.close()
+    Files.release(move files)
+    dir.close_quiet()
+}
+
+/// Does what waits for the thread, and says what it was.
+fn Shelf.carry(mut x: Shelf) -> str needs { std.sys.Fs, ui.WindowHost, parts.text.Shaper } {
+    let did = Vec.new<str>()
+    let _ = x.d.turn()
+    while !x.d.saving.is_empty() {
+        for (account, o) in move std.mem.take(mut x.d.saving) {
+            did.push(match o { .Create { name, .. } => "create $name", .Write { at, bytes, .. } => "write $at+${bytes.len()}", .Finish { .. } => "finish", .Drop { .. } => "drop", .CreateAt { .. } => "create at", .Copy { .. } => "copy", .Clear { .. } => "clear", .Look { all, .. } => "look ${all.len()}", _ => "?" })
+            if move x.files.run(account, o) is .Some(r) { x.d.take(.Fetched(move r)) }
+        }
+        // The first one asks the cache, and what it says is done in the second.
+        for _ in 0..2 { let _ = x.d.turn() }
+    }
+    std.text.join(did, ", ")
+}
+/// What a person sees in the folder: names and sizes.
+fn Shelf.seen(x: Shelf) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(x.folder)? { return "no folder" }
+    let all = ["${e.name} ${std.sys.Fs.stat("${x.folder}/${e.name}")?.len}" for e in std.sys.Fs.list(x.folder)?]
+    all.sort()
+    std.text.join(all, ", ")
+}
+fn Shelf.saved(x: Shelf, document: i64) -> str {
+    match x.d.s.accounts[0].transfer.saved(document) { .None => "no", .Loading { ready, total } => "$ready of $total", .There { path } => path.replace(x.folder, "") }
+}
+/// What lies on the video.
+fn Shelf.mark(x: Shelf) -> str {
+    let .Some(m) = x.d.s.accounts[0].data.message(ANN, 2) else { return "gone" }
+    let .Some(f) = film_in(m) else { return "none" }
+    match f.mark(x.d.s.accounts[0].transfer.saved(f.document)) { .None => "none", .Busy { done } => "busy ${(done * 100.0).to_i64()}", .Load => "load", .Play => "play", _ => "?" }
+}
+/// The server gives the parts of the video that are asked for, but not more than `most`. The number of them.
+fn Shelf.feed(mut x: Shelf, file: [u8], most: u64 = std.u64.MAX) -> u64 needs { parts.text.Shaper } {
+    let n: u64 = 0
+    while n < most && wish(x.d) == "document 70 210  1" {
+        let _ = feed(mut x.d, file)
+        n += 1
+    }
+    n
+}
+fn Shelf.told(x: Shelf) -> str { std.text.join([n.note.text.clone() for n in x.d.s.notes.all], "|") }
+
+/// Not one that plays while it loads.
+fn whole_film(bytes: u64, name: str = "waves.mp4") -> tl.MessageMedia { named(clip(70, [], .None, 1, 0, 1280, 720, bytes.to_i64()), name) }
+fn named(m: tl.MessageMedia, name: str) -> tl.MessageMedia {
+    let .MessageMediaDocument(x) = m else { return m.clone() }
+    let .Some(.Document(f)) = x.document.get() else { return m.clone() }
+    let all = f.attributes.clone()
+    all.push(.DocumentAttributeFilename(tl.d.DocumentAttributeFilename { file_name: tl.Str.of(name) }))
+    .MessageMediaDocument(tl.d.MessageMediaDocument { document: tl.Opt.of(tl.Document.Document(tl.d.Document { attributes: move all, ..f.clone() })), ..x.clone() })
+}
+/// So large that it goes to the disk part by part.
+const LARGE_FILE: u64 = MOST_KEPT + 5000
+fn bytes_of(n: u64) -> Vec<u8> { [(i * 7 + i / 251).to_u8() for i in 0u64..n] }
+
+test "names of strangers" {
+    let long = ""
+    for _ in 0..300 { long.push("a") }
+    let cases: Vec<(str, str)> = [
+        ("a.txt", "a.txt"), ("../x", "doc_NOW.._x"), ("..", "doc_NOW.._"), (".", "doc_NOW._"), (".hidden", "doc_NOW.hidden"), ("", "doc_NOW.pdf"), ("/etc/passwd", "_etc_passwd"), ("C:\\a", "C__a")
+        ("a\u{202e}gpj.exe", "a_gpj.exe"), ("a\u{200f}\u{061c}\u{2066}\u{2069}b", "a____b"), ("a\nb\u{0}c", "a_b_c"), ("a ", "a _"), ("a.", "a._"), ("<>:\"|?*", "_______"), ("été 😀.tar.gz", "été 😀.tar.gz")
+        ("$long.txt", "${long[0..236]}.txt"), (long.clone(), long[0..240].clone()), ("a.$long", "a.${long[0..238]}"), ("${long[0..235]}😀.txt", "${long[0..235]}.txt")
+    ]
+    // What nobody sees shows, but emoji and words that need it stay whole.
+    for c in ["\u{7f}", "\u{85}", "\u{ad}", "\u{200b}", "\u{200c}", "\u{200d}", "\u{2028}", "\u{2029}", "\u{2060}", "\u{feff}", "\u{e0041}"] { cases.push(("a${c}b.txt", "a_b.txt")) }
+    for whole in ["👨\u{200d}👩\u{200d}👧.png", "❤\u{fe0f}\u{200d}🔥.png", "🏴\u{e0067}\u{e0062}\u{e0077}\u{e006c}\u{e0073}\u{e007f}.png", "می\u{200c}خواهم.pdf"] { cases.push((whole.clone(), whole.clone())) }
+    cases.push(("😀\u{200d}", "😀_"))
+    cases.push(("😀\u{200d}\u{200d}😀", "😀__😀"))
+    cases.push(("😀\u{e0041}", "😀_"))
+    for (name, want) in cases { std.test.assert_eq(name, file_name(name, "doc", "NOW", ".pdf"), want) }
+    assert numbered("a.tar.gz", 0) == "a.tar.gz" && numbered("a.tar.gz", 1) == "a.tar (2).gz" && numbered("a", 2) == "a (3)"
+}
+
+test "whatever a name is, the file stays in the folder" (seed: u64) { provide { std.sys.Host } {
+    let r = std.rand.seeded(seed)
+    let dir = std.r#test.TempDir.with_prefix("redgram-names-")?
+    defer dir.close_quiet()
+    let folder = "${dir.path()}/in"
+    let bits: Vec<str> = ["..", ".", "/", "\\", " ", "a", "é", "😀", "\u{202e}", "\u{0}", "\u{200d}", "\u{200b}", "\n", "~", ".part", "-", ":", "%2f", "0123456789012345678901234567890123456789", "ß", "\u{301}"]
+    let files = Files.new()
+    defer Files.release(move files)
+    for k in 0u64..12 {
+        let name = ""
+        for _ in 0..r.below(14) { name.push(bits[r.below(bits.len())]) }
+        let clean = file_name(name, "doc", "2026-01-02_03-04-05", ".unknown")
+        assert !clean.is_empty() && !clean.starts_with(".") && !clean.contains("/") && clean.len() <= LONGEST && !clean.contains("\u{202e}") && !clean.contains("\u{200b}")
+        let .Some(.Ready { path, .. }) = move files.news(.Create { file: k, folder: folder.clone(), name: clean }) else { return assert false }
+        assert path.starts_with("$folder/") && !path[folder.len() + 1..path.len()].contains("/")
+        let .Some(.Done { .. }) = move files.news(.Finish { file: k }) else { return assert false }
+    }
+    assert std.sys.Fs.list(folder)?.len() == 12 && std.sys.Fs.list(dir.path())?.len() == 1
+} }
+
+test "names of files without one" {
+    let video = tl.DocumentAttribute.DocumentAttributeVideo(tl.d.DocumentAttributeVideo { duration: 1.0, w: 1, h: 1 })
+    let sound = tl.DocumentAttribute.DocumentAttributeAudio(tl.d.DocumentAttributeAudio { flags: tl.d.DocumentAttributeAudio.VOICE, duration: 1 })
+    let song = tl.DocumentAttribute.DocumentAttributeAudio(tl.d.DocumentAttributeAudio { duration: 1 })
+    let out = app.Out { date: 1_700_003_000 }
+    let cases: Vec<(str, Vec<tl.DocumentAttribute>, str)> = [("video/mp4", [video.clone()], "video_2023-11-14_23-03-20.mp4"), ("video/x-odd", [video.clone()], "video_2023-11-14_23-03-20.mov"), ("audio/ogg", [sound.clone()], "audio_2023-11-14_23-03-20.ogg")
+        ("audio/mp3", [sound.clone()], "audio_2023-11-14_23-03-20.mp3"), ("audio/mpeg", [song], "doc_2023-11-14_23-03-20.mp3"), ("a/b", [], "doc_2023-11-14_23-03-20.unknown")]
+    for (mime, attributes, want) in cases {
+        let .MessageMediaDocument(x) = app.fake.document(mime, attributes) else { return assert false }
+        let .Some(.Document(f)) = x.document.get() else { return assert false }
+        std.test.assert_eq(mime, name_for(f, stamp(out)), want)
+    }
+    // One that destroys itself is not saved.
+    let .MessageMediaDocument(x) = whole_film(9) else { return assert false }
+    for (ttl_seconds, want) in [(Option<i32>.None, true), (.Some(9), false)] {
+        let .Some(m) = data.Message.of(sent_photo(1, .MessageMediaDocument(tl.d.MessageMediaDocument { ttl_seconds, ..x.clone() }))) else { return assert false }
+        assert saved_in(m).is_some() == want
+    }
+}
+
+test "a video that does not play while it loads is saved, and then it plays" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.Host, native.image.Sys } {
+    let x = shelf(whole_film(LARGE_FILE))?
+    defer x.close()
+    let file = bytes_of(LARGE_FILE)
+    assert x.mark() == "load" && x.saved(70) == "no" && wish(x.d) == ""
+    click_still(mut x.d, 2)
+    // Nothing is asked before there is a place for it.
+    assert wish(x.d) == "" && x.mark() == "busy 0" && x.seen()? == "no folder"
+    assert x.carry() == "create waves.mp4" && x.seen()? == "waves.mp4.part 0"
+    assert x.feed(file, 40) == 40 && x.carry().starts_with("write 0+131072, write 131072+131072, ")
+    // Whoever looks into the folder now sees that it is not whole.
+    assert x.saved(70) == "${40 * PART} of $LARGE_FILE" && x.mark() == "busy 49" && x.seen()? == "waves.mp4.part ${40 * PART}"
+    assert x.feed(file) == 41 && x.carry().ends_with(", finish")
+    assert x.saved(70) == "/waves.mp4" && x.mark() == "play" && x.seen()? == "waves.mp4 $LARGE_FILE" && std.sys.Fs.read("${x.folder}/waves.mp4")? == file
+    // Nobody is torn out of what they do now.
+    assert !x.d.s.viewer.is_over(.Main) && x.told() == ""
+    let _ = app.calls(mut x.d.s.out)
+    click_still(mut x.d, 2)
+    assert !x.d.s.viewer.is_over(.Main) && x.carry() == "look 1" && x.d.s.viewer.is_over(.Main) && x.d.s.viewer.is_playing()
+    assert (move app.calls(mut x.d.s.out)).any({ c => match c.1 { .OpenFile { path, .. } => path == "${x.folder}/waves.mp4", _ => false } })
+} }
+
+fn press_time(mut d: app.Drive) needs { ui.WindowHost, parts.text.Shaper } {
+    let _ = d.turn()
+    chat.tap(mut d, chat.spot(d, 2, 1))
+    let _ = d.turn()
+}
+test "a time in the words of a video that has to be saved first" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.Host, native.image.Sys } {
+    let x = shelf_of([sent_photo(2, whole_film(LARGE_FILE), "1:05 The lake")])?
+    defer x.close()
+    press_time(mut x.d)
+    assert x.mark() == "busy 0" && x.carry() == "create waves.mp4"
+    // A click on the video would stop it.
+    press_time(mut x.d)
+    assert x.mark() == "busy 0" && x.feed(bytes_of(LARGE_FILE)) == 81 && x.carry().ends_with(", finish") && x.mark() == "play"
+    let _ = app.calls(mut x.d.s.out)
+    press_time(mut x.d)
+    assert x.carry() == "look 1" && x.d.s.viewer.is_over(.Main) && x.d.s.viewer.is_playing()
+    assert (move app.calls(mut x.d.s.out)).any({ c => match c.1 { .Play(o) => o.from_ms == 65_000, _ => false } })
+} }
+
+test "how it looks" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.Host, native.image.Sys } {
+    let x = shelf(clip(70, thumbs()?, .None, 1, 0, 1280, 720, LARGE_FILE.to_i64()))?
+    defer x.close()
+    let _ = x.d.pictures()
+    send_still(mut x.d, thumb_file(5)?)
+    faded(mut x.d)
+    x.d.save(.Main, "save-before")
+    click_still(mut x.d, 2)
+    let _ = x.carry()
+    assert x.feed(bytes_of(LARGE_FILE), 50) == 50 && x.mark() == "busy 62"
+    let _ = x.d.turn()
+    x.d.save(.Main, "save-on-its-way")
+    assert x.d.refuse<tl.rpc.upload.GetFile>(400, "FILE_ID_INVALID")
+    let _ = x.d.turn()
+    x.d.save(.Main, "save-failed")
+    assert x.told() == "File download could not be completed." && x.mark() == "load"
+} }
+
+test "a small file comes from the cache the second time, and gets another name" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.Host, native.image.Sys } {
+    let x = shelf(whole_film(300_000))?
+    defer x.close()
+    let file = bytes_of(300_000)
+    click_still(mut x.d, 2)
+    assert x.carry() == "create waves.mp4" && x.feed(file) == 3 && x.carry() == "write 0+300000, finish"
+    assert x.seen()? == "waves.mp4 300000" && x.mark() == "play"
+    // The person changed the file, so it is not that of the message any more.
+    std.sys.Fs.write("${x.folder}/waves.mp4", [1u8])?
+    click_still(mut x.d, 2)
+    assert x.carry() == "look 1, create waves.mp4, write 0+300000, finish" && wish(x.d) == "" && !x.d.s.viewer.is_over(.Main)
+    assert x.seen()? == "waves (2).mp4 300000, waves.mp4 1" && x.saved(70) == "/waves (2).mp4" && std.sys.Fs.read("${x.folder}/waves (2).mp4")? == file
+} }
+
+test "a click stops it, and nothing stays" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.Host, native.image.Sys } {
+    let x = shelf(whole_film(LARGE_FILE))?
+    defer x.close()
+    let file = bytes_of(LARGE_FILE)
+    // Before there is a place for it, too.
+    for fed in [0u64, 3] {
+        click_still(mut x.d, 2)
+        if fed > 0 {
+            let _ = x.carry()
+            assert x.feed(file, fed) == fed
+        }
+        click_still(mut x.d, 2)
+        assert x.saved(70) == "no" && x.mark() == "load" && wish(x.d) == ""
+        assert x.carry().ends_with("drop") && x.seen()? == "" && x.told() == "" && x.d.s.accounts[0].transfer.tasks.is_empty()
+        assert x.d.s.out.kept(DOWNLOADS).is_empty()
+    }
+    // The person has moved what was there, and put something else in its place.
+    click_still(mut x.d, 2)
+    let _ = x.carry()
+    std.sys.Fs.rename("${x.folder}/waves.mp4.part", "${x.folder}/mine")?
+    std.sys.Fs.write("${x.folder}/waves.mp4.part", [1u8, 2])?
+    click_still(mut x.d, 2)
+    assert x.carry() == "drop" && x.seen()? == "mine 0, waves.mp4.part 2"
+} }
+
+test "what does not work is said, and a click tries again" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.Host, native.image.Sys } {
+    let (shut, broken) = ("Bloodgram can't save in the folder for downloads.", "File download could not be completed.")
+    let x = shelf(whole_film(LARGE_FILE))?
+    defer x.close()
+    // A file has the place of the folder. macOS says no in the same way.
+    std.sys.Fs.write("${x.dir.path()}/Downloads", [1u8])?
+    click_still(mut x.d, 2)
+    assert x.carry() == "create waves.mp4, drop" && x.told() == shut && x.mark() == "load" && wish(x.d) == "" && x.d.s.out.kept(DOWNLOADS).is_empty()
+    std.sys.Fs.remove("${x.dir.path()}/Downloads")?
+    // The server does not give it.
+    click_still(mut x.d, 2)
+    assert x.carry() == "create waves.mp4" && x.d.refuse<tl.rpc.upload.GetFile>(400, "FILE_ID_INVALID")
+    assert x.carry() == "drop" && x.told() == "$shut|$broken" && x.mark() == "load" && x.seen()? == ""
+    // Its place on the disk is gone when it has to get its name.
+    x.d.s.notes = app.Notes {}
+    click_still(mut x.d, 2)
+    assert x.carry() == "create waves.mp4"
+    std.sys.Fs.remove("${x.folder}/waves.mp4.part")?
+    assert x.feed(bytes_of(LARGE_FILE)) == 81 && x.carry().ends_with("finish, drop")
+    assert x.told() == broken && x.mark() == "load" && x.seen()? == ""
+    // Another file has its place then. It stays, and is not taken for that of the message.
+    x.d.s.notes = app.Notes {}
+    click_still(mut x.d, 2)
+    let _ = x.carry()
+    std.sys.Fs.rename("${x.folder}/waves.mp4.part", "${x.dir.path()}/away")?
+    std.sys.Fs.write("${x.folder}/waves.mp4.part", [1u8])?
+    let _ = x.feed(bytes_of(LARGE_FILE))
+    let _ = x.carry()
+    assert x.told() == broken && x.saved(70) == "no" && x.seen()? == "waves.mp4.part 1"
+    std.sys.Fs.remove("${x.folder}/waves.mp4.part")?
+    // The message was deleted while macOS asked.
+    x.d.s.notes = app.Notes {}
+    click_still(mut x.d, 2)
+    let _ = x.d.turn()
+    x.d.s.accounts[0].data = data.Store {}
+    assert x.carry() == "create waves.mp4, drop" && x.told() == broken.replace("completed", "started") && x.seen()? == ""
+} }
+
+test "a full disk, or a folder that is closed, is said, and where to change it" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.Host, native.image.Sys } {
+    assert why_of(std.sys.io_of(std.os.ENOSPC, "/a"), true) == .Full && why_of(std.sys.io_of(std.os.ENOSPC, "/a"), false) == .Full
+    assert why_of(std.sys.io(.Denied, "/a"), true) == .Shut && why_of(std.sys.io(.NotFound, "/a"), false) == .Other
+    let x = shelf(whole_film(LARGE_FILE))?
+    defer x.close()
+    click_still(mut x.d, 2)
+    assert x.carry() == "create waves.mp4"
+    x.d.take(.Fetched(Fetched { account: 0, what: .Broken { file: x.d.s.accounts[0].transfer.down.saves[0].file, why: .Full } }))
+    assert x.carry() == "drop" && x.told() == "The disk is full. Make some room and try again." && x.seen()? == ""
+    x.d.save(.Main, "download-full")
+    assert press_note(mut x.d) && x.carry() == "create waves.mp4" && x.told() == ""
+    click_still(mut x.d, 2)
+    assert x.carry() == "drop"
+    std.sys.Fs.rename(x.folder, "${x.folder} away")?
+    std.sys.Fs.write(x.folder, [1u8])?
+    click_still(mut x.d, 2)
+    assert x.carry() == "create waves.mp4, drop" && x.told() == "Bloodgram can't save in the folder for downloads."
+    x.d.save(.Main, "download-shut")
+    assert press_note(mut x.d) && x.told() == ""
+    for _ in 0..3 { let _ = x.d.turn() }
+    assert x.d.s.settings.shows("storage")
+    x.d.save(.Main, "download-folder")
+} }
+
+test "without a folder nothing is saved" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.Host, native.image.Sys } {
+    assert app.State.new().out.saving.path == ""
+    let x = shelf(whole_film(300_000))?
+    defer x.close()
+    x.d.s.out.saving.path = ""
+    // Not even what somebody says was there before.
+    x.d.s.out.keep(DOWNLOADS, [Download { document: 70, date: 1, path: "${x.dir.path()}/a", size: 1, peer: 2, message: 2, hash: 0, node: 5 }])
+    x.d.s.accounts[0].transfer.down = Downloads {}
+    click_still(mut x.d, 2)
+    assert x.carry() == "" && x.told() == "File download could not be started." && x.mark() == "load" && wish(x.d) == ""
+} }
+
+test "the next run knows what was saved, and clears away what was not finished" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.Host, native.image.Sys } {
+    let x = shelf(whole_film(LARGE_FILE))?
+    defer x.close()
+    click_still(mut x.d, 2)
+    let _ = x.carry()
+    assert x.feed(bytes_of(LARGE_FILE), 2) == 2 && x.carry() != ""
+    // The program dies here, and this is what the disk has.
+    let half = x.d.s.out.kept(DOWNLOADS)
+    assert half.len() == 1 && half[0].path == "${x.folder}/waves.mp4.part" && half[0].node != 0 && (half[0].peer, half[0].message) == (ANN.raw, 2)
+    Files.release(move std.mem.replace(mut x.files, Files.new()))
+    std.sys.Fs.write("${x.folder}/waves.mp4.part", [1u8])?
+    std.sys.Fs.write("${x.folder}/here", [1u8, 2])?
+    std.sys.Fs.write("${x.folder}/other", [1u8, 2])?
+    let node = std.sys.Fs.stat("${x.folder}/waves.mp4.part")?.inode
+    let old = Download { document: 1, date: 1, path: "${x.folder}/here", size: 2, peer: 2, message: 1, hash: 0 }
+    let all: Vec<Download> = [Download { path: "${x.folder}/waves.mp4.part", node, ..half[0].clone() }, old.clone(), Download { document: 2, path: "${x.folder}/other", size: 3, ..old.clone() }, Download { document: 3, path: "${x.folder}/gone", ..old.clone() }]
+    x.d.s.out.keep(DOWNLOADS, all)
+    x.d.s.accounts[0].transfer = State {}
+    x.d.say(.Woke)
+    assert x.carry() == "clear, look 3"
+    assert x.seen()? == "here 2, other 2" && x.saved(70) == "no" && x.saved(1) == "/here" && x.saved(2) == "no" && x.saved(3) == "no"
+    assert std.text.join([y.path.replace(x.folder, "") for y in x.d.s.out.kept(DOWNLOADS)], " ") == "/here"
+    // Another file has the number and not the name, or the name and not the number.
+    let _ = x.files.news(.Clear { path: "${x.folder}/here", node })
+    assert x.seen()? == "here 2, other 2"
+} }
+
+test "who quits leaves no halves" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.Host, native.image.Sys } {
+    let x = shelf(whole_film(LARGE_FILE))?
+    defer x.close()
+    click_still(mut x.d, 2)
+    let _ = x.carry()
+    assert x.seen()? == "waves.mp4.part 0"
+    Files.release(move std.mem.replace(mut x.files, Files.new()))
+    assert x.seen()? == ""
+} }
+
+test "who signs out stops what is on its way and keeps what is there" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.Host, native.image.Sys } {
+    let x = shelf(whole_film(LARGE_FILE))?
+    defer x.close()
+    click_still(mut x.d, 2)
+    let _ = x.carry()
+    std.sys.Fs.write("${x.folder}/there", [1u8])?
+    x.d.s.accounts[0].transfer.give_up_all(mut x.d.s.out)
+    assert wish(x.d) == "" && x.carry() == "drop" && x.seen()? == "there 1"
+} }
+
+test "the reference of a file that is saved is renewed" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.Host, native.image.Sys } {
+    let x = shelf(whole_film(100_000))?
+    defer x.close()
+    click_still(mut x.d, 2)
+    let _ = x.carry()
+    assert wish(x.d) == "document 70 210  1" && x.d.refuse<tl.rpc.upload.GetFile>(400, "FILE_REFERENCE_EXPIRED")
+    let new = sent_photo(2, clip(70, [], .None, 2, 0, 1280, 720, 100_000))
+    assert x.d.answer { _q: tl.rpc.messages.GetMessages => page_of([new.clone()]) }
+    assert wish(x.d) == "document 70 210  2"
+} }
+
+test "the list has an end, and the oldest goes first" {
+    let (s, d, out) = (State {}, data.Store {}, app.Out {})
+    for i in 1i64..=(MOST_DOWNLOADS.to_i64() + 2) { s.note_download(Save { document: i, file: 1, peer: ANN, message: i, size: 1 }, d, "/$i", 1, 0, mut out) }
+    let all = out.kept(DOWNLOADS)
+    assert all.len() == MOST_DOWNLOADS && all[0].document == 3 && all[MOST_DOWNLOADS - 1].document == 1002
+    // What is saved again is the newest.
+    s.note_download(Save { document: 5, file: 1, peer: ANN, message: 5, size: 1 }, d, "/x", 1, 0, mut out)
+    let all = out.kept(DOWNLOADS)
+    assert all.len() == MOST_DOWNLOADS && all[MOST_DOWNLOADS - 1].path == "/x" && all[2].document == 6
+}

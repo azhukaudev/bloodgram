@@ -1,0 +1,127 @@
+/// Messages that a person drags out of a chat onto one in the list: `HistoryInner::prepareDrag`, `Dialogs::Widget::dropEvent`. The
+/// chat hears the pointer as long as the button is down, and hands it over. Still to come: from window to window and out of the
+/// program, which takes a drag of the system.
+namespace carry
+
+pub struct State { load: Option<Load> = .None }
+/// The pointer, in the window. Before it has moved again it is nowhere.
+struct Load { at: app.At, from: data.PeerId, ids: Vec<i64>, x: f32 = -1.0, y: f32 = -1.0 }
+
+pub enum Msg {
+    Taken { from: data.PeerId, ids: Vec<i64> }
+    Moved { x: f32, y: f32 }
+    Dropped { x: f32, y: f32 }
+    Away
+}
+
+/// So far the pointer goes before it is a drag: `QApplication::startDragDistance`.
+pub const FAR: f32 = 10.0
+/// The sign at the pointer with its number, which stays in the window.
+const SIGN: f32 = 64.0
+
+pub fn State.is_on(s: State) -> bool { s.load is .Some(_) }
+/// The place is gone, or its account.
+pub fn State.leave(mut s: State, at: app.At) { if s.load is .Some(l) && l.at == at { s.load = .None } }
+pub fn State.forget(mut s: State, account: u64) { if s.load is .Some(l) && l.at.account == account { s.load = .None } }
+
+/// A row of the list of chats or topics, in the window. `room`: nothing can be dropped between the rows.
+@derive(Copy) struct Over { room: Option<data.Room> = .None, top: f32 = 0.0 }
+
+/// What is there in the main window, if that is in the list of the chats, or in what was found. Also for what another program
+/// drags: `app/drag.blood`.
+fn over(a: app.State, at: app.At, x: f32, y: f32) -> Option<Over> {
+    if a.hides_list(at) { return .None }
+    let left = chatlist.left(a)
+    let bottom = a.shell.size(.Main, a.out).h - proxies.link_height(a, at)
+    if x < left || x >= left + a.shell.side_size(a.out).w || y < shell.list_head(a) || y >= bottom { return .None }
+    let d = a.data(at)
+    if a.search.is_shown() {
+        let s: view search.State = a.search
+        if s.count() == 0 { return .Some(Over {}) }
+        let from = shell.list_head(a) - std.num.min(s.scroll, std.num.max(s.height() - (bottom - shell.list_head(a)), 0.0))
+        let i = s.row_at(y - from)
+        let top = from + s.top(i + 1) - chatlist.ROW
+        return .Some(if y < top || y >= top + chatlist.ROW { Over {} } else { Over { room: .Some(data.Room.whole(s.item(i).peer())), top } })
+    }
+    if a.topics.of is .Some(peer) {
+        let height = topics.room(bottom - shell.list_head(a) - sessions.bar_height(a, at))
+        let n = a.topics.count(d)
+        let from = bottom - height - std.num.min(a.topics.scroll, std.num.max(n.to_f32() * chatlist.ROW - height, 0.0))
+        if y < bottom - height { return .Some(Over {}) }
+        let i = ((y - from) / chatlist.ROW).to_u64()
+        // All messages of the group are no topic to write in, and what one saves oneself goes to no chat in the list.
+        if i >= n || (i == 0) != (peer == d.me) { return .Some(Over {}) }
+        return .Some(Over { room: .Some(data.Room { peer, part: a.topics.part_at(d, i) }), top: from + i.to_f32() * chatlist.ROW })
+    }
+    let s: view chatlist.State = a.chatlist
+    let height = s.room(d, bottom - shell.list_head(a) - sessions.bar_height(a, at))
+    let rows = s.rows(d)
+    let from = bottom - height - std.num.min(s.scroll, std.num.max(rows.len().to_f32() * chatlist.ROW - height, 0.0))
+    if y < bottom - height { return .Some(Over {}) }
+    let i = ((y - from) / chatlist.ROW).to_u64()
+    if i >= rows.len() || rows[rows.len() - 1 - i].peer == data.ARCHIVE { return .Some(Over {}) }
+    .Some(Over { room: .Some(data.Room.whole(rows[rows.len() - 1 - i].peer)), top: from + i.to_f32() * chatlist.ROW })
+}
+/// The chat or topic that something is dropped on.
+pub fn target(a: app.State, msg: Msg) -> Option<data.Room> {
+    let .Dropped { x, y } = msg else { return .None }
+    let .Some(l) = a.carry.load else { return .None }
+    match over(a, l.at, x, y) { .Some(o) => o.room, .None => .None }
+}
+
+/// `to` is what `target` has found.
+pub fn on(mut s: State, mut d: data.Store, p: lng.Pack, move msg: Msg, to: Option<data.Room>, mut out: app.Out) {
+    match move msg {
+        .Taken { from, ids } => {
+            s.load = .Some(Load { at: out.at, from, ids })
+            // For Esc.
+            out.focus(out.at.win(), cover())
+        },
+        .Moved { x, y } => if s.load.clone() is .Some(l) { s.load = .Some(Load { x, y, ..l }) },
+        .Dropped { .. } => {
+            let .Some(l) = move std.mem.replace(mut s.load, .None) else { return }
+            if to is .Some(room) { if choose.dropped(room, l.from, l.ids, mut d, p, mut out) { return } }
+            back(l.at, mut out)
+        },
+        .Away => if move std.mem.replace(mut s.load, .None) is .Some(l) { back(l.at, mut out) },
+    }
+}
+/// What was selected stays, and has the keyboard again.
+fn back(at: app.At, mut out: app.Out) { out.effects.push(.Say(.Chat(at, .Touch(.Back)))) }
+
+fn cover() -> ui.Id { ui.Id.root().child("window").child("carry").child("cover") }
+
+/// Over the main window.
+pub fn draw(a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let .Some(l) = a.carry.load else { return }
+    if l.at != at { return }
+    let t = a.look.colors()
+    let left = chatlist.left(a)
+    let is_over = over(a, at, l.x, l.y)
+    v.stack("carry", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.rect("cover", ui.Box { w: .Fill, h: .Fill })
+        v.on_input_masked(ui.InputMask.of(.Down)) { move _e => .Send(.Carry(at, .Away)) }
+        v.decorative()
+        v.key(.Escape, ui.Mods {}, .Carry(at, .Away))
+        if is_over is .Some(o) {
+            // `HistoryHider`
+            v.row("call", ui.Box { h: .Fill, pad: beside(left + a.shell.side_size(a.out).w, 0.0) }) { mut v =>
+                v.col("dark", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(t.bg.with_alpha(0.8)) }) }) { mut v =>
+                    v.row("words", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { corners: .Capsule, bg: .Some(t.surface), pad: ui.Insets.xy(16.0, 8.0) }) }) { mut v => v.text("text", lng.forward_choose.now(a.pack), v.style(ui.Style { color: .Some(t.text) })) }
+                }
+            }
+            if o.room is .Some(_) { light(a, o, mut v) }
+        }
+        if l.x >= 0.0 { v.col("load", ui.Box { pad: beside(std.num.min(l.x + 12.0, v.width() - SIGN), std.num.min(l.y + 12.0, v.height() - 32.0)) }) { mut v =>
+            v.row("sign", ui.Box { w: .Hug, h: .Fixed(24.0), gap: 4.0, align: .Center, style: v.style(ui.Style { corners: .Capsule, bg: .Some(t.accent), pad: ui.Insets.xy(8.0, 0.0) }) }) { mut v =>
+                v.icon("arrow", "arrowshape.turn.up.right.fill", ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { weight: 1, pt_size: 11.0, tint: .Color { color: ui.Color.srgb(255, 255, 255, 1.0) } })
+                if l.ids.len() > 1 { v.text("count", "${l.ids.len()}", v.style(ui.Style { color: .Some(ui.Color.srgb(255, 255, 255, 1.0)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD) })) }
+            }
+        } }
+    }
+}
+/// The row under the hand.
+fn light(a: app.State, o: Over, mut v: ui.View<app.Msg>) {
+    v.col("row", ui.Box { pad: beside(chatlist.left(a), o.top) }) { mut v => v.rect("light", ui.Box { w: .Fixed(a.shell.side_size(a.out).w), h: .Fixed(chatlist.ROW), style: v.style(ui.Style { bg: .Some(a.look.colors().text.with_alpha(if a.look.is_light { 0.12 } else { 0.03 })) }) }) }
+}
+fn beside(x: f32, y: f32) -> ui.Insets { ui.Insets { left: std.num.max(x, 0.0f32), top: std.num.max(y, 0.0f32), right: 0.0, bottom: 0.0, specified: true } }

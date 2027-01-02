@@ -1,0 +1,644 @@
+/// The folders of the chats: which there are, which chat is in which, and what the server hears of it.
+/// Still to come: the colours at the names of chats, and
+/// communities, which `ChatFilter::contains` lets in only by name and never by their kind.
+namespace data
+
+/// One without a title and with `id` 0 stands for all chats.
+@derive(Eq)
+pub struct Folder {
+    pub id: i32
+    pub title: parts.text.Rich = parts.text.plain("")
+    /// Its emoji do not move.
+    pub is_still: bool = false
+    /// The emoji that names its icon, or nothing.
+    pub icon: str = ""
+    pub color: Option<i32> = .None
+    /// The kinds of chats that are in it, and what keeps them out: `FOLDER_KINDS` and `EXCEPT`.
+    pub rules: u32 = 0
+    /// Always in it, also those of `pinned`.
+    pub always: Vec<PeerId> = []
+    pub never: Vec<PeerId> = []
+    /// From the top.
+    pub pinned: Vec<PeerId> = []
+    /// `dialogFilterChatlist`: it came with a link, or has links. It has no rules.
+    pub is_shared: bool = false
+    /// Some of the links are ours.
+    pub has_links: bool = false
+}
+pub const FOLDER_KINDS: u32 = tl.d.DialogFilter.CONTACTS | tl.d.DialogFilter.NON_CONTACTS | tl.d.DialogFilter.GROUPS | tl.d.DialogFilter.BROADCASTS | tl.d.DialogFilter.BOTS
+pub const EXCEPT: u32 = tl.d.DialogFilter.EXCLUDE_MUTED | tl.d.DialogFilter.EXCLUDE_READ | tl.d.DialogFilter.EXCLUDE_ARCHIVED
+
+pub struct Folders {
+    /// In the order of the person. The one with all chats is always there.
+    pub all: Vec<Folder> = [Folder { id: 0 }]
+    /// The server has told us.
+    pub is_loaded: bool = false
+    /// It refused, and there are none from before.
+    pub has_failed: bool = false
+    /// The names of chats show their folders.
+    pub has_tags: bool = false
+    ticket: u64 = 0
+    news: Vec<FolderNews> = []
+    links: Vec<FolderLinks> = []
+    links_ticket: u64 = 0
+    export: Option<Export> = .None
+    /// What each of them shows, but for the one with all chats.
+    shelves: Vec<Shelf> = []
+    /// What the shelves were made from: one for each chat of the store, in its order.
+    looks: Vec<Look> = []
+    /// What waits in the list of all chats, without the archive.
+    waits: Waits = Waits {}
+    /// Chats that somebody has opened while there was something to read. `fakeUnreadWhileOpened`
+    open: Vec<PeerId> = []
+    /// Folders with chats that we may not know, and the request for them.
+    missing: Vec<i32> = []
+    missing_ticket: u64 = 0
+    wants_more: bool = false
+    changes: Vec<FolderChange> = []
+    order_ticket: u64 = 0
+    /// The last change that a new order has to wait for: `_saveOrderAfterId`.
+    order_after: u64 = 0
+    /// Taken out here, and the server has not done it yet: `_removed`.
+    gone: Vec<Gone> = []
+    coming: Vec<Coming> = []
+    plan: Option<FolderPlan> = .None
+    suggested: Vec<Suggested> = []
+    suggested_ticket: u64 = 0
+    /// Until then the ones that we have are new enough.
+    suggested_till: u64 = 0
+}
+/// `undo`: the note that offers the way back. `place`: where it stood.
+struct Gone { undo: u64, folder: Folder, place: u64 }
+/// The number of a new one on its way to the server. `is_taken`: the server has it, and tells its place with the next list.
+struct Coming { ticket: u64, id: i32, is_taken: bool = false }
+/// `folder` is the one that `rows` were made for.
+struct Shelf { folder: Folder, rows: Vec<Row> = [], comings: u64 = 0, waits: Waits = Waits {} }
+/// How many chats have something to read, and how many of them are not muted.
+@derive(Copy, Eq) struct Waits { all: i32 = 0, loud: i32 = 0 }
+/// What decides where a chat goes. `sort`: by its newest message, 0 when it is in no list. `peer`: its place in `peers`, from 1.
+@derive(Copy, Eq) struct Look { sort: i64 = 0, marks: u32 = 0, peer: u64 = 0 }
+/// `Look.marks`, together with one of `FOLDER_KINDS`.
+const LOUD: u32 = 0x100
+const NEW: u32 = 0x200
+const NAMED: u32 = 0x400
+const IN_ARCHIVE: u32 = 0x800
+/// Read by now, but it stays where it was: see `Folders.open`.
+const OPENED: u32 = 0x1000
+/// Not all that is new in it is muted. In a group with topics each of them can be.
+const HEARD: u32 = 0x2000
+
+/// Chats that were put into a folder or taken out. `note` is said when the server has done it.
+struct FolderChange { ticket: u64, was: Folder, now: Folder, note: str }
+
+pub enum FoldersThen {
+    Known(net.For<tl.messages.DialogFilters>)
+    Missing(net.For<tl.messages.PeerDialogs>)
+    Changed(net.For<bool>)
+    /// A new one: the server puts it in its place.
+    Added(net.For<bool>)
+    Suggested(net.For<Vec<tl.DialogFilterSuggested>>)
+    /// Done here already. After a refusal the server tells how it is.
+    Tried(net.For<bool>)
+    /// The same for a shared one, by its `Gone.undo`: alone, or with chats that we leave.
+    Dropped(net.For<bool>, u64)
+    Left(net.For<tl.Updates>, u64, Vec<PeerId>)
+    /// Done here already, and the original does not look at the answer either.
+    Heard(net.For<bool>)
+    /// New chats of a shared one.
+    News(net.For<tl.chatlists.ChatlistUpdates>)
+    /// One's own links to a folder.
+    Links(net.For<tl.chatlists.ExportedInvites>, i32)
+    Named(net.For<tl.ExportedChatlistInvite>)
+}
+
+/// `kLoadExceptionsAfter`, `kLoadExceptionsPerRequest`
+const MISSING_AFTER: u64 = 100
+const MISSING_AT_ONCE: u64 = 100
+
+// -- Reading
+
+pub fn Store.folder(d: Store, id: i32) -> Option<view Folder> { match d.folders.all.find_index({ f => f.id == id }) { .Some(i) => d.folders.all.get_view(i), .None => .None } }
+/// The chats of a folder, the newest last, with its own pins. `id` 0 is the list of all.
+pub fn Store.folder_rows(d: Store, id: i32) -> [Row] from { d } {
+    if id == 0 { return d.order.view_of() }
+    match d.folders.shelves.find_index({ s => s.folder.id == id }) { .Some(i) => d.folders.shelves[i].rows.view_of(), .None => d.order.view_of()[0..0] }
+}
+/// How many chats have come into the folder or left it.
+pub fn Store.folder_comings(d: Store, id: i32) -> u64 {
+    if id == 0 { return d.comings }
+    match d.folders.shelves.find_index({ s => s.folder.id == id }) { .Some(i) => d.folders.shelves[i].comings, .None => 0 }
+}
+/// What the tab of a folder says: how many of its chats have something to read. Muted: none of them wants to be heard.
+/// `has_muted`: these count, too, `includeMutedCounterFolders`.
+pub fn Store.folder_waits(d: Store, id: i32, has_muted: bool = true) -> Badges {
+    let w = if id == 0 { d.folders.waits } else { match d.folders.shelves.find_index({ s => s.folder.id == id }) { .Some(i) => d.folders.shelves[i].waits, .None => Waits {} } }
+    let count = if has_muted { w.all } else { w.loud }
+    Badges { count, is_unread: count > 0, is_muted: w.loud == 0 }
+}
+/// `ChatFilters::lookupId`: the folders as they are shown. Without Premium the one of all chats is the first.
+pub fn Store.folder_order(d: Store) -> Vec<i32> {
+    let all = [f.id for f in d.folders.all]
+    if d.about(d.me).is_premium { return all }
+    all.retain({ id => id != 0 })
+    let _ = try all.insert(0, 0)
+    all
+}
+/// `CountFilterChats`: how many chats would be in it.
+pub fn Store.count_in(d: Store, f: Folder, now: i32) -> u64 {
+    if d.folders.shelves.find_index({ s => s.folder.id == f.id && s.folder.shows_same(f) }) is .Some(i) { return d.folders.shelves[i].rows.len() }
+    let n: u64 = 0
+    for i in 0..d.chats.items.len() { if f.sort_of(d.chats.items[i].id, d.look_of(i, Look {}, now)) != 0 { n += 1 } }
+    n
+}
+/// `ChatFilter::contains`
+pub fn Store.is_in_folder(d: Store, peer: PeerId, id: i32, now: i32) -> bool {
+    match d.folder(id) { .Some(f) => id == 0 || fits(d, f, peer, now), .None => false }
+}
+priv fn fits(d: Store, f: Folder, peer: PeerId, now: i32) -> bool {
+    f.takes(peer, match d.chats.find(peer) { .Some(i) => d.look_of(i, Look {}, now).marks, .None => d.about(peer).kind_mark() | IN_ARCHIVE })
+}
+fn Folder.takes(f: Folder, peer: PeerId, marks: u32) -> bool {
+    if f.never.contains(peer) { return false }
+    let is_kind = f.rules & marks & FOLDER_KINDS != 0
+        && (f.rules & tl.d.DialogFilter.EXCLUDE_MUTED == 0 || marks & LOUD != 0 || marks & (NAMED | IN_ARCHIVE) == NAMED)
+        && (f.rules & tl.d.DialogFilter.EXCLUDE_READ == 0 || marks & (NEW | NAMED | OPENED) != 0)
+        && (f.rules & tl.d.DialogFilter.EXCLUDE_ARCHIVED == 0 || marks & IN_ARCHIVE == 0)
+    is_kind || f.always.contains(peer)
+}
+/// Where the chat stands in the folder. 0: not in it.
+fn Folder.sort_of(f: Folder, peer: PeerId, x: Look) -> i64 {
+    if x.sort == 0 || !f.takes(peer, x.marks) { return 0 }
+    match f.pinned.find_index({ p => p == peer }) { .Some(k) => std.i64.MAX - 1 - k.to_i64(), .None => x.sort }
+}
+fn About.kind_mark(a: About) -> u32 {
+    match a.kind {
+        .Person => if a.is_contact { tl.d.DialogFilter.CONTACTS } else { tl.d.DialogFilter.NON_CONTACTS },
+        .Bot => tl.d.DialogFilter.BOTS,
+        .Channel => tl.d.DialogFilter.BROADCASTS,
+        .Group | .Supergroup | .Monoforum => tl.d.DialogFilter.GROUPS,
+    }
+}
+/// `was` spares the search for the peer.
+fn Store.look_of(d: Store, i: u64, was: Look, now: i32) -> Look {
+    let c = d.chats.items[i]
+    let peer = if was.peer != 0 { was.peer } else { match d.peers.find(c.id) { .Some(k) => k + 1, .None => 0 } }
+    let marks = if peer == 0 { d.nobody.kind_mark() } else { d.peers.items[peer - 1].about.kind_mark() }
+    let kind: NotifyKind = if marks == tl.d.DialogFilter.BROADCASTS { .Channels } else if marks == tl.d.DialogFilter.GROUPS { .Groups } else { .Users }
+    if (until(c.entry.notify) ?? until(d.default_of(kind).settings) ?? std.i32.MAX) <= now { marks |= LOUD }
+    if !c.is_cleared {
+        if peer != 0 && d.peers.items[peer - 1].about.is_forum {
+            let w = d.waiting_topics(c.id, now)
+            if w.chats > 0 { marks |= NEW }
+            if w.chats > w.quiet { marks |= HEARD }
+            if w.mention { marks |= NAMED }
+        } else {
+            if c.unread > 0 || c.entry.is_marked { marks |= if marks & LOUD != 0 { NEW | HEARD } else { NEW } }
+            if c.entry.mentions > 0 { marks |= NAMED }
+        }
+    }
+    if d.folders.open.contains(c.id) { marks |= OPENED }
+    if c.place != .List { marks |= IN_ARCHIVE }
+    // A pin of the whole list says nothing in a folder.
+    Look { sort: if is_pin(c.sort) { std.num.max(d.date_sort(i), 1) } else { c.sort }, marks, peer }
+}
+
+// -- The lists
+
+/// Brings the lists of the folders up to date. The app calls it with `flush`, after everything that happens.
+fn Store.fill_shelves(mut d: Store, now: i32) {
+    if d.folders.all.len() < 2 && d.folders.shelves.is_empty() { return }
+    let changed: Vec<(u64, Look)> = []
+    for i in 0..d.chats.items.len() {
+        let was = if i < d.folders.looks.len() { d.folders.looks[i] } else { Look {} }
+        let x = d.look_of(i, was, now)
+        if i >= d.folders.looks.len() { d.folders.looks.push(x) } else if x == was { continue } else { d.folders.looks[i] = x }
+        changed.push((i, was))
+        d.folders.waits.change(was.is_listed(), was, -1)
+        d.folders.waits.change(x.is_listed(), x, 1)
+    }
+    let old = std.mem.replace(mut d.folders.shelves, [])
+    for k in 0..d.folders.all.len() {
+        let id = d.folders.all[k].id
+        if id == 0 { continue }
+        let s = match old.find_index({ s => s.folder.id == id }) { .Some(i) => move std.mem.replace(mut old[i], Shelf { folder: Folder { id: 0 } }), .None => Shelf { folder: Folder { id } } }
+        if s.folder.shows_same(d.folders.all[k]) { for (i, was) in changed { s.move_row(d.chats.items[i].id, was, d.folders.looks[i]) } } else {
+            s.folder = d.folders.all[k].clone()
+            s.comings += 1
+            s.rows.clear()
+            s.waits = Waits {}
+            for i in 0..d.folders.looks.len() {
+                let peer = d.chats.items[i].id
+                let sort = s.folder.sort_of(peer, d.folders.looks[i])
+                if sort != 0 { s.rows.push(Row { sort, peer }) }
+                s.waits.change(sort != 0, d.folders.looks[i], 1)
+            }
+            s.rows.sort_by { a, b => if a.sort != b.sort { a.sort.cmp(b.sort) } else { a.peer.raw.cmp(b.peer.raw) } }
+        }
+        d.folders.shelves.push(move s)
+    }
+}
+fn Shelf.move_row(mut s: Shelf, peer: PeerId, was: Look, now: Look) {
+    let (a, b) = (s.folder.sort_of(peer, was), s.folder.sort_of(peer, now))
+    s.waits.change(a != 0, was, -1)
+    s.waits.change(b != 0, now, 1)
+    if a == b { return }
+    if a != 0 { let _ = s.rows.try_remove(row_at(s.rows, Row { sort: a, peer })) }
+    if b != 0 { let _ = try s.rows.insert(row_at(s.rows, Row { sort: b, peer }), Row { sort: b, peer }) }
+    if a == 0 || b == 0 { s.comings += 1 }
+}
+fn Look.is_listed(x: Look) -> bool { x.sort != 0 && x.marks & IN_ARCHIVE == 0 }
+fn Waits.change(mut w: Waits, is_there: bool, x: Look, by: i32) {
+    if !is_there || x.marks & NEW == 0 { return }
+    w.all += by
+    if x.marks & HEARD != 0 { w.loud += by }
+}
+fn Folder.shows_same(f: Folder, g: Folder) -> bool { f.rules == g.rules && f.always == g.always && f.never == g.never && f.pinned == g.pinned }
+
+/// `setFakeUnreadWhileOpened`: a folder without the read chats keeps the one that somebody is reading.
+fn Store.keep_open(mut d: Store, peer: PeerId) {
+    let .Some(c) = d.chats.get(peer) else { return }
+    let b = d.badges(peer, 0)
+    if c.sort != 0 && (b.is_unread || b.mention) && !d.folders.open.contains(peer) { d.folders.open.push(peer) }
+}
+/// Another folder is shown, so nothing has to stay any more.
+pub fn Store.let_go(mut d: Store) { d.folders.open.clear() }
+
+// -- Loading
+
+/// `ChatFilters::load`
+fn Store.load_folders(mut d: Store, is_forced: bool, mut out: app.Out) {
+    if d.folders.ticket != 0 {
+        if !is_forced { return }
+        out.cancel(d.folders.ticket)
+    }
+    d.folders.has_failed = false
+    d.folders.ticket = out.ask(tl.rpc.messages.GetDialogFilters {}) { f => .Data(.Folders(.Known(f))) }
+}
+/// `ChatFilters::received`. Also called with what came while the person signed in.
+pub fn Store.know_folders(mut d: Store, x: tl.messages.DialogFilters) {
+    d.folders.has_tags = x.is_tags_enabled()
+    d.folders.is_loaded = true
+    let all = Vec.with_capacity<Folder>(x.filters.len() + 1)
+    let gone = std.mem.replace(mut d.folders.gone, [])
+    for f in x.filters {
+        let f = d.folder_of(f)
+        // It still waits. One that has changed since comes back.
+        if gone.find_index({ g => g.folder.says_same(f) }) is .Some(k) {
+            if move gone.try_remove(k) is .Some(g) { d.folders.gone.push(move g) }
+            continue
+        }
+        if !all.any({ g => g.id == f.id }) { all.push(move f) }
+    }
+    if !all.any({ f => f.id == 0 }) { let _ = try all.insert(0, Folder { id: 0 }) }
+    for f in all { d.look_for(f) }
+    d.folders.all = move all
+}
+/// `set`
+fn Store.set_folder(mut d: Store, move f: Folder) {
+    if f.id == 0 || d.folders.gone.any({ g => g.folder.says_same(f) }) { return }
+    d.folders.gone.retain({ g => g.folder.id != f.id })
+    d.look_for(f)
+    match d.folders.all.find_index({ g => g.id == f.id }) {
+        .Some(i) => d.folders.all[i] = move f,
+        .None => d.folders.all.push(move f),
+    }
+}
+/// `applyChange`: chats that it always has may be further down than the list has come.
+fn Store.look_for(mut d: Store, f: Folder) {
+    let had = match d.folder(f.id) { .Some(old) => same(old.always, f.always), .None => false }
+    if had || f.always.is_empty() { return }
+    if !d.folders.missing.contains(f.id) { d.folders.missing.push(f.id) }
+    d.folders.wants_more = true
+}
+/// The server names the chats in any order.
+fn Folder.says_same(f: Folder, g: Folder) -> bool { same(f.always, g.always) && same(f.never, g.never) && Folder { always: g.always.clone(), never: g.never.clone(), ..f.clone() } == g }
+fn same(a: Vec<PeerId>, b: Vec<PeerId>) -> bool { a.len() == b.len() && a.all({ p => b.contains(p) }) }
+
+/// `requestMoreDialogsIfNeeded`: what the folders miss, then the rest of the list, then the archive, which "all chats" has, too. The
+/// contacts come beside the second page.
+fn Store.load_more(mut d: Store, mut out: app.Out) {
+    d.folders.wants_more = false
+    if d.load_missing(mut out) { return }
+    if !d.list.is_whole {
+        if d.list.ticket != 0 { return }
+        d.load_chats(mut out)
+    } else if d.archived.is_told || !d.archive.is_empty() { d.load_archive(mut out) }
+    d.load_contacts(mut out)
+}
+/// `loadNextExceptions`. True: they are on their way, and the next page waits for them.
+fn Store.load_missing(mut d: Store, mut out: app.Out) -> bool {
+    if d.folders.missing_ticket != 0 { return true }
+    if !d.list.is_whole && d.order.len() < MISSING_AFTER { return false }
+    let peers: Vec<PeerId> = []
+    while !d.folders.missing.is_empty() && peers.len() <= MISSING_AT_ONCE {
+        let .Some(id) = d.folders.missing.try_remove(0) else { break }
+        let .Some(f) = d.folder(id) else { continue }
+        for p in f.always {
+            let is_known = match d.chats.get(p) { .Some(c) => c.place != .Unknown, .None => false }
+            if !is_known && !peers.contains(p) { peers.push(p) }
+        }
+    }
+    if peers.is_empty() { return false }
+    let q = tl.rpc.messages.GetPeerDialogs { peers: [tl.InputDialogPeer.InputDialogPeer(tl.d.InputDialogPeer { peer: d.input(p) }) for p in peers] }
+    d.folders.missing_ticket = out.ask(q) { f => .Data(.Folders(.Missing(f))) }
+    true
+}
+
+fn Store.got_folders(mut d: Store, t: FoldersThen, a: net.Answer, mut out: app.Out) {
+    match t {
+        .Known(f) => {
+            d.folders.ticket = 0
+            d.folders.coming.retain({ c => !c.is_taken })
+            if move (try a.read(f)).ok() is .Some(x) { d.know_folders(x) } else { d.folders.has_failed = !d.folders.is_loaded }
+        },
+        .Missing(f) => {
+            d.folders.missing_ticket = 0
+            if move (try a.read(f)).ok() is .Some(x) { d.add_dialogs(x.dialogs, x.messages, x.users, x.chats, false, mut out) }
+            d.load_more(mut out)
+        },
+        .Changed(f) => d.folder_changed(f.id, (try a.read(f)).ok() == .Some(true), mut out),
+        // A list that is on its way may not have it yet.
+        .Added(f) => {
+            let x = try a.read(f)
+            d.saved_before_export(f.id, x, mut out)
+            d.folder_added(f.id, x.ok() == .Some(true))
+            d.load_folders(true, mut out)
+        },
+        .Suggested(f) => d.got_suggested((try a.read(f)).ok(), out.now),
+        .Tried(f) => {
+            let x = try a.read(f)
+            d.saved_before_export(f.id, x, mut out)
+            if x.ok() != .Some(true) { d.load_folders(true, mut out) }
+        },
+        .Dropped(f, undo) => if (try a.read(f)).ok() == .Some(true) { d.folders.gone.retain({ g => g.undo != undo }) } else { d.folder_back(undo) },
+        .Left(f, undo, leave) => {
+            let x = try a.read(f)
+            d.saved_before_export(f.id, x, mut out)
+            if move x.ok() is .Some(u) {
+                d.apply(move u, mut out)
+                d.folders.gone.retain({ g => g.undo != undo })
+            } else if undo == 0 { d.load_folders(true, mut out) } else { d.folder_back(undo) }
+            for p in leave { d.set_hidden(p, false) }
+        },
+        .Heard(f) => d.saved_before_export(f.id, try a.read(f), mut out),
+        .News(f) => d.got_folder_news(f.id, (try a.read(f)).ok(), out),
+        .Links(f, id) => d.got_folder_links(id, (try a.read(f)).ok()),
+        .Named(_) => {},
+    }
+}
+/// `ChatFilters::apply`: somebody did it on another device.
+fn Store.change_folders(mut d: Store, u: tl.Update, mut out: app.Out) {
+    match u {
+        .UpdateDialogFilter(x) => match x.filter.get() {
+            .Some(f) => d.set_folder(d.folder_of(f)),
+            .None => d.drop_folder(x.id),
+        },
+        .UpdateDialogFilterOrder(x) => if !d.folders.put_in_order(x.order) { d.load_folders(true, mut out) },
+        .UpdateDialogFilters => d.load_folders(true, mut out),
+        _ => {},
+    }
+}
+fn Store.drop_folder(mut d: Store, id: i32) {
+    if id == 0 { return }
+    d.folders.gone.retain({ g => g.folder.id != id })
+    d.folders.all.retain({ f => f.id != id })
+}
+/// `applyOrder`. False: these are not the folders that we know.
+fn Folders.put_in_order(mut f: Folders, order: Vec<i32>) -> bool {
+    if order.len() != f.all.len() { return false }
+    let all = Vec.with_capacity<Folder>(order.len())
+    for id in order {
+        if all.any({ g => g.id == id }) { return false }
+        let .Some(i) = f.all.find_index({ g => g.id == id }) else { return false }
+        all.push(f.all[i].clone())
+    }
+    f.all = move all
+    true
+}
+
+// -- As the server writes them
+
+/// `ChatFilter::FromTL`
+fn Store.folder_of(mut d: Store, f: tl.DialogFilter) -> Folder {
+    match f {
+        .DialogFilterDefault => Folder { id: 0 },
+        .DialogFilter(x) => {
+            let pinned = d.meet_all(x.pinned_peers)
+            Folder { id: x.id, title: parts.text.received(x.title.text.shown(), x.title.entities), is_still: x.is_title_noanimate(), icon: shown_or(x.emoticon), color: x.color
+                rules: x.flags & (FOLDER_KINDS | EXCEPT), always: with_all(d.meet_all(x.include_peers), pinned), never: d.meet_all(x.exclude_peers), pinned: move pinned }
+        },
+        .DialogFilterChatlist(x) => {
+            let pinned = d.meet_all(x.pinned_peers)
+            Folder { id: x.id, title: parts.text.received(x.title.text.shown(), x.title.entities), is_still: x.is_title_noanimate(), icon: shown_or(x.emoticon), color: x.color
+                always: with_all(d.meet_all(x.include_peers), pinned), pinned: move pinned, is_shared: true, has_links: x.is_has_my_invites() }
+        },
+    }
+}
+fn shown_or(s: Option<tl.Str>) -> str { match s { .Some(x) => x.shown(), .None => "" } }
+fn with_all(move a: Vec<PeerId>, b: Vec<PeerId>) -> Vec<PeerId> {
+    for p in b { if !a.contains(p) { a.push(p) } }
+    a
+}
+/// `PeerFromInputMTP`: of somebody new we know no more than how to ask.
+fn Store.meet_all(mut d: Store, peers: Vec<tl.InputPeer>) -> Vec<PeerId> {
+    let all = Vec.with_capacity<PeerId>(peers.len())
+    for p in peers {
+        let (id, access_hash, kind): (PeerId, i64, PeerKind) = match p {
+            .InputPeerSelf => (d.me, 0, .Person),
+            .InputPeerUser(x) => (PeerId.user(x.user_id), x.access_hash, .Person),
+            .InputPeerChat(x) => (PeerId.chat(x.chat_id), 0, .Group),
+            .InputPeerChannel(x) => (PeerId.channel(x.channel_id), x.access_hash, .Supergroup),
+            _ => continue,
+        }
+        if all.contains(id) { continue }
+        all.push(id)
+        if d.peers.find(id) is .Some(i) { if d.peers.items[i].access_hash == 0 && id != d.me { d.peers.items[i].access_hash = access_hash } }
+        else { d.put_person(Peer { id, name: "", access_hash, is_min: true, about: About { kind } }) }
+    }
+    all
+}
+/// `ChatFilter::tl`
+priv fn folder_tl(d: Store, f: Folder) -> tl.DialogFilter {
+    let title = tl.TextWithEntities { text: tl.Str.of(f.title.text), entities: parts.text.entities(f.title) { _ => .None } }
+    let pinned_peers = [d.input(p) for p in f.pinned]
+    let include_peers = [d.input(p) for p in f.always if !f.pinned.contains(p)]
+    let emoticon = Option.Some(tl.Str.of(f.icon))
+    if f.is_shared {
+        let flags = if f.is_still { tl.d.DialogFilterChatlist.TITLE_NOANIMATE } else { 0 }
+        return .DialogFilterChatlist(tl.d.DialogFilterChatlist { flags, id: f.id, title: move title, emoticon: move emoticon, color: f.color, pinned_peers: move pinned_peers, include_peers: move include_peers })
+    }
+    let flags = f.rules | (if f.is_still { tl.d.DialogFilter.TITLE_NOANIMATE } else { 0 })
+    .DialogFilter(tl.d.DialogFilter { flags, id: f.id, title: move title, emoticon: move emoticon, color: f.color, pinned_peers: move pinned_peers, include_peers: move include_peers
+        exclude_peers: [d.input(p) for p in f.never] })
+}
+
+// -- What a person does
+
+/// `dialogFiltersCurrent`, without the one of all chats.
+pub fn Store.folder_limit(d: Store) -> u64 { d.folder_limit_for(d.about(d.me).is_premium) }
+pub fn Store.folder_limit_for(d: Store, is_premium: bool) -> u64 {
+    let n = if is_premium { d.config.int("dialog_filters_limit_premium", 30) } else { d.config.int("dialog_filters_limit_default", 10) }
+    std.num.max(n, 0).to_u64()
+}
+/// `dialogFiltersChatsCurrent`: how many chats may be named in one, and as many may be kept out.
+pub fn Store.folder_chats_limit(d: Store) -> u64 { d.folder_chats_limit_for(d.about(d.me).is_premium) }
+pub fn Store.folder_chats_limit_for(d: Store, is_premium: bool) -> u64 {
+    let n = if is_premium { d.config.int("dialog_filters_chats_limit_premium", 200) } else { d.config.int("dialog_filters_chats_limit_default", 100) }
+    std.num.max(n, 0).to_u64()
+}
+/// `CanRemoveFromChatFilter`: a folder is never left empty.
+pub fn Store.can_leave_folder(d: Store, peer: PeerId, id: i32, now: i32) -> bool {
+    match d.folder(id) { .Some(f) => id != 0 && (f.always.len() > 1 || f.rules & FOLDER_KINDS != 0) && fits(d, f, peer, now), .None => false }
+}
+/// `limitReached`: the folder names as many chats as it may, so this one cannot be put in or out.
+pub fn Store.is_folder_full(d: Store, peer: PeerId, id: i32, is_on: bool) -> bool {
+    let .Some(f) = d.folder(id) else { return false }
+    let n = if is_on { f.always.len() } else { f.never.len() }
+    n >= d.folder_chats_limit() && !(if is_on { f.always.contains(peer) } else { f.never.contains(peer) })
+}
+/// `ChangeFilterById`: puts a chat into a folder or takes it out. `note` is said when the server has done it.
+pub fn Store.put_in_folder(mut d: Store, peer: PeerId, id: i32, is_on: bool, note: str, mut out: app.Out) {
+    let .Some(f) = d.folder(id) else { return }
+    let was = f.to_owned()
+    if id == 0 { return }
+    let now = was.clone()
+    if is_on { now.never.retain({ p => p != peer }) } else {
+        now.always.retain({ p => p != peer })
+        now.pinned.retain({ p => p != peer })
+    }
+    // Named only when the rules do not say it already.
+    if fits(d, now, peer, out.date) != is_on { if is_on { now.always.push(peer) } else { now.never.push(peer) } }
+    d.set_folder(now.clone())
+    let ticket = out.ask(folder_request(d, now)) { f => .Data(.Folders(.Changed(f))) }
+    d.folders.changes.push(FolderChange { ticket, was: move was, now: move now, note: note.clone() })
+}
+fn Store.folder_changed(mut d: Store, ticket: u64, is_done: bool, mut out: app.Out) {
+    let .Some(k) = d.folders.changes.find_index({ c => c.ticket == ticket }) else { return }
+    let .Some(c) = move d.folders.changes.try_remove(k) else { return }
+    if is_done { return out.note(c.note) }
+    // Unless somebody has changed it again since.
+    let is_same = match d.folder(c.now.id) { .Some(f) => f == c.now, .None => false }
+    if is_same { d.set_folder(c.was.clone()) }
+}
+priv fn folder_request(d: Store, f: Folder) -> tl.rpc.messages.UpdateDialogFilter { tl.rpc.messages.UpdateDialogFilter { id: f.id, filter: tl.Opt.of(folder_tl(d, f)) } }
+
+/// `EditExistingFilter`
+pub fn Store.save_folder(mut d: Store, f: Folder, mut out: app.Out) -> u64 {
+    if f.id == 0 { return 0 }
+    d.set_folder(f.clone())
+    out.ask(folder_request(d, f)) { f => .Data(.Folders(.Heard(f))) }
+}
+/// `FiltersWithChat`: folders that name the chat and can do without it.
+pub fn Store.naming(d: Store, peer: PeerId, now: i32) -> Vec<i32> { [f.id for f in d.folders.all if f.always.contains(peer) && d.can_leave_folder(peer, f.id, now)] }
+/// `RemoveChatFromFilters`. The program does not end before the server has it.
+fn Store.unname(mut d: Store, peer: PeerId, mut out: app.Out) {
+    for id in d.naming(peer, out.date) {
+        let .Some(f) = d.folder(id) else { continue }
+        let new = f.to_owned()
+        new.always.retain({ p => p != peer })
+        new.pinned.retain({ p => p != peer })
+        let ticket = d.save_folder(new, mut out)
+        d.owe(ticket, out)
+    }
+}
+pub fn Store.has_room_for_folder(d: Store) -> bool { d.folders.is_loaded && d.folders.all.len() - 1 + d.coming_folders() < d.folder_limit() }
+/// Makes a new one. It is there when the server has taken it. False: there are as many as there may be.
+pub fn Store.add_folder(mut d: Store, f: Folder, mut out: app.Out) -> bool { d.make_folder(f, mut out).is_some() }
+/// Its number and the request.
+fn Store.make_folder(mut d: Store, f: Folder, mut out: app.Out) -> Option<(i32, u64)> {
+    if !d.has_room_for_folder() { return .None }
+    d.finish_held_folder(mut out)
+    let new = f.clone()
+    new.id = d.free_id([])
+    let ticket = out.ask(folder_request(d, new)) { f => .Data(.Folders(.Added(f))) }
+    d.folders.coming.push(Coming { ticket, id: new.id })
+    .Some((new.id, ticket))
+}
+/// `chooseNextId`: the server has 0 and 1 for itself.
+fn Store.free_id(d: Store, used: Vec<i32>) -> i32 {
+    let id: i32 = 2
+    while d.folder(id).is_some() || d.folders.gone.any({ g => g.folder.id == id }) || d.folders.coming.any({ c => c.id == id }) || used.contains(id) { id += 1 }
+    id
+}
+/// The server still counts the one that waits.
+fn Store.finish_held_folder(mut d: Store, mut out: app.Out) {
+    if d.undo is .Some(u) && u.held is .Folder { .. } {
+        d.carry_out(mut out)
+        out.unnote("undo")
+    }
+}
+/// Without those that are in the list already.
+fn Store.coming_folders(d: Store) -> u64 {
+    let n: u64 = 0
+    for c in d.folders.coming { if d.folder(c.id).is_none() { n += 1 } }
+    n
+}
+fn Store.folder_added(mut d: Store, ticket: u64, is_taken: bool) {
+    let .Some(k) = d.folders.coming.find_index({ c => c.ticket == ticket }) else { return }
+    if is_taken { d.folders.coming[k].is_taken = true } else { let _ = d.folders.coming.try_remove(k) }
+}
+/// `RemoveFolderWithUndo`. The chats stay, but for those of `leave`. Only a shared folder can come back: any other is easy to make again.
+pub fn Store.remove_folder(mut d: Store, id: i32, leave: Vec<PeerId>, pack: lng.Pack, mut out: app.Out) {
+    let .Some(f) = d.folder(id) else { return }
+    if id == 0 { return }
+    if f.is_shared {
+        let text = lng.UndoFolderRemoved { folder: f.title.text.clone() }.now(pack).replace("**", "")
+        return d.hold(.Folder { id, leave: leave.clone() }, text, pack, mut out)
+    }
+    d.drop_folder(id)
+    let _ = out.ask(tl.rpc.messages.UpdateDialogFilter { id, filter: .None }) { f => .Data(.Folders(.Tried(f))) }
+}
+/// `removeTemporarily`
+fn Store.hide_folder(mut d: Store, id: i32, undo: u64) {
+    let .Some(place) = d.folders.all.find_index({ f => f.id == id }) else { return }
+    if move d.folders.all.try_remove(place) is .Some(folder) { d.folders.gone.push(Gone { undo, folder: move folder, place }) }
+}
+/// `finishRemoval` with a place: the person wants it back, or the server keeps it.
+fn Store.folder_back(mut d: Store, undo: u64) {
+    let .Some(k) = d.folders.gone.find_index({ g => g.undo == undo }) else { return }
+    if move d.folders.gone.try_remove(k) is .Some(g) { let _ = try d.folders.all.insert(std.num.min(g.place, d.folders.all.len()), g.folder.clone()) }
+}
+/// `Api::RemoveChatFilter`. When it came back from another device, nothing is removed any more.
+fn Store.send_folder_gone(mut d: Store, undo: u64, id: i32, leave: Vec<PeerId>, mut out: app.Out) {
+    if !d.folders.gone.any({ g => g.undo == undo }) {
+        for p in leave { d.set_hidden(p, false) }
+        return
+    }
+    let ticket = if leave.is_empty() { out.ask(tl.rpc.messages.UpdateDialogFilter { id, filter: .None }) { f => .Data(.Folders(.Dropped(f, undo))) } } else {
+        let q = tl.rpc.chatlists.LeaveChatlist { chatlist: tl.InputChatlist { filter_id: id }, peers: [d.input(p) for p in leave] }
+        out.ask(q) { f => .Data(.Folders(.Left(f, undo, leave.clone()))) }
+    }
+    d.owe(ticket, out)
+}
+
+/// `visibleUnreadState`: messages that nobody has read, in the chats of a folder that are here.
+pub fn Store.unread_in(d: Store, id: i32) -> i32 {
+    let n: i32 = 0
+    for r in d.folder_rows(id) { if d.chat(r.peer) is .Some(c) { if !c.is_cleared { n += d.waiting(r.peer, 0).messages } } }
+    n
+}
+/// `MarkAsReadChatList`: what is not here yet is left alone, as in the original.
+pub fn Store.read_folder(mut d: Store, id: i32, mut out: app.Out) { d.read_rows(d.folder_rows(id).to_vec(), mut out) }
+fn Store.read_rows(mut d: Store, rows: Vec<Row>, mut out: app.Out) { for r in rows { if d.badges(r.peer, 0).is_unread { d.read_all(r.peer, mut out) } } }
+/// `saveOrder`: all of them, also the one with all chats.
+pub fn Store.order_folders(mut d: Store, order: Vec<i32>, mut out: app.Out, after: u64 = 0) {
+    if !d.folders.put_in_order(order) { return }
+    out.cancel(d.folders.order_ticket)
+    if after != 0 { d.folders.order_after = after }
+    let after = if out.waits_for(d.folders.order_after) { d.folders.order_after } else { 0 }
+    d.folders.order_ticket = out.ask(tl.rpc.messages.UpdateDialogFiltersOrder { order: order.clone() }, { f => .Data(.Folders(.Heard(f))) }, after)
+}
+/// `pinnedCanPin`, `SaveNewFilterPinned`: a new pin goes on top, and its chat belongs to the folder from now on. False: there is
+/// no room for it.
+pub fn Store.pin_in_folder(mut d: Store, peer: PeerId, id: i32, is_on: bool, mut out: app.Out) -> bool {
+    let .Some(f) = d.folder(id) else { return false }
+    if id == 0 || (is_on && !f.always.contains(peer) && f.always.len() >= d.folder_chats_limit()) { return false }
+    let new = f.to_owned()
+    new.pinned.retain({ p => p != peer })
+    if is_on {
+        let _ = try new.pinned.insert(0, peer)
+        if !new.always.contains(peer) { new.always.push(peer) }
+    }
+    let _ = d.save_folder(new, mut out)
+    true
+}

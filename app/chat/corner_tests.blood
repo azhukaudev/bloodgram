@@ -1,0 +1,102 @@
+/// The round buttons that lead to mentions and reactions.
+namespace chat
+
+const RIGHT_BUTTON: u32 = 0x1_0000
+fn button_of(name: str) -> ui.Id { app.root().child("chat").child("room").child("corner").child(name).child("under") }
+fn has_button(mut d: app.Drive, name: str) -> bool needs { ui.WindowHost, parts.text.Shaper } { d.rect(.Main, button_of(name)).is_some() }
+/// A group with 1 to 1300. All of it is read, but nobody has looked at two messages that name the person, 10 and 20, where 20 is spoken,
+/// and at a new reaction to 5.
+fn hall() -> app.Drive needs { ui.WindowHost, parts.text.Shaper } {
+    let d = data.town([app.fake.group(50, "Town", data.RIGHTS)])
+    d.s.accounts[0].data.count_nudges(data.Room.whole(TOWN), .Mention, 2)
+    d.s.accounts[0].data.count_nudges(data.Room.whole(TOWN), .Reaction, 1)
+    d.say(.Chatlist(at(), .Chosen(TOWN)))
+    assert d.answer { q: tl.rpc.messages.GetUnreadMentions => assert q.top_msg_id is .None; data.few([hall_message(20), hall_message(10)], 2) }
+    assert d.answer { _q: tl.rpc.messages.GetUnreadReactions => data.few([hall_message(5)], 1) }
+    d
+}
+/// Gives the pages of the chat until nobody asks.
+fn feed_hall(mut d: app.Drive) needs { ui.WindowHost, parts.text.Shaper } {
+    let _ = d.turn()
+    for _ in 0..6 {
+        let _ = d.answer { q: tl.rpc.messages.GetHistory =>
+            let ids = [i for i in 1..=1300i32 if q.offset_id == 0 || i < q.offset_id - q.add_offset]
+            let from = ids.len().saturating_sub(q.limit.to_u64())
+            let page = [hall_message(ids[ids.len() - 1 - i]) for i in 0..ids.len() - from]
+            data.few(page, 1300)
+        }
+        for _ in 0..3 { let _ = d.turn() }
+    }
+}
+fn hall_message(id: i32) -> tl.Message {
+    let sound = app.fake.document("audio/ogg", [.DocumentAttributeAudio(tl.d.DocumentAttributeAudio { flags: tl.d.DocumentAttributeAudio.VOICE, duration: 3 })])
+    // The server says it in both places.
+    let voice: tl.MessageMedia = match sound { .MessageMediaDocument(x) => .MessageMediaDocument(tl.d.MessageMediaDocument { flags: x.flags | tl.d.MessageMediaDocument.VOICE, ..x.clone() }), x => x.clone() }
+    if id == 5 { data.liked_there(5) } else if id == 10 { data.naming_us(10) } else if id == 20 { with_media(data.naming_us(20), voice) } else { data.in_town(id) }
+}
+fn read_ids(mut d: app.Drive) -> Vec<i32> needs { parts.text.Shaper } {
+    let ids: Vec<i32> = []
+    let _ = d.answer { q: tl.rpc.channels.ReadMessageContents =>
+        ids = q.id.clone()
+        true
+    }
+    ids
+}
+
+test "the buttons lead to what waits, and go when it was seen" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = hall()
+    defer d.close()
+    feed_hall(mut d)
+    assert has_button(mut d, "mentions") && has_button(mut d, "reactions")
+    d.save(.Main, "corner")
+    assert d.press(.Main, button_of("mentions"))
+    feed_hall(mut d)
+    // Seen, so it is read, and the next one is the spoken one.
+    assert feed(d).marked == 10 && read_ids(mut d).contains(10)
+    d.wait(2100)
+    assert d.press(.Main, button_of("mentions"))
+    feed_hall(mut d)
+    // The first click shows it. Nobody has listened to it, but whoever clicks once more wants the button to go.
+    assert feed(d).marked == 20 && has_button(mut d, "mentions") && !read_ids(mut d).contains(20)
+    d.save(.Main, "corner-voice")
+    assert d.press(.Main, button_of("mentions"))
+    assert read_ids(mut d) == [20] && !has_button(mut d, "mentions")
+    if has_button(mut d, "reactions") {
+        assert d.press(.Main, button_of("reactions"))
+        feed_hall(mut d)
+    }
+    assert !has_button(mut d, "reactions") && d.s.accounts[0].data.nudge_count(data.Room.whole(TOWN), .Reaction) == 0
+} }
+
+test "their menus mark all as read" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = hall()
+    defer d.close()
+    feed_hall(mut d)
+    for (name, picture) in [("mentions", "corner-menu"), ("reactions", "corner-menu-reactions")] {
+        let assert .Some(r) = d.rect(.Main, button_of(name))
+        d.click(.Main, (r.x + r.w / 2.0).to_i32(), (r.y + r.h / 2.0).to_i32(), RIGHT_BUTTON)
+        // It opens the menu, and goes nowhere.
+        assert feed(d).marked == 0
+        d.save(.Main, picture)
+        d.say(.Actions(at(), .Picked(0)))
+        let done = tl.messages.AffectedHistory { pts: 5, pts_count: 0, offset: 0 }
+        if name == "mentions" { assert d.answer { _q: tl.rpc.messages.ReadMentions => done } } else { assert d.answer { _q: tl.rpc.messages.ReadReactions => done } }
+        assert !has_button(mut d, name)
+    }
+} }
+
+test "a reaction that comes to a message in sight is read" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = hall()
+    defer d.close()
+    feed_hall(mut d)
+    let said = [data.in_town(1301, 0, tl.d.Message.OUT)]
+    data.write_there(mut d, said[0], 6)
+    for is_first in [true, false] {
+        // The second one comes when there are others already.
+        let r = data.new_heart()
+        r.results[0].count = if is_first { 1 } else { 2 }
+        data.tell_town(mut d, .UpdateMessageReactions(tl.d.UpdateMessageReactions { peer: .PeerChannel(tl.d.PeerChannel { channel_id: 50 }), msg_id: 1301, reactions: r }))
+        for _ in 0..3 { let _ = d.turn() }
+        assert read_ids(mut d) == [1301]
+    }
+} }

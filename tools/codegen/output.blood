@@ -1,0 +1,119 @@
+namespace gen
+
+/// Input that does not have the expected form. `at` is a file, `file:line` or an argument.
+pub struct Bad { pub at: str, pub why: str }
+
+pub struct File { pub path: str, pub bytes: Vec<u8> }
+
+/// What one kind of generator makes. It owns `dirs`: a file in them that it does not list is deleted.
+pub struct Output {
+    pub dirs: Vec<str>
+    pub files: Vec<File>
+    /// Counts for the user.
+    pub note: str
+}
+
+/// Paths in the owned folders that are not among the files.
+priv fn Output.extra(o: Output) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mine: Set<str> = Set.new<str>()
+    for f in o.files { mine.insert(f.path.clone()) }
+    let out: Vec<str> = []
+    for d in o.dirs {
+        if !std.sys.Fs.exists(d)? { continue }
+        for e in std.sys.Fs.list(d)? {
+            let p = "$d/${e.name}"
+            if !mine.contains(p) { out.push(move p) }
+        }
+    }
+    out
+}
+
+priv fn File.same(f: File) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(f.path)? && std.slice.eq(std.sys.Fs.read(f.path)?.view_of(), f.bytes.view_of())
+}
+
+pub fn Output.differences(o: Output) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = o.extra()?
+    for f in o.files { if !f.same()? { out.push(f.path.clone()) } }
+    out
+}
+
+/// Leaves files alone that have the right bytes already, so the compiler sees only real changes.
+pub fn Output.write(o: Output) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let changed = o.differences()?
+    for d in o.dirs { std.sys.Fs.make_dir_all(d)? }
+    for p in o.extra()? { std.sys.Fs.remove(p)? }
+    for f in o.files { if changed.contains(f.path) { std.sys.Fs.write_atomic(f.path, f.bytes.view_of())? } }
+    changed
+}
+
+/// Lines cut into files of a readable length: `dir/stem_0.blood`, `dir/stem_1.blood`, ..
+pub struct Writer {
+    priv dir: str
+    priv stem: str
+    /// The first line of every file.
+    priv head: str
+    priv limit: u64
+    priv cur: std.bytes.Bytes
+    priv lines: u64
+    priv done: Vec<File>
+}
+
+/// Lines after which `Writer.cut` starts a new file.
+const LIMIT: u64 = 3000
+
+pub fn Writer.new(dir: str, stem: str, head: str) -> Writer {
+    Writer { dir: dir.clone(), stem: stem.clone(), head: head.clone(), limit: LIMIT, cur: std.bytes.Bytes.new(), lines: 0, done: [] }
+}
+
+/// Everything in one file, whatever its length.
+pub fn Writer.single(dir: str, stem: str, head: str) -> Writer {
+    let w = Writer.new(dir, stem, head)
+    w.limit = std.u64.MAX
+    w
+}
+
+pub fn Writer.line(mut w: Writer, s: str) {
+    if w.lines == 0 {
+        w.cur.push_str("// Written by tools/gen. Do not edit.\n")
+        if !w.head.is_empty() {
+            w.cur.push_str(w.head)
+            w.cur.push_str("\n\n")
+        }
+    }
+    w.cur.push_str(s)
+    w.cur.push_byte('\n')
+    w.lines += 1
+}
+
+/// Call it between definitions.
+pub fn Writer.cut(mut w: Writer) { if w.lines >= w.limit { w.flush() } }
+
+priv fn Writer.flush(mut w: Writer) {
+    if w.lines == 0 { return }
+    let name = if w.limit == std.u64.MAX { w.stem.clone() } else { "${w.stem}_${w.done.len()}" }
+    w.done.push(File { path: "${w.dir}/$name.blood", bytes: w.cur.view_of().to_vec() })
+    w.cur.clear()
+    w.lines = 0
+}
+
+pub fn Writer.finish(mut w: Writer, mut to: Vec<File>) {
+    w.flush()
+    for f in std.mem.take(mut w.done) { to.push(f.clone()) }
+}
+
+/// All files under `dir` whose names end in one of `ends`, sorted by path.
+pub fn find_files(dir: str, ends: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    walk(dir, ends, mut out)?
+    out.sort()
+    out
+}
+
+priv fn walk(dir: str, ends: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        let p = "$dir/${e.name}"
+        if e.kind is .Dir { walk(p, ends, mut out)? }
+        else { for x in ends { if e.name.ends_with(x) { out.push(p.clone()) } } }
+    }
+}

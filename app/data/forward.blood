@@ -1,0 +1,195 @@
+/// Forwarding (`ApiWrap::forwardMessages`). The messages stand in the chat at once, as a text does (`send.blood`), and get their
+/// numbers from the server. The original does so for a single message only.
+namespace data
+
+/// `ForwardOptions`: what goes along.
+@derive(Copy, Eq, Show) pub enum How {
+    Named
+    /// `NoSenderNames`
+    Nameless
+    /// `NoNamesAndCaptions`
+    Bare
+}
+
+/// `ForwardDraft`: chosen for a chat and not sent yet. It is only in memory, as in the original.
+pub struct Forward { pub from: PeerId, pub ids: Vec<i64>, pub how: How = .Named }
+
+/// `MaxSelectedItems`: the server takes no more in one request, and the original lets nobody select more.
+pub const MOST_FORWARDS: u64 = 100
+
+/// `forbidsForward`, `PeerData::allowsForwarding`: it must not leave the chat, so nothing saves it either.
+pub fn Store.is_guarded(d: Store, peer: PeerId, m: Message) -> bool { m.is_no_forwards() || d.about(peer).has_no_forwards }
+/// `HistoryItem::allowsForward`. Of a person we do not know yet whether they forbid it: then the server says so.
+pub fn Store.can_forward(d: Store, from: PeerId, id: i64) -> bool {
+    let .Some(m) = d.message(from, id) else { return false }
+    d.shows(from, id) && !m.is_service() && m.is_regular() && !d.is_guarded(from, m) && match m.media() {
+        .Some(.MessageMediaPhoto(x)) => x.ttl_seconds is .None,
+        .Some(.MessageMediaDocument(x)) => x.ttl_seconds is .None,
+        _ => true,
+    }
+}
+
+/// What waits in the chat `to`. What was deleted meanwhile is not in it, and nothing is there when all is.
+pub fn Store.forwarding(d: Store, room: Room) -> Option<Forward> {
+    let x = d.forwards.get_view(room)?
+    let ids = [id for id in x.ids if d.can_forward(x.from, id)]
+    if ids.is_empty() { .None } else { .Some(Forward { from: x.from, ids: move ids, how: x.how }) }
+}
+/// In the place of what waited there. Nothing goes to the server.
+pub fn Store.set_forwarding(mut d: Store, room: Room, move x: Option<Forward>) {
+    if move x is .Some(x) { d.forwards.insert(room, move x) } else { let _ = d.forwards.remove(room) }
+}
+/// `finishForwarding`: the person sends, and a text of theirs has gone before. False if nothing went.
+pub fn Store.send_forwarding(mut d: Store, room: Room, mut out: app.Out, manner: Manner = Manner {}) -> bool {
+    let .Some(x) = d.forwarding(room) else { return false }
+    if !d.forward(x.from, x.ids, room, x.how, mut out, false, manner) { return false }
+    d.set_forwarding(room, .None)
+    true
+}
+/// `originalSender`: who is named as the author. A hidden one has only a name.
+pub fn Store.author(d: Store, from: PeerId, id: i64) -> str {
+    let .Some(m) = d.message(from, id) else { return "" }
+    let x = m.origin(from, d.about(from).kind == .Channel)
+    match x.from_id { .Some(p) => d.name(PeerId.of(p)).to_owned(), .None => match x.from_name { .Some(n) => n.shown(), .None => "" } }
+}
+
+/// Sends messages of the chat `from` to `to`, from old to new, whatever the order of `ids`. What may not go stays out. False if
+/// nothing is left, or `to` takes nothing from us. `with_score`: also what we reached in a game.
+pub fn Store.forward(mut d: Store, from: PeerId, ids: Vec<i64>, room: Room, wish: How, mut out: app.Out, with_score: bool = false, manner: Manner = Manner {}) -> bool {
+    let room = d.real_room(room)
+    let to = room.peer
+    let all = Vec.new<Message>()
+    for id in ids { if d.can_forward(from, id) && !all.any({ m => m.id == id }) { if d.message(from, id) is .Some(m) { all.push(m.to_owned()) } } }
+    if all.is_empty() || all.len() > MOST_FORWARDS || d.forward_ban(to, from, ids, false) is .Some(_) { return false }
+    if d.is_unpaid(to, manner) { return false }
+    // `HistoryItem::position`
+    all.sort_by { a, b => (a.date, a.id).cmp((b.date, b.id)) }
+    // `CanHideForwardAuthor`
+    let how = if all.all({ m => m.keeps_name() }) { How.Named } else { wish }
+
+    // Clearing the chat later would take these messages, too.
+    if match d.chat(to) { .Some(c) => c.is_cleared, .None => false } { d.carry_out(mut out) }
+    if manner.at == 0 { d.read_first(room, mut out) }
+
+    let is_quiet = d.is_quiet(to, manner, out)
+    let flags = (if is_quiet { tl.rpc.messages.ForwardMessages.SILENT } else { 0 })
+        | (if how != .Named { tl.rpc.messages.ForwardMessages.DROP_AUTHOR } else { 0 }) | if how == .Bare { tl.rpc.messages.ForwardMessages.DROP_MEDIA_CAPTIONS } else { 0 }
+    if with_score { flags |= tl.rpc.messages.ForwardMessages.WITH_MY_SCORE }
+    let randoms = [out.random() for _ in all]
+    let q = tl.rpc.messages.ForwardMessages { flags, from_peer: d.input(from), id: [m.id.to_i32() for m in all], random_id: randoms.clone(), to_peer: d.input(to), top_msg_id: if room.part == .Topic(GENERAL) { .None } else { room.part.root() }, schedule_date: manner.date(), schedule_repeat_period: manner.repeats(), effect: manner.shows(), send_as: d.input_send_as(manner), allow_paid_stars: d.pays(to, manner, all.len()) }
+    d.post(room, .Forward(move q, randoms.clone()), mut out)
+    for k in 0..all.len() {
+        let (id, group) = (all[k].id, all[k].group())
+        d.stand_in(from, all[k], room, how, randoms[k], group != 0 && all.any({ x => x.id != id && x.group() == group }), manner, out)
+    }
+    true
+}
+
+/// What a person can leave out of these messages: `HasDropForwardedInfoSetting`.
+@derive(Copy, Eq) pub struct Hides { pub names: bool = false, pub captions: bool = false }
+pub fn Store.hides(d: Store, from: PeerId, ids: Vec<i64>) -> Hides {
+    let (x, is_forced) = (Hides { captions: d.captions(from, ids) > 0 }, true)
+    for id in ids { if d.message(from, id) is .Some(m) {
+        if !m.keeps_name() { is_forced = false }
+        if !m.is_nameless(from, d.me) { x.names = true }
+    } }
+    if is_forced { Hides {} } else { x }
+}
+/// `ItemsForwardCaptionsCount`
+pub fn Store.captions(d: Store, from: PeerId, ids: Vec<i64>) -> u64 { ids.count({ id => match d.message(from, id) { .Some(m) => m.is_caption() && !m.text.text.is_empty(), .None => false } }) }
+/// `editToNextOption`: the next way for what waits in this chat.
+pub fn Store.turn_forwarding(mut d: Store, room: Room) {
+    let .Some(x) = d.forwarding(room) else { return }
+    let can = d.hides(x.from, x.ids)
+    let how = match x.how {
+        .Named => if can.names { How.Nameless } else if can.captions { How.Bare } else { return },
+        .Nameless => if can.captions { How.Bare } else { How.Named },
+        .Bare => How.Named,
+    }
+    d.set_forwarding(room, .Some(Forward { how, ..x }))
+}
+/// `forceForwardedInfo`
+fn Message.keeps_name(m: Message) -> bool { match m.media() { .Some(.MessageMediaDice(_)) | .Some(.MessageMediaWidget(_)) => true, _ => false } }
+/// `allowsEditCaption`: the text belongs to a picture or a file. That of a link stands for itself.
+fn Message.is_caption(m: Message) -> bool {
+    match m.media() { .Some(.MessageMediaPhoto(_)) | .Some(.MessageMediaDocument(_)) | .Some(.MessageMediaPoll(_)) | .Some(.MessageMediaPaidMedia(_)) => true, _ => false }
+}
+/// `computeDropForwardedInfo`
+fn Message.is_nameless(m: Message, from: PeerId, me: PeerId) -> bool {
+    match m.media() { .Some(.MessageMediaGame(_)) | .Some(.MessageMediaStory(_)) => true, _ => from == me && m.fwd() is .None && !m.keeps_name() }
+}
+/// `originalSender`, `originalDate` and so on: a message that was forwarded before keeps its first author.
+fn Message.origin(m: Message, from: PeerId, is_post: bool) -> tl.MessageFwdHeader {
+    if m.fwd() is .Some(x) { return tl.MessageFwdHeader { from_id: x.from_id, from_name: x.from_name.clone(), date: x.date, channel_post: x.channel_post, post_author: x.post_author.clone() } }
+    let who = if is_post { from } else { m.from }
+    tl.MessageFwdHeader {
+        from_id: .Some(who.tl()), date: m.date, channel_post: if who.is_channel() { .Some(m.id.to_i32()) } else { .None }
+        post_author: match m.more.get() { .Some(x) => x.post_author.clone(), .None => .None }
+    }
+}
+
+/// The message that is seen until the server gives its own.
+fn Store.stand_in(mut d: Store, from: PeerId, m: Message, room: Room, how: How, random: i64, is_in_album: bool, manner: Manner, out: app.Out) {
+    let to = room.peer
+    let i = d.ensure(to)
+    let is_post = d.about(to).kind == .Channel
+    // The server never takes the name from a widget.
+    let is_named = (how == .Named || m.media() is .Some(.MessageMediaWidget(_))) && !m.is_nameless(from, d.me)
+    let origin = m.origin(from, d.about(from).kind == .Channel)
+    let comes_from_channel = match origin.from_id { .Some(p) => PeerId.of(p).is_channel(), .None => false }
+    if to == d.me && is_named {
+        origin.saved_from_peer = .Some(from.tl())
+        origin.saved_from_msg_id = .Some(m.id.to_i32())
+    }
+    let more = More {
+        fwd: if is_named { tl.Opt.of(move origin) } else { .None }
+        // An album of its own, also if the same one goes to the same chat twice.
+        group: if is_in_album { m.group() ^ d.chats.items[i].last_send.to_i64() } else { 0 }
+        every: manner.repeats(), effect: manner.shows(), reply_to: d.header(room, .None)
+    }
+    if m.more.get() is .Some(x) {
+        more.media = x.media.clone()
+        more.via_bot_id = x.via_bot_id
+        more.views = x.views
+    }
+    if more.views is .None && (is_post || comes_from_channel) { more.views = .Some(1) }
+
+    let text = if how == .Bare && m.is_caption() { parts.text.plain("") } else { m.text.clone() }
+    let id = d.stand(to, text, tl.Opt.of(move more), manner, m.flags & tl.d.Message.INVERT_MEDIA.to_u32(), out)
+    d.sendings.push(Sending { random, peer: to, id, part: room.part })
+}
+
+/// The answer to `forward`.
+fn Store.forward_done(mut d: Store, f: net.For<tl.Updates>, to: PeerId, randoms: Vec<i64>, a: net.Answer, mut out: app.Out) {
+    match move try a.read(f) {
+        .Ok(x) => {
+            d.apply(move x, mut out)
+            // What the server left out, because it was deleted there.
+            for r in randoms { if d.unsend(r) is .Some(id) { d.drop_message(to, id) } }
+        },
+        .Err(e) => {
+            d.news.push(.NotSent { peer: to, why: e.what.clone() })
+            d.must_wait(to, e.what, mut out)
+            for r in randoms { d.fail(to, r, e.what) }
+        },
+    }
+    let i = d.ensure(to)
+    if d.chats.items[i].last_send == f.id { d.chats.items[i].last_send = 0 }
+    d.finish(to, f.id, mut out)
+}
+/// `HistoryItem::sendFailed`: it stays, with a sign. `why` is the word of the server, or nothing.
+fn Store.fail(mut d: Store, peer: PeerId, random: i64, why: str) {
+    let .Some(id) = d.unsend(random) else { return }
+    if is_plan(id) { return d.plan_failed(peer, id, why) }
+    let i = d.ensure(peer)
+    let .Some(k) = d.chats.items[i].find(id) else { return }
+    d.chats.items[i].messages[k].flags |= FAILED
+    d.news.push(.Changed { peer, id })
+}
+/// The message that waits for this number waits no more.
+fn Store.unsend(mut d: Store, random: i64) -> Option<i64> {
+    let .Some(k) = d.sendings.find_index({ x => x.random == random }) else { return .None }
+    let id = d.sendings[k].id
+    let _ = d.sendings.try_remove(k)
+    .Some(id)
+}

@@ -1,0 +1,251 @@
+/// A poll in a message: the question, what kind it is, the answers, and how many voted. `HistoryView::Poll`.
+/// Still to come: who voted for what, media of the answers and of the explanation, and adding an answer.
+namespace message
+
+/// What a person has opened or marked in a message. `quotes`: the numbers of the marks. `has_pictures`: the photos and videos under a spoiler. `has_answer`: all of the text that it answers.
+/// `marked`: answers of a poll that are not sent yet. `has_votes`: its author looks at the votes without a vote of their own.
+@derive(std.Default) pub struct Opened { pub quotes: Vec<u32> = [], pub has_spoilers: bool = false, pub has_pictures: bool = false, pub has_answer: bool = false, pub has_check: bool = false, pub marked: Vec<Vec<u8>> = [], pub has_votes: bool = false }
+
+/// What this person can do with the poll now.
+@derive(Copy, Eq, Show) pub struct Voting {
+    /// `showVotes`
+    pub shows: bool
+    /// `canVote`
+    pub can: bool
+    /// `voteRestricted`: something is in the way, and a click says what.
+    pub is_barred: bool
+    /// `isAuthorNotVoted`: they may look at the votes.
+    is_author: bool
+}
+pub fn voting(d: data.Store, peer: data.PeerId, m: data.Message, p: data.Poll, has_votes: bool, now: i32) -> Voting {
+    let is_open = !p.is_voted() && !p.is_closed()
+    let is_barred = is_open && !has_votes && m.is_regular() && d.unvotable(peer, p, now).is_some()
+    let shows = has_votes || if p.hides_results() { p.is_closed() || (p.is_voted() && p.is_own()) } else { p.is_voted() || p.is_closed() || is_barred }
+    Voting { shows, can: !shows && !p.is_voted() && m.is_regular() && !is_barred, is_barred, is_author: is_open && if p.hides_results() { p.is_own() } else { m.is_out() } }
+}
+/// `PollVoteRestrictionText`
+pub fn why_not(d: data.Store, pack: lng.Pack, peer: data.PeerId, p: data.Poll, why: data.Unvotable) -> str {
+    match why {
+        .JoinedNow => lng.polls_vote_restricted_subscribers_recent.now(pack).to_owned(),
+        .Outside => if d.name(peer).is_empty() { lng.polls_vote_restricted_subscribers.now(pack).to_owned() } else { lng.PollsVoteRestrictedSubscribersChannel { channel: d.name(peer).to_owned() }.now(pack) },
+        .Country => {
+            let all: Vec<str> = []
+            for c in p.countries {
+                let name = lng.Countries.built_in().name_of(c)
+                all.push(if name.is_empty() { c.clone() } else { move name })
+            }
+            if all.is_empty() { return lng.polls_vote_restricted_countries.now(pack).to_owned() }
+            lng.PollsVoteRestrictedCountriesList { countries: std.text.join(all, ", ") }.now(pack)
+        },
+    }
+}
+
+/// How an answer looks.
+@derive(Copy, Eq, Show) enum Stand { Open, Marked, Sending, Plain, Chosen, Right, Wrong }
+struct Choice { option: Vec<u8>, y: f32, h: f32, words: parts.text.Short, percent: Option<parts.text.Short>, part: f32, votes: i32, look: Stand }
+/// What the words at the bottom do.
+@derive(Copy, Eq, Show) enum PollDeed { None, Send, Look, Back }
+/// All places are against the top left of the poll, which is `Placed.media`.
+struct Ballot {
+    w: f32
+    h: f32
+    question: parts.text.Short
+    kind: parts.text.Short
+    kind_y: f32
+    faces: Vec<data.PeerId>
+    rows: Vec<Choice>
+    /// The explanation of a quiz.
+    why: Option<parts.text.Short>
+    why_title: parts.text.Short
+    why_y: f32
+    foot: parts.text.Short
+    foot_y: f32
+    deed: PollDeed
+    /// Nothing is marked, so there is nothing to send.
+    is_idle: bool
+    has_boxes: bool
+    /// When its words say something else.
+    turns: i64
+}
+const POLL_LEAST: f32 = 240.0
+/// The circles or the numbers stand left of the answers.
+const POLL_LEFT: f32 = 38.0
+const POLL_GAP: f32 = 10.0
+const POLL_BAR: f32 = 4.0
+const POLL_FACE: f32 = 16.0
+const POLL_FACES: u64 = 3
+const NEVER: i64 = std.i64.MAX
+
+/// "Anonymous Quiz"
+fn kind_of(p: data.Poll) -> lng.Key {
+    if p.is_closed() { return lng.polls_closed }
+    if p.is_quiz() { if p.is_public() { lng.polls_public_quiz } else { lng.polls_anonymous_quiz } } else if p.is_public() { lng.polls_public } else { lng.polls_anonymous }
+}
+/// `closeTimerText`, and when it says something else.
+fn ends_in(pack: lng.Pack, p: data.Poll, now: i64) -> (str, i64) {
+    let left = p.closes.to_i64() - now
+    if p.closes == 0 || p.is_closed() || left <= 0 { return ("", NEVER) }
+    let is_hidden = p.hides_results() && !p.is_own()
+    if left >= 86400 {
+        let count = lng.Count.of(left / 86400)
+        return (if is_hidden { lng.PollsResultsInDays { count }.now(pack) } else { lng.PollsEndsInDays { count }.now(pack) }, now + left % 86400 + 1)
+    }
+    let time = lng.duration(left)
+    (if is_hidden { lng.PollsResultsInTime { time }.now(pack) } else { lng.PollsEndsInTime { time }.now(pack) }, now + 1)
+}
+/// "12 votes", with the exact number or a short one.
+fn votes_of(pack: lng.Pack, p: data.Poll, n: i32, is_short: bool) -> str {
+    let count = if is_short { lng.Count.short(n.to_i64()) } else { lng.Count.of(n.to_i64()) }
+    if p.is_quiz() { if n == 0 { lng.polls_answers_none.now(pack).to_owned() } else { lng.PollsAnswersCount { count }.now(pack) } }
+    else if n == 0 { lng.polls_votes_none.now(pack).to_owned() } else { lng.PollsVotesCount { count }.now(pack) }
+}
+fn bold_line(text: str) -> parts.text.Rich {
+    let t = parts.text.plain(text)
+    t.mark(0, t.text.len(), .Bold)
+    t
+}
+
+fn wrap(f: Frame, t: parts.text.Rich, w: f32) -> parts.text.Short needs { parts.text.Shaper } { parts.text.Short { text: t.clone(), laid: parts.text.lay(f.host, t, TEXT, w) } }
+/// None if the message has no poll that the store knows.
+fn ballot(d: data.Store, pack: lng.Pack, f: Frame, m: data.Message, open: Opened, most: f32) -> Option<Ballot> needs { parts.text.Shaper } {
+    let p = d.poll_of(m.poll_id()?)?
+    let v = voting(d, f.peer, m, p, open.has_votes, f.now)
+    let bold = p.question.clone()
+    bold.mark(0, bold.text.len(), .Bold)
+    let question = wrap(f, bold, most)
+    let faces = [x for x in p.recent]
+    if !p.is_public() { faces = [] }
+    while faces.len() > POLL_FACES { let _ = faces.try_pop() }
+    let (left, turns) = ends_in(pack, p, f.now.to_i64())
+    let kind = kind_of(p).now(pack).to_owned()
+    if !left.is_empty() { kind.push(" · $left") }
+    let beside = if faces.is_empty() { 0.0 } else { GAP + POLL_FACE + (faces.len() - 1).to_f32() * 11.0 }
+    let kind = small(f, kind, std.num.max(most - beside, 20.0))
+    let kind_y = question.laid.h + 2.0
+    let w = std.num.max(std.num.max(question.laid.w, kind.laid.w + beside), POLL_LEAST)
+    let y = kind_y + LINE + 6.0
+    let (percents, order) = (p.percents(), p.order(d.me))
+    let highest: i32 = 1
+    for c in p.choices { highest = std.num.max(highest, c.votes) }
+    let rows: Vec<Choice> = []
+    let marks: u64 = 0
+    for k in order {
+        let c = p.choices[k]
+        let words = wrap(f, c.text, std.num.max(most - POLL_LEFT, 20.0))
+        w = std.num.max(w, POLL_LEFT + words.laid.w)
+        let is_marked = v.can && open.marked.contains(c.option)
+        if is_marked { marks += 1 }
+        let look: Stand = if p.sending.contains(c.option) { .Sending } else if v.shows { if p.is_quiz() && c.is_correct { .Right } else if c.is_chosen { if p.is_quiz() { .Wrong } else { .Chosen } } else { .Plain } }
+            else if is_marked { .Marked } else if c.is_chosen { .Chosen } else { .Open }
+        let percent: Option<parts.text.Short> = if v.shows { .Some(parts.text.short(f.host, bold_line("${percents[k]}%"), SMALL, POLL_LEFT)) } else { .None }
+        let h = std.num.max(words.laid.h, LINE) + if v.shows { 4.0 + POLL_BAR } else { 0.0 } + POLL_GAP
+        rows.push(Choice { option: c.option.clone(), y, h, words: move words, percent: move percent, part: c.votes.to_f32() / highest.to_f32(), votes: c.votes, look })
+        y += h
+    }
+    let why: Option<parts.text.Short> = .None
+    let why_title = parts.text.short(f.host, bold_line(lng.polls_solution_title.now(pack).to_owned()), TEXT, most - 2.0 * QUOTE_X)
+    let why_y = y
+    if v.shows && !p.solution.text.is_empty() {
+        let x = wrap(f, p.solution, std.num.max(most - 2.0 * QUOTE_X, 20.0))
+        w = std.num.max(w, std.num.max(x.laid.w, why_title.laid.w) + 2.0 * QUOTE_X)
+        y += LINE + x.laid.h + 2.0 * QUOTE_Y + 8.0
+        why = .Some(move x)
+    }
+    // `inlineFooter` and `canShowAuthorResults`
+    let deed: PollDeed = if open.has_votes { .Back } else if v.can && p.takes_many() && !(v.is_author && marks == 0 && p.voters > 0) { .Send } else if v.is_author && marks == 0 && p.voters > 0 && !v.shows { .Look } else { .None }
+    let says = match deed {
+        .None => votes_of(pack, p, p.voters, true),
+        .Send => lng.polls_submit_votes.now(pack).to_owned(),
+        .Look => lng.PollsAdminVotes { count: lng.Count.of(p.voters.to_i64()), arrow: "→" }.now(pack),
+        .Back => lng.PollsAdminBackVote { arrow: "←" }.now(pack),
+    }
+    let foot = if deed == .None { small(f, says, most) } else { parts.text.short(f.host, bold_line(says), TEXT, most) }
+    w = std.f32.ceil(std.num.min(std.num.max(w, foot.laid.w), most))
+    .Some(Ballot { w, h: y + LINE, question: move question, kind: move kind, kind_y, faces, rows: move rows, why: move why, why_title: move why_title, why_y, foot: move foot, foot_y: y, deed, is_idle: marks == 0, has_boxes: p.takes_many(), turns })
+}
+
+fn Ballot.under(b: Ballot, x: f32, y: f32) -> Point {
+    for i in 0..b.rows.len() { if y >= b.rows[i].y && y < b.rows[i].y + b.rows[i].h { return .Choice(i.to_u32()) } }
+    if b.deed != .None && has(b.foot_at(), x, y) { return .Ballot }
+    if b.why is .Some(w) {
+        let hit = w.laid.hit(x - QUOTE_X, y - b.why_y - QUOTE_Y - LINE)
+        if w.laid.at(hit, parts.text.Run.LINK) is .Some(r) { if r.mark is .Some(k) { return .WhyMark(k) } }
+    }
+    .Bubble
+}
+fn Ballot.foot_at(b: Ballot) -> ui.Rect { ui.Rect { x: 0.0, y: b.foot_y - 2.0, w: b.foot.laid.w, h: LINE + 4.0 } }
+
+/// The answer in this row, and what a click on the words at the bottom does.
+pub fn Placed.option_at(p: Placed, k: u32) -> Option<Vec<u8>> { match p.ballot { .Some(b) => match b.rows.get_view(k.to_u64()) { .Some(c) => .Some(c.option.clone()), .None => .None }, .None => .None } }
+pub fn Placed.sends_votes(p: Placed) -> bool { p.ballot is .Some(b) && b.deed == .Send }
+/// Where a link in the explanation leads, and whether its words are others.
+pub fn Placed.why_link(p: Placed, k: u32) -> Option<(str, bool)> { match p.ballot { .Some(b) => match b.why { .Some(w) => linked(w.text, k), .None => .None }, .None => .None } }
+fn linked(t: parts.text.Rich, k: u32) -> Option<(str, bool)> {
+    let x = t.marks.get_view(k.to_u64())?
+    let says = t.text[x.from..x.to].clone()
+    match x.kind { .Link => .Some((x.data.clone(), x.data != says)), .Url => .Some((move says, false)), .Mention => .Some(("tg://resolve?domain=${says[1..]}", false)), _ => .None }
+}
+
+fn Stand.color(m: Stand, a: app.State) -> ui.Color { match m { .Right => a.look.tint(.Ok), .Wrong => a.look.tint(.Danger), .Open | .Sending => a.look.colors().muted, _ => a.look.tint(.Link) } }
+fn Ballot.draw(b: Ballot, a: app.State, at: ui.Rect, bubble: ui.Color, mut v: ui.View<app.Msg>) {
+    let ink = a.look.ink()
+    let (quiet, link) = (parts.text.Ink { text: a.look.colors().muted, ..ink }, parts.text.Ink { text: a.look.tint(.Link), ..ink })
+    let (x, y) = (at.x, at.y)
+    parts.text.paint(mut v, b.question.text, b.question.laid, ink, parts.text.Look { x, y })
+    parts.text.paint(mut v, b.kind.text, b.kind.laid, quiet, parts.text.Look { x, y: y + b.kind_y })
+    for c in b.rows {
+        parts.text.paint(mut v, c.words.text, c.words.laid, ink, parts.text.Look { x: x + POLL_LEFT, y: y + c.y })
+        let .Some(n) = c.percent else { continue }
+        parts.text.paint(mut v, n.text, n.laid, ink, parts.text.Look { x: x + POLL_LEFT - 8.0 - n.laid.w, y: y + c.y + 1.0 })
+        let (own, room, low) = (c.look.color(a), at.w - POLL_LEFT, y + c.y + c.h - POLL_GAP - POLL_BAR)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x + POLL_LEFT, y: low, w: room, h: POLL_BAR }, fill: own.with_alpha(0.15), radius: POLL_BAR / 2.0 })
+        if c.part > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x + POLL_LEFT, y: low, w: std.num.max(room * c.part, POLL_BAR), h: POLL_BAR }, fill: own, radius: POLL_BAR / 2.0 }) }
+    }
+    if b.why is .Some(w) {
+        boxed(ui.Rect { x, y: y + b.why_y, w: at.w, h: LINE + w.laid.h + 2.0 * QUOTE_Y }, bubble, link.text, mut v)
+        parts.text.paint(mut v, b.why_title.text, b.why_title.laid, link, parts.text.Look { x: x + QUOTE_X, y: y + b.why_y + QUOTE_Y })
+        parts.text.paint(mut v, w.text, w.laid, ink, parts.text.Look { x: x + QUOTE_X, y: y + b.why_y + QUOTE_Y + LINE })
+    }
+    let own = if b.deed == .None || (b.deed == .Send && b.is_idle) { quiet } else { link }
+    parts.text.paint(mut v, b.foot.text, b.foot.laid, own, parts.text.Look { x, y: y + b.foot_y })
+}
+/// After all that is painted.
+fn Ballot.signs(b: Ballot, a: app.State, at: app.At, r: ui.Rect, peer: data.PeerId, id: i64, fill: ui.Color, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let ink = a.look.ink()
+    transfer.emoji_of(a, at, peer, id, "question", b.question.text, b.question.laid, ink, parts.text.Look { x: r.x, y: r.y }, mut v, mut seen)
+    for i in 0..b.rows.len() {
+        let c = b.rows[i]
+        transfer.emoji_of(a, at, peer, id, "choice$i", c.words.text, c.words.laid, ink, parts.text.Look { x: r.x + POLL_LEFT, y: r.y + c.y }, mut v, mut seen)
+        let symbol = match c.look {
+            .Open => if b.has_boxes { "square" } else { "circle" },
+            .Marked => "checkmark.square.fill",
+            .Sending => "clock",
+            .Chosen | .Right => "checkmark.circle.fill",
+            .Wrong => "xmark.circle.fill",
+            .Plain => continue,
+        }
+        // Where the number is, it stands beside the bar.
+        let (x, y) = if c.percent.is_some() { (r.x + POLL_LEFT - 8.0 - SIGN, r.y + c.y + c.h - POLL_GAP - POLL_BAR / 2.0 - LINE / 2.0 + 1.0) } else { (r.x + 6.0, r.y + c.y + 1.0) }
+        sign(mut v, "mark$i", x, y, symbol, c.look.color(a))
+    }
+    let edge = v.style(ui.Style { corners: .Circle, bg: .Some(fill) })
+    let side = POLL_FACE + 2.0 * TALK_EDGE
+    for n in 0..b.faces.len() {
+        let i = b.faces.len() - 1 - n
+        placed(mut v, "voter$i", r.x + b.kind.laid.w + GAP - TALK_EDGE + i.to_f32() * 11.0, r.y + b.kind_y + (LINE - side) / 2.0) { mut v =>
+            v.stack("edge", ui.Box { w: .Fixed(side), h: .Fixed(side), pad: ui.Insets.all(TALK_EDGE), style: edge }) { mut v => transfer.face(a, at, b.faces[i], "face", POLL_FACE, mut v, mut seen) }
+        }
+    }
+}
+
+/// What a screen reader says of it.
+fn ballot_spoken(d: data.Store, pack: lng.Pack, peer: data.PeerId, m: data.Message, now: i32) -> str {
+    let .Some(id) = m.poll_id() else { return "" }
+    let .Some(p) = d.poll_of(id) else { return "" }
+    let shows = voting(d, peer, m, p, false, now).shows
+    let said: Vec<str> = [kind_of(p).now(pack).to_owned(), parts.text.spoken(p.question, "…", false)]
+    let percents = p.percents()
+    for k in p.order(d.me) { said.push(if shows { "${parts.text.spoken(p.choices[k].text, "…", false)} ${percents[k]}%" } else { parts.text.spoken(p.choices[k].text, "…", false) }) }
+    said.push(votes_of(pack, p, p.voters, true))
+    std.text.join(said, ", ")
+}

@@ -1,0 +1,221 @@
+/// The photo of a group, a channel or oneself: from the file on the disk to what the server gets.
+namespace manage
+
+const FACE_AT: app.At = app.At {}
+const CLUB: data.PeerId = data.PeerId.channel(700)
+const CREW: data.PeerId = data.PeerId.chat(70)
+
+fn portrait_say(mut d: app.Drive, move m: PortraitMsg) needs { parts.text.Shaper } { d.say(.Portrait(FACE_AT, move m)) }
+/// A supergroup and a basic group of one's own, and some files.
+fn portrait_begun() -> app.Drive needs { parts.text.Shaper, native.image.Sys, std.sys.Fs } fails { native.image.Unreadable, std.sys.IoError } {
+    let d = app.Drive.with_chats(1)
+    d.s.accounts[0].data.add_people([], [app.fake.group(700, "Club", tl.d.Channel.MEGAGROUP | tl.d.Channel.CREATOR), .Chat(tl.d.Chat { flags: tl.d.Chat.CREATOR, id: 70, title: tl.Str.of("Crew"), photo: .ChatPhotoEmpty, participants_count: 2, date: 1, version: 1 })])
+    let _ = d.files.insert("/plain.jpg", files.jpeg(300, 200)?)
+    let _ = d.files.insert("/dot.jpg", files.jpeg(1, 1)?)
+    let _ = d.files.insert("/stripe.jpg", files.jpeg(440, 40)?)
+    let _ = d.files.insert("/words.txt", std.bytes.of_str("Only words"))
+    let _ = d.files.insert("/place.jpg", std.sys.Fs.read("app/manage/fixtures/place.jpg")?)
+    let _ = d.files.insert("/huge.png", std.sys.Fs.read("app/manage/fixtures/huge.png")?)
+    d
+}
+fn portrait_box(d: app.Drive) -> view PortraitCut from { d } {
+    let assert .Some(x) = d.s.portrait.cutting
+    x
+}
+/// Picks this file and takes the piece in its middle.
+fn portrait_take(mut d: app.Drive, to: PortraitTo, path: str) needs { parts.text.Shaper, native.image.Sys } {
+    portrait_say(mut d, .Pick(to))
+    assert d.choose([path.clone()])
+    portrait_say(mut d, .Done)
+    portrait_say(mut d, .Done)
+    d.make()
+    assert d.s.portrait.cutting is .None
+}
+/// What the server gets of one file.
+fn portrait_sent(mut d: app.Drive) -> Vec<u8> needs { parts.text.Shaper } {
+    let all = Vec.new<u8>()
+    for _ in 0..40 { if !d.answer({ q: tl.rpc.upload.SaveFilePart =>
+        assert q.file_part.to_u64() * 32768 == all.len()
+        for b in q.bytes { all.push(b) }
+        true
+    }) { break } }
+    all
+}
+fn portrait_changed() -> tl.Updates { .Updates(tl.d.Updates { updates: [], users: [], chats: [], date: 1_700_003_000, seq: 0 }) }
+fn portrait_has(all: [u8], what: str) -> bool {
+    let n = what.len()
+    if all.len < n { return false }
+    for i in 0..=all.len - n {
+        let k: u64 = 0
+        while k < n && all[i + k] == what.byte(k) { k += 1 }
+        if k == n { return true }
+    }
+    false
+}
+/// The kinds of the pieces of a JPEG before its pixels.
+fn portrait_pieces(all: [u8]) -> Vec<u8> {
+    let kinds = Vec.new<u8>()
+    let at: u64 = 2
+    while at + 4 <= all.len && all[at] == 0xff && all[at + 1] != 0xda {
+        kinds.push(all[at + 1])
+        at += 2 + all[at + 2].to_u64() * 256 + all[at + 3].to_u64()
+    }
+    kinds
+}
+
+test "nothing of the old file goes out but its pixels" { provide { parts.text.Shaper.Fixed, native.image.Sys, std.sys.SystemFs } {
+    let d = portrait_begun()?
+    let old = d.files.lookup("/place.jpg") ?? []
+    assert portrait_has(old, "Exif") && portrait_has(old, "Maker") && portrait_pieces(old).contains(0xe1)
+    portrait_say(mut d, .Pick(.Of(CLUB)))
+    assert d.choose(["/place.jpg"])
+    // It is upright: the reader has understood its EXIF.
+    assert portrait_box(d).square.width == 300.0 && portrait_box(d).square.height == 400.0
+    portrait_say(mut d, .Done)
+    d.make()
+    let sent = portrait_sent(mut d)
+    let head = native.image.measure(sent)?
+    assert head.kind == .Jpeg && head.width == 640 && head.height == 640
+    assert !portrait_has(sent, "Exif") && !portrait_has(sent, "Maker") && !portrait_has(sent, "adobe")
+    // Only how it looks: JFIF and the tables. No other notes, and no comment.
+    for kind in portrait_pieces(sent) { assert kind == 0xe0 || !(kind >= 0xe1 && kind <= 0xef) && kind != 0xfe }
+    assert d.answer { q: tl.rpc.channels.EditPhoto =>
+        assert q.channel is .InputChannel(c) && c.channel_id == 700
+        assert q.photo is .InputChatUploadedPhoto(x) && x.flags == 1 && x.file.get() is .Some(.InputFile(f)) && f.name.shown() == ".jpg" && f.parts.to_u64() == (sent.len() + 32767) / 32768
+        portrait_changed()
+    }
+} }
+
+test "a basic group and oneself have their own requests" { provide { parts.text.Shaper.Fixed, native.image.Sys, std.sys.SystemFs } {
+    let d = portrait_begun()?
+    portrait_take(mut d, .Of(CREW), "/plain.jpg")
+    assert !portrait_sent(mut d).is_empty()
+    assert d.answer { q: tl.rpc.messages.EditChatPhoto =>
+        assert q.chat_id == 70 && q.photo is .InputChatUploadedPhoto(_)
+        portrait_changed()
+    }
+    let me = d.s.accounts[0].data.me
+    portrait_take(mut d, .Of(me), "/plain.jpg")
+    assert !portrait_sent(mut d).is_empty()
+    assert d.answer { q: tl.rpc.photos.UploadProfilePhoto =>
+        assert q.file() is .Some(_) && q.bot() is .None && !q.is_fallback()
+        tl.photos.Photo { photo: .PhotoEmpty(tl.d.PhotoEmpty { id: 5 }), users: [] }
+    }
+    assert d.s.notes.all.is_empty()
+} }
+
+test "what cannot be a photo" { provide { parts.text.Shaper.Fixed, native.image.Sys, std.sys.SystemFs } {
+    for path in ["/words.txt", "/stripe.jpg", "/huge.png", "/gone.jpg"] {
+        let d = portrait_begun()?
+        portrait_say(mut d, .Pick(.Of(CLUB)))
+        assert d.choose([path.clone()])
+        assert d.s.portrait.cutting is .None && d.s.portrait.asked is .None && d.s.notes.all.len() == 1
+    }
+    // The file is another one when the person is done.
+    let d = portrait_begun()?
+    portrait_say(mut d, .Pick(.Of(CLUB)))
+    assert d.choose(["/plain.jpg"])
+    let _ = d.files.insert("/plain.jpg", [1u8])
+    portrait_say(mut d, .Done)
+    d.make()
+    assert !portrait_box(d).is_busy && d.s.notes.all.len() == 1 && portrait_sent(mut d).is_empty()
+} }
+
+test "a picture without pixels closes the box and says so" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv, native.image.Sys, std.sys.SystemFs } {
+    let d = portrait_begun()?
+    defer d.close()
+    let _ = d.turn()
+    portrait_say(mut d, .Pick(.Of(CLUB)))
+    assert d.choose(["/plain.jpg"])
+    let _ = d.files.insert("/plain.jpg", [1u8])
+    for _ in 0..3 { let _ = d.turn() }
+    assert d.s.portrait.cutting is .Some(_) && d.s.notes.all.is_empty()
+    assert d.pictures() == 1
+    assert d.s.portrait.cutting is .None && d.s.notes.all.len() == 1
+} }
+
+test "a single pixel can be a photo" { provide { parts.text.Shaper.Fixed, native.image.Sys, std.sys.SystemFs } {
+    let d = portrait_begun()?
+    portrait_take(mut d, .Of(CLUB), "/dot.jpg")
+    let head = native.image.measure(portrait_sent(mut d))?
+    assert head.width == 640 && head.height == 640
+} }
+
+test "the last photo counts" { provide { parts.text.Shaper.Fixed, native.image.Sys, std.sys.SystemFs } {
+    let d = portrait_begun()?
+    portrait_take(mut d, .Of(CLUB), "/plain.jpg")
+    portrait_take(mut d, .Of(CLUB), "/place.jpg")
+    assert !portrait_sent(mut d).is_empty()
+    assert d.answer { _q: tl.rpc.channels.EditPhoto => portrait_changed() }
+    assert d.asked<tl.rpc.channels.EditPhoto>() is .None && d.s.accounts[0].data.portraits.len() == 0
+} }
+
+test "the server does not take the photo" { provide { parts.text.Shaper.Fixed, native.image.Sys, std.sys.SystemFs } {
+    for at_once in [true, false] {
+        let d = portrait_begun()?
+        portrait_take(mut d, .Of(CLUB), "/plain.jpg")
+        if at_once { assert d.refuse<tl.rpc.upload.SaveFilePart>(400, "FILE_PART_INVALID") } else {
+            assert !portrait_sent(mut d).is_empty()
+            assert d.refuse<tl.rpc.channels.EditPhoto>(400, "PHOTO_INVALID")
+        }
+        assert d.s.notes.all.len() == 1 && d.s.accounts[0].data.portraits.len() == 0
+    }
+} }
+
+test "one panel at a time, and the person may change their mind" { provide { parts.text.Shaper.Fixed, native.image.Sys, std.sys.SystemFs } {
+    let d = portrait_begun()?
+    portrait_say(mut d, .Pick(.Of(CLUB)))
+    portrait_say(mut d, .Pick(.Of(CREW)))
+    assert d.s.asker() == .Some(FACE_AT) && d.s.files.asker() is .None
+    assert d.choose([])
+    assert d.s.asker() is .None && d.s.portrait.cutting is .None && !d.choose([])
+    // It did not open.
+    portrait_say(mut d, .Pick(.Of(CLUB)))
+    d.s.no_panel()
+    assert d.s.asker() is .None
+    // Nobody wants it any more when it closes.
+    portrait_say(mut d, .Pick(.Of(CLUB)))
+    d.s.portrait.leave(FACE_AT)
+    assert d.s.asker() == .Some(FACE_AT) && d.choose(["/plain.jpg"]) && d.s.portrait.cutting is .None
+    // Closed without a photo.
+    portrait_say(mut d, .Pick(.Of(CLUB)))
+    assert d.choose(["/plain.jpg"])
+    portrait_say(mut d, .Closed)
+    assert d.s.portrait.cutting is .None && portrait_sent(mut d).is_empty()
+} }
+
+test "the piece with the mouse and keys" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv, native.image.Sys, std.sys.SystemFs } {
+    let d = portrait_begun()?
+    defer d.close()
+    let _ = d.turn()
+    portrait_say(mut d, .Pick(.Of(CLUB)))
+    assert d.choose(["/place.jpg"])
+    let _ = d.turn()
+    d.save(.Main, "portrait-wait")
+    let _ = d.pictures()
+    for _ in 0..3 { let _ = d.turn() }
+    d.save(.Main, "portrait")
+    assert portrait_box(d).square.y == 50.0
+    d.key(.Main, ui.engine.HOST_KEY_DOWN)
+    assert portrait_box(d).square.y > 50.0
+    d.key(.Main, ui.engine.HOST_KEY_UP, app.SHIFT)
+    d.key(.Main, ui.engine.HOST_KEY_DOWN, app.SHIFT)
+    assert portrait_box(d).square.side < 300.0
+    d.light()
+    d.save(.Main, "portrait-light")
+    // The button has the keyboard, from the start.
+    d.key(.Main, 13)
+    assert portrait_box(d).is_busy
+    d.make()
+    assert d.s.portrait.cutting is .None && !portrait_sent(mut d).is_empty()
+    // The widest that goes, and Esc.
+    let _ = d.files.insert("/wide.jpg", files.jpeg(1000, 100)?)
+    portrait_say(mut d, .Pick(.Of(CREW)))
+    assert d.choose(["/wide.jpg"])
+    let _ = d.turn()
+    let _ = d.pictures()
+    for _ in 0..3 { let _ = d.turn() }
+    d.save(.Main, "portrait-wide-light")
+    d.key(.Main, 27)
+    assert d.s.portrait.cutting is .None
+} }

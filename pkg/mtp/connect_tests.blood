@@ -1,0 +1,250 @@
+/// fixtures/connect.txt holds what the original does with the same server, clock and random bytes, see
+/// fixtures/connect.cpp.
+namespace mtp
+
+pub const SERVER_PEM: str = """
+-----BEGIN RSA PUBLIC KEY-----
+MIIBCgKCAQEAuVRO2JmG29QL9jx/awvZokpyEyp6f0M8LY9VLG0iGnjOx/W9DRZp
+e8iWYCkC75qZceZ21iwDByLP7lgszCV7zuUSfKmxcvbFPYYJ7cuU25nDx9FjrHZW
+j1Sh1pkEnQfGaG1haV9Sn2A9N5nvlFeT8Zk143gOosELKJJq5YNN/+4qvSIoynv3
+z410lgG8+6p/psRDo2j5ihHm/QDsdQagTI7KojUkLvI0brBqPZGPsIqeaF0T+0vZ
+yk7rYr/9eqa8KBMTXxozjPAz+wmaDI0X5zc+aSqmfaDgLuekuJdp/97BZc+/BpXF
+zQZDYuZ4Yjl5VKXjy/UOYBPJ4UXxTxSI3wIDAQAB
+-----END RSA PUBLIC KEY-----
+"""
+
+fn connect_lines(file: str = "connect.txt") -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let r = Vec.new<Vec<str>>()
+    for line in std.sys.Fs.read_text("pkg/mtp/fixtures/$file")?.lines() { r.push(line.split(" ")) }
+    r
+}
+
+test "server time and message ids" {
+    provide { std.sys.SystemFs } {
+        let lines = connect_lines()?
+        let first = lines[0].clone()
+        assert first[0] == "clock"
+        let at = Shared.new_mutex(Moment { unixtime: std.num.parse_i64(first[1])?, ticks: number(first[2])? })
+        defer { Shared.release_mutex(move at) }
+        let count: u64 = 0
+        provide { ScriptClock(at.share()) } {
+            let u = UnixTime.new(random_part())
+            defer { UnixTime.release(move u) }
+            for f in lines {
+                if f[0] != "time" { continue }
+                count += 1
+                let m = Moment { unixtime: std.num.parse_i64(f[1])?, ticks: number(f[2])? }
+                Shared.with_mutex(at, { mut a => a = m })
+                let value = std.num.parse_i64(f[4])?.to_i32()
+                let force = f[5] == "1"
+                match f[3] {
+                    "0" => u.update(value, force),
+                    "1" => u.http_update(value),
+                    "2" => if force { u.http_invalidate() },
+                    _ => {},
+                }
+                let id = u.msg_id()
+                same("time $count", "$id ${u.now()} ${u.http_now()} ${if u.http_valid() { "1" } else { "0" }}", "${f[6]} ${f[7]} ${f[8]} ${f[9]}")
+            }
+        }
+        assert count == 400
+    }
+}
+
+test "the length in front of a packet" {
+    provide { std.sys.SystemFs, native.crypto.Sys } {
+        let count: u64 = 0
+        for f in connect_lines()? {
+            if !(f[0] is "length" | "finalize") { continue }
+            count += 1
+            let secret: Vec<u8> = if f[1] == "plain" { Vec.new<u8>() } else { padded_secret() }
+            let p = TcpProtocol.create(secret)
+            if f[0] == "length" {
+                let got = match p.read_packet_length(hex(f[2])?) { .Unknown => "-1", .Invalid => "-2", .Known { size, .. } => "$size" }
+                same("${f[1]} ${f[2]}", got, f[3])
+                continue
+            }
+            let ints = number(f[2])?
+            let packet = Vec.new<u8>()
+            for i in 0..ints { packet.push_u32_le((i * 1234567 & 0xffffffff).to_u32()) }
+            let draws = script(ints, [])
+            defer { Shared.release_mutex(move draws) }
+            provide { Replay(draws.share()) } {
+                let d = p.finalize_packet(packet)
+                let used = Shared.with_mutex(draws, { mut s => s.count })
+                same("${f[1]} $ints", "$used ${d.len()} ${sha(d)}", "${f[3]} ${f[4]} ${f[5]}")
+            }
+        }
+        assert count == 54
+    }
+}
+
+fn padded_secret() -> Vec<u8> {
+    let r: Vec<u8> = [0xdd]
+    r.push_bytes(generate(16, 5))
+    r
+}
+
+test "pq is split with the same random numbers" {
+    provide { std.sys.SystemFs } {
+        let count: u64 = 0
+        for f in connect_lines()? {
+            if f[0] != "pq" { continue }
+            count += 1
+            // These the original splits as well, see `factorize_pq`.
+            let pq = hex(f[2])?
+            if pq.len() > 8 || (pq.len() == 8 && pq[0] >= 128) { continue }
+            let draws = script(number(f[1])?, [])
+            defer { Shared.release_mutex(move draws) }
+            provide { Replay(draws.share()) } {
+                let got = match factorize_pq(pq) { .Some(r) => "${std.enc.hex_str(r.p)} ${std.enc.hex_str(r.q)}", .None => "- -" }
+                let used = Shared.with_mutex(draws, { mut s => s.count })
+                same("pq ${f[2]}", "$got $used", "${f[3]} ${f[4]} ${f[5]}")
+            }
+        }
+        assert count == 29
+    }
+}
+
+/// Fails with the first line that differs.
+fn same(label: str, got: str, want: str) needs { std.test.Asserts } {
+    if got == want { return }
+    let a = got.split("\n")
+    let b = want.split("\n")
+    let i: u64 = 0
+    while i < a.len() && i < b.len() && a[i] == b[i] { i += 1 }
+    std.test.fail_msg("$label, line $i: got ${a.get_cloned(i) ?? "nothing"}, want ${b.get_cloned(i) ?? "nothing"}")
+}
+
+/// The part of a session that the original's test program plays.
+struct Client { connection: TcpConnection, creator: Option<DcKeyCreator>, persistent: bool, dc: i16, said: Vec<str>, key: Vec<str>, over: bool }
+
+fn show(d: [u8]) -> str { if d.is_empty() { "-" } else { std.enc.hex_str(d) } }
+
+fn Client.write(mut c: Client, w: TcpWrite) { c.said.push("out ${show(w.prefix)} ${show(w.data)}") }
+
+fn Client.step(mut c: Client, step: KeyStep) needs { std.sys.Random, native.crypto.Sys } fails { native.crypto.CryptoFailed } {
+    match step {
+        .Send { packet } => {
+            c.write(c.connection.send_data(packet)?)
+            c.said.push("sent ${packet.len() + 8}")
+        },
+        .Done { result } => {
+            c.over = true
+            let t = result.temporary_key
+            c.said.push("temporary ${t.key_id} ${t.dc_id} ${result.temporary_server_salt}")
+            c.key.push(std.enc.hex_str(t.data))
+            if result.persistent_key is .Some(p) {
+                c.said.push("persistent ${p.key_id} ${p.dc_id} ${result.persistent_server_salt}")
+                c.key.push(std.enc.hex_str(p.data))
+            }
+        },
+        .Failed { error } => {
+            c.over = true
+            c.said.push(if error == .UnknownPublicKey { "failed key" } else { "failed other" })
+        },
+    }
+}
+
+fn Client.receive(mut c: Client, d: [u8], keys: [RsaPublicKey], u: UnixTime)
+    needs { std.sys.Random, std.sys.Clock, Uptime, native.crypto.Sys } fails { native.crypto.CryptoFailed } {
+    c.connection.feed(d)?
+    while !c.over {
+        let .Some(e) = c.connection.next() else { return }
+        match e {
+            .Connected => {
+                c.said.push("connected ${c.connection.ping_time()}")
+                let k = DcKeyCreator.new(2, c.dc, DcKeyRequest { temporary_expires_in: 86400, persistent_needed: c.persistent })
+                let step = k.start(c.connection.take_check_answer(), keys, u)
+                c.creator = .Some(move k)
+                c.step(step)?
+            },
+            .ReceivedData { packet } => {
+                let .Some(k) = std.mem.take(mut c.creator) else { return }
+                let step = k.answered(packet, keys, u)
+                c.creator = .Some(move k)
+                c.step(step)?
+            },
+            .ReceivedSome => c.said.push("some"),
+            .Error { code } => {
+                c.over = true
+                c.said.push("error $code")
+            },
+        }
+    }
+}
+
+test "connections and keys: every byte, event and failure of the original" {
+    provide { std.sys.SystemFs, native.crypto.Sys } { assert replay_all(connect_lines()?)? == 86 }
+}
+
+/// Servers that nobody chose. fixtures/seeds.sh runs it with other seeds.
+test "connections and keys: random servers" {
+    provide { std.sys.SystemFs, native.crypto.Sys } { assert replay_all(connect_lines("connect_random.txt")?)? > 0 }
+}
+
+/// Returns how many cases there were.
+fn replay_all(lines: Vec<Vec<str>>) -> u64 needs { native.crypto.Sys, std.test.Asserts } fails { std.Malformed, std.Overflow, native.crypto.CryptoFailed } {
+    let keys: Vec<RsaPublicKey> = [RsaPublicKey.from_pem(SERVER_PEM)?]
+    let cases: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        let head = lines[i].clone()
+        i += 1
+        if head[0] != "case" { continue }
+        cases += 1
+        let end = i
+        while lines[end][0] != "end" { end += 1 }
+        replay(head, lines[i..end], lines[end], keys)?
+        i = end
+    }
+    cases
+}
+
+fn replay(head: Vec<str>, lines: [Vec<str>], end: Vec<str>, keys: [RsaPublicKey])
+    needs { native.crypto.Sys, std.test.Asserts } fails { std.Malformed, std.Overflow, native.crypto.CryptoFailed } {
+    let name = "${head[1]} ${head[2]}"
+    let start = Moment { unixtime: 1_800_000_000, ticks: number(head[7])? }
+    let at = Shared.new_mutex(start)
+    defer { Shared.release_mutex(move at) }
+    let first = Vec.new<Vec<u8>>()
+    if head[1] == "bad-start-nonce" {
+        first = [generate(16, 1), [0], Vec.filled<u8>(64, 0xef), Vec.filled<u8>(64, 0xdd), generate(64, 2)]
+    }
+    let draws = script(number(head[2])?, move first)
+    defer { Shared.release_mutex(move draws) }
+    provide { ScriptClock(at.share()), Replay(draws.share()) } {
+        let u = UnixTime.new(random_part())
+        defer { UnixTime.release(move u) }
+        let dc = std.num.parse_i64(head[4])?.to_i16()
+        let c = Client {
+            connection: TcpConnection.new(hex(head[3])?, dc, head[6] == "1"), creator: .None, persistent: head[5] == "1", dc,
+            said: [], key: [], over: false,
+        }
+        c.write(c.connection.socket_connected(u)?)
+        let server_keys = Vec.new<str>()
+        let want = Vec.new<str>()
+        for f in lines {
+            if f[0] == "key" {
+                server_keys.push(f[1].clone())
+                continue
+            }
+            if f[0] != "in" {
+                want.push(std.text.join(f, " "))
+                continue
+            }
+            same(name, std.text.join(c.said, "\n"), std.text.join(want, "\n"))
+            let m = Moment { unixtime: std.num.parse_i64(f[1])?, ticks: number(f[2])? }
+            Shared.with_mutex(at, { mut a => a = m })
+            c.receive(hex(f[3])?, keys, u)?
+        }
+        same(name, std.text.join(c.said, "\n"), std.text.join(want, "\n"))
+        for k in c.key { assert server_keys.contains(k) }
+        let unixtime = Shared.with_mutex(at, { mut a => a.unixtime })
+        let shift = u.now().to_i64() - unixtime
+        // OpenSSL tests an unknown prime with random numbers. Here it takes them from its own source.
+        let hidden: u64 = match head[1] { "bad-prime" => 1, "bad-g" => 75, _ => 0 }
+        let used = Shared.with_mutex(draws, { mut s => "${s.count + hidden} ${s.bytes + hidden * 256}" })
+        same("$name end", "$used $shift", "${end[1]} ${end[2]} ${end[3]}")
+    }
+}

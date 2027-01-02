@@ -1,0 +1,119 @@
+namespace data
+
+fn waiting_page(id: i64, date: i32) -> tl.WebPage { .WebPagePending(tl.d.WebPagePending { id, date }) }
+fn known_page(id: i64) -> tl.WebPage { .WebPage(tl.d.WebPage { id, url: tl.Str.of("https://a.com/$id"), display_url: tl.Str.of("a.com"), hash: 0, title: .Some(tl.Str.of("Page $id")) }) }
+fn linked(id: i32, page: tl.WebPage, chat: i64 = 2, channel: i64 = 0) -> tl.Message {
+    let peer = if channel == 0 { app.fake.peer(chat) } else { tl.Peer.PeerChannel(tl.d.PeerChannel { channel_id: channel }) }
+    .Message(tl.d.Message { id, from_id: .Some(app.fake.peer(2)), peer_id: peer, date: BIRTH, message: tl.Str.of("a.com"), media: tl.Opt.of(tl.MessageMedia.MessageMediaWebPage(tl.d.MessageMediaWebPage { webpage: page.clone() })) })
+}
+fn page_on(d: app.Drive, id: i64, peer: PeerId = PeerId.user(2)) -> str {
+    let .Some(m) = d.s.accounts[0].data.message(peer, id) else { return "no message" }
+    match m.sheet() { .Some(w) => title_of(w), .None => "" }
+}
+fn ids_of(all: Vec<tl.InputMessage>) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for x in all { if x is .InputMessageID(m) { out.push(m.id) } }
+    out
+}
+fn these(all: Vec<tl.Message>) -> tl.messages.Messages { .Messages(tl.d.messages.Messages { messages: all.clone(), topics: [], chats: [], users: [] }) }
+fn hears(mut d: app.Drive, page: tl.WebPage, pts: i32) needs { parts.text.Shaper } {
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateWebPage(tl.d.UpdateWebPage { webpage: page.clone(), pts, pts_count: 1 }), date: BIRTH }) })
+}
+
+test "a page that the server looks at is asked for once, when its time is over" { provide { parts.text.Shaper.Fixed } {
+    let d = at_now()
+    be_born(mut d, linked(1500, waiting_page(7, BIRTH + 10)), 2)
+    be_born(mut d, linked(1501, waiting_page(7, BIRTH + 10)), 3)
+    be_born(mut d, linked(1502, waiting_page(8, BIRTH + 20)), 4)
+    age(mut d, 9)
+    assert d.asked<tl.rpc.messages.GetMessages>() is .None
+    age(mut d, 2)
+    assert d.asked<tl.rpc.messages.GetMessages>() is .Some((_, q)) && ids_of(q.id) == [1500]
+    // While it is asked for nobody asks again.
+    age(mut d, 3)
+    assert d.answer { _q: tl.rpc.messages.GetMessages => these([linked(1500, known_page(7))]) }
+    assert d.asked<tl.rpc.messages.GetMessages>() is .None
+    std.test.assert_eq("first", page_on(d, 1500), "Page 7")
+    std.test.assert_eq("the same page", page_on(d, 1501), "Page 7")
+    assert page_on(d, 1502) == ""
+    // The server is still not done with the other one: it has no page then.
+    age(mut d, 10)
+    assert d.answer { _q: tl.rpc.messages.GetMessages => these([linked(1502, waiting_page(8, BIRTH + 90))]) }
+    age(mut d, 200)
+    assert d.asked<tl.rpc.messages.GetMessages>() is .None && page_on(d, 1502) == ""
+    assert d.s.accounts[0].data.next_page == 0 && d.s.accounts[0].data.asked_pages.is_empty()
+    // Later it may tell by itself.
+    hears(mut d, known_page(8), 5)
+    std.test.assert_eq("late", page_on(d, 1502), "Page 8")
+} }
+
+test "an update brings a page before anybody asks" { provide { parts.text.Shaper.Fixed } {
+    let d = at_now()
+    be_born(mut d, linked(1500, waiting_page(7, BIRTH + 10)), 2)
+    hears(mut d, known_page(7), 3)
+    std.test.assert_eq("told", page_on(d, 1500), "Page 7")
+    // One that is there does not begin to wait, and does not go.
+    hears(mut d, waiting_page(7, BIRTH + 50), 4)
+    hears(mut d, .WebPageEmpty(tl.d.WebPageEmpty { id: 7 }), 5)
+    std.test.assert_eq("stays", page_on(d, 1500), "Page 7")
+    age(mut d, 100)
+    assert d.asked<tl.rpc.messages.GetMessages>() is .None
+} }
+
+test "pages in a channel are asked for there" { provide { parts.text.Shaper.Fixed } {
+    let d = at_now()
+    d.s.accounts[0].data.add_people([], [app.fake.group(77, "Friends", tl.d.Channel.MEGAGROUP)])
+    let peer = PeerId.channel(77)
+    d.s.accounts[0].data.chats.items[d.s.accounts[0].data.ensure(peer)].put(Message.of(linked(5, waiting_page(9, BIRTH + 5), 0, 77)) ?? Message { id: 5, date: 0, from: peer, flags: 0, text: parts.text.plain("") })
+    d.say(.Woke)
+    age(mut d, 6)
+    assert d.asked<tl.rpc.messages.GetMessages>() is .None
+    assert d.asked<tl.rpc.channels.GetMessages>() is .Some((_, q)) && ids_of(q.id) == [5]
+    // Nothing comes back: the message has no page.
+    assert d.refuse<tl.rpc.channels.GetMessages>(400, "CHANNEL_PRIVATE")
+    age(mut d, 100)
+    assert d.asked<tl.rpc.channels.GetMessages>() is .None && page_on(d, 5, peer) == ""
+} }
+
+test "the name of a site and what is one address" {
+    let w = tl.d.WebPage { id: 1, url: tl.Str.of("https://news.example.org/a/b"), display_url: tl.Str.of(""), hash: 0, description: .Some(tl.Str.of("Words")) }
+    std.test.assert_eq("from the address", site_of(w), "Example.org")
+    assert site_of(tl.d.WebPage { title: .Some(tl.Str.of("Title")), ..w.clone() }) == "" && site_of(tl.d.WebPage { site_name: .Some(tl.Str.of(" Site ")), ..w.clone() }) == "Site"
+    assert title_of(tl.d.WebPage { author: .Some(tl.Str.of("Ann")), ..w.clone() }) == "Ann" && title_of(tl.d.WebPage { title: .Some(tl.Str.of("Two\nlines")), ..w.clone() }) == "Two lines"
+    assert bare_url("HTTPS://A.com/x/") == "a.com/x" && bare_url("a.com") == bare_url("http://a.com/")
+}
+
+/// The page of message 1, whose sender asked for this.
+fn small_of(w: tl.d.WebPage, flags: u32) -> bool {
+    let .Some(m) = Message.of(linked(1, .WebPage(w.clone()))) else { return false }
+    let media = tl.MessageMedia.MessageMediaWebPage(tl.d.MessageMediaWebPage { flags, webpage: .WebPage(w.clone()) })
+    Message { more: tl.Opt.of(More { media: tl.Opt.of(media) }), ..m }.has_small_page()
+}
+/// `applyChanges`, `AllowsPhotoResize`
+test "whose picture can be small and large" {
+    let (small, large) = (tl.d.MessageMediaWebPage.FORCE_SMALL_MEDIA, tl.d.MessageMediaWebPage.FORCE_LARGE_MEDIA)
+    let plain = tl.d.WebPage { id: 1, url: tl.Str.of("https://a.com/x"), display_url: tl.Str.of("a.com"), hash: 0, title: .Some(tl.Str.of("A")), photo: tl.Opt.of(tl.Photo.PhotoEmpty(tl.d.PhotoEmpty { id: 1 })) }
+    // The server says nothing, and still the sender can choose.
+    assert can_grow(plain) && small_of(plain, 0) && small_of(plain, small) && !small_of(plain, large)
+    let twitter = tl.d.WebPage { site_name: .Some(tl.Str.of("Twitter")), ..plain.clone() }
+    assert !small_of(twitter, 0) && small_of(twitter, small) && !small_of(twitter, large)
+    // Not with these, unless it says so and there is enough to read.
+    let kinds: Vec<str> = ["telegram_background", "telegram_channel_boost", "telegram_chat", "telegram_group_boost", "telegram_livestream", "telegram_megagroup", "telegram_story", "telegram_user", "telegram_videochat", "telegram_voicechat"]
+    for kind in kinds {
+        let w = tl.d.WebPage { r#type: .Some(tl.Str.of(kind)), site_name: .Some(tl.Str.of("Telegram")), ..plain.clone() }
+        std.test.assert_eq(kind, can_grow(w), false)
+        std.test.assert_eq("$kind, large", small_of(w, large), small_of(w, 0))
+        std.test.assert_eq("$kind, told", can_grow(tl.d.WebPage { flags: tl.d.WebPage.HAS_LARGE_MEDIA, ..w.clone() }), true)
+        std.test.assert_eq("$kind, one line", can_grow(tl.d.WebPage { flags: tl.d.WebPage.HAS_LARGE_MEDIA, site_name: .None, ..w.clone() }), false)
+    }
+    for kind in ["", "article", "telegram_channel", "telegram_message"] { std.test.assert_eq(kind, can_grow(tl.d.WebPage { r#type: .Some(tl.Str.of(kind)), ..plain.clone() }), true) }
+    // An author is no title.
+    let by_ann = tl.d.WebPage { flags: tl.d.WebPage.HAS_LARGE_MEDIA, site_name: .Some(tl.Str.of("Site")), title: .None, author: .Some(tl.Str.of("Ann")), ..plain.clone() }
+    assert !can_grow(by_ann) && can_grow(tl.d.WebPage { description: .Some(tl.Str.of("Words")), ..by_ann.clone() })
+    // A story, no photo, a file that is no video, a video.
+    assert !can_grow(tl.d.WebPage { attributes: .Some([.WebPageAttributeStory(tl.d.WebPageAttributeStory { peer: app.fake.peer(2), id: 1 })]), ..plain.clone() }) && !can_grow(tl.d.WebPage { photo: .None, ..plain.clone() })
+    for (is_video, a) in [(false, tl.DocumentAttribute.DocumentAttributeAnimated), (true, tl.DocumentAttribute.DocumentAttributeVideo(tl.d.DocumentAttributeVideo { duration: 1.0, w: 1, h: 1 }))] {
+        let assert .MessageMediaDocument(f) = app.fake.document("video/mp4", [a.clone()])
+        assert can_grow(tl.d.WebPage { document: f.document.clone(), ..plain.clone() }) == is_video
+    }
+}

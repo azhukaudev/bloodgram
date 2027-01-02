@@ -1,0 +1,184 @@
+namespace data
+
+const POSTS: PeerId = PeerId { raw: 2 << 48 | 700 }
+const TALK: PeerId = PeerId { raw: 2 << 48 | 701 }
+fn post(channel: i64, id: i32, fwd: tl.Opt<tl.MessageFwdHeader> = .None) -> tl.Message {
+    .Message(tl.d.Message { flags: tl.d.Message.POST, id, peer_id: .PeerChannel(tl.d.PeerChannel { channel_id: channel }), date: 1_700_000_000 + id, message: tl.Str.of("Post $id"), fwd_from: fwd.clone() })
+}
+/// A channel with the posts 1 to 9, and a group.
+fn paper() -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(1)
+    d.s.accounts[0].data.add_people([], [app.fake.group(700, "Paper", tl.d.Channel.BROADCAST), app.fake.group(701, "Talk")])
+    for i in 1i32..10 { d.s.accounts[0].data.add_newest(post(700, i), false) }
+    d
+}
+/// The window shows this now, `ms` milliseconds later. `idle`: for so long nobody has touched anything.
+fn view(mut d: app.Drive, ms: u64, parts: Vec<Strip>, idle: u64 = 0, is_active: bool = true, peer: PeerId = POSTS) needs { parts.text.Shaper } {
+    d.wait(ms)
+    d.s.out.at = app.At {}
+    d.s.out.idle = idle * MS
+    d.s.accounts[0].data.watch_posts(peer, parts, 500.0, is_active, mut d.s.out)
+}
+fn post_at(id: i64) -> Strip { Strip { id, y: 0.0, h: 250.0 } }
+/// The post, the time in sight, the active time, how high it is and how much of it was seen.
+@derive(Copy, Eq, Show) struct Heard { post: i32, ms: i32, active: i32, high: i32, seen: i32 }
+fn heard_post(post: i32, ms: i32, active: i32, high: i32, seen: i32) -> Heard { Heard { post, ms, active, high, seen } }
+fn told_views(mut d: app.Drive) -> Vec<Heard> needs { parts.text.Shaper } {
+    let all: Vec<Heard> = []
+    let _ = d.answer { q: tl.rpc.messages.ReportReadMetrics =>
+        for x in q.metrics {
+            assert x.view_id != 0 && x.recommendation_role is .None && x.event_time is .Some(_)
+            all.push(heard_post(x.msg_id, x.time_in_view_ms, x.active_time_in_view_ms, x.height_to_viewport_ratio_permille, x.seen_range_ratio_permille))
+        }
+        true
+    }
+    all
+}
+
+test "the time of a post goes to the server five seconds after it has left" { provide { parts.text.Shaper.Fixed } {
+    let d = paper()
+    view(mut d, 0, [post_at(9)])
+    view(mut d, 2000, [post_at(8)])
+    // It is counted as gone only after a moment.
+    view(mut d, 299, [post_at(8)])
+    d.wait(6000)
+    assert d.asked<tl.rpc.messages.ReportReadMetrics>() is .None
+    view(mut d, 1, [post_at(8)])
+    d.wait(4999)
+    assert d.asked<tl.rpc.messages.ReportReadMetrics>() is .None
+    d.wait(1)
+    assert d.asked<tl.rpc.messages.ReportReadMetrics>() is .Some((_, q)) && q.peer is .InputPeerChannel(c) && c.channel_id == 700 && q.metrics[0].surface is .Some(s) && s.shown() == "channel"
+    assert told_views(mut d) == [heard_post(9, 2000, 2000, 500, 1000)]
+} }
+
+test "a post that comes back at once was not away, and a glance does not count" { provide { parts.text.Shaper.Fixed } {
+    let d = paper()
+    view(mut d, 0, [post_at(9)])
+    view(mut d, 1000, [])
+    view(mut d, 200, [post_at(9)])
+    view(mut d, 1000, [post_at(8)])
+    // Number 8 was there for less than 300 milliseconds.
+    view(mut d, 299, [])
+    // The person goes away: what is open ends, and goes out at once.
+    view(mut d, 1, [], 0, false)
+    assert told_views(mut d) == [heard_post(9, 2000, 2000, 500, 1000)]
+    d.wait(10_000)
+    assert d.asked<tl.rpc.messages.ReportReadMetrics>() is .None
+} }
+
+test "only what fills half of itself or of the window is in sight, and its parts add up" { provide { parts.text.Shaper.Fixed } {
+    let d = paper()
+    // Number 7 is three windows high: the first part, then the last one.
+    view(mut d, 0, [Strip { id: 7, y: 250.0, h: 1500.0 }, Strip { id: 6, y: -130.0, h: 250.0 }])
+    view(mut d, 1000, [Strip { id: 7, y: 0.0, h: 1500.0 }])
+    view(mut d, 1000, [Strip { id: 7, y: -1000.0, h: 1500.0 }])
+    view(mut d, 1000, [Strip { id: 7, y: -1251.0, h: 1500.0 }])
+    view(mut d, 0, [], 0, false)
+    assert told_views(mut d) == [heard_post(7, 3000, 3000, 3000, 667)]
+} }
+
+test "nobody is active 15 seconds after the last touch, and after five minutes the view ends" { provide { parts.text.Shaper.Fixed } {
+    let d = paper()
+    view(mut d, 0, [post_at(9)])
+    view(mut d, 20_000, [post_at(9)], 20_000)
+    // Somebody is back after 40 seconds: those between do not count.
+    view(mut d, 20_000, [post_at(9)])
+    view(mut d, 5000, [post_at(9)], 5000)
+    view(mut d, 255_000, [post_at(9)], 260_000)
+    d.wait(5000)
+    assert told_views(mut d) == [heard_post(9, 300_000, 30_000, 500, 1000)]
+    // It is still there. Only a touch begins a new view.
+    view(mut d, 60_000, [post_at(9)], 325_000)
+    view(mut d, 1000, [post_at(9)])
+    view(mut d, 1000, [post_at(9)], 1000, false)
+    assert told_views(mut d) == [heard_post(9, 1000, 1000, 500, 1000)]
+    // While somebody is there one view follows the other.
+    view(mut d, 0, [post_at(9)])
+    for _ in 0..31 { view(mut d, 10_000, [post_at(9)]) }
+    view(mut d, 0, [], 0, false)
+    assert told_views(mut d) == [heard_post(9, 300_000, 300_000, 500, 1000)]
+    // One request at a time: the next one goes five seconds after the answer.
+    d.wait(5000)
+    assert told_views(mut d) == [heard_post(9, 10_000, 10_000, 500, 1000)]
+} }
+
+test "a post that was forwarded counts for its channel, and nothing else in a group" { provide { parts.text.Shaper.Fixed } {
+    let d = paper()
+    let fwd: tl.MessageFwdHeader = tl.MessageFwdHeader { from_id: .Some(.PeerChannel(tl.d.PeerChannel { channel_id: 700 })), date: 1, channel_post: .Some(5) }
+    d.s.accounts[0].data.add_newest(post(701, 21, tl.Opt.of(fwd)), false)
+    d.s.accounts[0].data.add_newest(post(701, 22), false)
+    view(mut d, 0, [post_at(21), post_at(22)], 0, true, TALK)
+    view(mut d, 1000, [], 0, false, TALK)
+    assert d.asked<tl.rpc.messages.ReportReadMetrics>() is .Some((_, q)) && q.peer is .InputPeerChannel(c) && c.channel_id == 700 && q.metrics[0].surface is .Some(s) && s.shown() == "group"
+    assert told_views(mut d) == [heard_post(5, 1000, 1000, 500, 1000)]
+} }
+
+test "when the server wants us to wait the views go again, and after another error they do not" { provide { parts.text.Shaper.Fixed } {
+    let d = paper()
+    view(mut d, 0, [post_at(9)])
+    view(mut d, 1000, [], 0, false)
+    assert d.refuse<tl.rpc.messages.ReportReadMetrics>(420, "FLOOD_WAIT_30")
+    view(mut d, 0, [post_at(8)])
+    view(mut d, 1000, [], 0, false)
+    d.wait(28_999)
+    assert d.asked<tl.rpc.messages.ReportReadMetrics>() is .None
+    d.wait(1)
+    assert d.asked<tl.rpc.messages.ReportReadMetrics>() is .Some((_, q)) && [x.msg_id for x in q.metrics] == [9, 8]
+    assert d.refuse<tl.rpc.messages.ReportReadMetrics>(400, "PEER_ID_INVALID")
+    d.wait(60_000)
+    assert d.asked<tl.rpc.messages.ReportReadMetrics>() is .None
+} }
+
+test "a server in trouble gets the views only once" { provide { parts.text.Shaper.Fixed } {
+    let d = paper()
+    view(mut d, 0, [post_at(9)])
+    view(mut d, 1000, [], 0, false)
+    let .Some((ticket, _)) = d.asked<tl.rpc.messages.ReportReadMetrics>() else { assert false }
+    let .Some(k) = d.s.out.effects.find_index({ e => match e { .Ask(a) => a.ticket == ticket, _ => false } }) else { assert false }
+    let .Ask(a) = d.s.out.effects[k] else { assert false }
+    let desk = net.Desk.new(2)
+    desk.send(1, a.call.clone(), a.dc, 0, a.hears)
+    let _ = desk.take()
+    // The desk does not keep it for later.
+    desk.answer(1, net.Answer.failed(500, "INTERNAL").body.clone(), 0)
+    let said = desk.take()
+    assert said.len() == 1 && said[0] is .Answer { id, .. } && id == 1 && desk.next_timer() == 0
+    assert d.refuse<tl.rpc.messages.ReportReadMetrics>(500, "INTERNAL")
+    d.wait(60_000)
+    assert d.asked<tl.rpc.messages.ReportReadMetrics>() is .None && d.s.accounts[0].data.views.waiting.is_empty()
+} }
+
+test "a hundred at once, and nothing that is older than an hour" { provide { parts.text.Shaper.Fixed } {
+    let d = paper()
+    for i in 0i64..120 {
+        view(mut d, 0, [post_at(1 + i % 2)])
+        view(mut d, 300, [post_at(2 - i % 2)])
+        view(mut d, 300, [])
+    }
+    view(mut d, 0, [], 0, false)
+    let n: u64 = 0
+    for _ in 0..4 {
+        let some = told_views(mut d).len()
+        assert some <= 100
+        n += some
+        d.wait(5000)
+    }
+    assert n >= 120 && d.s.accounts[0].data.views.waiting.is_empty() && d.s.accounts[0].data.views.sent.is_empty()
+    // Without a connection it waits, but not longer than an hour.
+    view(mut d, 0, [post_at(9)])
+    view(mut d, 1000, [], 0, false)
+    assert d.asked<tl.rpc.messages.ReportReadMetrics>() is .Some(_)
+    d.s.out.date += 3600
+    d.wait(3_600_000)
+    assert d.asked<tl.rpc.messages.ReportReadMetrics>() is .None && d.s.accounts[0].data.views.sent.is_empty()
+} }
+
+test "the end of the program sends what is open" { provide { parts.text.Shaper.Fixed } {
+    let d = paper()
+    view(mut d, 0, [post_at(9)])
+    d.wait(1000)
+    d.s.out.is_over = true
+    d.s.accounts[0].data.part(mut d.s.out)
+    assert d.s.accounts[0].data.owes(d.s.out)
+    assert told_views(mut d) == [heard_post(9, 1000, 1000, 500, 1000)] && !d.s.accounts[0].data.owes(d.s.out)
+} }

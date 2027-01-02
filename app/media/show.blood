@@ -1,0 +1,431 @@
+/// The thread that shows pictures when their time has come and keeps them with the sound: `VideoTrack`, `AudioTrack` and
+/// the clock of `Player`. `turn` does everything and takes the time from outside, so a test needs no thread.
+namespace media
+
+/// `kBufferFor`: when nothing was left, it goes on with so much.
+const BUFFER_US: i64 = 3_000_000
+/// `kCheckPlaybackPositionTimeout`
+const CHECK_NS: u64 = 100_000_000
+/// Pictures that are ready before their time.
+const READY: u64 = 3
+/// `kSkipInvalidDataPackets`
+const BAD_PACKETS: u64 = 10
+
+/// A picture for the window. `Surface.free` when the window has it.
+@derive(Copy) pub struct Shot { pub surface: native.media.Surface, pub at_ms: i64 }
+
+pub enum Told {
+    Opened(About)
+    Shown(Shot)
+    /// Up to where it was heard or seen, and up to where it is loaded.
+    At { ms: i64, till_ms: i64 }
+    /// It has to load first, or it goes on.
+    Waits(bool)
+    /// All of it was seen and heard.
+    Over
+    Broken
+}
+
+@derive(Copy) struct Ready { at_us: i64, frame: native.media.Frame, surface: native.media.Surface }
+
+@derive(Copy) enum Item { Packet(native.media.Packet), Again { shift_us: i64 }, End }
+fn Item.free(i: Item) needs { native.media.Sys } { if i is .Packet(p) { p.free() } }
+
+@derive(Copy) enum Next { Frame { frame: native.media.Frame, at_us: i64 }, Empty, Done, Broken }
+
+/// A track that is decoded here, one frame after the other: `Stream` with `ReadNextFrame`.
+struct Reel {
+    track: Track
+    items: std.VecDeque<Item> = std.VecDeque.new<Item>()
+    /// The turn of the file that the decoder is in begins here.
+    shift_us: i64 = 0
+    /// The next turn. The decoder gives the last pictures of this one first.
+    next_shift: Option<i64> = .None
+    bad: u64 = 0
+    /// The last frame before the place where it begins. It is the first one if no other comes. After a step back it is the second one.
+    kept: Option<Next> = .None
+    has_first: bool = false
+    /// Nothing comes any more.
+    is_done: bool = false
+}
+
+fn Reel.free(mut r: Reel) needs { native.media.Sys } {
+    while r.items.pop_front() is .Some(i) { i.free() }
+    if r.kept is .Some(.Frame { frame, .. }) { frame.free() }
+}
+
+/// `FramePts` and `currentFramePosition`
+fn Reel.place(r: Reel, i: native.media.FrameInfo) -> i64 needs { native.media.Sys } {
+    let pts = if i.best_effort != native.media.NO_PTS { i.best_effort } else if i.pts != native.media.NO_PTS { i.pts } else { i.packet_dts }
+    let at = std.num.max(micros(pts, r.track.base), 0)
+    r.shift_us + if r.track.duration_us > 0 { std.num.min(at, r.track.duration_us - 1) } else { at }
+}
+
+fn Reel.next(mut r: Reel) -> Next needs { native.media.Sys } {
+    if r.has_first { if std.mem.take(mut r.kept) is .Some(x) { return x } }
+    if r.is_done { return .Done }
+    loop {
+        match try r.track.decoder.receive() {
+            .Ok(frame) => return .Frame { frame, at_us: r.place(frame.info) },
+            .Err(native.media.MediaError { code }) => {
+                if code == native.media.END {
+                    if std.mem.take(mut r.next_shift) is .Some(x) {
+                        r.track.decoder.flush()
+                        r.shift_us = x
+                        continue
+                    }
+                    r.is_done = true
+                    return .Done
+                }
+                if code != native.media.AGAIN { return .Broken }
+            },
+        }
+        let sent: Result<(), native.media.MediaError> = .Ok(())
+        match r.items.pop_front() {
+            .None => return .Empty,
+            .Some(.Packet(p)) => {
+                sent = try r.track.decoder.send(p)
+                p.free()
+            },
+            .Some(.Again { shift_us }) => {
+                r.next_shift = .Some(shift_us)
+                sent = try r.track.decoder.finish()
+            },
+            .Some(.End) => sent = try r.track.decoder.finish(),
+        }
+        if sent is .Err(e) {
+            // One bad packet does not end a video.
+            r.bad += 1
+            if e.code != native.media.INVALID_DATA || r.bad >= BAD_PACKETS { return .Broken }
+        } else { r.bad = 0 }
+    }
+}
+
+/// `tryReadFirstFrame`: a seek ends at a key frame before the place, so what comes before `from_us` is skipped. With `is_before` the
+/// last one of these is the first.
+fn Reel.first(mut r: Reel, from_us: i64, is_before: bool = false) -> Next needs { native.media.Sys } {
+    loop {
+        let x = r.next()
+        match x {
+            .Frame { at_us, .. } => {
+                let old = std.mem.replace(mut r.kept, .None)
+                if at_us >= from_us && is_before && old is .Some(k) {
+                    r.has_first = true
+                    r.kept = .Some(x)
+                    return k
+                }
+                if old is .Some(.Frame { frame, .. }) { frame.free() }
+                if at_us >= from_us {
+                    r.has_first = true
+                    return x
+                }
+                r.kept = .Some(x)
+            },
+            .Done => {
+                let .Some(k) = std.mem.take(mut r.kept) else { return .Broken }
+                r.has_first = true
+                return k
+            },
+            _ => return x,
+        }
+    }
+}
+
+struct Film {
+    reel: Reel
+    presenter: native.media.Presenter
+    ready: Vec<Ready> = []
+    /// What the window shows, for another size.
+    last: Option<Ready> = .None
+}
+
+struct Tone { reel: Reel, voice: Vec<Voice> = [] }
+
+/// `film` and `tone` have one element, or none if the file has no such track.
+struct Showing {
+    from_us: i64
+    /// It begins with the last picture before `from_us`.
+    is_before: bool = false
+    speed: f64
+    volume: f32
+    width: i32 = 0
+    height: i32 = 0
+    about: About = About {}
+    film: Vec<Film> = []
+    tone: Vec<Tone> = []
+    is_open: bool = false
+    has_begun: bool = false
+    is_paused: bool = false
+    is_waiting: bool = false
+    /// The file is read to its end.
+    has_all: bool = false
+    is_over: bool = false
+    is_broken: bool = false
+    /// Up to where pictures and sound are read.
+    till: [i64; 2] = [std.i64.MAX, std.i64.MAX]
+    /// The clock: what time it was at `since`. It moves while `is_running`.
+    at_us: i64
+    since: u64 = 0
+    is_running: bool = false
+    /// When the sound was asked for the time.
+    checked: u64 = 0
+    told_at: i64 = -1
+    told_till: i64 = -1
+    out: Vec<Told> = []
+}
+
+fn Showing.new(from_ms: i64, speed: f64, volume: f32, is_paused: bool) -> Showing {
+    Showing { from_us: from_ms * 1000, at_us: from_ms * 1000, speed, volume, is_paused }
+}
+
+fn Showing.free(mut s: Showing) needs { native.media.Sys, native.audio.Sys } {
+    for f in mut s.film {
+        f.reel.free()
+        for r in f.ready { r.free() }
+        if f.last is .Some(r) { r.frame.free() }
+        f.presenter.free()
+        f.reel.track.decoder.free()
+    }
+    for t in mut s.tone {
+        t.reel.free()
+        if t.voice.is_empty() { t.reel.track.decoder.free() }
+        for v in mut t.voice { v.free() }
+    }
+    for x in s.out { if x is .Shown(shot) { shot.surface.free() } }
+    s.film.clear()
+    s.tone.clear()
+    s.out.clear()
+}
+fn Ready.free(r: Ready) needs { native.media.Sys } {
+    r.frame.free()
+    r.surface.free()
+}
+
+/// The time that is played at `now`.
+fn Showing.clock(s: Showing, now: u64) -> i64 {
+    if !s.is_running || now <= s.since { return s.at_us }
+    s.at_us + ((now - s.since).to_f64() / 1000.0 * s.speed).to_i64()
+}
+
+fn Showing.hear(mut s: Showing, move x: Said, now: u64) needs { native.media.Sys, native.audio.Sys } {
+    match x {
+        .Opened { film, sound, size } => {
+            s.about = size
+            s.is_open = true
+            if film is .Some(track) {
+                s.film.push(Film { reel: Reel { track }, presenter: native.media.Presenter.new() })
+                s.till[0] = 0
+            }
+            if sound is .Some(track) {
+                s.tone.push(Tone { reel: Reel { track } })
+                s.till[1] = 0
+            }
+            s.out.push(.Opened(size))
+        },
+        .Packet { is_sound, packet, till_us } => {
+            s.till[if is_sound { 1 } else { 0 }] = till_us
+            if (if is_sound { s.tone.is_empty() } else { s.film.is_empty() }) { packet.free() } else if is_sound {
+                for t in mut s.tone { if t.voice.is_empty() { t.reel.items.push_back(.Packet(packet)) } else { t.voice[0].sound.feed(packet) } }
+            } else { for f in mut s.film { f.reel.items.push_back(.Packet(packet)) } }
+        },
+        .Again { shift_us } => for f in mut s.film { f.reel.items.push_back(.Again { shift_us }) },
+        .End => {
+            s.has_all = true
+            for f in mut s.film { f.reel.items.push_back(.End) }
+            for t in mut s.tone { if t.voice.is_empty() { t.reel.items.push_back(.End) } else { t.voice[0].sound.feed_end() } }
+        },
+        .Broken => s.is_broken = true,
+        .Play => s.is_paused = false,
+        .Pause => s.is_paused = true,
+        .Speed(x) => {
+            s.at_us = s.clock(now)
+            s.since = now
+            s.speed = x
+            for t in mut s.tone { for v in mut t.voice { v.set_speed(x) } }
+        },
+        .Volume(x) => {
+            s.volume = x
+            for t in s.tone { for v in t.voice { v.source.gain(x) } }
+        },
+        .Fit { width, height } => {
+            if (s.width, s.height) == (width, height) { return }
+            s.width = width
+            s.height = height
+            // Nothing else comes while it stands still.
+            if s.is_running { return }
+            let (w, h) = s.fit()
+            for f in s.film { if f.last is .Some(r) { if (try f.presenter.run(r.frame, w, h, s.about.rotation)) is .Ok(surface) { s.out.push(.Shown(Shot { surface, at_ms: r.at_us / 1000 })) } } }
+        },
+    }
+}
+
+/// Never larger than the video itself.
+fn Showing.fit(s: Showing) -> (i32, i32) {
+    let a = s.about
+    if s.width <= 0 || s.height <= 0 || s.width >= a.width || s.height >= a.height { (a.width, a.height) } else { (s.width, s.height) }
+}
+
+/// Decodes what is wanted soon, shows what is due, and says after how many nanoseconds to come again. Nothing if only
+/// a message changes something.
+fn Showing.turn(mut s: Showing, now: u64) -> Option<u64> needs { native.media.Sys, native.audio.Sys } {
+    if s.is_broken && !s.is_over {
+        s.is_over = true
+        s.run(false, now)
+        s.out.push(.Broken)
+    }
+    if s.is_over || !s.is_open { return .None }
+    let c = s.clock(now)
+    let is_behind = s.decode(c)
+    s.listen()
+    if s.is_broken { return s.turn(now) }
+    if !s.has_begun {
+        if s.film.any({ f => !f.reel.has_first }) || s.tone.any({ t => !t.reel.has_first }) { return .None }
+        s.has_begun = true
+        // The first of both, when pictures and sound do not begin together.
+        let at = std.i64.MAX
+        for f in s.film { for r in f.ready { at = std.num.min(at, r.at_us) } }
+        for t in s.tone { for v in t.voice { at = std.num.min(at, v.heard_us()) } }
+        if at != std.i64.MAX { s.at_us = at }
+        s.out.push(.Waits(false))
+        s.present(s.at_us)
+        // To decode the first ones took a while, and the clock starts after that.
+        return .Some(0)
+    }
+    let is_empty = s.film.any({ f => f.ready.is_empty() && !f.reel.is_done }) || s.tone.any({ t => t.voice.any({ v => v.is_dry() && !v.is_read }) })
+    if s.is_waiting != (if s.is_waiting { !s.has_enough() } else { is_empty && !s.has_enough() }) {
+        s.is_waiting = !s.is_waiting
+        s.out.push(.Waits(s.is_waiting))
+    }
+    s.run(!s.is_paused && !s.is_waiting, now)
+    s.check(now)
+    s.present(s.clock(now))
+    s.tell(now)
+    if s.film.all({ f => f.reel.is_done && f.ready.is_empty() }) && s.tone.all({ t => t.voice.all({ v => v.is_over() }) }) {
+        s.run(false, now)
+        s.is_over = true
+        s.out.push(.Over)
+        return .None
+    }
+    if !s.is_running { return .None }
+    if is_behind { return .Some(0) }
+    let wait = CHECK_NS
+    for f in s.film { if !f.ready.is_empty() { wait = std.num.min(wait, (std.num.max(f.ready[0].at_us - s.clock(now), 0).to_f64() * 1000.0 / s.speed).to_u64()) } }
+    .Some(std.num.max(wait, 1_000_000))
+}
+
+/// `bothReceivedEnough`
+fn Showing.has_enough(s: Showing) -> bool {
+    if s.has_all { return true }
+    let ends = [match s.film.get_view(0) { .Some(f) => f.reel.track.duration_us, .None => 0i64 }, match s.tone.get_view(0) { .Some(t) => t.reel.track.duration_us, .None => 0i64 }]
+    for i in 0..2 { if s.till[i] < s.at_us + BUFFER_US && (ends[i] == 0 || s.till[i] < ends[i]) { return false } }
+    true
+}
+
+/// Starts or stops the clock and the sound.
+fn Showing.run(mut s: Showing, on: bool, now: u64) needs { native.audio.Sys } {
+    if on == s.is_running { return }
+    if on {
+        s.since = now
+        s.checked = 0
+    } else {
+        s.at_us = s.clock(now)
+        for t in mut s.tone { for v in mut t.voice { v.pause() } }
+    }
+    s.is_running = on
+}
+
+/// The sound says what time it is, as long as there is some. Without it the clock goes on alone.
+fn Showing.check(mut s: Showing, now: u64) needs { native.audio.Sys } {
+    if !s.is_running { return }
+    let c = s.clock(now)
+    for t in mut s.tone { for v in mut t.voice {
+        if v.is_dry() { continue }
+        // Sound that begins later than the pictures.
+        if !v.is_on && v.from.to_i64() * 1000000 / RATE > c { continue }
+        v.play()
+        if now < s.checked + CHECK_NS && s.checked != 0 { continue }
+        s.checked = now
+        s.at_us = v.heard_us()
+        s.since = now
+    } }
+}
+
+/// Keeps some pictures ready. True if it is so late that it left out pictures and is not done.
+fn Showing.decode(mut s: Showing, c: i64) -> bool needs { native.media.Sys } {
+    let (w, h) = s.fit()
+    let left_out: u64 = 0
+    for f in mut s.film { while f.ready.len() < READY {
+        match if f.reel.has_first { f.reel.next() } else { f.reel.first(s.from_us, s.is_before) } {
+            .Frame { frame, at_us } => {
+                // Nobody would see it. But something has to be seen when the machine is always too slow.
+                if s.is_running && f.ready.is_empty() && at_us + 100000 < c && left_out < 12 {
+                    left_out += 1
+                    frame.free()
+                    continue
+                }
+                let surface = f.presenter.run(frame, w, h, s.about.rotation) catch { native.media.MediaError { .. } => {
+                    frame.free()
+                    s.is_broken = true
+                    break
+                } }
+                f.ready.push(Ready { at_us, frame, surface })
+                if left_out > 0 { return true }
+            },
+            .Empty | .Done => break,
+            .Broken => {
+                s.is_broken = true
+                break
+            },
+        }
+    } }
+    false
+}
+
+/// Finds the first piece of the sound, and keeps two seconds in OpenAL.
+fn Showing.listen(mut s: Showing) needs { native.media.Sys, native.audio.Sys } {
+    for t in mut s.tone {
+        if t.voice.is_empty() {
+            let x = t.reel.first(s.from_us)
+            match x {
+                .Frame { frame, at_us } => {
+                    let v = Voice.new(t.reel.track.decoder, frame, t.reel.track.duration_us / 1000, at_us / 1000, s.speed, s.volume) catch { native.media.SoundFailed {} => {
+                        s.is_broken = true
+                        continue
+                    } }
+                    while t.reel.items.pop_front() is .Some(i) { match i {
+                        .Packet(p) => v.sound.feed(p),
+                        _ => v.sound.feed_end(),
+                    } }
+                    t.voice.push(move v)
+                },
+                .Empty => continue,
+                _ => {
+                    s.is_broken = true
+                    continue
+                },
+            }
+        }
+        t.voice[0].fill()
+    }
+}
+
+/// Shows the newest picture whose time has come. The first one is there before it plays.
+fn Showing.present(mut s: Showing, c: i64) needs { native.media.Sys } {
+    for f in mut s.film {
+        while f.ready.len() > 1 && f.ready[1].at_us <= c { if f.ready.try_remove(0) is .Some(r) { r.free() } }
+        if f.ready.is_empty() || (f.ready[0].at_us > c && f.last.is_some()) { continue }
+        if f.ready.try_remove(0) is .Some(r) {
+            if f.last is .Some(old) { old.frame.free() }
+            f.last = .Some(r)
+            s.out.push(.Shown(Shot { surface: r.surface, at_ms: r.at_us / 1000 }))
+        }
+    }
+}
+
+fn Showing.tell(mut s: Showing, now: u64) {
+    let (at, till) = (s.clock(now) / 1000, std.num.min(s.till[0], s.till[1]) / 1000)
+    if at / 100 == s.told_at / 100 && till / 1000 == s.told_till / 1000 { return }
+    s.told_at = at
+    s.told_till = till
+    s.out.push(.At { ms: at, till_ms: till })
+}

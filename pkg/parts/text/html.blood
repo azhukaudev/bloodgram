@@ -1,0 +1,516 @@
+/// Styled text for other programs and from them, as HTML.
+namespace parts.text
+
+/// The tags a mark becomes. The smaller `order` is around the others.
+priv struct Wrap { order: u64, open: str, close: str }
+
+priv fn Mark.wrap(m: Mark, text: str) -> Option<Wrap> {
+    let (order, name): (u64, str) = match m.kind {
+        .Quote { .. } => (0, "blockquote")
+        .Link => {
+            if !m.sent() || m.data.starts_with("#") || m.says_itself(text) { return .None }
+            let mail = !m.data.contains(":") && opening(m.data) == m.data
+            let address = html.escape_attr(m.data)
+            return .Some(Wrap { order: 1, open: "<a href=\"${if mail { "mailto:" } else { "" }}$address\">", close: "</a>" })
+        }
+        .Bold => (2, "b")
+        .Italic => (3, "i")
+        .Underline => (4, "u")
+        .Strike => (5, "s")
+        .Spoiler => (6, "tg-spoiler")
+        .Pre => (7, "pre")
+        .Code => (8, "code")
+        _ => return .None
+    }
+    .Some(Wrap { order, open: "<$name>", close: "</$name>" })
+}
+
+/// `TextWithTagsToHtml`. Nothing for a text without styles.
+fn html(t: Rich) -> str {
+    let wraps = [m.wrap(t.text) for m in t.marks]
+    if !wraps.any({ p => p.is_some() }) { return "" }
+    let out = "<html><head><meta charset=\"utf-8\"></head><body>"
+    let open: Vec<Wrap> = []
+    for p in strips(t) {
+        let next: Vec<Wrap> = []
+        for k in p.on { if wraps[k] is .Some(w) { next.push(w.clone()) } }
+        next.sort_by_key({ x => x.order })
+        // Nothing but a quote goes around code.
+        if next.any({ x => x.order >= 7 }) { next.retain({ x => x.order == 0 || x.order >= 7 }) }
+        turn(mut out, open, next)
+        let escaped = html.escape_text(t.text[p.from..p.to].clone())
+        out.push(if next.any({ x => x.order == 7 }) { escaped } else { escaped.replace("\n", "<br>") })
+        open = move next
+    }
+    turn(mut out, open, [])
+    out.push("</body></html>")
+    out
+}
+
+/// Closes and opens what differs.
+priv fn turn(mut out: str, was: [Wrap], next: [Wrap]) {
+    let same: u64 = 0
+    while same < was.len() && same < next.len() && was[same].open == next[same].open { same += 1 }
+    let i = was.len()
+    while i > same { i -= 1; out.push(was[i].close) }
+    for k in same..next.len() { out.push(next[k].open) }
+}
+
+// ---- the other way ----
+
+/// Styles as bits: 1 << the place in this list.
+priv const STYLED: [Kind; 8] = [.Bold, .Italic, .Underline, .Strike, .Spoiler, .Code, .Pre, .Quote { folded: false }]
+priv const BOLD: u32 = 1
+priv const ITALIC: u32 = 2
+priv const UNDERLINE: u32 = 4
+priv const STRIKE: u32 = 8
+priv const SPOILER: u32 = 16
+priv const CODE: u32 = 32
+priv const PRE_BIT: u32 = 64
+priv const QUOTE_BIT: u32 = 128
+
+/// What a rule of CSS turns on and off.
+@derive(Copy, Eq)
+priv struct Change { on: u32 = 0, off: u32 = 0 }
+priv fn both(a: Change, b: Change) -> Change { Change { on: a.on | b.on, off: a.off | b.off } }
+
+/// What lies on a piece of text.
+@derive(Eq)
+priv struct Style { bits: u32 = 0, link: str = "" }
+
+/// `from` is where the text begins that the address lies on. `near`: how many anchors are open up to the nearest one with an address, or 0.
+priv struct Anchor { href: str, near: u64, from: Option<u64> = .None }
+/// A longer address is no link: each word below it has its own copy until the words are joined.
+priv const LONGEST: u64 = 4096
+
+priv struct Element { name: str, bits: u32 }
+/// Elements that are not closed yet. `count` keeps a page with many wrong ends fast.
+priv struct Open { list: Vec<Element> = [], count: Map<str, u64> = Map.new() }
+
+priv fn Open.push(mut o: Open, name: str, bits: u32 = 0) {
+    o.count.insert(name.clone(), (o.count.lookup(name) ?? 0) + 1)
+    o.list.push(Element { name: name.clone(), bits })
+}
+/// Closes the last element of this name and all in it. Says what they had turned on.
+priv fn Open.close(mut o: Open, name: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if (o.count.lookup(name) ?? 0) == 0 { return out }
+    loop {
+        let e = o.list.pop() ?? break
+        o.count.insert(e.name.clone(), (o.count.lookup(e.name) ?? 1) - 1)
+        out.push(e.bits)
+        if e.name == name { break }
+    }
+    out
+}
+
+priv struct Reader {
+    rules: Map<str, Change>
+    text: str = ""
+    runs: Runs = Runs {}
+    /// How often each style is on.
+    count: [u32; 8] = [0; 8]
+    anchors: Vec<Anchor> = []
+    styled: Open = Open {}
+    hidden: Open = Open {}
+    /// A space that counts only if more text follows in the line.
+    space: Option<Style> = .None
+    /// The style of the last piece, unless that was a bare line.
+    last: Option<Style> = .None
+    /// Lines at the end that only come from the ends of blocks.
+    extra: u64 = 0
+}
+
+/// `TextWithTagsFromHtml` with the styles a message can have.
+fn from_html(source: str) -> Rich {
+    let r = Reader { rules: rules_of(source) }
+    let at: u64 = 0
+    while at < source.len() {
+        let next = source.find_from("<", at) ?? source.len()
+        r.words(source[at..next])
+        if next == source.len() { break }
+        let rest: view str = source[next..]
+        if rest.starts_with("<!--") {
+            at = (source.find_from("-->", next + 4) ?? break) + 3
+            continue
+        }
+        if rest.starts_with("<!") || rest.starts_with("<?") {
+            at = (tag_end(source, next + 2) ?? break) + 1
+            continue
+        }
+        let closing = rest.starts_with("</")
+        let from = next + if closing { 2 } else { 1 }
+        let name_end = from
+        while name_end < source.len() && (std.text.is_ascii_alnum(source.byte(name_end)) || source.byte(name_end) == '-') { name_end += 1 }
+        if name_end == from || !std.text.is_ascii_alpha(source.byte(from)) {
+            r.words("<")
+            at = next + 1
+            continue
+        }
+        let .Some(end) = tag_end(source, from) else { r.words(rest); break }
+        let inside = source[name_end..end].trim()
+        let attributes = if closing { [] } else { attributes_of(inside) }
+        r.tag(std.text.ascii_lower_str(source[from..name_end].clone()), attributes, closing, inside.ends_with("/"))
+        at = end + 1
+    }
+    let end = r.text.len() - r.extra
+    for i in 0..r.runs.marks.len() { r.runs.marks[i].to = std.num.min(r.runs.marks[i].to, end) }
+    Rich { text: r.text[0..end].clone(), marks: Runs.done(std.mem.take(mut r.runs)) }
+}
+
+/// The `>` of a tag, not one in quotes.
+priv fn tag_end(s: str, from: u64) -> Option<u64> {
+    let quote: u8 = 0
+    for i in from..s.len() {
+        let b = s.byte(i)
+        if quote != 0 { if b == quote { quote = 0 } } else if b == '"' || b == '\'' { quote = b } else if b == '>' { return .Some(i) }
+    }
+    .None
+}
+
+priv struct Attribute { name: str, value: str }
+
+priv fn attributes_of(s: str) -> Vec<Attribute> {
+    let out: Vec<Attribute> = []
+    let i: u64 = 0
+    loop {
+        while i < s.len() && (std.text.is_ascii_space(s.byte(i)) || s.byte(i) == '/') { i += 1 }
+        if i >= s.len() { break out }
+        let from = i
+        i += 1
+        while i < s.len() && !std.text.is_ascii_space(s.byte(i)) && !(s.byte(i) is '=' | '/') { i += 1 }
+        let name = std.text.ascii_lower_str(s[from..i].clone())
+        while i < s.len() && std.text.is_ascii_space(s.byte(i)) { i += 1 }
+        let value = ""
+        if i < s.len() && s.byte(i) == '=' {
+            i += 1
+            while i < s.len() && std.text.is_ascii_space(s.byte(i)) { i += 1 }
+            let start = i
+            if i < s.len() && (s.byte(i) is '"' | '\'') {
+                let quote = s.byte(i)
+                start = i + 1
+                i = start
+                while i < s.len() && s.byte(i) != quote { i += 1 }
+            } else {
+                while i < s.len() && !std.text.is_ascii_space(s.byte(i)) { i += 1 }
+            }
+            value = html.decode_entities_in(s[start..i].clone(), .Attribute)
+            if i < s.len() && (s.byte(i) is '"' | '\'') { i += 1 }
+        }
+        out.push(Attribute { name, value })
+    }
+}
+
+priv fn value_of(all: [Attribute], name: str) -> Option<str> {
+    for a in all { if a.name == name { return .Some(a.value.clone()) } }
+    .None
+}
+
+/// `ActiveTagId`: in a block of code there is nothing else, and in code only a quote around it.
+priv fn Reader.style(r: Reader) -> Style {
+    let bits: u32 = 0
+    for i in 0..STYLED.len() { if r.count[i] > 0 { bits |= 1 << i.to_u32() } }
+    if bits & PRE_BIT != 0 { return Style { bits: PRE_BIT } }
+    if bits & CODE != 0 { return Style { bits: bits & (CODE | QUOTE_BIT) } }
+    let near = r.near()
+    Style { bits, link: if near > 0 { r.anchors[near - 1].href.clone() } else { "" } }
+}
+/// A page can have any number of them open, so nobody walks through them.
+priv fn Reader.near(r: Reader) -> u64 { if r.anchors.is_empty() { 0 } else { r.anchors[r.anchors.len() - 1].near } }
+priv fn Reader.open_anchor(mut r: Reader, href: str) {
+    let near = if href.is_empty() { r.near() } else { r.anchors.len() + 1 }
+    r.anchors.push(Anchor { href: href.clone(), near })
+}
+
+priv fn Reader.count_on(mut r: Reader, bits: u32, closing: bool = false) {
+    for i in 0..STYLED.len() {
+        if bits & (1 << i.to_u32()) == 0 { continue }
+        if !closing { r.count[i] += 1 } else if r.count[i] > 0 { r.count[i] -= 1 }
+    }
+}
+
+priv fn Reader.put(mut r: Reader, text: str, style: Style) {
+    if text.is_empty() { return }
+    let from = r.text.len()
+    let last = r.anchors.len()
+    if last > 0 && !style.link.is_empty() && r.anchors[last - 1].from is .None && r.anchors[last - 1].href == style.link {
+        r.anchors[last - 1].from = .Some(from)
+    }
+    r.text.push(text)
+    for i in 0..STYLED.len() { if style.bits & (1 << i.to_u32()) != 0 { r.runs.put(from, r.text.len(), STYLED[i]) } }
+    if !style.link.is_empty() { r.runs.put(from, r.text.len(), .Link, style.link) }
+    r.last = .Some(style.clone())
+    r.extra = 0
+}
+
+/// `AppendText`: outside of a block of code, spaces and lines are one space.
+priv fn Reader.words(mut r: Reader, source: str) {
+    if source.is_empty() || !r.hidden.list.is_empty() { return }
+    let text = html.decode_entities(source).replace("\r\n", "\n").replace("\r", "\n")
+    let style = r.style()
+    if style.bits & PRE_BIT != 0 {
+        r.space = .None
+        r.put(text, style)
+        return
+    }
+    let at: u64 = 0
+    while at < text.len() {
+        let from = at
+        while at < text.len() && !joins(text.byte(at)) { at += 1 }
+        if at > from {
+            if r.space is .Some(s) && !r.at_line_start() { r.put(" ", s) }
+            r.space = .None
+            r.put(text[from..at], style)
+        }
+        if at == text.len() { break }
+        while at < text.len() && joins(text.byte(at)) { at += 1 }
+        if !r.at_line_start() { r.space = .Some(style.clone()) }
+    }
+}
+priv fn joins(b: u8) -> bool { b is ' ' | '\t' | '\n' | '\r' | 12 }
+priv fn Reader.at_line_start(r: Reader) -> bool { r.text.is_empty() || r.text.ends_with("\n") }
+
+priv fn Reader.block(r: Reader) -> u32 { r.style().bits & if r.count[6] > 0 { PRE_BIT } else { QUOTE_BIT } }
+
+/// The line that a block begins and ends with, if there is none yet.
+priv fn Reader.new_line(mut r: Reader) {
+    r.space = .None
+    if r.at_line_start() { return }
+    let block = r.block()
+    let extra = r.extra
+    // Without its mark the line would cut a quote in two.
+    if block != 0 { r.put("\n", Style { bits: block }) } else { r.text.push("\n"); r.last = .None }
+    r.extra = extra + 1
+}
+
+/// `ProcessTag`
+priv fn Reader.tag(mut r: Reader, name: str, attributes: [Attribute], closing: bool, closed: bool) {
+    let void = is_void(name)
+    if !r.hidden.list.is_empty() {
+        if closing { let _ = r.hidden.close(name) } else if !closed && !void { r.hidden.push(name) }
+        return
+    }
+    if !closing && !closed && !void && (is_hidden(name) || hides(attributes)) { r.hidden.push(name); return }
+    if !closing && name == "br" {
+        // Safari and Chrome end a copy with one of these.
+        if (value_of(attributes, "class") ?? "").split(" ").contains("Apple-interchange-newline") { r.new_line(); return }
+        r.space = .None
+        r.put("\n", r.style())
+        return
+    }
+    if name == "a" && !closed {
+        if closing { r.close_anchor() } else { r.open_anchor(good_address(attributes)) }
+        return
+    }
+    let boundary = is_block(name)
+    if boundary && !closing { r.new_line() }
+    let (own, code) = bits_of(name)
+    if code && !closed {
+        let was = r.block()
+        r.count_on(own, closing)
+        if closing && was != 0 && r.block() != was { r.unmark_line(was) }
+    }
+    if !void {
+        if closing {
+            for bits in r.styled.close(name) { r.count_on(bits, true) }
+        } else if !closed {
+            let c = r.change_of(attributes)
+            if !code { c.on |= own }
+            let bits = c.on & ~c.off
+            r.count_on(bits)
+            r.styled.push(name, bits)
+        }
+    }
+    if boundary && closing { r.new_line() }
+}
+
+/// The line at the end of a block is not a part of it.
+priv fn Reader.unmark_line(mut r: Reader, block: u32) {
+    if r.last != .Some(Style { bits: block }) || !r.text.ends_with("\n") { return }
+    let kind: Kind = if block == PRE_BIT { .Pre } else { .Quote { folded: false } }
+    let i = r.runs.last[kind.slot() ?? return]
+    r.runs.marks[i].to -= 1
+    r.last = .None
+}
+
+/// `RemoveRedundantAnchorLink`: a link whose text is the address needs no mark.
+priv fn Reader.close_anchor(mut r: Reader) {
+    let a = r.anchors.pop() ?? return
+    let from = a.from ?? return
+    // `opening` makes no text much shorter, and there may be a whole page below each of many links.
+    if r.text.len() - from > a.href.len() * 4 { return }
+    if opening(r.text[from..].clone()) != a.href { return }
+    let i = r.runs.marks.len()
+    while i > 0 {
+        i -= 1
+        if r.runs.marks[i].kind != .Link { continue }
+        if r.runs.marks[i].to <= from { break }
+        if r.runs.marks[i].data == a.href { r.runs.marks[i].to = std.num.max(r.runs.marks[i].from, from) }
+    }
+    if r.space is .Some(s) && s.link == a.href { r.space = .Some(Style { bits: s.bits }) }
+}
+
+/// `ValidatedHref`
+priv fn good_address(attributes: [Attribute]) -> str {
+    let href = (value_of(attributes, "href") ?? "").trim().clone()
+    if href.len() > LONGEST { return "" }
+    let end = href.find("://") ?? return ""
+    match std.text.ascii_lower_str(href[0..end].clone()) {
+        "http" | "https" | "tg" | "ton" | "tonsite" => href
+        _ => ""
+    }
+}
+
+/// The styles of an element, and whether it holds code or a quote.
+priv fn bits_of(name: str) -> (u32, bool) {
+    match name {
+        "b" | "strong" => (BOLD, false)
+        "i" | "em" => (ITALIC, false)
+        "u" => (UNDERLINE, false)
+        "s" | "strike" | "del" => (STRIKE, false)
+        "tg-spoiler" => (SPOILER, false)
+        "code" => (CODE, true)
+        "pre" => (PRE_BIT, true)
+        "blockquote" => (QUOTE_BIT, true)
+        _ => (0, false)
+    }
+}
+priv fn is_void(name: str) -> bool {
+    match name {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr" => true
+        _ => false
+    }
+}
+priv fn is_hidden(name: str) -> bool {
+    match name {
+        "button" | "head" | "noscript" | "script" | "select" | "style" | "svg" | "template" | "textarea" | "title" => true
+        _ => false
+    }
+}
+priv fn is_block(name: str) -> bool {
+    match name {
+        "address" | "article" | "aside" | "blockquote" | "dd" | "div" | "dl" | "dt" | "footer" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => true
+        "header" | "li" | "main" | "ol" | "p" | "pre" | "section" | "table" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" | "ul" => true
+        _ => false
+    }
+}
+priv fn hides(attributes: [Attribute]) -> bool {
+    for a in attributes {
+        match a.name {
+            "hidden" => return true
+            "aria-hidden" => if std.text.ascii_lower_str(a.value).trim() == "true" { return true }
+            "style" => {
+                let s = std.text.join(std.text.split_whitespace(std.text.ascii_lower_str(a.value)), "")
+                if s.contains("display:none") || s.contains("visibility:hidden") { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `StyleDeltaFromAttributes`
+priv fn Reader.change_of(r: Reader, attributes: [Attribute]) -> Change {
+    let out = Change {}
+    for a in attributes {
+        match a.name {
+            "style" => out = both(out, change_from(a.value))
+            "class" => for name in std.text.split_whitespace(a.value) {
+                if name == "tg-spoiler" { out.on |= SPOILER }
+                if r.rules.lookup(name) is .Some(c) { out = both(out, c) }
+            }
+            // Telegram Web
+            "data-entity-type" => if a.value == "MessageEntitySpoiler" { out.on |= SPOILER }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `StyleDeltaFromDeclarations`. Of two declarations of one name the last counts.
+priv fn change_from(css: str) -> Change {
+    let weight = ""
+    let slant = ""
+    let lines = ["", ""]
+    for d in declarations(std.text.ascii_lower_str(css)) {
+        let colon = d.find(":") ?? continue
+        let value = d[colon + 1..].trim().clone()
+        if value.ends_with("!important") { value = value[0..value.len() - 10].trim().clone() }
+        match d[0..colon].trim() {
+            "font-weight" => weight = value
+            "font-style" => slant = value
+            "text-decoration" => lines[0] = value
+            "text-decoration-line" => lines[1] = value
+            _ => {}
+        }
+    }
+    let out = Change {}
+    match weight {
+        "bold" | "bolder" => out.on |= BOLD
+        "normal" | "lighter" => out.off |= BOLD
+        _ => if (try std.num.parse_i64(weight)).ok() is .Some(n) { if n >= 600 { out.on |= BOLD } else { out.off |= BOLD } }
+    }
+    match slant {
+        "italic" | "oblique" => out.on |= ITALIC
+        "normal" => out.off |= ITALIC
+        _ => {}
+    }
+    for l in lines {
+        if l.contains("underline") { out.on |= UNDERLINE }
+        if l.contains("line-through") { out.on |= STRIKE }
+        if l == "none" { out.off |= UNDERLINE | STRIKE }
+    }
+    out
+}
+
+/// Cut at each `;` that is not in quotes.
+priv fn declarations(css: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let quote: u8 = 0
+    let from: u64 = 0
+    for i in 0..css.len() {
+        let b = css.byte(i)
+        if quote != 0 { if b == quote { quote = 0 } } else if b == '"' || b == '\'' { quote = b } else if b == ';' {
+            out.push(css[from..i].clone())
+            from = i + 1
+        }
+    }
+    out.push(css[from..].clone())
+    out
+}
+
+/// `ParseStyleClasses`: the rules for classes in `<style>`. Programs of macOS write a copy like this.
+priv fn rules_of(source: str) -> Map<str, Change> {
+    let out: Map<str, Change> = Map.new()
+    let small = std.text.ascii_lower_str(source)
+    let at: u64 = 0
+    loop {
+        at = small.find_from("<style", at) ?? break
+        let from = (tag_end(source, at + 6) ?? break) + 1
+        let to = small.find_from("</style", from) ?? source.len()
+        at = to
+        while from < to {
+            let open = source.find_from("{", from) ?? break
+            if open >= to { break }
+            let close = std.num.min(source.find_from("}", open) ?? to, to)
+            let change = change_from(source[open + 1..close])
+            if change.on | change.off != 0 {
+                for selector in source[from..open].clone().split(",") {
+                    let name = class_name(selector.trim())
+                    if !name.is_empty() { out.insert(name.clone(), both(out.lookup(name) ?? Change {}, change)) }
+                }
+            }
+            from = close + 1
+        }
+    }
+    out
+}
+
+/// `span.s1` is for the class `s1`.
+priv fn class_name(selector: str) -> str {
+    let parts = selector.split(".")
+    if parts.len() < 2 { return "" }
+    let name = parts[parts.len() - 1].clone()
+    for c in name.chars() { if !(std.text.is_alphanumeric(c) || c == '-' || c == '_') { return "" } }
+    name
+}

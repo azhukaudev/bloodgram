@@ -1,0 +1,657 @@
+/// The threads of the sessions. Each has some workers with their connections, and sleeps in one wait for its sockets,
+/// its timers and its list of work.
+namespace mtp
+
+/// The token of the wake-up. Sockets count from 1.
+const WAKE: u64 = 0
+const READ_SIZE: u64 = 65536
+
+/// A socket. What it carries lies in layers: the tunnel through a proxy, then the disguise, then the packets of
+/// `tcp`, or the requests of the `Web` with the same link.
+linear struct Wire {
+    id: u64
+    worker: u64
+    link: u64
+    /// `.None` for a stream of a proxy of type "Web": the main thread carries it, see `WebProxy`.
+    fd: Option<std.os.Fd>
+    tunnel: Option<Tunnel>
+    tls: Option<TlsSocket>
+    tcp: Option<TcpConnection>
+    /// The number of this socket in its `Web`, 0 for `tcp`.
+    lane: u64
+    out: std.bytes.Bytes
+    sent: u64
+    /// Where to go if nobody answers here.
+    others: Vec<std.sys.SocketAddr>
+    is_open: bool
+    asks_to_write: bool
+}
+
+/// A connection over HTTP. It opens as many sockets as it needs, each to the first of `to` that answers.
+struct Web { worker: u64, link: u64, http: HttpConnection, to: Vec<std.sys.SocketAddr>, tunnel: Option<Tunnel> }
+
+/// Where a connection leads and how, without the proxy.
+struct Target { protocol: Protocol, ip: str, port: i32, secret: Vec<u8>, dc_id: i16, check_for_key: bool }
+
+/// A worker, and the number of its session.
+struct Desk { session: u64, worker: Worker }
+
+linear struct Crew {
+    place: u64
+    hub: Shared<Mutex<Hub>>
+    time: UnixTime
+    poller: std.sys.Poller
+    desks: Vec<Desk>
+    probes: Vec<Probe>
+    wires: Vec<Wire>
+    webs: Vec<Web>
+    namings: Vec<Naming>
+    lookups: Vec<Lookup>
+    /// Wakes this thread.
+    waker: std.sys.Waker
+    last_wire: u64
+    last_lookup: u64
+}
+
+fn must<T>(move r: Result<T, native.crypto.CryptoFailed>) -> T {
+    assert r.is_ok()
+    match move r { .Ok(x) => x, .Err(e) => must(.Err(e)) }
+}
+
+fn Crew.new(place: u64, move hub: Shared<Mutex<Hub>>, move time: UnixTime, move poller: std.sys.Poller, move waker: std.sys.Waker) -> Crew {
+    Crew {
+        place, hub: move hub, time: move time, poller: move poller, desks: [], probes: [], wires: Vec.new_linear<Wire>(), webs: [], namings: [],
+        lookups: Vec.new_linear<Lookup>(), waker: move waker, last_wire: WAKE, last_lookup: 0,
+    }
+}
+
+fn Crew.release(move c: Crew) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll } {
+    let Crew { hub, time, poller, wires, lookups, waker, .. } = move c
+    Vec.drain_with(move wires, { move w => Wire.close(move w) })
+    // Like Qt, waits until the system has its answers.
+    Vec.drain_with(move lookups, { move x => Lookup.join(move x) })
+    std.sys.Waker.release(move waker)
+    let _ = try std.sys.Poll.close(mut poller)
+    Shared.release_mutex(move hub)
+    UnixTime.release(move time)
+}
+
+fn Wire.close(move w: Wire) needs { std.sys.Net } {
+    let Wire { fd, .. } = move w
+    match move fd { .Some(x) => std.sys.Net.close_quiet(move x), .None => {} }
+}
+
+/// Runs until `Hub.closing`.
+fn Crew.run(mut c: Crew) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    let ready = Vec.with_capacity<std.sys.PollEvent>(16)
+    let scratch = std.bytes.Bytes.with_capacity(READ_SIZE)
+    while c.run_tasks() {
+        if c.run_timer() || c.write_all() { continue }
+        let next = c.next_timer()
+        let timeout: Option<u64> = if next == 0 { .None } else { .Some((next.to_u64() * 1_000_000).saturating_sub(std.sys.Clock.now())) }
+        let waited = try std.sys.Poll.wait(mut c.poller, mut ready, timeout)
+        assert waited.is_ok()
+        for e in ready { if e.token.raw != WAKE { c.socket_event(e, mut scratch) } }
+    }
+}
+
+/// Runs what others asked for, and what that asks for in turn. False if the thread has to end.
+fn Crew.run_tasks(mut c: Crew) -> bool needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    loop {
+        let place = c.place
+        let (tasks, closing) = Shared.with_mutex(c.hub, { mut h => (std.mem.replace(mut h.inboxes[place], Vec.new<Task>()), h.closing) })
+        if tasks.is_empty() { return !closing }
+        for t in move tasks { c.run_task(move t) }
+    }
+}
+
+fn Crew.run_task(mut c: Crew, move t: Task) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    match move t {
+        .Begin { session, worker } => c.desks.push(Desk { session, worker: move worker }),
+        .NotOpened { worker, link, lane, child } => if child == c.child(worker, link) { c.broke(worker, link, lane, false) },
+        .Found { lookup, proxy, ips } => c.found(lookup, proxy, ips),
+        .Stream { wire, news } => c.stream_news(wire, move news),
+        .Do { worker, job } => match move job {
+            .Open { link, protocol, ip, port, secret, protocol_dc_id, check_for_key, proxy } => {
+                // It may be closed already.
+                if c.has_link(worker, link) { c.open_link(worker, link, Target { protocol, ip: move ip, port, secret: move secret, dc_id: protocol_dc_id, check_for_key }, proxy) }
+            },
+            .Check { proxy, to, timeout } => c.start_probe(worker, proxy, to, timeout),
+            .DomainResolved { host, ips, expire_at } => c.domain_resolved(worker, host, ips, expire_at),
+            .Finish => {
+                let _ = c.with_worker(worker, { mut w, mut n, mut d => w.finish(mut n, mut d) })
+                if c.desk(worker) is .Some(j) { let _ = c.desks.try_remove(j) }
+                let _ = c.drop_probe(worker)
+                Shared.with_mutex(c.hub, { mut h => h.forget_worker(worker) })
+            },
+            other => {
+                let u = c.time.share()
+                let _ = c.with_worker(worker, { mut w, mut n, mut d => w.run(other, mut n, mut d, u) })
+                UnixTime.release(move u)
+            },
+        },
+    }
+}
+
+fn Crew.desk(c: Crew, worker: u64) -> Option<u64> { c.desks.find_index({ x => x.worker.id == worker }) }
+
+fn Crew.has_link(c: Crew, worker: u64, link: u64) -> bool {
+    if c.probe(worker) is .Some(k) { return c.probes[k].links.contains(link) }
+    match c.desk(worker) { .Some(j) => c.desks[j].worker.has_link(link), .None => false }
+}
+
+/// Runs `f` under the lock, then does what the worker asks for. False if the worker is gone.
+fn Crew.with_worker(mut c: Crew, worker: u64, f: (mut Worker, mut Net, mut SessionData) -> ()) -> bool
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    let .Some(j) = c.desk(worker) else { return false }
+    let routed = Shared.with_mutex(c.hub, { mut h =>
+        if h.data.find(c.desks[j].session) is .Some(at) { f(mut c.desks[j].worker, mut h.net, mut h.data.values[at]) }
+        h.route(c.time)
+    })
+    // A worker gives work only to itself, and `run_tasks` looks again before the thread sleeps.
+    for p in routed.places { assert p == c.place }
+    if routed.call_main is .Some(number) { MainThread.notify(number) }
+    let ops = std.mem.replace(mut c.desks[j].worker.ops, Vec.new<LinkOp>())
+    for op in move ops {
+        match move op {
+            .Send { link, packet } => c.send(worker, link, packet),
+            .Seal { link, key, plain } => c.send(worker, link, must(try seal(key, plain))),
+            .TimedOut { link } => c.timed_out(worker, link),
+            .Close { link } => c.close_link(worker, link),
+        }
+    }
+    if c.desks[j].worker.starts_key {
+        let a = c.desks[j].worker.start_key(c.server_keys(j), c.time)
+        c.arrived(worker, move a, false)
+    }
+    true
+}
+
+/// Only a disguised socket cares: the proxy may have refused a wrong time.
+fn Crew.timed_out(mut c: Crew, worker: u64, link: u64) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    if c.wire(worker, link) is .Some(i) { if c.wires[i].tls.is_some() { c.sync_time(worker) } }
+}
+
+fn Crew.failed(mut c: Crew, worker: u64, link: u64) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    c.failed_with(worker, link, ERROR_CODE_OTHER)
+}
+
+fn Crew.failed_with(mut c: Crew, worker: u64, link: u64, code: i32)
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    if c.naming(worker, link) is .Some(k) {
+        // Another address may do better.
+        c.close_sockets(worker, link)
+        c.namings[k].r.failed(code)
+        return c.run_naming(worker, link)
+    }
+    c.tell_failed(worker, link, code)
+}
+
+fn Crew.tell_failed(mut c: Crew, worker: u64, link: u64, code: i32)
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    if c.probe(worker) is .Some(k) { return c.probe_lost(k, link) }
+    let u = c.time.share()
+    let _ = c.with_worker(worker, { mut w, mut n, mut d => w.failed(link, code, mut n, mut d, u) })
+    UnixTime.release(move u)
+}
+
+fn Crew.server_keys(c: Crew, j: u64) -> Vec<RsaPublicKey> {
+    let dc = bare_dc_id(c.desks[j].worker.dc)
+    Shared.with_mutex(c.hub, { mut h => h.net.options.keys_for(dc).to_vec() })
+}
+
+fn Crew.arrived(mut c: Crew, worker: u64, move a: Arrival, needs_http_wait: bool) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    let u = c.time.share()
+    let kept: Option<Arrival> = .Some(move a)
+    let _ = c.with_worker(worker, { mut w, mut n, mut d => if std.mem.take(mut kept) is .Some(x) { w.arrived(move x, needs_http_wait, mut n, mut d, u) } })
+    UnixTime.release(move u)
+}
+
+fn Crew.next_timer(c: Crew) -> i64 {
+    let r: i64 = 0
+    for x in c.desks { r = sooner(r, x.worker.next_timer()) }
+    for x in c.namings { r = sooner(r, x.r.timer.next) }
+    for x in c.probes { r = sooner(r, x.timer.next) }
+    r
+}
+
+/// Runs the timer that is due first. False if none is.
+fn Crew.run_timer(mut c: Crew) -> bool needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    let next = c.next_timer()
+    if next == 0 || next > now() { return false }
+    if c.namings.find_index({ x => x.r.timer.next == next }) is .Some(k) {
+        c.namings[k].r.run_timer()
+        c.run_naming(c.namings[k].worker, c.namings[k].link)
+        return true
+    }
+    if c.probes.find_index({ x => x.timer.next == next }) is .Some(k) {
+        c.end_probe(c.probes[k].worker, .Unavailable)
+        return true
+    }
+    let .Some(j) = c.desks.find_index({ x => x.worker.next_timer() == next }) else { return false }
+    let u = c.time.share()
+    let r = c.with_worker(c.desks[j].worker.id, { mut w, mut n, mut d => w.run_timer(mut n, mut d, u) })
+    UnixTime.release(move u)
+    r
+}
+
+fn Crew.wire(c: Crew, worker: u64, link: u64) -> Option<u64> { c.wires.find_index({ w => w.worker == worker && w.link == link }) }
+
+fn Crew.wire_by_id(c: Crew, id: u64) -> Option<u64> { c.wires.find_index({ w => w.id == id }) }
+
+/// `AbstractConnection::Create` and `connectToServer`
+fn Crew.open_link(mut c: Crew, worker: u64, link: u64, to: Target, proxy: ProxyData)
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    if !proxy.try_custom_resolve() { return c.open(worker, link, to, proxy) }
+    c.namings.push(Naming { worker, link, to: to.clone(), r: Resolving.new(proxy), opened: 0 })
+    c.run_naming(worker, link)
+}
+
+/// Without addresses for the proxy that `Resolving` knows. The system looks for a proxy that has a name, and for its own one.
+fn Crew.open(mut c: Crew, worker: u64, link: u64, to: Target, proxy: ProxyData)
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    if proxy.kind == .None && !proxy.is_system { return c.open_through(worker, link, to, proxy, []) }
+    if proxy.kind == .Web {
+        let _ = c.with_worker(worker, { mut w, mut _n, mut _d => w.goes_through(link) })
+        return c.open_stream(worker, link, to, proxy)
+    }
+    if proxy_address(proxy) is .Some(a) { return c.open_through(worker, link, to, proxy, [a]) }
+    c.look_up(worker, link, to, proxy)
+}
+
+/// `through`: the addresses of the proxy.
+fn Crew.open_through(mut c: Crew, worker: u64, link: u64, to: Target, proxy: ProxyData, through: [std.sys.SocketAddr])
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    if proxy.kind != .None { let _ = c.with_worker(worker, { mut w, mut _n, mut _d => w.goes_through(link) }) }
+    if proxy.kind == .Mtproto {
+        // The proxy brings its own secret.
+        let own = proxy.secret()
+        let hidden = is_tls_secret(own)
+        let tcp = TcpConnection.new(own, to.dc_id, to.check_for_key, if hidden { .Any } else { .Checked })
+        return c.dial(worker, link, 0, through, .None, if hidden { .Some(TlsSocket.new(own)) } else { .None }, .Some(move tcp))
+    }
+    let .Some(server) = (try std.sys.SocketAddr.parse_ip(to.ip, to.port.to_u16())).ok() else { return c.never_opened(worker, link, 0) }
+    if to.protocol == .Http {
+        let to_http = server.with_port(FORCE_HTTP_PORT)
+        let locale = Shared.with_mutex(c.hub, { mut h => h.net.app.locale.clone() })
+        let http = HttpConnection.new(to_http, proxy, locale, to.check_for_key)
+        http.start(c.time)
+        // An HTTP proxy reads the request itself.
+        let tunnel: Option<Tunnel> = if proxy.kind == .Http { .None } else { Tunnel.new(proxy, to_http) }
+        c.webs.push(Web { worker, link, http: move http, to: if through.is_empty() { [to_http] } else { through.to_vec() }, tunnel: move tunnel })
+        return c.serve(worker, link)
+    }
+    let hidden = is_tls_secret(to.secret)
+    let tcp = TcpConnection.new(to.secret, to.dc_id, to.check_for_key, if hidden { .Any } else { .Checked })
+    let first: Vec<std.sys.SocketAddr> = if through.is_empty() { [server] } else { through.to_vec() }
+    c.dial(worker, link, 0, first, Tunnel.new(proxy, server), if hidden { .Some(TlsSocket.new(to.secret)) } else { .None }, .Some(move tcp))
+}
+
+/// Nothing if there is no proxy, or its host is no address.
+fn proxy_address(p: ProxyData) -> Option<std.sys.SocketAddr> {
+    if p.kind == .None { return .None }
+    if parse_ip4(p.host) is .Some(bits) { return .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bits), p.port.to_u16())) }
+    let .Some(ip) = (try std.sys.Ipv6Addr.parse_bytes(p.host)).ok() else { return .None }
+    .Some(std.sys.SocketAddr.v6(ip, p.port.to_u16()))
+}
+
+fn Crew.never_opened(c: Crew, worker: u64, link: u64, lane: u64) {
+    let child = c.child(worker, link)
+    Shared.with_mutex(c.hub, { mut h => h.inboxes[c.place].push(.NotOpened { worker, link, lane, child }) })
+}
+
+/// Goes to the first address in `to` that answers.
+fn Crew.dial(mut c: Crew, worker: u64, link: u64, lane: u64, to: [std.sys.SocketAddr], move tunnel: Option<Tunnel>, move tls: Option<TlsSocket>, move tcp: Option<TcpConnection>)
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll } {
+    if to.is_empty() { return c.never_opened(worker, link, lane) }
+    let others = to[1..to.len()].to_vec()
+    let started = (try std.sys.Net.connect_start(to[0])).ok()
+    let fd = match move started {
+        .Some(.Connected { fd }) | .Some(.InProgress { fd }) => fd,
+        .None => return c.dial(worker, link, lane, others, move tunnel, move tls, move tcp),
+    }
+    c.last_wire += 1
+    let ok = try std.sys.Poll.register_fd(mut c.poller, fd.borrow(), std.sys.Token { raw: c.last_wire }, std.sys.Interest.of(.Readable).with(.Writable))
+    assert ok.is_ok()
+    c.wires.push_linear(Wire {
+        id: c.last_wire, worker, link, fd: .Some(move fd), tunnel: move tunnel, tls: move tls, tcp: move tcp, lane, out: std.bytes.Bytes.new(),
+        sent: 0, others: move others, is_open: false, asks_to_write: true,
+    })
+}
+
+fn Crew.web(c: Crew, worker: u64, link: u64) -> Option<u64> { c.webs.find_index({ w => w.worker == worker && w.link == link }) }
+
+/// Does what a connection over HTTP wants from its sockets, and tells its worker what came.
+fn Crew.serve(mut c: Crew, worker: u64, link: u64) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    loop {
+        // Each event may end the connection.
+        let .Some(k) = c.web(worker, link) else { return }
+        if c.webs[k].http.next_op() is .Some(op) {
+            match op {
+                .Open { lane } => c.dial(worker, link, lane, c.webs[k].to.clone(), c.webs[k].tunnel.clone(), .None, .None),
+                .Send { lane, data } => if c.lane(worker, link, lane) is .Some(i) { c.wires[i].out.push_bytes(data) },
+                .Close { lane } => if c.lane(worker, link, lane) is .Some(i) { c.close(i) },
+            }
+            continue
+        }
+        let .Some(e) = c.webs[k].http.next_event() else { return }
+        c.link_event(worker, link, move e)
+    }
+}
+
+fn Crew.lane(c: Crew, worker: u64, link: u64, lane: u64) -> Option<u64> {
+    c.wires.find_index({ w => w.worker == worker && w.link == link && w.lane == lane })
+}
+
+fn Crew.close_link(mut c: Crew, worker: u64, link: u64) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, MainThread } {
+    if c.naming(worker, link) is .Some(k) { let _ = c.namings.try_remove(k) }
+    c.close_sockets(worker, link)
+}
+
+fn Crew.close_sockets(mut c: Crew, worker: u64, link: u64) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, MainThread } {
+    if c.web(worker, link) is .Some(k) { let _ = c.webs.try_remove(k) }
+    while c.wire(worker, link) is .Some(i) { c.close(i) }
+}
+
+fn Crew.sync_time(mut c: Crew, worker: u64) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    let _ = c.with_worker(worker, { mut _w, mut n, mut _d => n.posts.push(.SyncHttpTime) })
+}
+
+/// A socket is of no use any more. `sync_time`: ask for the right time before the worker tries again.
+fn Crew.broke(mut c: Crew, worker: u64, link: u64, lane: u64, sync_time: bool)
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    if sync_time { c.sync_time(worker) }
+    if lane == 0 { return c.failed(worker, link) }
+    if c.lane(worker, link, lane) is .Some(i) { c.close(i) }
+    if c.web(worker, link) is .Some(k) { c.webs[k].http.lane_closed(lane) }
+    c.serve(worker, link)
+}
+
+fn Crew.close(mut c: Crew, i: u64) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, MainThread } {
+    if c.wires.try_remove(i) is .Some(w) {
+        match w.fd {
+            .Some(fd) => { let _ = try std.sys.Poll.deregister_fd(mut c.poller, fd.borrow()) },
+            .None => c.ask_stream(w.id, .Close),
+        }
+        Wire.close(move w)
+    }
+}
+
+fn Crew.send(mut c: Crew, worker: u64, link: u64, packet: [u8]) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    if c.web(worker, link) is .Some(k) {
+        c.webs[k].http.send_data(packet)
+        return c.serve(worker, link)
+    }
+    if c.wire(worker, link) is .Some(i) { c.wires[i].send(packet) }
+}
+
+fn Wire.send(mut w: Wire, packet: [u8]) needs { std.sys.Random, native.crypto.Sys } {
+    let .Some(taken) = std.mem.take(mut w.tcp) else { return }
+    let tcp = taken
+    let x = must(try tcp.send_data(packet))
+    w.tcp = .Some(move tcp)
+    w.push(x)
+}
+
+/// `TcpSocket::write` also packs small writes while Qt still has something to send. The bytes and their order are the
+/// same, and one buffer for all needs no packing.
+fn Wire.push(mut w: Wire, x: TcpWrite) {
+    if w.tls is .Some(t) { return w.out.push_bytes(t.wrap(x)) }
+    w.out.push_bytes(x.prefix)
+    w.out.push_bytes(x.data)
+}
+
+/// Gives the sockets what they take. True if a connection broke and its worker knows.
+fn Crew.write_all(mut c: Crew) -> bool needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    let broken: Option<u64> = .None
+    for i in 0..c.wires.len_linear() {
+        if !c.wires[i].is_open { continue }
+        if c.wires[i].fd.is_none() {
+            let data = std.mem.replace(mut c.wires[i].out, std.bytes.Bytes.new())
+            if !data.is_empty() { c.ask_stream(c.wires[i].id, .Send { data: std.bytes.Bytes.into_vec(move data) }) }
+            continue
+        }
+        if !c.wires[i].write() { broken = .Some(c.wires[i].id) }
+        let left = !c.wires[i].out.is_empty()
+        if left == c.wires[i].asks_to_write { continue }
+        c.wires[i].asks_to_write = left
+        let interest = std.sys.Interest.of(.Readable)
+        if left { interest = interest.with(.Writable) }
+        if c.wires[i].fd is .Some(fd) {
+            let ok = try std.sys.Poll.modify_fd(mut c.poller, fd.borrow(), std.sys.Token { raw: c.wires[i].id }, interest)
+            assert ok.is_ok()
+        }
+    }
+    let .Some(id) = broken else { return false }
+    c.wire_broke(id)
+    true
+}
+
+/// False if the connection is broken.
+fn Wire.write(mut w: Wire) -> bool needs { std.sys.Net } {
+    let .Some(fd) = w.fd else { return true }
+    while w.sent < w.out.len() {
+        w.sent += std.sys.Net.send_from(fd, w.out, w.sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                // During a long upload on a slow line something is always left to send.
+                forget_sent(mut w.out, mut w.sent)
+                return true
+            },
+            std.sys.IoError { .. } => return false,
+        }
+    }
+    w.out.clear()
+    w.sent = 0
+    true
+}
+
+/// Drops what a socket has taken, once that is half of it. So `out` stays small although it never gets empty.
+fn forget_sent(mut out: std.bytes.Bytes, mut sent: u64) {
+    if sent * 2 < out.len() { return }
+    let left = std.bytes.Bytes.new()
+    left.push_bytes(out.view_of()[sent..out.len()])
+    out = move left
+    sent = 0
+}
+
+fn Crew.wire_broke(mut c: Crew, id: u64) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    let .Some(i) = c.wire_by_id(id) else { return }
+    let was_hidden = match c.wires[i].tls { .Some(t) => t.is_connected(), .None => true }
+    c.broke(c.wires[i].worker, c.wires[i].link, c.wires[i].lane, !was_hidden)
+}
+
+fn Crew.socket_event(mut c: Crew, e: std.sys.PollEvent, mut scratch: std.bytes.Bytes)
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    let id = e.token.raw
+    let .Some(i) = c.wire_by_id(id) else { return }
+    let .Some(fd) = c.wires[i].fd else { return }
+    if !c.wires[i].is_open {
+        if !e.writable { return }
+        if (try std.sys.Net.connect_finish(fd)).is_err() { return if c.wires[i].others.is_empty() { c.wire_broke(id) } else { c.redial(i) } }
+        c.wires[i].is_open = true
+        if c.wires[i].tunnel is .Some(t) { return c.wires[i].out.push_bytes(t.hello()) }
+        return c.reached(id)
+    }
+    if !e.readable { return }
+    scratch.clear()
+    let count = std.sys.Net.recv_upto(fd, mut scratch, READ_SIZE) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return,
+        std.sys.IoError { .. } => 0,
+    }
+    if count == 0 { return c.wire_broke(id) }
+    if c.wires[i].tunnel is .None { return c.got(id, scratch.view_of()) }
+    let .Some(taken) = std.mem.take(mut c.wires[i].tunnel) else { return }
+    let (tunnel, answer) = Tunnel.feed(move taken, scratch.view_of())
+    c.wires[i].out.push_bytes(answer)
+    if tunnel.is_failed() { return c.wire_broke(id) }
+    if !tunnel.is_open() {
+        c.wires[i].tunnel = .Some(move tunnel)
+        return
+    }
+    c.reached(id)
+    let rest = Tunnel.take_rest(move tunnel)
+    if !rest.is_empty() { c.got(id, rest) }
+}
+
+/// `WebProxySocket`: a stream of the page that carries all connections of the program.
+fn Crew.open_stream(mut c: Crew, worker: u64, link: u64, to: Target, proxy: ProxyData) needs { std.sys.Random, MainThread } {
+    c.last_wire += 1
+    let tcp = TcpConnection.new(proxy.secret(), to.dc_id, to.check_for_key, .Checked)
+    c.wires.push_linear(Wire {
+        id: c.last_wire, worker, link, fd: .None, tunnel: .None, tls: .None, tcp: .Some(move tcp), lane: 0, out: std.bytes.Bytes.new(),
+        sent: 0, others: [], is_open: false, asks_to_write: false,
+    })
+    c.ask_stream(c.last_wire, if c.probe(worker).is_some() { .Check { proxy: proxy.clone() } } else { .Open })
+}
+
+fn Crew.ask_stream(c: Crew, wire: u64, move what: StreamAsk) needs { MainThread } {
+    let account = Shared.with_mutex(c.hub, { mut h => h.number })
+    c.post(.Stream { name: StreamName { account, place: c.place, wire }, what: move what })
+}
+
+/// For the main thread.
+fn Crew.post(c: Crew, move p: Post) needs { MainThread } {
+    let kept: Option<Post> = .Some(move p)
+    let routed = Shared.with_mutex(c.hub, { mut h =>
+        if std.mem.take(mut kept) is .Some(x) { h.net.posts.push(move x) }
+        h.route(c.time)
+    })
+    if routed.call_main is .Some(number) { MainThread.notify(number) }
+}
+
+fn Crew.stream_news(mut c: Crew, wire: u64, move news: StreamNews)
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    let .Some(i) = c.wire_by_id(wire) else { return }
+    match move news {
+        .Connected => if !std.mem.replace(mut c.wires[i].is_open, true) { c.reached(wire) },
+        .Data { data } => if c.wires[i].is_open {
+            c.ask_stream(wire, .Grant { amount: data.len().to_u32() })
+            c.got(wire, data)
+        },
+        .Disconnected | .Failed => c.wire_broke(wire),
+        .NoPage => c.end_probe(c.wires[i].worker, .NotTested),
+    }
+}
+
+/// Nobody answered at the first address.
+fn Crew.redial(mut c: Crew, i: u64) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, MainThread } {
+    let (worker, link, lane, others) = (c.wires[i].worker, c.wires[i].link, c.wires[i].lane, c.wires[i].others.clone())
+    let (tunnel, tls, tcp) = (std.mem.take(mut c.wires[i].tunnel), std.mem.take(mut c.wires[i].tls), std.mem.take(mut c.wires[i].tcp))
+    c.close(i)
+    c.dial(worker, link, lane, others, move tunnel, move tls, move tcp)
+}
+
+/// The socket leads to the server, or to an MTProto proxy, now.
+fn Crew.reached(mut c: Crew, id: u64) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    let .Some(i) = c.wire_by_id(id) else { return }
+    let (worker, link, lane) = (c.wires[i].worker, c.wires[i].link, c.wires[i].lane)
+    if lane != 0 {
+        if c.web(worker, link) is .Some(k) { c.webs[k].http.lane_opened(lane) }
+        return c.serve(worker, link)
+    }
+    if std.mem.take(mut c.wires[i].tls) is .Some(taken) {
+        let tls = taken
+        c.wires[i].out.push_bytes(must(try tls.socket_connected(c.time)))
+        c.wires[i].tls = .Some(move tls)
+        return c.tls_events(id)
+    }
+    c.start_tcp(i)
+}
+
+fn Crew.start_tcp(mut c: Crew, i: u64) needs { std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys } {
+    let .Some(taken) = std.mem.take(mut c.wires[i].tcp) else { return }
+    let tcp = taken
+    let x = must(try tcp.socket_connected(c.time))
+    c.wires[i].tcp = .Some(move tcp)
+    c.wires[i].push(x)
+}
+
+/// Bytes from the server, or from an MTProto proxy.
+fn Crew.got(mut c: Crew, id: u64, d: [u8]) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    let .Some(i) = c.wire_by_id(id) else { return }
+    let (worker, link, lane) = (c.wires[i].worker, c.wires[i].link, c.wires[i].lane)
+    if lane != 0 {
+        if c.web(worker, link) is .Some(k) { c.webs[k].http.feed(lane, d) }
+        return c.serve(worker, link)
+    }
+    if std.mem.take(mut c.wires[i].tls) is .Some(taken) {
+        let tls = taken
+        tls.feed(d)
+        c.wires[i].tls = .Some(move tls)
+        return c.tls_events(id)
+    }
+    c.feed_tcp(id, d)
+}
+
+fn Crew.tls_events(mut c: Crew, id: u64) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    // A packet can close its own connection.
+    while c.wire_by_id(id) is .Some(i) {
+        let .Some(taken) = std.mem.take(mut c.wires[i].tls) else { return }
+        let tls = taken
+        let event = tls.next_event()
+        let data = if event is .Some(.Readable) { tls.read(READ_SIZE) } else { [] }
+        c.wires[i].tls = .Some(move tls)
+        match event {
+            .None => return,
+            .Some(.Connected) => c.start_tcp(i),
+            .Some(.Readable) => c.feed_tcp(id, data),
+            .Some(.Failed { sync_time }) => return c.broke(c.wires[i].worker, c.wires[i].link, 0, sync_time),
+        }
+    }
+}
+
+fn Crew.feed_tcp(mut c: Crew, id: u64, d: [u8]) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    let fresh = true
+    while c.wire_by_id(id) is .Some(i) {
+        let .Some(taken) = std.mem.take(mut c.wires[i].tcp) else { return }
+        let tcp = taken
+        if std.mem.replace(mut fresh, false) { must(try tcp.feed(d)) }
+        let event = tcp.next()
+        c.wires[i].tcp = .Some(move tcp)
+        let .Some(x) = event else { return }
+        c.link_event(c.wires[i].worker, c.wires[i].link, move x)
+    }
+}
+
+/// How the link connected: the time it took, and the answer to its fake `req_pq`.
+fn Crew.greeting(mut c: Crew, worker: u64, link: u64) -> (i64, Option<tl.ResPQ>) {
+    if c.web(worker, link) is .Some(k) { return (c.webs[k].http.ping_time(), c.webs[k].http.take_check_answer()) }
+    let .Some(i) = c.wire(worker, link) else { return (0, .None) }
+    let .Some(taken) = std.mem.take(mut c.wires[i].tcp) else { return (0, .None) }
+    let tcp = taken
+    let r = (tcp.ping_time(), tcp.take_check_answer())
+    c.wires[i].tcp = .Some(move tcp)
+    r
+}
+
+fn Crew.tell_connected(mut c: Crew, worker: u64, link: u64)
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    let (ping, answer) = c.greeting(worker, link)
+    if c.probe(worker).is_some() { return c.end_probe(worker, .Available { ping }) }
+    let u = c.time.share()
+    let _ = c.with_worker(worker, { mut w, mut n, mut d => w.connected(link, ping, answer.clone(), mut n, mut d, u) })
+    UnixTime.release(move u)
+}
+
+fn Crew.link_event(mut c: Crew, worker: u64, link: u64, move e: TcpEvent)
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    if !c.has_link(worker, link) { return }
+    let u = c.time.share()
+    defer UnixTime.release(move u)
+    match move e {
+        .Connected => {
+            let .Some(k) = c.naming(worker, link) else { return c.tell_connected(worker, link) }
+            c.namings[k].r.connected()
+            c.run_naming(worker, link)
+        },
+        .ReceivedSome => { let _ = c.with_worker(worker, { mut w, mut _n, mut _d => w.some_received(link) }) },
+        .Error { code } => c.failed_with(worker, link, code),
+        .ReceivedData { packet } => {
+            let .Some(j) = c.desk(worker) else { return }
+            // Only a worker that makes a key needs the server's.
+            let keys = if c.desks[j].worker.creator.is_some() { c.server_keys(j) } else { Vec.new<RsaPublicKey>() }
+            let a = c.desks[j].worker.unpack(link, move packet, keys, u)
+            c.arrived(worker, move a, match c.web(worker, link) { .Some(k) => c.webs[k].http.needs_wait(), .None => false })
+        },
+    }
+}

@@ -1,0 +1,126 @@
+/// The documents of custom emoji. A text and a reaction only name an id; what it looks like, the server says once for each account:
+/// `Data::CustomEmojiManager`. They stay until the account is gone.
+/// What a window shows starts it. The original makes a whole page of messages at once and asks for all of it, so a request
+/// that has room takes along what the messages around that place need.
+/// Ordinary emoji move, too, where one stands alone: `Stickers::EmojiPack` has a set with a document for each.
+/// Still to come: the effects over such an emoji (`inputStickerSetAnimatedEmojiAnimations`), and `requestSetFor`, which asks for the set of each new emoji. It belongs to the stickers.
+namespace data
+
+/// `kMaxPerRequest` of data_custom_emoji.cpp
+const EMOJI_AT_ONCE: u64 = 100
+
+pub struct Emojis {
+    known: Map<i64, tl.d.Document> = Map.new<i64, tl.d.Document>()
+    /// Seen and not known, with the message around which there may be more.
+    waiting: Vec<i64> = []
+    near: Option<(PeerId, i64)> = .None
+    /// The request on its way, or 0, and what it asks for.
+    ticket: u64 = 0
+    asked: Vec<i64> = []
+    /// The server did not give them. The next chat that is opened asks again.
+    lost: Set<i64> = Set.new<i64>()
+    /// `EmojiPack::_map`: the document of an ordinary emoji, by `emoji.One.id`. `version` counts how often it was another one.
+    moving: Map<str, i64> = Map.new<str, i64>()
+    version: u64 = 0
+    set_ticket: u64 = 0
+}
+
+/// `kRefreshTimeout` of stickers_emoji_pack.cpp, in milliseconds
+const SET_AGAIN: u64 = 7_200_000
+
+/// `EmojiPack::refresh`: when the account starts, and two hours after each answer.
+fn Store.ask_moving(mut d: Store, mut out: app.Out) {
+    if d.emojis.set_ticket != 0 { return }
+    d.emojis.set_ticket = out.ask(tl.rpc.messages.GetStickerSet { stickerset: .InputStickerSetAnimatedEmoji, hash: 0 }) { f => .Data(.MovingEmoji(f)) }
+}
+/// `EmojiPack::applySet`. After an error the old set stays.
+fn Store.got_moving(mut d: Store, f: net.For<tl.messages.StickerSet>, a: net.Answer, mut out: app.Out) {
+    d.emojis.set_ticket = 0
+    out.later("moving emoji", SET_AGAIN, .Data(out.at, .MovingEmoji))
+    let .Ok(.StickerSet(x)) = move try a.read(f) else { return }
+    let ids = Set.new<i64>()
+    for y in x.documents { if y is .Document(y) { if d.know_emoji(y) { ids.insert(y.id) } } }
+    let now = Map.new<str, i64>()
+    for p in x.packs { if emoji.find(p.emoticon.shown()) is .Some(e) { if p.documents.find_index({ id => ids.contains(id) }) is .Some(i) { now.insert(e.emoji.id(), p.documents[i]) } } }
+    let is_same = now.len() == d.emojis.moving.len()
+    now.for_each { k, id => if d.emojis.moving.lookup(k) != .Some(id) { is_same = false } }
+    if is_same { return }
+    d.emojis.moving = move now
+    d.emojis.version += 1
+}
+/// `EmojiPack::stickerForEmoji`: the document that moves, and the number of the skin tone from 1 on, or 0.
+pub fn Store.moving_emoji(d: Store, e: emoji.One) -> Option<(i64, u64)> {
+    if d.emojis.moving.lookup(e.id()) is .Some(id) { return .Some((id, 0)) }
+    if !e.colored() { return .None }
+    let id = d.emojis.moving.lookup(e.original().id())?
+    .Some((id, 1 + (e.tones().find_index({ x => x == e }) ?? 0)))
+}
+/// Another number: what stands alone in a message may look different now.
+pub fn Store.emoji_version(d: Store) -> u64 { d.emojis.version }
+
+/// Lent until the store changes. None if it has still to come.
+pub fn Store.emoji(d: Store, id: i64) -> Option<view tl.d.Document> { d.emojis.known.get_view(id) }
+
+/// Somebody sees this emoji, in this message. This may be called on every turn.
+pub fn Store.want_emoji(mut d: Store, id: i64, near: Option<(PeerId, i64)>) {
+    if !d.emojis.lacks(id) { return }
+    d.emojis.waiting.push(id)
+    if near.is_some() { d.emojis.near = near }
+}
+/// Nobody knows it, and nobody has asked.
+fn Emojis.lacks(e: Emojis, id: i64) -> bool { id != 0 && !e.known.contains(id) && !e.lost.contains(id) && !e.asked.contains(id) && !e.waiting.contains(id) }
+
+/// A document that came some other way, for example with its set. Only a sticker can be an emoji: `document->sticker()`.
+pub fn Store.know_emoji(mut d: Store, x: tl.d.Document) -> bool {
+    if sort_of(x) != .Sticker { return false }
+    let _ = d.emojis.lost.remove(x.id)
+    d.emojis.waiting.retain({ id => id != x.id })
+    d.emojis.known.insert(x.id, x.clone())
+    true
+}
+
+/// `CustomEmojiManager::request`, at the end of a turn: one at a time, and the largest ids first.
+fn Store.ask_emoji(mut d: Store, mut out: app.Out) {
+    if d.emojis.ticket != 0 || d.emojis.waiting.is_empty() { return }
+    let ids = std.mem.replace(mut d.emojis.waiting, [])
+    ids.sort_by { a, b => b.cast_unsigned().cmp(a.cast_unsigned()) }
+    if ids.len() > EMOJI_AT_ONCE {
+        d.emojis.waiting = ids.slice(EMOJI_AT_ONCE, ids.len())
+        ids = ids.slice(0, EMOJI_AT_ONCE)
+    } else if d.emojis.near is .Some((peer, id)) {
+        d.fill_emoji(peer, id, mut ids)
+        ids.sort_by { a, b => b.cast_unsigned().cmp(a.cast_unsigned()) }
+    }
+    d.emojis.asked = ids.clone()
+    d.emojis.ticket = out.ask(tl.rpc.messages.GetCustomEmojiDocuments { document_id: move ids }) { f => .Data(.Emoji(f)) }
+}
+/// What else is unknown in the loaded messages of the chat, from this one on in both directions, as long as there is room.
+fn Store.fill_emoji(d: Store, peer: PeerId, id: i64, mut ids: Vec<i64>) {
+    let .Some(c) = d.chats.get(peer) else { return }
+    let after = c.seek(id)
+    let before = after
+    while ids.len() < EMOJI_AT_ONCE && (before > 0 || after < c.messages.len()) {
+        if after < c.messages.len() {
+            d.emojis.gather(c.messages[after], mut ids)
+            after += 1
+        }
+        if before > 0 {
+            before -= 1
+            d.emojis.gather(c.messages[before], mut ids)
+        }
+    }
+}
+/// Of the text and of the reactions.
+fn Emojis.gather(e: Emojis, m: Message, mut ids: Vec<i64>) {
+    for k in m.text.marks { if k.kind is .Emoji { id } { e.pick(id, mut ids) } }
+    if m.reactions() is .Some(r) { for c in r.results { if c.reaction is .ReactionCustomEmoji(x) { e.pick(x.document_id, mut ids) } } }
+}
+fn Emojis.pick(e: Emojis, id: i64, mut ids: Vec<i64>) { if ids.len() < EMOJI_AT_ONCE && e.lacks(id) && !ids.contains(id) { ids.push(id) } }
+
+/// The rest is asked for at the end of this turn: `requestFinished`.
+fn Store.got_emoji(mut d: Store, f: net.For<Vec<tl.Document>>, a: net.Answer) {
+    d.emojis.ticket = 0
+    let asked = std.mem.replace(mut d.emojis.asked, [])
+    if (try a.read(f)).ok() is .Some(all) { for x in all { if x is .Document(x) { let _ = d.know_emoji(x) } } }
+    for id in asked { if !d.emojis.known.contains(id) { let _ = d.emojis.lost.insert(id) } }
+}

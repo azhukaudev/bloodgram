@@ -1,0 +1,87 @@
+/// The page a window opens with: the end of a chat, or what is around a message (`HistoryWidget::firstLoadMessages`,
+/// `delayedShowAt`). The pages before and behind it are in `histories.blood`.
+namespace data
+
+/// The known range that holds this id.
+pub fn Chat.range_at(c: Chat, id: i64) -> Option<Range> {
+    for r in c.known { if r.from <= id && id <= r.till { return .Some(r) } }
+    .None
+}
+
+/// `loadAroundId`: where a person goes on reading, or `END`. Id 1 is the very first message.
+pub fn Chat.unread_at(c: Chat) -> i64 { if c.unread > 0 { c.read_till + 1 } else { END } }
+
+/// `calculateFirstUnreadMessage`: the first message of others in this range that was not read.
+pub fn Chat.first_unread(c: Chat, r: Range) -> Option<i64> {
+    if c.unread <= 0 || r.till <= c.read_till { return .None }
+    for m in c.messages.view_of()[c.seek(std.num.max(r.from, c.read_till + 1))..c.seek(r.till + 1)] { if !m.is_out() { return .Some(m.id) } }
+    .None
+}
+
+/// Asks for the messages around `id`, or for the newest with `END`, unless they are here or on their way.
+pub fn Store.load_at(mut d: Store, peer: PeerId, id: i64, mut out: app.Out) {
+    let (peer, id) = d.source(peer, id)
+    let i = d.ensure(peer)
+    let k = if id == END { Kind.Older(0) } else { Kind.Around(id) }
+    if d.chats.items[i].range_at(id).is_some() || d.chats.items[i].is_loading({ x => x == k }) { return }
+    d.ask_page(i, k, mut out)
+}
+
+/// The original keeps one range for each chat, and asks about that one after a long gap. Here the older ones wait until somebody
+/// looks at them.
+fn Chat.doubt(mut c: Chat, pts: i32) {
+    let was = std.mem.replace(mut c.known, [])
+    for i in 0..was.len() { if i + 1 == was.len() { c.known.push(was[i]) } else { c.doubted.push(Doubt { range: was[i], pts }) } }
+}
+/// Somebody looks at the range that holds `id`. If it is in doubt the server is asked, and what is here is shown until then.
+pub fn Store.look(mut d: Store, peer: PeerId, id: i64, mut out: app.Out) {
+    let (peer, id) = d.source(peer, id)
+    let i = d.ensure(peer)
+    let .Some(k) = d.chats.items[i].doubted.find_index({ x => x.range.from <= id && id <= x.range.till }) else { return }
+    let x = d.chats.items[i].doubted[k]
+    let _ = d.chats.items[i].doubted.try_remove(k)
+    d.chats.items[i].add(x.range, [])
+    if x.pts > 0 { if d.chats.items[i].loaded(x.range) is .Some(r) { d.ask_range(peer, r, x.pts, mut out) } }
+}
+
+/// A page has all messages between its first and its last one. Others there were deleted while nobody told us.
+fn Store.drop_missing(mut d: Store, i: u64, xs: Vec<Message>) {
+    if xs.is_empty() { return }
+    let peer = d.chats.items[i].id
+    let at: u64 = 0
+    let k = d.chats.items[i].seek(xs[0].id)
+    while k < d.chats.items[i].messages.len() && d.chats.items[i].messages[k].id <= xs[xs.len() - 1].id {
+        let id = d.chats.items[i].messages[k].id
+        while xs[at].id < id { at += 1 }
+        if xs[at].id == id { k += 1 } else {
+            if d.chats.items[i].messages.try_remove(k) is .Some(m) {
+                d.went_from_topic(peer, m)
+                d.went_from_saved(peer, m)
+            }
+            if !peer.is_channel() { let _ = d.owners.remove(id.to_i32()) }
+            d.news.push(.Gone { peer, id })
+        }
+    }
+}
+
+/// What a page around `id` makes known.
+fn Chat.around(c: Chat, id: i64, xs: Vec<Message>) -> Range {
+    if xs.is_empty() { return Range { from: 0, till: END } }
+    // `_firstLoadFromTheStart`. A side without messages has none: `id` itself may be gone, or was never there.
+    let (from, last) = (if id <= 1 || xs[0].id > id { 0 } else { xs[0].id }, xs[xs.len() - 1].id)
+    Range { from, till: if last < id || c.is_newest(last) { END } else { last } }
+}
+/// `checkLastMessage`: nothing newer is on the server. Before the list has told us of the chat nobody knows.
+fn Chat.is_newest(c: Chat, id: i64) -> bool { (c.is_known || (!c.known.is_empty() && c.has_end())) && id >= c.newest() && (c.newest() != 0 || c.has_end()) }
+
+/// The chat is not ours to read any more.
+fn is_shut(a: net.Answer) -> bool { a.is_error("CHANNEL_PRIVATE") || a.is_error("CHANNEL_PUBLIC_GROUP_NA") || a.is_error("USER_BANNED_IN_CHANNEL") }
+
+/// `messagesReceived`, `messagesFailed`
+fn Store.got_page(mut d: Store, f: net.For<tl.messages.Messages>, peer: PeerId, k: Kind, a: net.Answer, mut out: app.Out) {
+    match move try a.read(f) {
+        .Ok(x) => d.add_page(peer, x, k, mut out),
+        .Err(_) => d.news.push(.Refused { room: Room.whole(peer), is_lost: is_shut(a) }),
+    }
+    d.finish(peer, f.id, mut out)
+}

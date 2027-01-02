@@ -1,0 +1,107 @@
+namespace chatlist
+
+fn strangers() -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(6)
+    d.s.accounts[0].data.add_people([], [app.fake.group(201, "Open Garden", tl.d.Channel.MEGAGROUP | tl.d.Channel.LEFT), app.fake.group(202, "River News", tl.d.Channel.BROADCAST | tl.d.Channel.LEFT)])
+    d
+}
+fn notes(d: app.Drive) -> Vec<str> { [n.note.text.clone() for n in d.s.notes.all] }
+const GARDEN: data.PeerId = data.PeerId.channel(201)
+const RIVER: data.PeerId = data.PeerId.channel(202)
+
+test "joining from the menu" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = strangers()
+    defer d.close()
+    assert offers(d, GARDEN) == [.Window, .Join] && offers(d, RIVER) == [.Window, .Join]
+    d.say(.Chatlist(at(), .Chosen(GARDEN)))
+    d.key(.Main, 0x5c, app.CMD)
+    d.save(.Main, "join-menu-dark")
+    act(mut d, GARDEN, .Join)
+    act(mut d, GARDEN, .Join)
+    assert d.answer { q: tl.rpc.channels.JoinChannel =>
+        assert q.flags == 0 && q.channel is .InputChannel(c) && c.channel_id == 201 && c.access_hash == 1407
+        tl.messages.ChatInviteJoinResult.ChatInviteJoinResultOk(tl.d.messages.ChatInviteJoinResultOk { updates: .Updates(tl.d.Updates { updates: [.UpdateChannel(tl.d.UpdateChannel { channel_id: 201 })], users: [], chats: [app.fake.group(201, "Open Garden")], date: 1_700_002_000, seq: 0 }) })
+    }
+    // Once, although it was picked twice.
+    assert d.asked<tl.rpc.channels.JoinChannel>().is_none() && notes(d).is_empty()
+    d.wait(1000)
+    // Its place in the list is asked for, and now one can leave it.
+    assert d.asked<tl.rpc.messages.GetPeerDialogs>().is_some() && offers(d, GARDEN).contains(.LeaveGroup) && !offers(d, GARDEN).contains(.Join)
+    act(mut d, GARDEN, .Join)
+    assert d.asked<tl.rpc.channels.JoinChannel>().is_none()
+} }
+
+test "what can go wrong when one joins" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    for (peer, what, says) in [(GARDEN, "INVITE_REQUEST_SENT", lng.group_request_sent), (RIVER, "INVITE_REQUEST_SENT", lng.group_request_sent_channel), (GARDEN, "USER_BANNED_IN_CHANNEL", lng.group_not_accessible)
+        (RIVER, "CHANNEL_PRIVATE", lng.channel_not_accessible), (GARDEN, "USERS_TOO_MUCH", lng.group_full)] {
+        let d = strangers()
+        defer d.close()
+        act(mut d, peer, .Join)
+        assert d.refuse<tl.rpc.channels.JoinChannel>(400, what) && notes(d) == [says.now(d.s.pack).to_owned()]
+        // One can try again.
+        act(mut d, peer, .Join)
+        assert d.refuse<tl.rpc.channels.JoinChannel>(500, "INTERNAL") && notes(d).len() == 1
+    }
+    let d = strangers()
+    defer d.close()
+    d.light()
+    act(mut d, GARDEN, .Join)
+    assert d.refuse<tl.rpc.channels.JoinChannel>(400, "CHANNELS_TOO_MUCH") && d.s.chatlist.full == .Groups
+    d.save(.Main, "join-limit-light")
+    d.key(.Main, 13)
+    assert d.s.chatlist.full == .None
+} }
+
+/// Two folders, and a chat that is open but not ours yet.
+fn before(peer: data.PeerId) -> app.Drive needs { parts.text.Shaper } {
+    let d = strangers()
+    refolder(mut d, [named(2, "Work", [2, 3]), named(3, "News", [5])])
+    d.say(.Chatlist(at(), .Chosen(peer)))
+    d
+}
+fn lets_in(mut d: app.Drive, peer: data.PeerId) -> bool needs { parts.text.Shaper } {
+    act(mut d, peer, .Join)
+    d.answer { q: tl.rpc.channels.JoinChannel =>
+        let id = if q.channel is .InputChannel(c) { c.channel_id } else { 0 }
+        let chat = if id == 201 { app.fake.group(201, "Open Garden") } else { app.fake.group(202, "River News", tl.d.Channel.BROADCAST) }
+        tl.messages.ChatInviteJoinResult.ChatInviteJoinResultOk(tl.d.messages.ChatInviteJoinResultOk { updates: .Updates(tl.d.Updates { updates: [.UpdateChannel(tl.d.UpdateChannel { channel_id: id })], users: [], chats: [chat], date: 1_700_002_000, seq: 0 }) })
+    }
+}
+
+test "after joining, the chat can go to a folder" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    for (peer, says) in [(GARDEN, "You can add a group to your folder"), (RIVER, "You can add a channel to your folder")] {
+        let d = before(peer)
+        defer d.close()
+        assert lets_in(mut d, peer) && notes(d) == [says.clone()]
+        d.save(.Main, "join-folder-dark")
+        d.say(.Note(.Pressed { id: d.s.notes.all[0].id }))
+        assert notes(d).is_empty() && d.s.chatlist.menu is .Some(m) && m.peer == peer && m.all[0] == .Folder { id: 2, is_in: false }
+        d.light()
+        d.save(.Main, "join-folder-menu-light")
+        // The keyboard goes through it.
+        d.key(.Main, DOWN)
+        d.key(.Main, DOWN)
+        d.key(.Main, 13)
+        assert d.s.chatlist.menu.is_none()
+        assert d.answer { q: tl.rpc.messages.UpdateDialogFilter =>
+            assert q.id == 3 && q.filter is .Some(.DialogFilter(f)) && f.include_peers.len() == 2
+            true
+        }
+        assert store(d).is_in_folder(peer, 3, 0) && !store(d).is_in_folder(peer, 2, 0)
+    }
+} }
+
+test "nothing offers a folder without folders, for a chat that is not open, or for long" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let bare = strangers()
+    defer bare.close()
+    bare.say(.Chatlist(at(), .Chosen(GARDEN)))
+    assert lets_in(mut bare, GARDEN) && notes(bare).is_empty()
+    let d = before(GARDEN)
+    defer d.close()
+    assert lets_in(mut d, RIVER) && notes(d).is_empty()
+    assert lets_in(mut d, GARDEN) && notes(d).len() == 1
+    d.wait(2900)
+    assert notes(d).len() == 1
+    d.wait(200)
+    assert notes(d).is_empty()
+} }

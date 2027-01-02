@@ -1,0 +1,128 @@
+/// How many requests for parts go to a data centre at once, over how many connections, and whose turn it is:
+/// `DownloadManagerMtproto`.
+namespace transfer
+
+/// `kDownloadPartSize`. A CDN gives the hashes of its files for parts of this size only.
+pub const PART: u64 = 131072
+/// `kStartWaitedInSession`, `kMaxWaitedInSession`
+const FIRST_AMOUNT: u64 = 524288
+const MOST_AMOUNT: u64 = 2097152
+/// `kStartSessionsCount`, `kMaxSessionsCount`
+const FIRST_SESSIONS: u64 = 1
+const MOST_SESSIONS: u64 = 8
+/// `kMaxTaskDataParts`
+const MOST_PARTS: u64 = 256
+/// `kKillSessionTimeout`
+const IDLE_MS: u64 = 15000
+/// `kMaxTrackedSessionRemoves`
+const MOST_REMOVES: u64 = 64
+/// `kRetryAddSessionTimeout`, `kRetryAddSessionSuccesses`
+const RETRY_MS: u64 = 8000
+const RETRY_SUCCESSES: u64 = 3
+/// `kRemoveSessionAfterTimeouts`
+const TIMEOUTS: u64 = 4
+/// `kBadRequestDurationThreshold`
+const SLOW_MS: u64 = 8000
+
+@derive(Copy) struct Queued { task: u64, priority: i32 }
+
+/// `DcSessionBalanceData`
+@derive(Copy) struct Session {
+    /// In bytes, that wait for an answer.
+    requested: u64 = 0
+    successes: u64 = 0
+    most: u64 = FIRST_AMOUNT
+}
+
+/// A data centre: `Queue` and `DcBalanceData`.
+struct Center {
+    dc: i32
+    /// The highest priority first.
+    queue: Vec<Queued> = []
+    sessions: Vec<Session> = [Session {}]
+    requested: u64 = 0
+    /// Since all sessions had enough successes.
+    timeouts: u64 = 0
+    /// In milliseconds of `now_ms`, or 0.
+    removed_at: u64 = 0
+    /// The session that was removed last, and how many times in a row.
+    removed: u64 = 0
+    removes: u64 = 0
+    /// When its sessions may close, or 0.
+    idle_at: u64 = 0
+}
+
+/// `Queue::enqueue`: in front of all others of this priority. That is why `resetGeneration` has no part here: it only puts
+/// what is older behind what is newer, and there it is.
+fn Center.enqueue(mut c: Center, task: u64, priority: i32) {
+    let to = c.queue.find_index({ q => q.priority <= priority }) ?? c.queue.len()
+    let from = c.queue.find_index({ q => q.task == task }) ?? c.queue.len()
+    if from == c.queue.len() { c.queue.push(Queued { task, priority }) }
+    let x = Queued { task, priority }
+    if to <= from {
+        for i in 0..from - to { c.queue[from - i] = c.queue[from - i - 1] }
+        c.queue[to] = x
+    } else {
+        for i in from..to - 1 { c.queue[i] = c.queue[i + 1] }
+        c.queue[to - 1] = x
+    }
+}
+
+/// `chooseSessionIndex`
+fn Center.calmest(c: Center) -> u64 {
+    let best: u64 = 0
+    for i in 1..c.sessions.len() { if c.sessions[i].requested < c.sessions[best].requested { best = i } }
+    best
+}
+
+/// The session for the next part, if one has room.
+fn Center.free_session(c: Center) -> Option<u64> {
+    let best: u64 = 0
+    let least = std.u64.MAX
+    for i in 0..c.sessions.len() {
+        let s = c.sessions[i]
+        let x = if s.requested < s.most { s.requested } else { MOST_AMOUNT }
+        if x < least {
+            least = x
+            best = i
+        }
+    }
+    if c.sessions[best].requested + PART <= c.sessions[best].most { .Some(best) } else { .None }
+}
+
+/// How a request went.
+@derive(Copy, Eq) enum Sign { Fine, TooSlow }
+
+/// `requestSucceeded`. `amount` is what the session had to answer when the request went out, with it.
+fn Center.succeeded(mut c: Center, session: u64, amount: u64, sent_at: u64, now: u64) -> Sign {
+    let most = c.sessions[session].most
+    if sent_at <= c.removed_at || amount > most { return .Fine }
+    if now - sent_at >= SLOW_MS { return .TooSlow }
+    if amount == most && most < MOST_AMOUNT { c.sessions[session].most = most + PART }
+    c.sessions[session].successes = std.num.min(c.sessions[session].successes + 1, RETRY_SUCCESSES * MOST_REMOVES)
+    for s in c.sessions { if s.successes < (c.removes + 1) * RETRY_SUCCESSES { return .Fine } }
+    c.forget_successes()
+    if c.timeouts > 0 {
+        c.timeouts -= 1
+        return .Fine
+    }
+    if c.sessions.len() == MOST_SESSIONS || (c.removed_at != 0 && now < c.removed_at + (c.removes + 1) * RETRY_MS) { return .Fine }
+    c.sessions.push(Session {})
+    .Fine
+}
+
+fn Center.forget_successes(mut c: Center) { for i in 0..c.sessions.len() { c.sessions[i].successes = 0 } }
+
+/// `sessionTimedOut`: true if the last session has to go.
+fn Center.timed_out(mut c: Center, session: u64) -> bool {
+    if session >= c.sessions.len() { return false }
+    c.forget_successes()
+    if c.sessions.len() == FIRST_SESSIONS { return false }
+    c.timeouts += 1
+    if c.timeouts < TIMEOUTS { return false }
+    c.timeouts = 0
+    let last = c.sessions.len() - 1
+    c.removes = if c.removed == last { std.num.min(c.removes + 1, MOST_REMOVES) } else { 1 }
+    c.removed = last
+    true
+}

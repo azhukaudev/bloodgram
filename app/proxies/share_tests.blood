@@ -1,0 +1,330 @@
+namespace proxies
+
+const SITE: str = "https://t.me/"
+fn full(kind: Kind, host: str, port: u32, user: str = "", password: str = "") -> Proxy { Proxy { kind, host: host.clone(), port, user: user.clone(), password: password.clone() } }
+/// What a link says, or an empty proxy.
+fn read_link(url: str) -> Proxy { match parse.address(url) { .Proxy(x) => Proxy.of(Proxy.of_link(x)), _ => Proxy {} } }
+/// What went to the clipboard since the last time.
+fn copied(mut d: app.Drive) -> Vec<str> {
+    let r = Vec.new<str>()
+    for e in d.s.out.effects { if e is .Copy { what, .. } { r.push(what.text.clone()) } }
+    d.s.out.effects.retain({ e => match e { .Copy { .. } => false, _ => true } })
+    r
+}
+fn local(x: Proxy) -> str { x.link("tg://") ?? "" }
+fn told(mut d: app.Drive) -> str needs { parts.text.Shaper } {
+    let r = std.text.join([x.note.text.clone() for x in d.s.notes.all], "|")
+    d.s.notes = app.Notes {}
+    r
+}
+fn paste(mut d: app.Drive, text: str) needs { parts.text.Shaper, std.test.Asserts } {
+    d.say(.Proxies(app.At {}, .Paste))
+    let at: Option<app.At> = .None
+    for e in d.s.out.effects { if e is .Take { at: x, .. } { at = .Some(x) } }
+    d.s.out.effects.retain({ e => match e { .Take { .. } => false, _ => true } })
+    let .Some(at) = at else { return std.test.fail_msg("nobody asks for the clipboard") }
+    d.take(.Taken { at, what: mac.Copied { text: text.clone() }, is_plain: true })
+}
+fn all_hosts(d: app.Drive) -> Vec<str> { [x.host.clone() for x in kept(d).list] }
+fn click(mut d: app.Drive, url: str, at: app.At = app.At {}) needs { parts.text.Shaper } {
+    d.say(.Links(at, .Clicked(links.Click { url: url.clone() })))
+}
+
+test "a link has all that a proxy has" {
+    assert full(.Socks5, "1.2.3.4", 1080).link(SITE) == .Some("https://t.me/socks?server=1.2.3.4&port=1080")
+    assert full(.Socks5, "a.example", 1, "u &+", "p%=é/").link("tg://") == .Some("tg://socks?server=a.example&port=1&user=u%20%26%2B&pass=p%25%3D%C3%A9%2F")
+    assert full(.Mtproto, "a.example", 443, "", SECRET).link(SITE) == .Some("https://t.me/proxy?server=a.example&port=443&secret=$SECRET")
+    assert full(.Web, "a.example", 443, "", SECRET).link(SITE) == .Some("https://t.me/webproxy?server=a.example&secret=$SECRET")
+    assert full(.Http, "a.example", 80, "u", "p").link(SITE).is_none()
+    // With a path the secret has a mark, so that an older program does not go to the wrong page.
+    let deep = full(.Web, "a.example", 443, "way/in", SECRET)
+    let link = deep.link(SITE) ?? ""
+    assert link.starts_with("https://t.me/webproxy?server=a.example%2Fway%2Fin&secret=") && !link.contains(SECRET) && read_link(link) == deep
+    // The letters of other base64 are taken too.
+    assert read_link("tg://proxy?server=a&port=1&secret=7g%2B%2F").password == "7g-_"
+}
+
+test "a link that was made is read as the same proxy" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let parts = ["a", "é", "&", "=", "+", "%", "%41", "#", "?", "/", " ", "🙂", "\"", "\\", "x-y_z.~"]
+    for _ in 0..300 {
+        let (user, password) = ("u", "")
+        for _ in 0..r.below(6) { user.push(parts[r.below(parts.len())]) }
+        for _ in 0..r.below(6) { password.push(parts[r.below(parts.len())]) }
+        let p = match r.below(3) {
+            0 => full(.Socks5, ["1.2.3.4", "a.example", "::1"][r.below(3)], 1 + r.below(65535).to_u32(), user, password),
+            1 => full(.Mtproto, "a.example", 1 + r.below(65535).to_u32(), "", [SECRET, "dd$SECRET", "7gARIjNEVWZ3iJmqu8zd7v9hLmV4YW1wbGU"][r.below(3)]),
+            _ => full(.Web, "a.example", 443, ["", "in", "a/b-c"][r.below(3)], SECRET),
+        }
+        let site = [SITE, "tg://"][r.below(2)]
+        assert read_link(p.link(site) ?? "") == p
+    }
+}
+
+test "links are found in any text" {
+    assert links_in("").is_empty() && links_in("t.me/ tg:// https://\nhttp:// é").is_empty()
+    assert links_in("Ééé TG://proxy?a=1\nand T.me/socks?b=2, (https://telegram.me/x)\twww.t.me/y") == ["TG://proxy?a=1", "T.me/socks?b=2,", "https://telegram.me/x)", "www.t.me/y"]
+}
+
+test "the links of a row and of the list go to the clipboard" { provide { parts.text.Shaper.Fixed } {
+    let secret = full(.Mtproto, "m.example", 443, "", SECRET)
+    let d = screen([one("a.example"), secret.clone(), full(.Http, "h.example", 80)], .System, .None)
+    let first = one("a.example").link(SITE) ?? ""
+    let second = secret.link(SITE) ?? ""
+    d.say(.Proxies(app.At {}, .Menu(1)))
+    d.say(.Proxies(app.At {}, .Picked(2)))
+    assert copied(mut d) == [first.clone()] && told(mut d) == lng.username_copied.now(d.s.pack)
+    d.say(.Proxies(app.At {}, .CopyAll))
+    assert copied(mut d) == ["$first\n\n$second"] && told(mut d) == lng.proxy_edit_share_list_toast.now(d.s.pack)
+    // There is no link for HTTP, and none of a proxy that is deleted.
+    assert d.s.proxies.offers("h.example", mut d.s.out) == [Deed.Edit, .Select, .Delete]
+    d.s.proxies.pick("a.example", .Delete, mut d.s.out)
+    d.say(.Proxies(app.At {}, .CopyAll))
+    assert copied(mut d) == [second] && told(mut d) != ""
+    d.say(.Proxies(app.At {}, .Menu(0)))
+    d.say(.Proxies(app.At {}, .Picked(2)))
+    assert all_hosts(d).is_empty()
+    d.say(.Proxies(app.At {}, .CopyAll))
+    assert copied(mut d).is_empty() && told(mut d) == ""
+    // Only what can be done stands in the menu.
+    d.say(.Proxies(app.At {}, .Menu(0)))
+    assert match d.s.proxies.page { .Some(p) => match p.menu { .Some(m) => m.all == [Deed.Paste], .None => false }, .None => false }
+} }
+
+test "proxies come from the clipboard" { provide { parts.text.Shaper.Fixed } {
+    let d = screen([one("a.example")], .System, .None)
+    paste(mut d, "take this: ${local(one("b.example"))}")
+    assert all_hosts(d) == ["a.example", "b.example"] && host(d.s.out) == "b.example" && told(mut d) == lng.proxy_add_from_clipboard_good_toast.now(d.s.pack)
+    assert d.s.proxies.trials.view_of().any({ t => t.proxy == one("b.example") })
+    // It is there: nothing changes, not even the one in use.
+    paste(mut d, local(one("a.example")))
+    assert all_hosts(d).len() == 2 && host(d.s.out) == "b.example" && told(mut d) == lng.proxy_add_from_clipboard_existing_toast.now(d.s.pack)
+    // A deleted one comes back.
+    d.s.proxies.pick("a.example", .Delete, mut d.s.out)
+    paste(mut d, local(one("a.example")))
+    assert all_hosts(d) == ["a.example", "b.example"] && host(d.s.out) == "a.example" && told(mut d) == lng.proxy_add_from_clipboard_good_toast.now(d.s.pack)
+    // Several: the last new one is used, and what is no proxy does no harm.
+    paste(mut d, "${local(one("c.example"))}\nhttps://t.me/durov ${local(one("d.example"))}\ntg://proxy?server=x&port=1&secret=zz")
+    assert all_hosts(d) == ["a.example", "b.example", "c.example", "d.example"] && host(d.s.out) == "d.example" && told(mut d) == "" && d.s.proxies.wrong.is_none()
+    for text in ["", "hello", "https://t.me/durov"] {
+        paste(mut d, text)
+        assert told(mut d) == lng.proxy_add_from_clipboard_failed_toast.now(d.s.pack) && all_hosts(d).len() == 4
+    }
+    // Another link beside it does not hide what is wrong.
+    paste(mut d, "tg://proxy?server=x&port=1&secret=00 https://t.me/durov")
+    assert d.s.proxies.wrong.is_some() && told(mut d) == "" && all_hosts(d).len() == 4
+    d.say(.Proxies(app.At {}, .Refused))
+    assert d.s.proxies.wrong.is_none() && d.s.proxies.page.is_some()
+    // The page closed in between.
+    d.say(.Proxies(app.At {}, .Closed))
+    d.take(.Taken { at: app.At { window: PASTE }, what: mac.Copied { text: local(one("e.example")) }, is_plain: true })
+    assert all_hosts(d).len() == 4
+    d.say(.Proxies(app.At {}, .Paste))
+    assert !d.s.out.effects.view_of().any({ e => match e { .Take { .. } => true, _ => false } })
+} }
+
+test "the link of a proxy asks first, and then it is used" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1, 2)
+    let secret = full(.Mtproto, "m.example", 443, "", SECRET)
+    click(mut d, secret.link(SITE) ?? "")
+    assert d.s.proxies.offer.is_some() && kept(d).list.is_empty() && wishes(d.s.out) == (0, 0, 0, 0)
+    d.say(.Proxies(app.At {}, .CopyOffer))
+    assert copied(mut d) == [secret.link(SITE) ?? ""]
+    d.say(.Proxies(app.At {}, .Refused))
+    d.say(.Proxies(app.At {}, .Connect))
+    assert d.s.proxies.offer.is_none() && kept(d).list.is_empty()
+    for _ in 0..2 {
+        click(mut d, secret.link("tg://") ?? "")
+        d.say(.Proxies(app.At {}, .Connect))
+        assert kept(d).list == [secret.clone()] && kept(d).chosen == .Some(secret.clone()) && kept(d).use == .Own && d.s.proxies.offer.is_none()
+    }
+    // The page lies below, and its list has the new one too.
+    d.say(.Proxies(app.At {}, .Opened))
+    d.s.proxies.pick("m.example", .Delete, mut d.s.out)
+    for x in [one("a.example"), secret.clone()] {
+        click(mut d, x.link(SITE) ?? "")
+        d.say(.Proxies(app.At {}, .Connect))
+        assert d.s.proxies.id(x.host) > 0 && kept(d).chosen == .Some(x.clone())
+    }
+    assert all_hosts(d) == ["m.example", "a.example"]
+    d.say(.Proxies(app.At {}, .Closed))
+    // From the window of a chat it goes to the main one, with the same account.
+    click(mut d, secret.link(SITE) ?? "", app.At { account: 1, window: 5 })
+    assert d.s.active == 1 && d.s.proxies.offer.is_some() && d.s.out.effects.view_of().any({ e => match e { .Front { win: .Main, .. } => true, _ => false } })
+} }
+
+test "a link works before somebody has signed in, and gives the keyboard back" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.signed_out()
+    defer d.close()
+    let _ = d.turn()
+    // The field for the number has the keyboard, and the question takes it.
+    d.say(.Intro(app.At {}, .Next))
+    if d.s.intro.step() != .Phone { d.say(.Intro(app.At {}, .Next)) }
+    assert d.s.intro.step() == .Phone
+    d.typed(.Main, "1")
+    let number = d.s.intro.phone.number.value.clone()
+    let code = d.s.intro.phone.code.value.clone()
+    d.take(.Link { url: one("a.example").link("tg://") ?? "" })
+    let _ = d.turn()
+    d.typed(.Main, "2")
+    assert d.s.intro.phone.number.value == number && d.s.intro.phone.code.value == code
+    d.key(.Main, 27)
+    d.typed(.Main, "3")
+    assert d.s.intro.phone.number.value != number || d.s.intro.phone.code.value != code
+    assert d.s.proxies.offer.is_none() && kept(d).list.is_empty()
+    d.take(.Link { url: one("a.example").link("tg://") ?? "" })
+    let _ = d.turn()
+    d.key(.Main, 13)
+    assert d.s.proxies.offer.is_none() && host(d.s.out) == "a.example"
+} }
+
+test "a check of a link warns once, and ends with the question" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    let link = one("a.example").link(SITE) ?? ""
+    click(mut d, link)
+    d.say(.Proxies(app.At {}, .Status))
+    assert wishes(d.s.out).2 == 0 && match d.s.proxies.offer { .Some(o) => o.asks, .None => false }
+    // "No" leaves the question of the link.
+    d.say(.Proxies(app.At {}, .Refused))
+    assert wishes(d.s.out).2 == 0 && match d.s.proxies.offer { .Some(o) => !o.asks, .None => false } && !kept(d).knows_check
+    d.say(.Proxies(app.At {}, .Status))
+    d.say(.Proxies(app.At {}, .Proceed))
+    assert hosts(d) == ["a.example"] && kept(d).knows_check
+    d.say(.Proxies(app.At {}, .Status))
+    assert running(d).len() == 1
+    answer(mut d, "a.example", true)
+    assert match d.s.proxies.offer { .Some(o) => o.result == .Some(.Available { ping: 5 }), .None => false }
+    d.say(.Proxies(app.At {}, .Status))
+    assert running(d).len() == 1 && match d.s.proxies.offer { .Some(o) => o.result.is_none() && !o.asks, .None => false }
+    // Another link takes its place, and nobody waits for the first one.
+    click(mut d, one("b.example").link(SITE) ?? "")
+    assert running(d).is_empty()
+    d.say(.Proxies(app.At {}, .Status))
+    assert hosts(d) == ["b.example"]
+    d.say(.Proxies(app.At {}, .Connect))
+    assert running(d).is_empty()
+} }
+
+test "a wrong link says what is wrong" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    let long = "ff".repeat(40)
+    for url in ["tg://proxy?server=&port=443&secret=$SECRET", "tg://proxy?server=a&port=0&secret=$SECRET", "tg://webproxy?server=a.example%2Fin&secret=$SECRET"] {
+        click(mut d, url)
+        assert d.s.proxies.offer.is_none() && match d.s.proxies.wrong { .Some(x) => !why(x, d.s.pack).is_empty() && !why(x, d.s.pack).contains("*"), .None => false }
+        d.say(.Proxies(app.At {}, .Refused))
+        assert d.s.proxies.wrong.is_none()
+    }
+    click(mut d, "tg://proxy?server=a&port=443&secret=$long")
+    assert d.s.proxies.wrong.is_some()
+    // A good one takes the words away.
+    click(mut d, one("a.example").link(SITE) ?? "")
+    assert d.s.proxies.wrong.is_none() && d.s.proxies.offer.is_some()
+} }
+
+test "a name that looks like another one is written in full" {
+    assert full(.Socks5, "a.example", 1).server() == "a.example" && full(.Socks5, "1.2.3.4", 1).server() == "1.2.3.4" && full(.Web, "a.example", 443, "in").server() == "a.example/in"
+    // The first letter is Cyrillic.
+    assert full(.Socks5, "\u{430}pple.com", 1).server() == "xn--pple-43d.com"
+    assert !full(.Socks5, "a\u{202e}b c", 1).server().contains("\u{202e}")
+}
+
+test "the address of the settings opens the page" { provide { parts.text.Shaper.Fixed } {
+    for x in ["", "/add-proxy", "/share-list"] {
+        let d = app.Drive.with_chats(1)
+        click(mut d, "tg://settings/data/proxy$x")
+        assert d.s.proxies.page.is_some()
+    }
+} }
+
+test "a code stands for the link, and is copied as a picture" { provide { parts.text.Shaper.Fixed } {
+    let secret = full(.Mtproto, "m.example", 443, "", SECRET)
+    let d = screen([secret.clone(), full(.Http, "h.example", 80), full(.Socks5, "long.example", 1, "u", "p".repeat(1700))], .System, .None)
+    let same = parts.qr.encode(secret.link("tg://") ?? "", .Quartile)
+    d.s.proxies.pick("m.example", .Code, mut d.s.out)
+    d.say(.Woke)
+    assert d.s.proxies.code == same && same.is_some()
+    d.say(.Proxies(app.At {}, .CopyCode))
+    let pictures = [match e { .Copy { what, .. } => what.picture.clone(), _ => [] } for e in d.s.out.effects if match e { .Copy { .. } => true, _ => false }]
+    assert pictures.len() == 1 && match same { .Some(c) => pictures[0] == c.picture(), .None => false } && told(mut d) == lng.group_invite_qr_copied.now(d.s.pack)
+    d.say(.Proxies(app.At {}, .Refused))
+    assert d.s.proxies.code.is_none() && d.s.proxies.page.is_some()
+    // There is no code for HTTP, and none that holds so long a password.
+    assert d.s.proxies.offers("h.example", mut d.s.out) == [Deed.Edit, .Select, .Delete] && d.s.proxies.offers("long.example", mut d.s.out) == [Deed.Edit, .Select, .Share, .Delete]
+    // Over the question of a link: the code goes first, then the question.
+    click(mut d, secret.link(SITE) ?? "")
+    d.say(.Proxies(app.At {}, .ShowOfferCode))
+    assert d.s.proxies.code == same
+    d.say(.Proxies(app.At {}, .Refused))
+    assert d.s.proxies.code.is_none() && d.s.proxies.offer.is_some()
+    // Another link takes the code away, so that nobody reads it as the code of that one.
+    d.say(.Proxies(app.At {}, .ShowOfferCode))
+    click(mut d, one("a.example").link(SITE) ?? "")
+    assert d.s.proxies.code.is_none() && d.s.proxies.offer.is_some()
+    // A link that is too long for a code can still be used.
+    click(mut d, full(.Socks5, "long.example", 1, "u", "p".repeat(1700)).link(SITE) ?? "")
+    assert match d.s.proxies.offer { .Some(o) => o.proxy.host == "long.example" && o.code.is_none(), .None => false }
+} }
+
+test "how links look, and their keys" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = screen([one("a.example"), one("b.example"), one("c.example")], .Own, .Some(one("a.example")))
+    defer d.close()
+    let _ = d.turn()
+    // A new person has only the menu.
+    let n = screen([], .System, .None)
+    defer n.close()
+    let _ = n.turn()
+    assert n.press(.Main, parts_id().child("buttons").child("more").child("action"))
+    assert n.press(.Main, page_id().child("menu").child("deeds").child("frame").child("middle").child("panel").index(0).child("box").child("item"))
+    assert n.s.out.effects.view_of().any({ e => match e { .Take { at, .. } => takes(at), _ => false } })
+    assert d.press(.Main, parts_id().child("buttons").child("more").child("action"))
+    d.save(.Main, "proxies-list-menu")
+    d.key(.Main, 27)
+    assert !d.s.proxies.has_menu() && d.s.proxies.page.is_some()
+    d.key(.Main, 'c', app.CMD)
+    assert copied(mut d).len() == 1
+    d.key(.Main, 'v', app.CMD)
+    assert d.s.out.effects.view_of().any({ e => match e { .Take { at, .. } => takes(at), _ => false } })
+    d.say(.Proxies(app.At {}, .Menu(2)))
+    d.save(.Main, "proxies-row-menu")
+    d.say(.Proxies(app.At {}, .Closed))
+    d.say(.Proxies(app.At {}, .Closed))
+    click(mut d, full(.Mtproto, "proxy.example", 443, "", "ee$SECRET${"61".repeat(40)}").link(SITE) ?? "")
+    d.save(.Main, "proxies-offer")
+    d.say(.Proxies(app.At {}, .ShowOfferCode))
+    d.save(.Main, "proxies-code")
+    d.key(.Main, 13)
+    assert d.s.proxies.code.is_none() && kept(d).list.len() == 3
+    assert d.press(.Main, panel("offer").child("lines").child("status").child("check"))
+    d.save(.Main, "proxies-offer-check")
+    d.key(.Main, 13)
+    assert running(d).len() == 1
+    d.light()
+    answer(mut d, "proxy.example", true)
+    d.save(.Main, "proxies-offer-light")
+    d.key(.Main, 'c', app.CMD)
+    assert copied(mut d).len() == 1
+    d.key(.Main, 13)
+    assert host(d.s.out) == "proxy.example"
+    let c = screen([one("a.example"), one("b.example"), one("c.example")], .Own, .Some(one("a.example")))
+    defer c.close()
+    c.say(.Shell(.Sized { win: .Main, w: 380.0, h: 480.0 }))
+    c.say(.Proxies(app.At {}, .Rotates(true)))
+    c.say(.Proxies(app.At {}, .Menu(0)))
+    c.save(.Main, "proxies-list-menu-small")
+    // Its last entry lies over the checkbox below the list.
+    let ipv6 = kept(c).try_ipv6
+    assert c.press(.Main, page_id().child("menu").child("deeds").child("frame").child("middle").child("panel").index(2).child("box").child("item"))
+    assert all_hosts(c).is_empty() && kept(c).try_ipv6 == ipv6
+    click(mut c, full(.Web, "proxy.example", 443, "way/in", SECRET).link(SITE) ?? "")
+    c.save(.Main, "proxies-offer-small")
+    assert c.press(.Main, panel("offer").child("buttons").child("code").child("action"))
+    c.save(.Main, "proxies-code-small")
+    c.key(.Main, 'c', app.CMD)
+    assert c.s.out.effects.view_of().any({ e => match e { .Copy { what, .. } => !what.picture.is_empty(), _ => false } })
+    c.key(.Main, 27)
+    assert c.s.proxies.code.is_none() && c.s.proxies.offer.is_some()
+    click(mut d, "tg://proxy?server=a&port=443&secret=00")
+    d.save(.Main, "proxies-wrong-link")
+    d.key(.Main, 13)
+    assert d.s.proxies.wrong.is_none()
+} }

@@ -1,0 +1,273 @@
+namespace sessions
+
+const ENTER: i32 = 13
+const ESC: i32 = 27
+fn at() -> app.At { app.At {} }
+
+fn device(hash: i64, name: str, program: str, api: i32, system: str, place: str, active: i32, flags: u32 = 0) -> tl.Authorization {
+    tl.Authorization { flags, hash, device_model: tl.Str.of(name), platform: tl.Str.of(""), system_version: tl.Str.of(system), api_id: api, app_name: tl.Str.of(program), app_version: tl.Str.of(if api == 2040 { "7006002" } else { "12.1 (31337)" })
+        date_created: active - 100, date_active: active, ip: tl.Str.of("203.0.113.7"), country: tl.Str.of(place), r#region: tl.Str.of("") }
+}
+const NOW: i32 = 1_700_003_000
+fn some() -> tl.account.Authorizations {
+    tl.account.Authorizations { authorization_ttl_days: 180, authorizations: [
+        device(-5, "Old phone", "Telegram Android", 6, "SDK 34", "Spain", NOW - 900_000)
+        device(77, "MacBook Pro", "Telegram Desktop", 2040, "macOS 27.3", "Germany", NOW, tl.Authorization.CURRENT)
+        device(8, "iPhone 17", "Telegram iOS", 1, "26.1", "", NOW - 5000)
+        device(9, "Firefox 140", "Telegram Web", 2496, "Linux", "France", NOW - 200, tl.Authorization.PASSWORD_PENDING)
+    ] }
+}
+/// The page, with its list.
+fn opened() -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(6)
+    d.say(.Settings(at(), .Opened))
+    d.say(.Settings(at(), .Chosen("sessions")))
+    assert d.answer { _q: tl.rpc.account.GetAuthorizations => some() }
+    d
+}
+fn hashes(d: app.Drive) -> Vec<i64> { [x.hash for x in d.s.accounts[0].data.sessions.all] }
+
+test "the list, and how often the server is asked for it" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened()
+    defer d.close()
+    assert hashes(d) == [0, 9, 8, -5]
+    // One that did not give the password is not signed in.
+    assert count(d.s, at()) == "3"
+    let all = d.s.accounts[0].data.sessions.all
+    assert all[0].app == "Telegram Desktop 7.6.2" && all[2].app == "Telegram iOS (31337)"
+    d.save(.Main, "sessions-dark")
+    d.light()
+    d.save(.Main, "sessions-light")
+    d.wait(59_000)
+    assert d.asked<tl.rpc.account.GetAuthorizations>().is_none()
+    d.wait(1_000)
+    assert d.answer { _q: tl.rpc.account.GetAuthorizations => some() }
+    d.wait(60_000)
+    assert d.answer { _q: tl.rpc.account.GetAuthorizations => some() }
+    // Nobody looks at it any more.
+    d.say(.Settings(at(), .Chosen("look")))
+    d.wait(200_000)
+    assert d.asked<tl.rpc.account.GetAuthorizations>().is_none()
+} }
+
+test "one device is ended after a question" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened()
+    defer d.close()
+    assert d.press(.Main, row_id(8))
+    d.save(.Main, "sessions-about")
+    assert d.press(.Main, buttons("device").child("end"))
+    d.save(.Main, "sessions-ask")
+    // The keyboard is on "Cancel".
+    d.key(.Main, ENTER)
+    assert d.s.sessions.over is .None && d.asked<tl.rpc.account.ResetAuthorization>().is_none()
+    d.key(.Main, ENTER)
+    assert d.s.sessions.over == .Some(.About(8))
+    d.key(.Main, ESC)
+    assert d.s.sessions.over is .None && d.s.settings.is_open
+    d.key(.Main, ui.engine.HOST_KEY_DOWN)
+    d.key(.Main, ENTER)
+    assert d.s.sessions.over == .Some(.About(-5))
+    d.say(.Sessions(at(), .AskEnd(-5)))
+    assert d.press(.Main, buttons("end").child("yes"))
+    assert d.s.accounts[0].data.owes(d.s.out)
+    d.save(.Main, "sessions-ending")
+    // Twice is once.
+    d.say(.Sessions(at(), .AskEnd(-5)))
+    d.say(.Sessions(at(), .End))
+    assert d.answer { q: tl.rpc.account.ResetAuthorization =>
+        assert q.hash == -5
+        true
+    }
+    assert hashes(d) == [0, 9, 8] && d.waits() == 0
+} }
+
+test "what the server refuses stays in the list, and the person hears of it" { provide { parts.text.Shaper.Fixed } {
+    for (code, notes) in [(400i32, 1u64), (406, 0)] {
+        let d = opened()
+        let was = d.s.notes.all.len()
+        d.say(.Sessions(at(), .AskEnd(8)))
+        d.say(.Sessions(at(), .End))
+        assert d.refuse<tl.rpc.account.ResetAuthorization>(code, "FRESH_RESET_AUTHORISATION_FORBIDDEN")
+        assert hashes(d) == [0, 9, 8, -5] && d.s.notes.all.len() == was + notes
+        assert d.s.accounts[0].data.sessions.ending.is_empty()
+        assert d.answer { _q: tl.rpc.account.GetAuthorizations => some() }
+    }
+} }
+
+test "all others are ended after a question" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened()
+    defer d.close()
+    assert d.press(.Main, page().child("others").child("end"))
+    d.save(.Main, "sessions-ask-others")
+    d.key(.Main, ESC)
+    assert d.s.sessions.over is .None && d.asked<tl.rpc.auth.ResetAuthorizations>().is_none()
+    assert d.press(.Main, page().child("others").child("end")) && d.press(.Main, buttons("end").child("yes"))
+    d.save(.Main, "sessions-ending-others")
+    // A list from before the end would bring them back.
+    d.wait(61_000)
+    assert d.asked<tl.rpc.account.GetAuthorizations>().is_none()
+    assert d.answer { _q: tl.rpc.auth.ResetAuthorizations => true }
+    assert hashes(d) == [0]
+    let here = tl.account.Authorizations { authorization_ttl_days: 180, authorizations: [device(77, "MacBook Pro", "Telegram Desktop", 2040, "macOS 27.3", "Germany", NOW, tl.Authorization.CURRENT)] }
+    assert d.answer { _q: tl.rpc.account.GetAuthorizations => here.clone() }
+    assert !d.s.accounts[0].data.sessions.is_ending
+    d.save(.Main, "sessions-alone")
+} }
+
+test "this device is never ended here" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    d.say(.Sessions(at(), .AskEnd(0)))
+    d.say(.Sessions(at(), .End))
+    d.say(.Data(at(), .Sessions(.End(0))))
+    // Nor by its real number, nor one that is not in the list.
+    d.say(.Data(at(), .Sessions(.End(77))))
+    assert d.waits() == 0
+    // Looking at it is no question.
+    d.say(.Sessions(at(), .Chosen(8)))
+    d.say(.Sessions(at(), .End))
+    assert d.waits() == 0
+} }
+
+test "a list that does not come, and strange names in a small window" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    d.say(.Settings(at(), .Opened))
+    d.say(.Settings(at(), .Chosen("sessions")))
+    assert !d.s.sessions.is_slow
+    d.wait(300)
+    assert d.s.sessions.is_slow
+    d.save(.Main, "sessions-slow")
+    assert d.refuse<tl.rpc.account.GetAuthorizations>(500, "OH_NO")
+    d.save(.Main, "sessions-failed")
+    assert d.press(.Main, settings.page_id("wait").child("failed").child("again"))
+    let long = "Wolfeschlegelsteinhausenbergerdorffwelchevoralternwarengewissenhaft"
+    let all: Vec<tl.Authorization> = [device(1, long, long, 0, long, long, NOW, tl.Authorization.CURRENT), device(2, "هاتف محمد", "تيليجرام", 0, "Android", "مصر", NOW - 3), device(3, "🦊", "", 0, "", "", 0), device(4, "", "A", 0, "ios", "B", 1)]
+    for i in 5..30 { all.push(device(i.to_i64(), "Device $i", long, 2834, "", "Germany", NOW - i.to_i32() * 40_000)) }
+    assert d.answer { _q: tl.rpc.account.GetAuthorizations => tl.account.Authorizations { authorization_ttl_days: 7, authorizations: all.clone() } }
+    d.save(.Main, "sessions-worst")
+    assert d.clean(.Main) == ""
+    d.light()
+    let _ = d.r.with_window(.Main) { mut sh => let _ = sh.post_event(ui.engine.EV_RESIZE, 0, 380 * 16, 480 * 16) }
+    d.save(.Main, "sessions-small")
+    d.say(.Sessions(at(), .Chosen(0)))
+    d.save(.Main, "sessions-small-about")
+} }
+
+test "a message from Telegram brings a new list" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    for (kind, is_popup, asks) in [("NEWS", false, true), ("NEWS", true, false), ("API_WITHDRAWAL_FEATURE_DISABLED_X", false, false)] {
+        let word = tl.Update.UpdateServiceNotification(tl.d.UpdateServiceNotification { flags: if is_popup { tl.d.UpdateServiceNotification.POPUP } else { 0 }, r#type: tl.Str.of(kind), message: tl.Str.of("New login."), media: .MessageMediaEmpty, entities: [] })
+        d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: word.clone(), date: NOW }) })
+        assert d.answer { _q: tl.rpc.account.GetAuthorizations => some() } == asks
+        // Not while the others are ended: they would be back.
+        if asks {
+            d.say(.Data(at(), .Sessions(.EndOthers)))
+            d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: word.clone(), date: NOW }) })
+            assert d.asked<tl.rpc.account.GetAuthorizations>().is_none()
+            assert d.answer { _q: tl.rpc.auth.ResetAuthorizations => true } && d.answer { _q: tl.rpc.account.GetAuthorizations => some() }
+        }
+    }
+} }
+
+test "after how long the others end" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened()
+    defer d.close()
+    let yes = buttons("end").child("yes")
+    let choice = ui.Id.root().child("window").child("end").child("center").child("middle").child("panel").child("days")
+    assert d.press(.Main, days_id()) && d.s.sessions.over == .Some(.Days(180))
+    assert d.press(.Main, choice.index(0))
+    d.save(.Main, "sessions-days")
+    d.light()
+    d.save(.Main, "sessions-days-light")
+    // Nothing is sent before it is saved.
+    d.key(.Main, ESC)
+    assert d.s.sessions.over is .None && d.s.accounts[0].data.sessions.days == 180 && d.waits() == 0
+    d.key(.Main, ENTER)
+    assert d.press(.Main, choice.index(0)) && d.press(.Main, yes)
+    assert d.s.accounts[0].data.sessions.days == 7 && d.s.accounts[0].data.owes(d.s.out)
+    // A list from before the choice does not undo it, whichever answer is first.
+    d.wait(60_000)
+    assert d.answer { _q: tl.rpc.account.GetAuthorizations => some() }
+    assert d.s.accounts[0].data.sessions.days == 7
+    d.wait(60_000)
+    // This list was asked for before the server took the choice, so another one is.
+    let early = d.s.accounts[0].data.sessions.asked
+    assert d.answer { q: tl.rpc.account.SetAuthorizationTTL => q.authorization_ttl_days == 7 }
+    assert early != 0 && d.s.accounts[0].data.sessions.asked != early
+    assert d.answer { _q: tl.rpc.account.GetAuthorizations => tl.account.Authorizations { authorization_ttl_days: 7, ..some() } }
+    assert d.s.accounts[0].data.sessions.days == 7 && d.waits() == 0
+    d.save(.Main, "sessions-days-saved")
+    // The same again is nothing new, and no other number is ever sent.
+    for days in [7i32, 0, 1, -7] { d.say(.Data(at(), .Sessions(.Days(days)))) }
+    assert d.waits() == 0
+    // What the server does not take is not shown.
+    d.say(.Data(at(), .Sessions(.Days(365))))
+    assert d.refuse<tl.rpc.account.SetAuthorizationTTL>(400, "TTL_DAYS_INVALID") && d.answer { _q: tl.rpc.account.GetAuthorizations => some() }
+    assert d.s.accounts[0].data.sessions.days == 180
+    assert nearest(1) == 7 && nearest(100) == 90 && nearest(5000) == 365
+} }
+
+test "a refusal while all others are ended brings no old list" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    d.say(.Data(at(), .Sessions(.End(8))))
+    d.say(.Data(at(), .Sessions(.EndOthers)))
+    assert d.refuse<tl.rpc.account.ResetAuthorization>(400, "HASH_INVALID")
+    assert d.asked<tl.rpc.account.GetAuthorizations>().is_none() && d.s.accounts[0].data.sessions.is_ending
+    assert d.answer { _q: tl.rpc.auth.ResetAuthorizations => true } && d.answer { _q: tl.rpc.account.GetAuthorizations => some() }
+} }
+
+test "another name for this device" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened()
+    defer d.close()
+    d.s.out.model = "MacBook Pro M4"
+    assert d.press(.Main, row_id(0))
+    d.save(.Main, "sessions-about-here")
+    assert d.press(.Main, buttons("device").child("rename"))
+    assert d.s.sessions.over == .Some(.Rename) && d.s.sessions.name.value == ""
+    d.save(.Main, "sessions-rename-empty")
+    d.typed(.Main, "  Desk \n at   home ")
+    d.save(.Main, "sessions-rename")
+    // Esc forgets it.
+    d.key(.Main, ESC)
+    assert d.s.sessions.over is .None && called(d.s.out) == "MacBook Pro M4"
+    d.say(.Sessions(at(), .AskName))
+    d.typed(.Main, "Desk  at home ")
+    d.key(.Main, ENTER)
+    assert d.s.sessions.over is .None && called(d.s.out) == "Desk at home" && heard(mut d) == ["Desk at home"]
+    d.light()
+    d.save(.Main, "sessions-renamed-light")
+    // The same again is nothing new.
+    d.say(.Sessions(at(), .AskName))
+    assert d.s.sessions.name.value == "Desk at home" && d.s.sessions.name.selected() == "Desk at home"
+    d.key(.Main, ENTER)
+    assert heard(mut d).is_empty()
+    // Without a name it is what the Mac says.
+    d.say(.Sessions(at(), .AskName))
+    d.typed(.Main, " ")
+    d.key(.Main, ENTER)
+    assert d.s.out.kept(NAME) == "" && heard(mut d) == ["MacBook Pro M4"]
+} }
+/// The names that go to the servers, once.
+fn heard(mut d: app.Drive) -> Vec<str> {
+    let r = Vec.new<str>()
+    for e in d.s.out.effects { if e is .Rename(x) { r.push(x.clone()) } }
+    d.s.out.effects.retain({ e => match e { .Rename(_) => false, _ => true } })
+    r
+}
+
+fn put(mut s: State, text: str) { parts.fields.type_within(mut s.name, ui.FieldChange { operation: .Paste, selection: s.name.selection, text: text.clone() }, NAME_MOST) }
+test "a name has 32 letters at most" {
+    let s = State {}
+    put(mut s, "0123456789012345678901234567890123456789")
+    assert s.name.value == "01234567890123456789012345678901"
+    put(mut s, "x")
+    assert std.utf16.utf8_to_utf16(s.name.value).len() == 32 && !s.name.value.contains("x")
+    // What is selected makes room.
+    s.name.select(0, 2)
+    put(mut s, "abc")
+    assert s.name.value == "ab234567890123456789012345678901"
+    // A fox takes two, and there is never half of one.
+    s.name.select_all()
+    put(mut s, "0123456789012345678901234567890🦊")
+    assert s.name.value == "0123456789012345678901234567890"
+}

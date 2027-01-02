@@ -1,0 +1,251 @@
+namespace calendar
+
+const F: i32 = 'f'
+fn at() -> app.At { app.At {} }
+fn date(text: str) -> std.time.Date {
+    let d = std.time.parse_date(text) ?? std.time.Date { year: 1, month: 1, day: 1 }
+    assert std.time.format_date(d) == text
+    d
+}
+/// The chat with person 2 is open, at its end. Its messages 1 to 1000 are from 14 November 2023.
+fn talking() -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(3)
+    d.say(.Chatlist(at(), .Chosen(data.PeerId.user(2))))
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    assert page(mut d)
+    d
+}
+fn page(mut d: app.Drive) -> bool needs { parts.text.Shaper } { d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 2, 1000) } }
+fn open(mut d: app.Drive, is_search: bool = false) needs { parts.text.Shaper } { d.say(.Calendar(at(), .Opened { room: data.Room.whole(data.PeerId.user(2)), date: date_at(d.s, at()), is_search })) }
+fn pick(mut d: app.Drive, day: str) needs { parts.text.Shaper } { d.say(.Calendar(at(), .Month(.Pick { day: date(day) }))) }
+/// The month that is seen and the day that is marked.
+fn shown(d: app.Drive) -> str {
+    let .Some(i) = d.s.calendar.placed(at()) else { return "closed" }
+    let b = d.s.calendar.boxes[i].s
+    "${std.time.format_date(b.month.first)} ${std.time.format_date(b.day)}"
+}
+/// The server has this message as the first one of the day.
+fn first(mut d: app.Drive, id: i32, at: i32) -> bool needs { parts.text.Shaper } {
+    d.answer { q: tl.rpc.messages.GetHistory =>
+        assert q.offset_id == 0 && q.add_offset == -1 && q.limit == 1 && q.max_id == 0 && q.min_id == 0 && q.hash == 0 && q.peer is .InputPeerUser(x) && x.user_id == 2
+        tl.messages.Messages.MessagesSlice(tl.d.messages.MessagesSlice { count: 1000, messages: [.Message(tl.d.Message { id, from_id: .Some(app.fake.peer(2)), peer_id: app.fake.peer(2), date: at, message: tl.Str.of("Good morning") })], topics: [], chats: [], users: [] })
+    }
+}
+fn wanted(d: app.Drive) -> i32 { match d.asked<tl.rpc.messages.GetHistory>() { .Some((_, q)) => q.offset_date, .None => 0 } }
+
+test "from the day over the messages to the first message of another day" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = talking()
+    defer d.close()
+    d.say(.Chat(at(), .Scrolled { by: -300.0 }))
+    // Nothing else is asked for then.
+    for _ in 0..6 {
+        let _ = d.turn()
+        let _ = page(mut d)
+    }
+    assert d.press(.Main, app.root().child("chat").child("room").child("float").child("day").child("pill"))
+    std.test.assert_eq("opened", shown(d), "2023-11-01 2023-11-14")
+    d.save(.Main, "calendar")
+    // The keyboard is on the day, and days without messages after the last one cannot be chosen.
+    d.key(.Main, ui.engine.HOST_KEY_UP)
+    assert shown(d) == "2023-11-01 2023-11-14" && wanted(d) == 0
+    d.key(.Main, 13)
+    // 2023-11-07 00:00, less a second.
+    assert wanted(d) == 1_699_315_199 && shown(d) == "2023-11-01 2023-11-07"
+    assert d.press(.Main, month_id().child("head").child("before").child("action"))
+    d.light()
+    d.save(.Main, "calendar_light")
+    assert first(mut d, 200, 1_699_350_000)
+    assert shown(d) == "closed" && d.s.open[0].s.spot.message == 200
+    // That part of the chat comes, and the message is marked.
+    for _ in 0..3 { let _ = page(mut d) }
+    assert d.s.open[0].s.marked == 200
+    d.typed(.Main, "hi")
+    assert d.s.open[0].field.field.text.text == "hi"
+} }
+
+test "from the search in the chat, which stays" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = talking()
+    defer d.close()
+    d.key(.Main, F, app.CMD)
+    d.typed(.Main, "a")
+    d.save(.Main, "calendar_search")
+    let button = app.root().child("chat").child("head").child("date").child("action")
+    assert d.press(.Main, button) && shown(d) == "2023-11-01 2023-11-14"
+    d.key(.Main, 27)
+    assert shown(d) == "closed" && search.is_inside(d.s, at())
+    d.typed(.Main, "b")
+    assert d.press(.Main, button)
+    pick(mut d, "2023-10-31")
+    assert first(mut d, 990, 1_698_800_000) && shown(d) == "closed" && search.is_inside(d.s, at())
+    d.typed(.Main, "c")
+    assert d.s.search.inside[0].s.query == "abc" && d.s.open[0].s.spot.message == 990
+} }
+
+test "a day without a message behind it, an error, and another choice" { provide { parts.text.Shaper.Fixed } {
+    let d = talking()
+    open(mut d)
+    pick(mut d, "2023-11-10")
+    pick(mut d, "2023-11-14")
+    // Only the last choice counts.
+    assert wanted(d) == 1_699_919_999 && d.refuse<tl.rpc.messages.GetHistory>(500, "TIMEOUT") && wanted(d) == 0
+    assert shown(d) == "2023-11-01 2023-11-14"
+    pick(mut d, "2023-11-14")
+    // An older one is not of that day.
+    assert first(mut d, 500, 1_699_000_000) && shown(d) == "closed" && d.s.open[0].s.spot.message == 0
+    // Closed, it hears no answer.
+    open(mut d)
+    pick(mut d, "2023-11-14")
+    d.say(.Calendar(at(), .Closed))
+    assert wanted(d) == 0
+    // And it goes with its chat.
+    open(mut d)
+    d.say(.Chatlist(at(), .Chosen(data.PeerId.user(3))))
+    assert shown(d) == "closed"
+} }
+
+fn days(d: app.Drive, peer: u64) -> str { days_in(d, data.Room.whole(data.PeerId { raw: peer })) }
+fn days_in(d: app.Drive, room: data.Room) -> str {
+    let (from, to) = limits(d.s.accounts[0].data, d.s.pack, room, d.s.out.date)
+    "${std.time.format_date(from)} ${std.time.format_date(to)}"
+}
+test "the days that can be chosen" { provide { parts.text.Shaper.Fixed } {
+    let d = talking()
+    std.test.assert_eq("unknown", days(d, 2), "2013-08-01 2023-11-14")
+    pick(mut d, "2013-07-31")
+    assert wanted(d) == 0
+    // The first message is here now.
+    let i = d.s.accounts[0].data.chats.find(data.PeerId.user(2)) ?? 0
+    d.s.accounts[0].data.chats.items[i].known[0].from = 0
+    std.test.assert_eq("known", days(d, 2), "2023-11-14 2023-11-14")
+    // Without messages the last day is today.
+    d.s.out.date = 1_798_726_020
+    std.test.assert_eq("nobody", days(d, 99), "2013-08-01 2026-12-31")
+} }
+
+test "in a topic only its own messages count" { provide { parts.text.Shaper.Fixed } {
+    let d = talking()
+    let room = data.Room { peer: data.PeerId.user(2), part: .Topic(7) }
+    d.say(.Calendar(at(), .Opened { room, date: 1_700_000_500, is_search: false }))
+    pick(mut d, "2023-11-07")
+    assert wanted(d) == 0 && d.answer { q: tl.rpc.messages.GetReplies =>
+        assert q.msg_id == 7 && q.offset_id == 0 && q.offset_date == 1_699_315_199 && q.add_offset == -1 && q.limit == 1 && q.max_id == 0 && q.min_id == 0 && q.hash == 0
+        tl.messages.Messages.MessagesSlice(tl.d.messages.MessagesSlice { count: 1, messages: [.Message(tl.d.Message { id: 200, from_id: .Some(app.fake.peer(2)), peer_id: app.fake.peer(2), date: 1_699_350_000, message: tl.Str.of("Good morning") })], topics: [], chats: [], users: [] })
+    }
+    assert shown(d) == "closed" && d.s.open[0].s.spot.message == 200 && d.s.open[0].s.spot.part == .Topic(7)
+} }
+
+test "a topic has days from its beginning to its last message" { provide { parts.text.Shaper.Fixed } {
+    let d = data.forum()
+    d.s.out.date = 1_798_726_020
+    let i = d.s.accounts[0].data.forums.find(data.TOWN) ?? 0
+    let k = d.s.accounts[0].data.forums.items[i].find(100) ?? 0
+    d.s.accounts[0].data.forums.items[i].topics[k].date = 1_699_350_000
+    std.test.assert_eq("rain", days_in(d, data.Room { peer: data.TOWN, part: .Topic(100) }), "2023-11-07 2023-11-14")
+    std.test.assert_eq("nobody knows it", days_in(d, data.Room { peer: data.TOWN, part: .Topic(9) }), "2013-08-01 2026-12-31")
+} }
+
+test "an arrow is held, then a month of another year" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = talking()
+    defer d.close()
+    open(mut d)
+    let head = month_id().child("head")
+    let .Some((x, y)) = d.middle(.Main, head.child("before").child("action")) else { assert false }
+    d.point(.Main, x, y)
+    let _ = d.r.with_window(.Main) { mut sh => let _ = sh.post_event(ui.engine.EV_DOWN, 0, x * 16, y * 16) }
+    for _ in 0..3 { let _ = d.turn() }
+    d.wait(parts.month.HOLD - 1)
+    assert shown(d) == "2023-11-01 2023-11-14"
+    d.wait(1)
+    std.test.assert_eq("held", shown(d), "2013-08-01 2023-11-14")
+    let _ = d.r.with_window(.Main) { mut sh => let _ = sh.post_event(ui.engine.EV_UP, 0, x * 16, y * 16) }
+    for _ in 0..3 { let _ = d.turn() }
+    assert shown(d) == "2013-08-01 2023-11-14"
+    assert d.press(.Main, head.child("title")) && d.press(.Main, head.child("after").child("action"))
+    d.save(.Main, "calendar_year")
+    d.light()
+    d.save(.Main, "calendar_year_light")
+    assert d.clean(.Main) == ""
+    // Escape closes the year, and once more the box.
+    d.key(.Main, 27)
+    assert shown(d) == "2014-08-01 2023-11-14"
+    assert d.press(.Main, head.child("title")) && d.press(.Main, month_id().child("months").index(5).child("month"))
+    std.test.assert_eq("chosen", shown(d), "2014-05-01 2023-11-14")
+    // The keyboard is on its first day.
+    d.key(.Main, 13)
+    assert shown(d) == "2014-05-01 2014-05-01" && wanted(d) != 0
+    d.key(.Main, 27)
+    assert shown(d) == "closed" && wanted(d) == 0
+} }
+
+test "in one chat of the saved messages only its own count" { provide { parts.text.Shaper.Fixed } {
+    let d = data.kept_all()
+    d.say(.Calendar(at(), .Opened { room: data.Room { peer: data.ME, part: .With(data.TOWN) }, date: 1_700_000_500, is_search: false }))
+    pick(mut d, "2023-11-07")
+    assert d.answer { q: tl.rpc.messages.GetSavedHistory =>
+        assert q.peer is .InputPeerChannel(p) && p.channel_id == 50 && q.limit == 1 && q.add_offset == -1 && q.offset_date != 0
+        data.kept_page([1105], data.TOWN)
+    }
+} }
+
+/// The supergroup 61 with the messages 1 to 40, and the basic group 60 that it was before, with 1 to 120.
+fn asks_for(d: app.Drive) -> str {
+    let .Some((_, q)) = d.asked<tl.rpc.messages.GetHistory>() else { return "nothing" }
+    "${chat.there(q).raw == chat.BEFORE.raw} ${q.offset_date} ${q.add_offset} ${q.limit}"
+}
+fn one(mut d: app.Drive, peer: data.PeerId, id: i32) -> bool needs { parts.text.Shaper } {
+    let messages: Vec<tl.Message> = if id == 0 { [] } else { [chat.written_there(peer, id)] }
+    d.answer { _q: tl.rpc.messages.GetHistory => if peer == chat.BEFORE { tl.messages.Messages.MessagesSlice(tl.d.messages.MessagesSlice { count: 120, messages: messages.clone(), topics: [], chats: [], users: [] }) } else { tl.messages.Messages.ChannelMessages(tl.d.messages.ChannelMessages { pts: 1, count: 40, messages: messages.clone(), topics: [], chats: [], users: [] }) } }
+}
+test "a day of a supergroup is looked for in the group before first" { provide { parts.text.Shaper.Fixed } {
+    let d = chat.joined_group()
+    chat.enter(mut d, chat.AFTER)
+    let _ = chat.serve(mut d)
+    let room = data.Room.whole(chat.AFTER)
+    // The supergroup is here from its first message on, that is 15 November, but there is more before it.
+    d.s.out.date = 1_700_100_000
+    std.test.assert_eq("days", days_in(d, room), "2013-08-01 2023-11-16")
+    let (old, new) = ("true 1699919999 -1 1", "false 1699919999 -1 1")
+    d.say(.Calendar(at(), .Opened { room, date: 0, is_search: false }))
+    pick(mut d, "2023-11-14")
+    std.test.assert_eq("first", asks_for(d), old)
+    assert one(mut d, chat.BEFORE, 7) && shown(d) == "closed" && d.s.open[0].s.peer == chat.AFTER && d.s.open[0].s.spot.message == data.OLD + 7
+    let _ = chat.serve(mut d)
+    assert d.s.open[0].s.marked == data.OLD + 7
+    // It has nothing after this day, or it says no.
+    for is_error in [false, true] {
+        d.say(.Calendar(at(), .Opened { room, date: 0, is_search: false }))
+        pick(mut d, "2023-11-14")
+        assert asks_for(d) == old
+        assert if is_error { d.refuse<tl.rpc.messages.GetHistory>(400, "CHAT_ID_INVALID") } else { one(mut d, chat.BEFORE, 0) }
+        std.test.assert_eq("then", asks_for(d), new)
+        assert one(mut d, chat.AFTER, 5) && shown(d) == "closed" && d.s.open[0].s.spot.message == 5
+        let _ = chat.serve(mut d)
+    }
+    // Among pinned messages only the supergroup counts.
+    d.say(.Calendar(at(), .Opened { room, date: 0, is_search: true, is_pins: true }))
+    pick(mut d, "2023-11-14")
+    assert asks_for(d) == new
+} }
+test "the days of a supergroup begin with those of the group before" { provide { parts.text.Shaper.Fixed } {
+    let d = chat.joined_group()
+    chat.enter(mut d, chat.AFTER)
+    let _ = chat.serve(mut d)
+    for _ in 0..40 {
+        d.say(.Chat(at(), .Scrolled { by: -900.0 }))
+        let _ = chat.serve(mut d)
+    }
+    d.s.out.date = 1_700_100_000
+    std.test.assert_eq("days", days_in(d, data.Room.whole(chat.AFTER)), "2023-11-14 2023-11-16")
+} }
+
+test "the wheel turns the months" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = talking()
+    defer d.close()
+    open(mut d)
+    let .Some((x, y)) = d.middle(.Main, month_id()) else { assert false }
+    assert shown(d) == "2023-11-01 2023-11-14"
+    d.wheel(.Main, x, y, -200)
+    assert shown(d) != "2023-11-01 2023-11-14" && shown(d) != "closed"
+    d.wheel(.Main, x, y, 200)
+    assert shown(d) == "2023-11-01 2023-11-14"
+} }

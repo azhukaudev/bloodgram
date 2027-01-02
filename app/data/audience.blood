@@ -1,0 +1,232 @@
+/// Who sees what of the account, and who may do what: `Api::UserPrivacy`. What holds for the whole account is in `privacy.blood`.
+namespace data
+
+@derive(Copy, Eq, Show) pub enum Topic { Phone, FoundByPhone, LastSeen, Calls, DirectCalls, Invites, Forwards, Photo, Voices, Bio, Birthday, Gifts, Unpaid, Music }
+@derive(Copy, Eq, Show) pub enum Whom { Everyone, Contacts, CloseFriends, Nobody }
+
+/// Whom a rule names one by one.
+@derive(Eq) pub struct Except {
+    pub people: Vec<PeerId> = []
+    /// Everybody in them. The server says only a number, and does not say whether it is a small group or a large one: see `group`.
+    pub groups: Vec<i64> = []
+    pub premium: bool = false
+    pub apps: bool = false
+}
+@derive(Eq) pub struct Audience {
+    pub whom: Whom = .Nobody
+    pub always: Except = Except {}
+    pub never: Except = Except {}
+}
+pub struct Audiences {
+    known: Vec<(Topic, Audience)> = []
+    /// Asked for now: `_privacyRequestIds`.
+    asked: Vec<Topic> = []
+    /// Changed here, and the server has not said yes: `_privacySaveRequests`.
+    saving: Vec<Ruling> = []
+    /// The request for the last seen times of all contacts, or 0: `_contactsStatusesRequestId`.
+    statuses: u64 = 0
+}
+/// `was` is what the server has as far as we know.
+struct Ruling { topic: Topic, ticket: u64, was: Option<Audience> }
+pub enum AudienceThen {
+    Saved(net.For<tl.account.PrivacyRules>, Topic)
+    Known(net.For<tl.account.PrivacyRules>, Topic)
+    Statuses(net.For<Vec<tl.ContactStatus>>)
+}
+
+/// `KeyToTL`
+fn Topic.input(t: Topic) -> tl.InputPrivacyKey {
+    match t {
+        .Phone => .InputPrivacyKeyPhoneNumber,
+        .FoundByPhone => .InputPrivacyKeyAddedByPhone,
+        .LastSeen => .InputPrivacyKeyStatusTimestamp,
+        .Calls => .InputPrivacyKeyPhoneCall,
+        .DirectCalls => .InputPrivacyKeyPhoneP2P,
+        .Invites => .InputPrivacyKeyChatInvite,
+        .Forwards => .InputPrivacyKeyForwards,
+        .Photo => .InputPrivacyKeyProfilePhoto,
+        .Voices => .InputPrivacyKeyVoiceMessages,
+        .Bio => .InputPrivacyKeyAbout,
+        .Birthday => .InputPrivacyKeyBirthday,
+        .Gifts => .InputPrivacyKeyStarGiftsAutoSave,
+        .Unpaid => .InputPrivacyKeyNoPaidMessages,
+        .Music => .InputPrivacyKeySavedMusic,
+    }
+}
+/// `TLToKey`
+fn Topic.of(k: tl.PrivacyKey) -> Topic {
+    match k {
+        .PrivacyKeyPhoneNumber => .Phone,
+        .PrivacyKeyAddedByPhone => .FoundByPhone,
+        .PrivacyKeyStatusTimestamp => .LastSeen,
+        .PrivacyKeyPhoneCall => .Calls,
+        .PrivacyKeyPhoneP2P => .DirectCalls,
+        .PrivacyKeyChatInvite => .Invites,
+        .PrivacyKeyForwards => .Forwards,
+        .PrivacyKeyProfilePhoto => .Photo,
+        .PrivacyKeyVoiceMessages => .Voices,
+        .PrivacyKeyAbout => .Bio,
+        .PrivacyKeyBirthday => .Birthday,
+        .PrivacyKeyStarGiftsAutoSave => .Gifts,
+        .PrivacyKeyNoPaidMessages => .Unpaid,
+        .PrivacyKeySavedMusic => .Music,
+    }
+}
+
+/// `PrivacyRulesFromTL`: the first word about everybody counts, and whoever is named twice stays where they were named first.
+fn Audience.of(rules: [tl.PrivacyRule]) -> Audience {
+    let a = Audience {}
+    let whom: Option<Whom> = .None
+    for r in rules {
+        let said: Option<Whom> = match r {
+            .PrivacyValueAllowAll => .Some(.Everyone),
+            .PrivacyValueAllowContacts => .Some(.Contacts),
+            .PrivacyValueAllowCloseFriends => .Some(.CloseFriends),
+            .PrivacyValueDisallowAll => .Some(.Nobody),
+            _ => .None,
+        }
+        if whom.is_none() { whom = said }
+        match r {
+            .PrivacyValueAllowPremium => a.always.premium = true,
+            .PrivacyValueAllowBots => a.always.apps = true,
+            .PrivacyValueDisallowBots => a.never.apps = true,
+            .PrivacyValueAllowUsers(x) => for id in x.users { a.always.add_person(PeerId.user(id), a.never) },
+            .PrivacyValueDisallowUsers(x) => for id in x.users { a.never.add_person(PeerId.user(id), a.always) },
+            .PrivacyValueAllowChatParticipants(x) => for id in x.chats { a.always.add_group(id, a.never) },
+            .PrivacyValueDisallowChatParticipants(x) => for id in x.chats { a.never.add_group(id, a.always) },
+            _ => {},
+        }
+    }
+    a.whom = whom ?? .Nobody
+    a
+}
+fn Except.add_person(mut e: Except, id: PeerId, other: Except) { if !e.people.contains(id) && !other.people.contains(id) { e.people.push(id) } }
+fn Except.add_group(mut e: Except, id: i64, other: Except) { if !e.groups.contains(id) && !other.groups.contains(id) { e.groups.push(id) } }
+
+/// Which group a rule means. `.None`: we have not met it.
+pub fn Store.group(d: Store, bare: i64) -> Option<PeerId> {
+    for id in [PeerId.chat(bare), PeerId.channel(bare)] { if d.is_known(id) { return .Some(id) } }
+    .None
+}
+fn Store.knows_groups(d: Store, e: Except) -> bool { !e.groups.any({ id => d.group(id).is_none() }) }
+
+/// `reload`
+pub fn Store.load_audience(mut d: Store, t: Topic, mut out: app.Out) {
+    if d.audiences.asked.contains(t) { return }
+    d.audiences.asked.push(t)
+    let _ = out.ask(tl.rpc.account.GetPrivacy { key: t.input() }) { f => .Data(.Audience(.Known(f, t))) }
+}
+/// `.None`: not known yet.
+pub fn Store.audience(d: Store, t: Topic) -> Option<view Audience> {
+    match d.audiences.known.find_index({ x => x.0 == t }) { .Some(i) => .Some(d.audiences.known[i].1), .None => .None }
+}
+/// What the server says. While something else is on its way there, the person goes on to see that.
+fn Store.know_audience(mut d: Store, t: Topic, move a: Audience) {
+    if d.audiences.saving.find_index({ x => x.topic == t }) is .Some(i) { d.audiences.saving[i].was = .Some(move a) } else { d.show_audience(t, move a) }
+}
+fn Store.show_audience(mut d: Store, t: Topic, move a: Audience) {
+    d.audiences.known.retain({ x => x.0 != t })
+    d.audiences.known.push((t, move a))
+}
+/// `UserPrivacy::save`
+pub fn Store.set_audience(mut d: Store, t: Topic, a: Audience, mut out: app.Out) {
+    // The server would refuse a rule with somebody whom we cannot name. The answer to a question brings them.
+    if !d.can_name(a.always) || !d.can_name(a.never) {
+        d.load_audience(t, mut out)
+        return refuse(false, mut out)
+    }
+    let was: Option<Audience> = match d.audience(t) { .Some(x) => .Some(x.to_owned()), .None => .None }
+    if d.audiences.saving.find_index({ x => x.topic == t }) is .Some(i) {
+        out.cancel(d.audiences.saving[i].ticket)
+        was = d.audiences.saving[i].was.clone()
+        let _ = d.audiences.saving.try_remove(i)
+    }
+    let ticket = out.ask(tl.rpc.account.SetPrivacy { key: t.input(), rules: d.rules_for(a) }) { f => .Data(.Audience(.Saved(f, t))) }
+    d.owe(ticket, out)
+    d.audiences.saving.push(Ruling { topic: t, ticket, was: move was })
+    d.show_audience(t, a.clone())
+}
+fn Store.can_name(d: Store, e: Except) -> bool { !e.people.any({ id => id != d.me && !d.is_known(id) && d.shown_in(id).is_none() }) }
+/// `RulesToTL`
+fn Store.rules_for(d: Store, a: Audience) -> Vec<tl.InputPrivacyRule> {
+    let r: Vec<tl.InputPrivacyRule> = []
+    if !a.always.people.is_empty() { r.push(.InputPrivacyValueAllowUsers(tl.d.InputPrivacyValueAllowUsers { users: [d.input_user(id) for id in a.always.people] })) }
+    if !a.always.groups.is_empty() { r.push(.InputPrivacyValueAllowChatParticipants(tl.d.InputPrivacyValueAllowChatParticipants { chats: a.always.groups.clone() })) }
+    if a.always.premium && a.whom != .Everyone { r.push(.InputPrivacyValueAllowPremium) }
+    if a.always.apps && a.whom != .Everyone { r.push(.InputPrivacyValueAllowBots) }
+    if !a.never.people.is_empty() { r.push(.InputPrivacyValueDisallowUsers(tl.d.InputPrivacyValueDisallowUsers { users: [d.input_user(id) for id in a.never.people] })) }
+    if !a.never.groups.is_empty() { r.push(.InputPrivacyValueDisallowChatParticipants(tl.d.InputPrivacyValueDisallowChatParticipants { chats: a.never.groups.clone() })) }
+    if a.never.apps && a.whom != .Nobody { r.push(.InputPrivacyValueDisallowBots) }
+    r.push(match a.whom {
+        .Everyone => .InputPrivacyValueAllowAll,
+        .Contacts => .InputPrivacyValueAllowContacts,
+        .CloseFriends => .InputPrivacyValueAllowCloseFriends,
+        .Nobody => .InputPrivacyValueDisallowAll,
+    })
+    r
+}
+/// The original says something only when it takes Premium. Whoever thinks that they are hidden has to know.
+fn refuse(needs_premium: bool, mut out: app.Out) { out.effects.push(.Say(.Privacy(app.At { account: out.at.account }, .Refused { needs_premium }))) }
+/// `mtpc_updatePrivacy`, `UserPrivacy::apply`: also what this person has changed on another device.
+fn Store.heard_audience(mut d: Store, x: tl.d.UpdatePrivacy, mut out: app.Out) {
+    let t = Topic.of(x.key)
+    let a = Audience.of(x.rules)
+    // The answer to a question brings the groups with it, the update does not.
+    if !d.knows_groups(a.always) || !d.knows_groups(a.never) { return d.load_audience(t, mut out) }
+    d.know_audience(t, move a)
+    if t == .LastSeen { d.blur_last_seen(mut out) }
+}
+
+fn Store.got_audience(mut d: Store, then: AudienceThen, a: net.Answer, mut out: app.Out) {
+    match then {
+        .Known(f, t) => {
+            d.audiences.asked.retain({ x => x != t })
+            let .Ok(x) = move try a.read(f) else { return }
+            d.add_people(x.users, x.chats)
+            d.know_audience(t, Audience.of(x.rules))
+        },
+        .Saved(f, t) => {
+            let .Some(i) = d.audiences.saving.find_index({ x => x.topic == t }) else { return }
+            let was = d.audiences.saving[i].was.clone()
+            let _ = d.audiences.saving.try_remove(i)
+            match move try a.read(f) {
+                .Ok(x) => {
+                    d.add_people(x.users, x.chats)
+                    d.know_audience(t, Audience.of(x.rules))
+                    if t == .LastSeen { d.blur_last_seen(mut out) }
+                },
+                .Err(e) => {
+                    if was is .Some(x) { d.show_audience(t, x) }
+                    // One before it may have been taken back too late.
+                    d.load_audience(t, mut out)
+                    refuse(e.what == "PREMIUM_ACCOUNT_REQUIRED", mut out)
+                },
+            }
+        },
+        .Statuses(f) => {
+            d.audiences.statuses = 0
+            let .Ok(all) = move try a.read(f) else { return }
+            for x in all {
+                let id = PeerId.user(x.user_id)
+                if !d.is_known(id) { continue }
+                if d.peers.find(id) is .Some(i) { d.peers.items[i].about.seen = lng.LastSeen.of(x.status, d.peers.items[i].about.seen) }
+            }
+        },
+    }
+}
+
+const DAY: i64 = 86400
+/// `ApiWrap::updatePrivacyLastSeens`: whoever hides their own last seen no longer gets the exact one of others, so it goes at once.
+fn Store.blur_last_seen(mut d: Store, mut out: app.Out) {
+    if !d.about(d.me).is_premium {
+        for i in 0..d.peers.items.len() {
+            let p = d.peers.items[i]
+            if !p.id.is_user() || p.id == d.me || p.is_min { continue }
+            let .Till(till) = p.about.seen else { continue }
+            let passed = out.date.to_i64() - till
+            d.peers.items[i].about.seen = if passed <= 3 * DAY { .Recently } else if passed <= 7 * DAY { .WithinWeek } else if passed <= 30 * DAY { .WithinMonth } else { .LongAgo }
+        }
+    }
+    out.cancel(d.audiences.statuses)
+    d.audiences.statuses = out.ask(tl.rpc.contacts.GetStatuses {}) { f => .Data(.Audience(.Statuses(f))) }
+}

@@ -1,0 +1,264 @@
+/// The proxy that macOS is set to use, as the original finds it with `QNetworkProxyFactory::setUseSystemConfiguration`: Qt 6.12.1,
+/// qnetworkproxy_darwin.cpp and `QGlobalNetworkProxy::proxyForQuery`.
+///
+/// Ask before each connection, as the original does. Nobody tells it that the settings changed: the next connection sees it.
+namespace mac
+
+/// Unlike `Sys` this may be called on any thread.
+pub shareable extern service ProxySys {
+    priv fn c_settings(mut out: [u8]) -> i64 = "rg_mac_proxy_settings"
+    priv fn c_script(script: [u8], target: [u8], ms: i64, mut out: [u8]) -> i64 = "rg_mac_proxy_script"
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProxyKind { Socks5, Http }
+
+/// macOS gives no name and no password for the proxies of its settings. A script cannot name them either.
+@derive(Eq, Show)
+pub struct SystemProxy { kind: ProxyKind, host: str, port: u16, user: str = "", password: str = "" }
+
+/// What the settings say. Only what is switched on is here.
+@derive(Eq, Show)
+pub struct ProxySettings {
+    http: Option<SystemProxy> = .None
+    https: Option<SystemProxy> = .None
+    socks: Option<SystemProxy> = .None
+    /// The address of a setup file, a script that names the proxy for each address
+    script: Option<str> = .None
+    /// Such as `*.local` and `169.254/16`
+    exceptions: Vec<str> = []
+    skip_simple_names: bool = false
+}
+
+/// What the connection is for. `Tcp` is a bare socket, as for MTProto; `Http` and `Https` are requests with a path.
+@derive(Copy, Eq, Show)
+pub enum ProxyUse { Tcp, Http, Https }
+
+/// `host` is an IP address or a name in small letters, without brackets. `port` 0: the address of the request has none.
+@derive(Eq, Show)
+pub struct ProxyQuery { host: str, port: u16, used: ProxyUse = .Tcp, path: str = "/" }
+
+@derive(Eq, Show)
+pub enum ProxyChoice {
+    Direct
+    Through(SystemProxy)
+    /// Only the script knows. Give both to `ask_proxy_script`.
+    Ask { script: str, target: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProxyScriptError {
+    /// It goes on in macOS. Treat the connection as failed: "direct" would be a guess.
+    TooLate
+    /// The main thread may not wait for it.
+    MainThread
+}
+
+/// The proxy for one connection, `.None`: connect directly. If the settings have a script this waits for it, at most `wait_ms`, so
+/// call it on a thread that may wait. A script that is broken or cannot be loaded means "directly", as in the original.
+pub fn system_proxy(q: ProxyQuery, wait_ms: i64) -> Option<SystemProxy> needs { ProxySys } fails { ProxyScriptError } {
+    match move choose_proxy(proxy_settings(), q) {
+        .Direct => .None
+        .Through(p) => .Some(p)
+        .Ask { script, target } => ask_proxy_script(script, target, wait_ms)?
+    }
+}
+
+/// Quick, on any thread.
+pub fn proxy_settings() -> ProxySettings needs { ProxySys } {
+    let room: u64 = 4096
+    loop {
+        let out = Vec.filled<u8>(room, 0)
+        let len = ProxySys.c_settings(mut out.items.slice_mut(0, room)).to_u64()
+        if len <= room { return settings_of(unpack(out.view_of()[0 .. len])) }
+        room = len
+    }
+}
+
+/// `.None`: directly. Two calls for the same script wait for each other.
+pub fn ask_proxy_script(script: str, target: str, wait_ms: i64) -> Option<SystemProxy> needs { ProxySys } fails { ProxyScriptError } {
+    let room: u64 = 65536
+    let out = Vec.filled<u8>(room, 0)
+    let len = ProxySys.c_script(std.bytes.of_str(script), std.bytes.of_str(target), wait_ms, mut out.items.slice_mut(0, room))
+    if len == -2 { fail .MainThread }
+    if len < 0 { fail .TooLate }
+    let s = unpack(out.view_of()[0 .. len.to_u64()])
+    if s.len() < 5 || s[0] == "none" { return .None }
+    .Some(SystemProxy { kind: if s[0] == "socks" { .Socks5 } else { .Http }, host: s[1].clone(), port: port_of(s[2]), user: s[3].clone(), password: s[4].clone() })
+}
+
+/// Decides without asking macOS anything. A bare socket does not look at the "web proxy" of the settings, but at the one for `https`.
+pub fn choose_proxy(s: ProxySettings, q: ProxyQuery) -> ProxyChoice {
+    let ip = (try std.sys.IpAddr.parse(q.host)).ok()
+    if q.host.is_empty() || q.host == "localhost" || q.host.starts_with("localhost.") { return .Direct }
+    if ip is .Some(a) && is_loopback(a) { return .Direct }
+    if s.skip_simple_names && !q.host.contains(".") && !q.host.contains(":") { return .Direct }
+    for entry in s.exceptions { if is_excepted(entry, q.host, ip) { return .Direct } }
+    if s.script is .Some(script) { return if script.is_empty() { .Direct } else { .Ask { script: script.clone(), target: target_of(q) } } }
+    let own: Option<SystemProxy> = match q.used { .Tcp => .None, .Http => s.http.clone(), .Https => s.https.clone() }
+    if own is .Some(p) { return .Through(p.clone()) }
+    if s.socks is .Some(p) { return .Through(p.clone()) }
+    if s.https is .Some(p) { return .Through(p.clone()) }
+    .Direct
+}
+
+/// The address that the script sees. For a bare socket the original gives one without `http:`, and then macOS passes over all
+/// proxies that the script names, except SOCKS.
+priv fn target_of(q: ProxyQuery) -> str {
+    let host = if q.host.contains(":") { "[${q.host}]" } else { q.host.clone() }
+    let port = if q.port == 0 { "" } else { ":${q.port}" }
+    match q.used { .Tcp => "//$host$port", .Http => "http://$host$port${q.path}", .Https => "https://$host$port${q.path}" }
+}
+
+priv fn settings_of(rows: [str]) -> ProxySettings {
+    let s = ProxySettings {}
+    let i: u64 = 0
+    while i + 2 < rows.len {
+        let (a, b) = (rows[i + 1].clone(), rows[i + 2].clone())
+        match rows[i] {
+            "http" => s.http = .Some(SystemProxy { kind: .Http, host: move a, port: port_of(b) })
+            "https" => s.https = .Some(SystemProxy { kind: .Http, host: move a, port: port_of(b) })
+            "socks" => s.socks = .Some(SystemProxy { kind: .Socks5, host: move a, port: port_of(b) })
+            "script" => s.script = .Some(move a)
+            "simple" => s.skip_simple_names = true
+            "except" => s.exceptions.push(move a)
+            _ => {}
+        }
+        i += 3
+    }
+    s
+}
+
+priv fn port_of(s: str) -> u16 { ((try std.num.parse_u64(s)).ok() ?? 0).to_u16() }
+
+// ---- exceptions ----
+
+priv fn is_loopback(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => a.bits() >> 24 == 127
+        .V6(a) => a.hi == 0 && (a.lo == 1 || a.lo >> 24 == 0xffff7f)
+    }
+}
+
+/// One entry of the list: a range of addresses, or a name with `*`, `?` and `[a-z]`.
+priv fn is_excepted(entry: str, host: str, ip: Option<std.sys.IpAddr>) -> bool {
+    if ip is .Some(a) && in_range(entry, a) { return true }
+    fits(std.bytes.of_str(entry), std.bytes.of_str(host))
+}
+
+/// `QHostAddress::parseSubnet` and `isInSubnet`: `169.254/16`, `10.`, `10.0.0.0/255.0.0.0`, `fe80::/10`.
+priv fn in_range(entry: str, ip: std.sys.IpAddr) -> bool {
+    if entry.is_empty() { return false }
+    let net = entry.clone()
+    let bits: Option<str> = .None
+    if (try entry.find("/")).ok() is .Some(at) {
+        net = entry[0 .. at].clone()
+        bits = .Some(entry[at + 1 .. entry.len()].clone())
+    }
+    match ip {
+        .V6(a) => {
+            if !net.contains(":") { return false }
+            let .Some(n) = (try std.sys.Ipv6Addr.parse(net.trim())).ok() else { return false }
+            let .Some(len) = prefix_of(bits, 128) else { return false }
+            if len <= 64 { same_start(a.hi, n.hi, len) } else { a.hi == n.hi && same_start(a.lo, n.lo, len - 64) }
+        }
+        .V4(a) => {
+            if net.contains(":") { return false }
+            let parts = net.split(".")
+            if parts.len() > 4 { return false }
+            // `10.` is `10`
+            let count = if parts[parts.len() - 1].is_empty() { parts.len() - 1 } else { parts.len() }
+            let addr: u64 = 0
+            for i in 0..count {
+                let .Some(x) = number_in(parts[i]) else { return false }
+                if x > 255 { return false }
+                addr = addr * 256 + x
+            }
+            for _ in count .. 4 { addr = addr * 256 }
+            let mask: Option<u64> = match bits { .Some(b) => if b.contains(".") { mask_length(b) } else { prefix_of(.Some(b.clone()), 32) }, .None => .Some(count * 8) }
+            let .Some(len) = mask else { return false }
+            same_start(a.bits().to_u64() << 32, addr << 32, len)
+        }
+    }
+}
+
+priv fn same_start(a: u64, b: u64, bits: u64) -> bool { bits == 0 || (a ^ b) >> (64 - bits) == 0 }
+
+priv fn prefix_of(bits: Option<str>, most: u64) -> Option<u64> {
+    let .Some(b) = bits else { return .Some(most) }
+    let .Some(n) = number_in(b) else { return .None }
+    if n <= most { .Some(n) } else { .None }
+}
+
+/// `255.255.0.0` is 16. `.None` if there is a hole in it.
+priv fn mask_length(s: str) -> Option<u64> {
+    let .Some(m) = (try std.sys.Ipv4Addr.parse(s.trim())).ok() else { return .None }
+    let len: u64 = 0
+    while len < 32 && m.bits() >> (31 - len).to_u32() & 1 == 1 { len += 1 }
+    if len < 32 && m.bits() << len.to_u32() != 0 { .None } else { .Some(len) }
+}
+
+/// `QString::toUInt`
+priv fn number_in(s: str) -> Option<u64> {
+    let t = s.trim()
+    let digits = if t.starts_with("+") { t[1 .. t.len()].clone() } else { t.clone() }
+    if digits.is_empty() || digits.byte(0) < '0' || digits.byte(0) > '9' { return .None }
+    let n = (try std.num.parse_u64(digits)).ok()
+    if n is .Some(x) && x > 0xffffffff { .None } else { n }
+}
+
+/// `QRegularExpression::fromWildcard`: capitals do not matter. A set that is not closed, or has a `/` or a range that runs
+/// backwards, fits nothing.
+priv fn fits(p: [u8], s: [u8]) -> bool {
+    let (i, k): (u64, u64) = (0, 0)
+    let star: Option<(u64, u64)> = .None
+    // A bad set spoils the whole entry, also when the text ends before it.
+    let at: u64 = 0
+    while at < p.len {
+        let .Some(piece) = piece_at(p, at, 0) else { return false }
+        at = piece.next
+    }
+    while k < s.len || i < p.len {
+        if i < p.len && p[i] == '*' {
+            star = .Some((i, k))
+            i += 1
+            continue
+        }
+        if i < p.len && k < s.len && piece_at(p, i, s[k]) is .Some(piece) && piece.fits {
+            i = piece.next
+            k += 1
+            continue
+        }
+        let .Some((from, taken)) = star else { return false }
+        if taken >= s.len { return false }
+        star = .Some((from, taken + 1))
+        i = from + 1
+        k = taken + 1
+    }
+    true
+}
+
+@derive(Copy)
+struct Piece { next: u64, fits: bool }
+
+/// The piece of the entry at `i`, one letter, `?` or a set, and whether `c` fits it.
+priv fn piece_at(p: [u8], i: u64, c: u8) -> Option<Piece> {
+    if p[i] != '[' { return .Some(Piece { next: i + 1, fits: p[i] == '?' || lower(p[i]) == lower(c) }) }
+    let k = i + 1
+    let not = k < p.len && (p[k] == '!' || p[k] == '^')
+    if not { k += 1 }
+    let first = k
+    let found = false
+    while k < p.len && (p[k] != ']' || k == first) {
+        let from = p[k]
+        let to = if k + 2 < p.len && p[k + 1] == '-' && p[k + 2] != ']' { p[k + 2] } else { from }
+        if from == '/' || to == '/' || to < from { return .None }
+        if c >= from && c <= to || lower(c) >= from && lower(c) <= to || upper(c) >= from && upper(c) <= to { found = true }
+        k += if to != from || k + 2 < p.len && p[k + 1] == '-' && p[k + 2] != ']' { 3 } else { 1 }
+    }
+    if k >= p.len { return .None }
+    .Some(Piece { next: k + 1, fits: found != not })
+}
+
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+priv fn upper(c: u8) -> u8 { if c >= 'a' && c <= 'z' { c - 32 } else { c } }

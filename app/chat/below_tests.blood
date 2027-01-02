@@ -1,0 +1,131 @@
+/// What stands below a message: a fact check, the button of the comments, and the notice of what this version cannot show.
+namespace chat
+
+const LONG_NOTE: str = "The garden was not opened by the mayor. It was opened by the people who live beside it, in the spring of last year, and there is a list of all who helped. The mayor came a week later, brought a tree, and left before it was planted. Nobody has seen the tree since."
+/// The server sends the country and the text together, or none of both.
+fn checks(text: str, country: str = "DE", move marks: Vec<tl.MessageEntity> = []) -> tl.FactCheck {
+    tl.FactCheck { country: if text.is_empty() { .None } else { .Some(tl.Str.of(country)) }, text: if text.is_empty() { .None } else { tl.Opt.of(tl.TextWithEntities { text: tl.Str.of(text), entities: move marks }) }, hash: 5 }
+}
+fn with_check(m: tl.Message, x: tl.FactCheck) -> tl.Message { match m { .Message(m) => .Message(tl.d.Message { factcheck: tl.Opt.of(x.clone()), ..m.clone() }), m => m.clone() } }
+/// The group of the comments is 701.
+fn with_comments(m: tl.Message, n: i32, who: Vec<i64> = [], is_new: bool = false) -> tl.Message {
+    let r = tl.MessageReplies { flags: tl.MessageReplies.COMMENTS, replies: n, replies_pts: 1, recent_repliers: .Some([app.fake.peer(x) for x in who]), channel_id: .Some(701), max_id: .Some(20), read_max_id: .Some(if is_new { 10 } else { 20 }) }
+    match m { .Message(m) => .Message(tl.d.Message { flags: m.flags | tl.d.Message.POST, from_id: .None, replies: tl.Opt.of(r), ..m.clone() }), m => m.clone() }
+}
+/// A channel that has a group for its comments.
+fn paper_of(move all: Vec<tl.Message>) -> app.Drive needs { parts.text.Shaper } { talk(move all, tl.d.Channel.BROADCAST | tl.d.Channel.HAS_LINK) }
+fn placed_of(d: app.Drive, id: i64) -> view message.Placed from { d } {
+    let assert .Some(p) = feed(d).placed(feed(d).home(id) ?? 0)
+    p
+}
+
+test "a fact check folds and unfolds, and says who wrote it" { provide { parts.text.Shaper.Fixed } {
+    let d = paper_of([with_check(said(1, "The mayor opened the garden"), checks(LONG_NOTE)), with_check(said(2, "And so on"), checks("")), with_check(said(3, "No country"), checks("Short.", ""))])
+    let (words, lines, foot) = placed_of(d, 1).checked()
+    assert lines == 3 && words.ends_with("…") && foot == ""
+    // The text of this one has not come yet.
+    assert placed_of(d, 2).checked() == ("", 0, "")
+    let h = feed(d).rows[0].h
+    tap(mut d, part_of(d, 1, .Check))
+    let (words, lines, foot) = placed_of(d, 1).checked()
+    assert words == LONG_NOTE && lines > 3 && foot.contains("(Germany)") && feed(d).rows[0].h > h
+    std.test.assert_eq("open", placed_of(d, 1).stacked(), "")
+    tap(mut d, part_of(d, 1, .Check))
+    assert placed_of(d, 1).checked().1 == 3 && feed(d).rows[0].h == h
+    // What it is, for five seconds.
+    tap(mut d, part_of(d, 1, .CheckHint))
+    let about = "This clarification was provided by a fact checking agency assigned by the department of the government of your country (Germany) responsible for combatting misinformation."
+    assert says(d, about) && placed_of(d, 1).checked().1 == 3
+    d.wait(4900)
+    assert says(d, about)
+    // Without a country nobody can say who it was.
+    assert placed_of(d, 3).where_is(.CheckHint).w == 0.0
+    tap(mut d, part_of(d, 3, .Check))
+    assert placed_of(d, 3).checked() == ("Short.", 1, "")
+} }
+
+test "a link in a fact check opens, and does not fold it" { provide { parts.text.Shaper.Fixed } {
+    let d = paper_of([with_check(said(1, "One"), checks("See https://example.org/a or here", "DE", [.MessageEntityUrl(tl.d.MessageEntityUrl { offset: 4, length: 21 }), .MessageEntityTextUrl(tl.d.MessageEntityTextUrl { offset: 29, length: 4, url: tl.Str.of("https://example.org/b") })]))])
+    assert placed_of(d, 1).check_link(1) is .Some((url, is_hidden)) && url == "https://example.org/b" && is_hidden
+    d.s.out.effects.clear()
+    let to = part_of(d, 1, .CheckMark(0))
+    tap(mut d, to)
+    assert browsed(d) == "https://example.org/a" && placed_of(d, 1).checked().2 == ""
+    assert feed(d).ask(d.s.accounts[0].data, to.0, to.1, 0.0, 0.0) is .Some(q) && q.link is .Some(l) && l.text == "https://example.org/a"
+} }
+
+test "the button of the comments" { provide { parts.text.Shaper.Fixed } {
+    let d = paper_of([with_comments(said(1, "None yet"), 0), with_comments(said(2, "One"), 1, [1]), with_comments(said(3, "Many"), 12_345, [1, 2, 3], true), said(4, "Nobody can")])
+    let all = [(1i64, "Leave a comment 0"), (2, "1 comment 1"), (3, "12.3K comments 3 new"), (4, "")]
+    for (id, want) in all { std.test.assert_eq("$id", placed_of(d, id).talked(), want) }
+    // As wide as the bubble, and at its end.
+    let (r, b) = (placed_of(d, 3).where_is(.Talk), placed_of(d, 3).bubble)
+    assert r.x == b.x && r.w == b.w && r.y + r.h == b.y + b.h
+    tap(mut d, part_of(d, 3, .Talk))
+    d.say(.Woke)
+    assert d.asked<tl.rpc.messages.GetDiscussionMessage>() is .Some((_, q)) && q.msg_id == 3
+    // The group is not the one of this channel any more.
+    let e = talk([with_comments(said(1, "One"), 1)], tl.d.Channel.BROADCAST)
+    assert placed_of(e, 1).talked() == ""
+    // While messages are selected a click selects.
+    tap(mut e, part_of(e, 1, .Time))
+    let n = paper_of([with_comments(said(1, "One"), 1)])
+    tap(mut n, part_of(n, 1, .Time))
+    tap(mut n, part_of(n, 1, .Talk))
+    n.say(.Woke)
+    assert n.asked<tl.rpc.messages.GetDiscussionMessage>() is .None && feed(n).picked is .None
+} }
+
+test "all of it has a place of its own" { provide { parts.text.Shaper.Fixed } {
+    let photo = app.fake.picture(50, 1280, 720)
+    let garden = Behind { title: "The garden", words: "What grows there in winter.", w: 1280, h: 720, flags: tl.d.WebPage.HAS_LARGE_MEDIA }
+    let all: Vec<(str, tl.Message)> = [
+        ("words", said(1, "The mayor opened the garden")), ("a photo", with_media(said(1, ""), photo)), ("a photo with words", with_media(said(1, "The garden"), photo)), ("words above a photo", with_media(said(1, "The garden"), photo, tl.d.Message.INVERT_MEDIA))
+        ("a file", with_media(said(1, ""), app.fake.document("application/pdf", []))), ("a file with words", with_media(said(1, "The list"), app.fake.document("application/pdf", []))), ("a page", leading(1, garden)), ("emoji", said(1, "🌷")), ("a sticker", stuck(1, doc_of(31, "image/webp", 10, [sized(512, 400), marked()])))
+        ("unknown", with_media(said(1, ""), .MessageMediaUnsupported))
+    ]
+    for (name, m) in all { for is_checked in [false, true] { for is_liked in [false, true] { for width in [330.0f32, 900.0] {
+        let x = if is_liked { with_comments(liked(m), 1200, [1, 2, 3], true) } else { with_comments(m, 1200, [1, 2, 3], true) }
+        if is_checked { x = with_check(x, checks(LONG_NOTE)) }
+        let d = paper_of([move x])
+        let p = lies(d, 1, width)
+        std.test.assert_eq("$name, $is_checked $is_liked $width: ${p.stacked()}", p.stacked(), "")
+        std.test.assert_eq("$name, $is_checked $is_liked $width: ${p.talked()}", "${p.checked().1} ${p.talked()}", "${if is_checked && name != "a sticker" { "3" } else { "0" }} 1200 comments 3 new")
+    } } } }
+} }
+
+test "what this version cannot show says so" { provide { parts.text.Shaper.Fixed } {
+    let d = talk([with_media(said(1, ""), .MessageMediaUnsupported)])
+    std.test.assert_eq("notice", placed_of(d, 1).noticed(), "Unsupported Message: Open Telegram on your phone")
+    let assert .Some(m) = d.s.accounts[0].data.message(GROUP, 1)
+    let said = message.spoken(d.s, d.s.accounts[0].data, GROUP, m, [])
+    assert said.contains("Unsupported Message, Open Telegram on your phone") && said.split("Unsupported Message").len() == 2
+} }
+
+test "a click on what was pinned goes there" { provide { parts.text.Shaper.Fixed } {
+    let d = talk([post(1), post(2), post(3, false, 1)])
+    let at_mark = [k for k in 0u32..4 if placed_of(d, 3).where_is(.Mark(k)).w > 0.0]
+    // Who did it, and what it was.
+    assert at_mark.len() == 2
+    tap(mut d, part_of(d, 3, .Mark(at_mark[1])))
+    d.say(.Woke)
+    assert feed(d).marked == 1
+} }
+
+test "how it looks below a message" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let photo = app.fake.picture(50, 1280, 720)
+    let d = paper_of([with_comments(with_check(said(1, "The mayor opened the garden"), checks(LONG_NOTE)), 0), with_comments(with_media(said(2, ""), photo), 12_345, [1, 2, 3], true), with_comments(said(3, "🌷"), 1, [2]), with_media(said(4, ""), .MessageMediaUnsupported)])
+    defer d.close()
+    d.s.accounts[0].data.add_people([app.fake.user(3, "Cem")], [])
+    let _ = d.turn()
+    resize(mut d, 900, 860)
+    d.save(.Main, "below")
+    d.light()
+    d.save(.Main, "below-light")
+    tap(mut d, part_of(d, 1, .Check))
+    assert placed_of(d, 1).checked().1 > 3
+    d.save(.Main, "below-open-light")
+    d.light(false)
+    resize(mut d, 380, 860)
+    d.save(.Main, "below-small")
+} }

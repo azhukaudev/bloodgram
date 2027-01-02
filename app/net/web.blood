@@ -1,0 +1,96 @@
+/// The web requests that `mtp` wants, `Event.Web`: each one goes through `native.web` and has a thread that waits for it.
+namespace net
+
+struct Fetched { n: u64, line: u64, id: u64, answer: mtp.WebAnswer }
+
+@derive(Copy, Eq) enum Fate { Wanted, Lost, Canceled }
+
+/// `n` is its own number. `id` counts anew when an account gets other sessions.
+linear struct Errand { n: u64, line: u64, id: u64, get: native.web.Get, fate: Fate = .Wanted, thread: std.sys.Thread<()> }
+linear struct Fetch { n: u64, line: u64, id: u64, get: native.web.Get, back: std.sync.Sink<Fetched>, bell: u64 }
+
+linear struct Errands {
+    going: Vec<Errand>
+    last: u64 = 0
+    /// Never began.
+    failed: Vec<Fetched> = []
+    done: std.sync.Channel<Fetched>
+    /// A channel closes with its last sink.
+    back: std.sync.Sink<Fetched>
+    bell: u64
+}
+
+/// `bell` is `Wire.number`: it wakes the loop, which calls `take` then.
+fn Errands.new(bell: u64) -> Errands {
+    let done = std.sync.Channel.unbounded<Fetched>()
+    let back = done.sink()
+    Errands { going: Vec.new_linear<Errand>(), done: move done, back: move back, bell }
+}
+
+/// `line` is the account that asks and `id` the number that it gave the request.
+fn Errands.start(mut e: Errands, line: u64, id: u64, r: mtp.WebRequest) needs { std.sys.Threads, native.web.Sys, mtp.MainThread } {
+    let .Ok(get) = try native.web.start(native.web.Request { url: r.url.clone(), headers: r.headers.clone() }) else { return e.fail(line, id) }
+    e.last += 1
+    let n = e.last
+    match std.sys.Thread.spawn(Fetch { n, line, id, get, back: e.back.share(), bell: e.bell }, { move f => fetch(move f) }) {
+        .Ok(thread) => e.going.push_linear(Errand { n, line, id, get, thread: move thread }),
+        .Err(x) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move x
+            let Fetch { back, .. } = move arg
+            std.sync.Sink.release(move back)
+            // Nobody else frees it.
+            get.cancel()
+            let _ = get.wait()
+            e.fail(line, id)
+        },
+    }
+}
+fn Errands.fail(mut e: Errands, line: u64, id: u64) needs { mtp.MainThread } {
+    e.failed.push(Fetched { n: 0, line, id, answer: mtp.WebAnswer {} })
+    mtp.MainThread.notify(e.bell)
+}
+
+fn fetch(move f: Fetch) needs { native.web.Sys, mtp.MainThread } {
+    let a = f.get.wait()
+    let answer = mtp.WebAnswer { ok: a.is_ok(), date: a.date.clone(), body: a.body.clone() }
+    if f.back.try_send(Fetched { n: f.n, line: f.line, id: f.id, answer: move answer }).is_ok() { mtp.MainThread.notify(f.bell) }
+    let Fetch { back, .. } = move f
+    std.sync.Sink.release(move back)
+}
+
+/// Nobody waits for the answer any more. Without `id` this is all that the account asked for. `take` stops it.
+fn Errands.cancel(mut e: Errands, line: u64, id: Option<u64>) {
+    for i in 0..e.going.len_linear() {
+        if e.going[i].line == line && e.going[i].fate == .Wanted && (id.is_none() || id == .Some(e.going[i].id)) { e.going[i].fate = .Lost }
+    }
+    e.failed = e.failed.filter({ x => x.line != line || (id.is_some() && id != .Some(x.id)) })
+}
+
+/// The next answer that somebody waits for.
+fn Errands.take(mut e: Errands) -> Option<Fetched> needs { native.web.Sys } {
+    for i in 0..e.going.len_linear() { if e.going[i].fate == .Lost {
+        e.going[i].fate = .Canceled
+        e.going[i].get.cancel()
+    } }
+    let failed = e.failed.try_pop()
+    if failed.is_some() { return move failed }
+    while move (move e.done.try_recv()).ok() is .Some(x) {
+        let i = e.going.find_index({ g => g.n == x.n }) ?? 0
+        let is_wanted = e.going[i].fate is .Wanted
+        if e.going.try_remove(i) is .Some(g) { Errand.join(move g) }
+        if is_wanted { return .Some(move x) }
+    }
+    .None
+}
+fn Errand.join(move g: Errand) {
+    let Errand { thread, .. } = move g
+    std.sys.Thread.join(move thread)
+}
+
+fn Errands.close(move e: Errands) needs { native.web.Sys } {
+    let Errands { going, done, back, .. } = move e
+    for g in going.view_linear() { g.get.cancel() }
+    Vec.drain_with(move going, { move g => Errand.join(move g) })
+    std.sync.Sink.release(move back)
+    std.sync.Channel.close_drain(move done) { move _x => {} }
+}

@@ -1,0 +1,63 @@
+/// The file of a voice message: `VoiceData`, `DocumentData::isVoiceMessage`. `app/player` plays it.
+namespace transfer
+
+pub struct Voice { pub document: i64, pub duration_ms: i64
+    /// `documentWaveformDecode`. Empty if its sender said nothing about it.
+    pub waveform: Vec<u8>
+    /// It vanishes when somebody has listened to it.
+    pub is_once: bool
+}
+
+fn is_voice(f: tl.d.Document) -> bool { f.attributes.any({ a => a is .DocumentAttributeAudio(v) && v.is_voice() }) }
+/// Whether `voice_in` finds one.
+pub fn has_voice(m: data.Message) -> bool { m.media() is .Some(.MessageMediaDocument(x)) && x.document() is .Some(.Document(f)) && is_voice(f) }
+fn voice_file(m: data.Message) -> Option<tl.d.Document> {
+    if m.media() is .Some(.MessageMediaDocument(x)) && x.document() is .Some(.Document(f)) && is_voice(f) { .Some(f.clone()) } else { .None }
+}
+fn is_once(m: data.Message) -> bool { m.media() is .Some(.MessageMediaDocument(x)) && x.ttl_seconds.is_some() }
+
+@derive(Copy, Eq, Show) pub enum Kind { Voice, Round, Song }
+/// What `app/player` plays. Voice and video messages follow each other there (`AudioMsgId::Type::Voice`), and songs do.
+@derive(Copy) pub struct Sound { pub document: i64, pub duration_ms: i64, pub is_once: bool, pub kind: Kind
+    /// Bytes, of a song.
+    pub size: i64 = 0
+}
+pub fn sound_in(m: data.Message) -> Option<Sound> {
+    if voice_in(m) is .Some(v) { return .Some(Sound { document: v.document, duration_ms: v.duration_ms, is_once: v.is_once, kind: .Voice }) }
+    if round_in(m) is .Some(v) { return .Some(Sound { document: v.document, duration_ms: v.duration_ms, is_once: is_once(m), kind: .Round }) }
+    let f = song_file(m)?
+    .Some(Sound { document: f.id, duration_ms: said_of(f).seconds.to_i64() * 1000, is_once: false, kind: .Song, size: f.size })
+}
+/// Whether `sound_in` finds something.
+pub fn has_sound(m: data.Message) -> bool { has_voice(m) || has_round(m) || has_song(m) }
+
+/// None if it has no voice message, or one that has vanished.
+pub fn voice_in(m: data.Message) -> Option<Voice> {
+    let .Some(f) = voice_file(m) else { return .None }
+    for a in f.attributes { if a is .DocumentAttributeAudio(v) { if v.is_voice() {
+        return .Some(Voice { document: f.id, duration_ms: std.num.max(v.duration, 0).to_i64() * 1000, waveform: match v.waveform { .Some(w) => parts.pictures.waveform_values(w), .None => [] }, is_once: is_once(m) })
+    } } }
+    .None
+}
+
+/// A player for `sound_in`, as `play_video`. Of one that vanishes nothing stays on the disk.
+pub fn State.play_sound(mut s: State, d: data.Store, peer: data.PeerId, message: i64, options: media.Options, mut out: app.Out) -> Option<u64> {
+    let .Some(m) = d.message(peer, message) else { return .None }
+    let file = voice_file(m)
+    if file.is_none() { file = round_file(m) }
+    if file.is_none() {
+        file = song_file(m)
+        if file is .Some(f) && s.saved(f.id) is .There { path } {
+            let player = out.ticket()
+            out.effects.push(.Media { id: player, call: .OpenFile { path } })
+            out.effects.push(.Media { id: player, call: .Play(options) })
+            return .Some(player)
+        }
+    }
+    let .Some(f) = file else { return .None }
+    // What `parts.video.Reader` takes.
+    if f.size <= 0 || f.size > 0xffffffff { return .None }
+    // Else two players would load the same file.
+    for x in s.clips.clone() { if x.clip.document == f.id { s.end_clip(x.player, mut out) } }
+    .Some(s.stream(f, peer, message, options, IN_CHAT, mut out, is_once(m)))
+}

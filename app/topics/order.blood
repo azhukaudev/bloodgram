@@ -1,0 +1,89 @@
+/// Another order of the pinned topics, or of the pinned chats of the saved messages, by dragging one: `InnerWidget::startReorderPinned`, and `SubsectionTabs` for the tabs.
+namespace topics
+
+/// `order`: the pinned topics when it began, and `top` how far the list was scrolled then.
+struct Pull { part: data.RoomPart, order: Vec<data.RoomPart>, top: f32, by: f32 = 0.0, is_on: bool = false }
+
+/// Less is the trembling of a hand.
+const START: f32 = 10.0
+
+/// With the right to it, and when there is another place to go to.
+fn can_pull(d: data.Store, peer: data.PeerId, part: data.RoomPart) -> bool {
+    match part {
+        .Whole => false,
+        .Topic(id) => d.can_pin_topic(peer) && d.topic(peer, id) is .Some(t) && t.pin != 0 && d.pinned_topics(peer).len() > 1,
+        .With(who) => d.saved_chat(who) is .Some(c) && c.pin != 0 && d.pinned_saved().len() > 1,
+    }
+}
+fn pinned(d: data.Store, peer: data.PeerId) -> Vec<data.RoomPart> { if peer == d.me { [data.RoomPart.With(who) for who in d.pinned_saved()] } else { [data.RoomPart.Topic(id) for id in d.pinned_topics(peer)] } }
+
+/// How far the row has gone from its place, also when the list moves below it.
+fn State.shift(s: State, p: Pull, i: u64) -> f32 {
+    let by = if p.by > 0.0 { std.num.max(p.by - START, 0.0) } else { std.num.min(p.by + START, 0.0) }
+    std.num.clamp(by + s.scroll - p.top, 0.0 - i.to_f32() * chatlist.ROW, (p.order.len() - 1 - i).to_f32() * chatlist.ROW)
+}
+/// The place among the pinned ones that it has, and the one where it goes when the person lets go of it now.
+fn State.held(s: State) -> Option<(u64, u64)> {
+    let .Some(p) = s.pull else { return .None }
+    if !p.is_on { return .None }
+    let .Some(i) = p.order.find_index({ x => x == p.part }) else { return .None }
+    .Some((i, ((i.to_f32() * chatlist.ROW + s.shift(p, i)) / chatlist.ROW + 0.5).to_u64()))
+}
+
+fn State.pulled(mut s: State, mut d: data.Store, part: data.RoomPart, kind: ui.DragKind, by: f32, mut out: app.Out) {
+    let .Some(peer) = s.of else { return }
+    match kind {
+        .Start => s.pull = .Some(Pull { part, order: pinned(d, peer), top: s.scroll }),
+        .Cancel => s.pull = .None,
+        .Move => if move std.mem.replace(mut s.pull, .None) is .Some(p) { s.pull = .Some(Pull { by, is_on: p.is_on || by.abs() > START, ..p }) },
+        .End => {
+            let held = s.held()
+            let .Some(p) = move std.mem.replace(mut s.pull, .None) else { return }
+            // The library takes the click away from whoever hears of the drag.
+            if !p.is_on { return s.choose(mut d, part, mut out) }
+            let .Some((from, to)) = held else { return }
+            // `savePinnedOrder`: not when others were pinned meanwhile.
+            if from == to || pinned(d, peer) != p.order { return }
+            let order = p.order.clone()
+            let _ = order.try_remove(from)
+            let _ = try order.insert(to, part)
+            let (roots, people): (Vec<i64>, Vec<data.PeerId>) = ([], [])
+            for x in order { match x { .Topic(id) => roots.push(id), .With(who) => people.push(who), .Whole => {} } }
+            if peer == d.me { d.order_saved(move people, mut out) } else { d.order_topics(peer, move roots, mut out) }
+        },
+    }
+}
+
+/// The pinned rows, over the list. That one stays as it is below them, or the library would let go of the row that is held.
+fn draw_pull(s: State, a: app.State, at: app.At, top: f32, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let .Some(p) = s.pull else { return }
+    let (.Some((from, to)), .Some(peer)) = (s.held(), s.of) else { return }
+    let t = a.look.colors()
+    let beside = open_room(a, at)
+    // "All Messages" stands above them.
+    let first = chatlist.ROW - top
+    let below = ui.Insets { left: 0.0, top: first, right: 0.0, bottom: 0.0, specified: true }
+    // The one that is held goes over the others.
+    let all = [k for k in 0..p.order.len() if k != from]
+    all.push(from)
+    v.stack("pull", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("ground", ui.Box { w: .Fill, h: .Fill, pad: below }) { mut v => v.rect("bg", ui.Box { w: .Fill, h: .Fixed(p.order.len().to_f32() * chatlist.ROW), style: v.style(ui.Style { bg: .Some(t.bg) }) }) }
+        for k in all {
+            let part = p.order[k]
+            let place = k.to_f32() * chatlist.ROW
+            let y = if k == from { place + s.shift(p, k) } else {
+                let by = if from < k && k <= to { 0.0 - chatlist.ROW } else if to <= k && k < from { chatlist.ROW } else { 0.0f32 }
+                v.spring("row${key(part)}", place + by, motion.REFLOW)
+            }
+            let bg = if beside == .Some(data.Room { peer, part }) { t.border } else if k == from { t.surface } else { t.bg }
+            v.col_ix(key(part), ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: first + y, ..below } }) { mut v =>
+                v.row("row", ui.Box { w: .Fill, h: .Fixed(chatlist.ROW), gap: chatlist.PAD, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(chatlist.PAD, 0.0), bg: .Some(bg) }) }) { mut v => draw_row(s, part, a, at, mut v, mut seen) }
+            }
+        }
+        v.decorative()
+    }
+}
+/// Over the whole window: while a topic is held, Escape does this before anything else.
+pub fn draw_over(s: State, at: app.At, mut v: ui.View<app.Msg>) {
+    if s.pull is .Some(p) && p.is_on { v.stack("topic", ui.Box { style: v.style(ui.Style { overlay: true }) }) { mut v => v.key(.Escape, ui.Mods {}, .Topics(at, .Unpulled)) } }
+}

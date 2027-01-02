@@ -1,0 +1,158 @@
+/// Text from the server and to it. What goes out is byte for byte what the original sends.
+namespace parts.text
+
+/// A text the server sent. What lies outside of it, and links to places inside the original program, are left out.
+pub fn received(text: str, entities: [tl.MessageEntity]) -> Rich {
+    let places = tl.spans(text, [tl.Units { offset: e.offset(), length: e.length() } for e in entities])
+    let out = plain(text)
+    for i in 0..entities.len() {
+        let s = places[i]
+        if s.from == s.to { continue }
+        let data = ""
+        let kind: Kind = match entities[i] {
+            .MessageEntityBold(_) => .Bold
+            .MessageEntityItalic(_) => .Italic
+            .MessageEntityUnderline(_) => .Underline
+            .MessageEntityStrike(_) => .Strike
+            .MessageEntitySpoiler(_) => .Spoiler
+            .MessageEntityCode(_) => .Code
+            .MessageEntityPre(e) => { data = e.language.shown(); .Pre }
+            .MessageEntityBlockquote(e) => .Quote { folded: e.is_collapsed() }
+            .MessageEntityTextUrl(e) => {
+                data = e.url.shown()
+                if inside(data) { continue }
+                .Link
+            }
+            .MessageEntityMentionName(e) => .MentionName { user: e.user_id }
+            .MessageEntityCustomEmoji(e) => .Emoji { id: e.document_id }
+            .MessageEntityFormattedDate(e) => .Date { at: e.date, flags: e.flags }
+            .MessageEntityUrl(_) => .Url
+            .MessageEntityEmail(_) => .Email
+            .MessageEntityPhone(_) => .Phone
+            .MessageEntityMention(_) => .Mention
+            .MessageEntityHashtag(_) => .Hashtag
+            .MessageEntityCashtag(_) => .Cashtag
+            .MessageEntityBotCommand(_) => .Command
+            .MessageEntityBankCard(_) => .Card
+            .MessageEntityTonAddress(_) => .Ton
+            .MessageEntityUnknown(_) | .InputMessageEntityMentionName(_) => continue
+            .MessageEntityDiffInsert(_) | .MessageEntityDiffReplace(_) | .MessageEntityDiffDelete(_) => continue
+        }
+        out.marks.push(Mark { from: s.from, to: s.to, kind, data })
+    }
+    out.marks.sort_by(order)
+    out
+}
+
+/// `IsInternalUrl`
+priv fn inside(url: str) -> bool { std.text.ascii_lower_str(url).starts_with("internal:") }
+
+/// The entities of a request. `user` gives the person a mention without a name points at. For someone it does not know,
+/// the access hash counts that came with a paste. Marks that the server finds by itself are left out
+/// (`ConvertOption::SkipLocal`).
+pub fn entities(t: Rich, user: |i64| -> Option<tl.InputUser>) -> Vec<tl.MessageEntity> {
+    let places = tl.units(t.text, [tl.Span { from: m.from, to: m.to } for m in t.marks])
+    let out: Vec<tl.MessageEntity> = []
+    for i in 0..t.marks.len() {
+        let offset = places[i].offset
+        let length = places[i].length
+        if length <= 0 { continue }
+        out.push(match t.marks[i].kind {
+            .Bold => .MessageEntityBold(tl.d.MessageEntityBold { offset, length })
+            .Italic => .MessageEntityItalic(tl.d.MessageEntityItalic { offset, length })
+            .Underline => .MessageEntityUnderline(tl.d.MessageEntityUnderline { offset, length })
+            .Strike => .MessageEntityStrike(tl.d.MessageEntityStrike { offset, length })
+            .Spoiler => .MessageEntitySpoiler(tl.d.MessageEntitySpoiler { offset, length })
+            .Code => .MessageEntityCode(tl.d.MessageEntityCode { offset, length })
+            .Pre => .MessageEntityPre(tl.d.MessageEntityPre { offset, length, language: tl.Str.of(t.marks[i].data) })
+            .Quote { folded } => .MessageEntityBlockquote(tl.d.MessageEntityBlockquote {
+                flags: if folded { tl.d.MessageEntityBlockquote.COLLAPSED } else { 0 }
+                offset, length
+            })
+            .Link => .MessageEntityTextUrl(tl.d.MessageEntityTextUrl { offset, length, url: tl.Str.of(t.marks[i].data) })
+            .MentionName { user: id } => {
+                let hash = (try std.num.parse_i64(t.marks[i].data)).ok()
+                let pasted = hash.map({ move h => tl.InputUser.InputUser(tl.d.InputUser { user_id: id, access_hash: h }) })
+                let user_id = user(id) ?? pasted ?? continue
+                .InputMessageEntityMentionName(tl.d.InputMessageEntityMentionName { offset, length, user_id })
+            }
+            .Emoji { id } => .MessageEntityCustomEmoji(tl.d.MessageEntityCustomEmoji { offset, length, document_id: id })
+            .Date { at, flags } => .MessageEntityFormattedDate(tl.d.MessageEntityFormattedDate { flags, offset, length, date: at })
+            .Url | .Email | .Phone | .Mention | .Hashtag | .Cashtag | .Command | .Card | .Ton => continue
+        })
+    }
+    out
+}
+
+/// A message as it goes out: nested, without what the server would replace, and trimmed. Empty when nothing is left.
+pub fn outgoing(t: Rich) -> Rich {
+    let out = cleaned(nested(t))
+    out.trim()
+    out
+}
+
+/// `ApplyServerCleaning`: a tab becomes two spaces, `\r` goes, and what the server replaces by a space is one already.
+/// The original gets marks that start or end beside a tab or a `\r` wrong by some characters. We do not.
+priv fn cleaned(t: Rich) -> Rich {
+    t.rewritten({ c, _ => if c == '\t' { .Some("  ") } else if replaced(c) { .Some(" ") } else if c == '\r' { .Some("") } else { .None } })
+}
+
+/// Puts what `by` says in the place of single characters. It gets each one and the byte after it, or 0.
+fn Rich.rewritten(t: Rich, by: |u32, u8| -> Option<view str>) -> Rich {
+    let text = std.text.with_capacity(t.text.len() + 8)
+    // Where each byte of the old text is in the new one.
+    let at = Vec.with_capacity<u64>(t.text.len() + 1)
+    loop (i: u64 = 0) {
+        if i >= t.text.len() { break }
+        let c = std.text.decode_char(t.text, i)
+        let end = i + c.len
+        for _ in 0..c.len { at.push(text.len()) }
+        text.push(by(c.c, if end < t.text.len() { t.text.byte(end) } else { 0 }) ?? t.text[i..end])
+        continue(end)
+    }
+    at.push(text.len())
+    let marks = [Mark { from: at[m.from], to: at[m.to], kind: m.kind, data: m.data.clone() } for m in t.marks]
+    Rich { text, marks }
+}
+
+/// `IsReplacedBySpace`, without the tab and `\r`.
+priv fn replaced(c: u32) -> bool {
+    c < 0x20 && c != 3 && c != 4 && c != 5 && c != 6 && c != '\t' && c != '\n' && c != '\r'
+        || c == 0x030a || c == 0x0333 || c == 0x033f || (c >= 0x2028 && c <= 0x202d)
+}
+
+/// `IsTrimmed`
+priv fn trimmed(c: u32) -> bool {
+    if c < 0x7f { return c <= 0x20 }
+    if c < 0x1680 { return c <= 0xa0 && c != 0x9c }
+    (c >= 0x2000 && c <= 0x200b) || (c >= 0x2028 && c <= 0x202c) || (c >= 0xfe00 && c <= 0xfe0e)
+        || c == 0x1680 || c == 0x180e || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+/// `Trim`
+priv fn Rich.trim(mut t: Rich) {
+    let s = bounds(t.text, t.marks, 0, t.text.len())
+    t = t.slice(s.from, s.to)
+}
+
+/// What `Trim` leaves of `from..to`. Spaces before the first code stay: the original keeps the indent of a block at the
+/// start.
+fn bounds(text: str, marks: [Mark], from: u64, to: u64) -> tl.Span {
+    let end = to
+    while end > from {
+        let at = text.floor_char_boundary(end - 1)
+        if !trimmed(std.text.decode_char(text, at).c) { break }
+        end = at
+    }
+    let code = end
+    for m in marks {
+        if (m.kind is .Pre | .Code) && m.from < code && m.to > from { code = std.num.max(m.from, from) }
+    }
+    let start = from
+    while start < code {
+        let c = std.text.decode_char(text, start)
+        if !trimmed(c.c) { break }
+        start += c.len
+    }
+    tl.Span { from: start, to: end }
+}

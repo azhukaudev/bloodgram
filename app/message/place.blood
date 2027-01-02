@@ -1,0 +1,480 @@
+/// How one message of a chat looks. `place` finds where its parts are, `draw` only draws them.
+namespace message
+
+/// Whether the message before and the one behind belong to the same group.
+@derive(Copy, Eq, Show) pub struct Near { pub above: bool = false, pub below: bool = false }
+
+@derive(Copy) struct Span { from: f32 = 0.0, till: f32 = 0.0 }
+/// A part of the line with the time.
+enum Part { Sign(str), Words(parts.text.Short) }
+
+/// Where the parts are, against the top left of the row.
+pub struct Placed {
+    pub h: f32 = 0.0
+    /// Without a size for a note of the service.
+    pub bubble: ui.Rect = NOWHERE
+    /// Only large emoji, a sticker or a video message: nobody sees the bubble.
+    is_bare: bool = false
+    /// Its only emoji moves.
+    pub alone: Option<Alone> = .None
+    pub text: parts.text.Laid = parts.text.Laid {}
+    /// The words of the message with its times as links, if it has some: `words`.
+    timed: Option<parts.text.Rich> = .None
+    text_x: f32 = 0.0
+    text_y: f32 = 0.0
+    name: Option<parts.text.Short> = .None
+    is_name_cut: bool = false
+    badge: Option<Badge> = .None
+    has_face: bool = false
+    source: Option<Source> = .None
+    answer: Option<Answer> = .None
+    /// A file, a sticker, or the grey box for what is not drawn yet.
+    media: ui.Rect = NOWHERE
+    pub paper: Option<transfer.Paper> = .None
+    /// A voice message, which has the place of a file.
+    pub voice: Option<player.Strip> = .None
+    /// A video message, which is a circle at `media`.
+    is_round: bool = false
+    /// The page of its link.
+    pub sheet: Option<Sheet> = .None
+    /// Below all of these, and what is said of it stands at `media`.
+    check: Option<Check> = .None
+    talk: Option<Talk> = .None
+    /// Below the bubble, and in no other of these places.
+    keys: Option<Keys> = .None
+    notice: Option<Notice> = .None
+    /// The same for a poll, and for what has only a card.
+    ballot: Option<Ballot> = .None
+    card: Option<Card> = .None
+    /// The time of the server from which on it says something else.
+    pub turns: i64 = NEVER
+    /// It lies at `media`.
+    sticker: Option<transfer.Sticker> = .None
+    /// Behind `source` and `answer`, where they are in no bubble.
+    panel: Option<ui.Rect> = .None
+    /// The photo, or the parts of the album.
+    pub pieces: Vec<Piece> = []
+    /// The message whose words are here: of an album not always the first one.
+    pub says: i64 = 0
+    tail: Vec<(f32, Part)> = []
+    /// How many of them say how often it was seen, and where the ones with the time begin.
+    views: Span = Span {}
+    /// There was no room for all of the signature.
+    is_author_cut: bool = false
+    tail_y: f32 = 0.0
+    ticks_x: f32 = 0.0
+    /// Without words the line with the time lies on the picture, in this place.
+    over: Option<ui.Rect> = .None
+    pub reactions: reactions.Placed = reactions.Placed {}
+    /// Where they begin.
+    pub reactions_x: f32 = 0.0
+    pub reactions_y: f32 = 0.0
+    /// What a note says.
+    note: parts.text.Rich = parts.text.Rich {}
+}
+const NOWHERE: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+
+const TEXT: f32 = 13.0
+const SMALL: f32 = 11.5
+const LINE: f32 = 18.0
+const SIGN: f32 = 14.0
+const FACE: f32 = 32.0
+const SIDE: f32 = 16.0
+const GAP: f32 = 8.0
+const PAD_X: f32 = 12.0
+const PAD_Y: f32 = 8.0
+/// Between the text and the reactions.
+const ABOVE: f32 = 4.0
+/// Lines stay readable in a wide window.
+const WIDEST: f32 = 480.0
+/// The free side says who wrote it.
+const FREE: f32 = 48.0
+/// `kAttachMessageToPreviousSecondsDelta`
+const TOGETHER: i32 = 900
+/// `st::maxSignatureSize`
+const SIGNATURE: f32 = 144.0
+
+/// `hasOutLayout`: on the right side.
+pub fn is_mine(m: data.Message) -> bool {
+    // `hasOutLayout`: whoever brought it here from another app has not written it.
+    if m.fwd() is .Some(f) && f.is_imported() && !(f.from_id is .Some(p) && data.PeerId.of(p) == m.from) { return false }
+    m.is_out() && !is_post(m)
+}
+fn is_post(m: data.Message) -> bool { m.flags.to_u64() & tl.d.Message.POST != 0 }
+
+/// `computeIsAttachToPrevious`, for two messages of one day.
+pub fn joined(d: data.Store, peer: data.PeerId, m: data.Message, before: data.Message) -> bool {
+    if m.is_service() || before.is_service() || !is_same_speaker(m, before) { return false }
+    let a = d.about(peer)
+    if a.kind == .Channel && !a.has_signature_profiles { return false }
+    if a.kind == .Supergroup && m.from.is_channel() && (is_mine(m) || is_mine(before)) { return false }
+    let apart = m.date - before.date
+    apart < TOGETHER && apart > 0 - TOGETHER
+}
+
+/// `hasFromPhoto`: the pictures of the senders have a column of their own.
+fn has_faces(d: data.Store, peer: data.PeerId) -> bool {
+    let a = d.about(peer)
+    a.is_group() || (a.kind == .Channel && a.has_signature_profiles)
+}
+
+@derive(Copy, Eq, Show) pub enum Sent { None, Sending, Failed, Sent, Read }
+
+/// `HistoryItem::unread`: some never say what they have read.
+pub fn sent(d: data.Store, peer: data.PeerId, m: data.Message) -> Sent {
+    if m.is_local() && !m.is_told() { return if m.has_failed() { .Failed } else { .Sending } }
+    if !is_mine(m) || m.is_service() { return .None }
+    let a = d.about(peer)
+    let read_out = match d.chat(peer) { .Some(c) => c.read_out, .None => 0 }
+    if peer == d.me || (a.kind == .Bot && !a.is_support) || a.moved_to.is_some() || m.id <= read_out { .Read } else { .Sent }
+}
+
+/// A file that nothing else draws is a grey box.
+fn media_size(m: data.Message, most: f32) -> ui.Size { if m.media() is .Some(.MessageMediaDocument(_)) { ui.Size { w: std.num.min(most, 240.0), h: 48.0 } } else { ui.Size { w: 0.0, h: 0.0 } } }
+
+/// A picture, against the top left of the row. `opens`: a click shows or loads it. `is_wide`: nothing is beside it.
+pub struct Piece { pub id: i64, pub at: ui.Rect, corners: ui.CornerRadii, opens: bool, is_wide: bool }
+
+/// Between the parts of an album.
+const SKIP: i64 = 2
+/// `st::historyGroupWidthMax`, `st::historyGroupWidthMin`
+const ALBUM: i64 = 430
+const SMALLEST: i64 = 100
+/// A picture that has words is not less wide.
+const NARROW: f32 = 240.0
+/// The line with the time on a picture, and how far it is from the edge.
+const PILL: f32 = 20.0
+const PILL_X: f32 = 7.0
+const EDGE: f32 = 8.0
+
+/// `itemForText`: the part of the album that has words. If more than one has some, it is the first of them.
+pub fn says(d: data.Store, peer: data.PeerId, m: data.Message, album: Vec<i64>) -> i64 {
+    for id in album { if d.message(peer, id) is .Some(x) { if !x.text.text.is_empty() { return id } } }
+    m.id
+}
+
+/// The pixels of a photo, a video or a GIF. A message that has something else has no shape.
+fn shape(m: data.Message) -> Option<(u32, u32)> {
+    if m.part() != .Picture { return .None }
+    if transfer.shape_in(m) is .Some(s) { return .Some(s) }
+    if m.media() is .Some(.MessageMediaDocument(f)) { if f.document.get() is .Some(.Document(x)) { for a in x.attributes { match a {
+        .DocumentAttributeVideo(v) => if v.w > 0 && v.h > 0 { return .Some((v.w.to_u32(), v.h.to_u32())) },
+        .DocumentAttributeImageSize(v) => if v.w > 0 && v.h > 0 { return .Some((v.w.to_u32(), v.h.to_u32())) },
+        _ => {},
+    } } } }
+    .Some((3, 2))
+}
+
+struct Grid { w: f32 = 0.0, h: f32 = 0.0, all: Vec<(i64, Tile, bool)> = [] }
+fn grid(d: data.Store, peer: data.PeerId, m: data.Message, album: Vec<i64>, room: f32, has_more: bool) -> Grid {
+    let g = Grid {}
+    let sizes: Vec<(u32, u32)> = []
+    let ids: Vec<i64> = if album.is_empty() { [m.id] } else { album.clone() }
+    for id in ids { if d.message(peer, id) is .Some(x) { if shape(x) is .Some(s) {
+        sizes.push(s)
+        g.all.push((id, Tile { x: 0, y: 0, w: 0, h: 0, left: true, top: true, right: true, bottom: true }, transfer.pixels(x).is_some()))
+    } } }
+    if sizes.is_empty() { return g }
+    if sizes.len() == 1 {
+        let (w, h) = sizes[0]
+        let s = transfer.laid(w, h, room)
+        let least = std.num.min(NARROW, room)
+        if has_more && s.w < least { s = ui.Size { w: least, h: std.num.clamp(least * h.to_f32() / w.to_f32(), SMALLEST.to_f32(), ALBUM.to_f32()) } }
+        g.all[0].1.w = s.w.to_i64()
+        g.all[0].1.h = s.h.to_i64()
+    } else {
+        let factor = std.num.min(room.to_i64(), ALBUM).to_f64() / ALBUM.to_f64()
+        let all = tiles(sizes, ALBUM, SMALLEST, SKIP)
+        for i in 0..all.len() { g.all[i].1 = if factor < 1.0 { all[i].scaled(factor, SKIP) } else { all[i] } }
+    }
+    for x in g.all {
+        g.w = std.num.max(g.w, (x.1.x + x.1.w).to_f32())
+        g.h = std.num.max(g.h, (x.1.y + x.1.h).to_f32())
+    }
+    g
+}
+/// `applyRoundingSides`: only what lies in a corner of the bubble is round there.
+fn Grid.pieces(g: Grid, y: f32, has_above: bool, has_below: bool) -> Vec<Piece> {
+    let out = Vec.new<Piece>()
+    for (id, t, opens) in g.all {
+        let (up, low) = (t.top && !has_above, t.bottom && !has_below)
+        out.push(Piece { id, at: ui.Rect { x: t.x.to_f32(), y: y + t.y.to_f32(), w: t.w.to_f32(), h: t.h.to_f32() }, corners: ui.CornerRadii.new(rounds(up && t.left), rounds(up && t.right), rounds(low && t.right), rounds(low && t.left)), opens, is_wide: t.left && t.right })
+    }
+    out
+}
+/// The first command looks as it has to.
+fn is_shaped(l: parts.text.Laid, command: Option<u64>, is_plain: bool) -> bool { match command { .Some(k) => l.place_of(k.to_u32()).is_some() != is_plain, .None => true } }
+/// `PrepareRichFromRich`: a command is a word like any other there. The other marks keep their numbers.
+pub fn without_commands(t: parts.text.Rich) -> parts.text.Rich {
+    let out = t.clone()
+    for i in 0..out.marks.len() { if out.marks[i].kind == .Command { out.marks[i].to = out.marks[i].from } }
+    out
+}
+fn rounds(is_on: bool) -> f32 { if is_on { RADIUS } else { 0.0 } }
+
+/// What does not change while the messages of a chat are placed. `is_large`: those of nothing but emoji are large. `is_thread`: only one
+/// topic, or the comments of one post (`Context::Replies`). `root`: the message that the comments here are about, or 0.
+@derive(Copy) pub struct Frame { pub host: u64, pub peer: data.PeerId, pub width: f32, pub now: i32, pub is_large: bool = true, pub is_thread: bool = false, pub root: i64 = 0 }
+
+/// `album`: the whole album if `m` is its first part, else nothing. `old` is the text as it was laid out before, if its letters are the same.
+pub fn place(d: data.Store, pack: lng.Pack, f: Frame, m: data.Message, album: Vec<i64>, near: Near, open: Opened, move old: Option<parts.text.Laid>) -> Placed needs { parts.text.Shaper } {
+    if m.is_service() { return note(d, pack, f, m) }
+    let (mine, faces) = (is_mine(m), has_faces(d, f.peer) || is_foreign(f.peer, m))
+    let left = if faces && !mine { SIDE + FACE + GAP } else { SIDE }
+    let room = std.num.max(std.num.min(f.width - left - SIDE - FREE, WIDEST), 40.0 + 2.0 * PAD_X)
+    let p = Placed { has_face: faces && !mine && !near.below, says: says(d, f.peer, m, album) }
+    let .Some(said) = d.message(f.peer, p.says) else { return p }
+    let from = source(d, pack, f.peer, m)
+    // `hasFromName`: what we write as somebody else says so.
+    let has_name = faces && (!mine || m.from.is_channel()) && !near.above
+    p.keys = keys(d, f, m, room)
+    let has_more = p.keys.is_some() || has_name || !from.text.is_empty() || !said.text.text.is_empty() || (m.more.get() is .Some(x) && ((x.reply_to.is_some() && !names_topic(d, f, m)) || x.reactions.is_some())) || check_of(m).is_some() || d.comments(f.peer, m.id) is .Some(c) && c.group.is_some()
+    p.card = card(d, pack, f, m, room - 2.0 * PAD_X)
+    let has_card = p.card.is_some()
+    let sticker: Option<transfer.Sticker> = if has_card { .None } else { transfer.sticker_in(m) }
+    p.is_round = !has_card && transfer.has_round(m)
+    // `hideMessageText`: a video message says nothing else.
+    let alone: Option<ui.Size> = if p.is_round { .Some(player.circle_size(room)) } else { match sticker { .Some(x) if said.text.text.is_empty() => .Some(x.size(room)), _ => .None } }
+    if alone is .Some(size) {
+        p.sticker = sticker
+        return alone_in(d, pack, f, m, size, move p, has_name, from, near, open.has_answer, left, room)
+    }
+    let grid = if has_card { Grid {} } else { grid(d, f.peer, m, album, room, has_more) }
+    // Pictures reach the edge, and all else is as wide as they are.
+    let most = if grid.w > 0.0 { grid.w } else { room } - 2.0 * PAD_X
+    let top: f32 = if near.above { 4.0 } else { 12.0 }
+    let y = top + PAD_Y
+    let inner: f32 = 0.0
+    if has_name {
+        inner = p.put_name(d, pack, f, m, most, y)
+        y += LINE + 2.0
+    }
+    if !from.text.is_empty() {
+        let line = parts.text.short(f.host, from, TEXT, most)
+        inner = std.num.max(inner, line.laid.w)
+        p.source = .Some(Source { at: ui.Rect { x: 0.0, y, w: line.laid.w, h: LINE }, line: move line })
+        y += LINE + 4.0
+    }
+    let answer_y = y
+    p.answer = answer_box(d, pack, f, m, most, open.has_answer)
+    if p.answer is .Some(x) {
+        inner = std.num.max(inner, x.at.w)
+        y += x.at.h + 6.0
+    }
+    let has_head = has_name || p.source.is_some() || p.answer.is_some()
+    p.sticker = sticker
+    let has_page = m.sheet().is_some()
+    if grid.w == 0.0 && sticker.is_none() && !has_card {
+        p.paper = transfer.lay_paper(f.host, pack, m, TEXT, SMALL, if has_page { most - 2.0 * QUOTE_X } else { most })
+        p.voice = player.lay_strip(f.host, pack, m, SMALL, most)
+    }
+    p.check = check(pack, f, m, most, open.has_check)
+    p.talk = talk(d, pack, f, m, most)
+    p.notice = notice(pack, f, m, most)
+    p.ballot = ballot(d, pack, f, m, open, most)
+    p.turns = if p.ballot is .Some(x) { x.turns } else if p.card is .Some(x) { x.told.turns } else { NEVER }
+    let has_check = p.check.is_some()
+    if has_page { p.sheet = sheet(pack, f, m, most, match p.paper { .Some(x) => x.w, .None => 0.0 }) }
+    let media = if has_page { ui.Size { w: 0.0, h: 0.0 } } else if p.paper is .Some(x) { ui.Size { w: x.w, h: transfer.PAPER } } else if p.voice is .Some(x) { ui.Size { w: x.w, h: player.STRIP } } else if grid.w > 0.0 { ui.Size { w: 0.0, h: 0.0 } } else if sticker is .Some(x) { x.size(most) } else if p.notice is .Some(x) { x.size() } else if p.ballot is .Some(x) { ui.Size { w: x.w, h: x.h } } else if p.card is .Some(x) { ui.Size { w: x.w, h: x.h } } else { media_size(m, most) }
+    // The words of a poll stand above it.
+    // `invertMedia`: the words go first, and a page behind them. Only somebody who wrote some can want something else.
+    let is_turned = said.flags.to_u64() & tl.d.Message.INVERT_MEDIA != 0
+    let is_below = !said.text.text.is_empty() && if p.sheet.is_some() { !is_turned } else { (is_turned || p.ballot.is_some()) && (media.w > 0.0 || grid.w > 0.0) }
+    if media.w > 0.0 {
+        inner = std.num.max(inner, media.w)
+        if !is_below { y = p.put_media(media, y) }
+    }
+    if p.sheet is .Some(x) {
+        inner = std.num.max(inner, x.at.w)
+        if !is_below { y = p.put_sheet(y) + 2.0 }
+    }
+    let wide = p.take_tail(d, pack, f, m, if grid.w > 0.0 { std.num.min(most, grid.w - 2.0 * (EDGE + PILL_X)) } else { most })
+    p.reactions = reactions.place(f.host, d, f.peer, m, most)
+    let has_reactions = !p.reactions.chips.is_empty()
+    // The time stands beside the reactions, or on or below what is below the words, if there is one of these.
+    let tail = if has_reactions || is_below || has_check { ui.Size { w: 0.0, h: 0.0 } } else { ui.Size { w: wide + GAP, h: LINE - 2.0 } }
+    let is_over = grid.w > 0.0 && (is_below || said.text.text.is_empty()) && !has_reactions && !has_check
+    if grid.w > 0.0 {
+        inner = most
+        if !is_below {
+            // As much room as there is below the picture.
+            if !has_head { y = top } else if p.answer is .None { y += if p.source.is_some() { 2.0 } else { 4.0 } }
+            y = p.put_grid(grid, y, has_head, !is_over)
+        }
+    }
+    p.text_y = y
+    if !said.text.text.is_empty() {
+        // The letters do not depend on the width, so a new width only breaks the lines again.
+        let size: Option<f32> = if f.is_large && !has_check { large(d, said) } else { .None }
+        p.is_bare = size.is_some()
+        let size = size ?? TEXT
+        let mover: Option<(i64, u64)> = if p.is_bare { moves(d, said.text) } else { .None }
+        let stand_in: Option<parts.text.Rich> = .None
+        if mover is .Some((id, _)) { stand_in = .Some(as_custom(said.text, id)) }
+        let led = timed(said)
+        let own: view parts.text.Rich = match led { .Some(t) => t, .None => said.text }
+        let command = own.marks.find_index({ x => x.kind == .Command })
+        let is_plain = command.is_some() && !d.has_commands(f.peer, said.from)
+        if is_plain { stand_in = .Some(without_commands(own)) }
+        let words: view parts.text.Rich = match stand_in { .Some(t) => t, .None => own }
+        // Since then somebody may have told who is in the group.
+        p.text = match move old { .Some(l) if l.shaped.size == size && is_shaped(l, command, is_plain) => l, _ => parts.text.lay(f.host, words, size, most, tail, [], true) }
+        p.text.fit(words, most, tail, open.quotes)
+        if mover is .Some((id, tone)) { for x in p.text.emoji(words) { p.alone = .Some(Alone { id, tone, at: x.at, still: parts.text.short(f.host, parts.text.plain(said.text.text), size, most) }) } }
+        p.timed = move led
+        inner = std.num.max(inner, p.text.w)
+        p.tail_y = y + p.text.tail_y
+        y += p.text.h
+        if is_below { y = if p.sheet.is_some() { p.put_sheet(y + 6.0) } else if grid.w > 0.0 { p.put_grid(grid, y + 6.0, true, !is_over) } else { p.put_media(media, y + 6.0) } } else if has_check { y += 6.0 } else if has_reactions { y += ABOVE }
+    }
+    if p.check is .Some(x) {
+        inner = std.num.max(inner, x.at.w)
+        y = p.put_check(y)
+    }
+    if (is_below || has_check || said.text.text.is_empty()) && !has_reactions && !is_over {
+        // How wide the last line of a file, a poll or a card is.
+        let low = if has_page || has_check { most } else if p.paper is .Some(x) { x.low } else if p.voice is .Some(x) { x.low } else if p.ballot is .Some(x) { x.foot.laid.w } else if p.card is .Some(x) && !x.told.foot.is_empty() { x.low() } else { most }
+        let beside = low + GAP + wide
+        if beside <= most {
+            // The time stands in the line with the size of the file.
+            inner = std.num.max(inner, beside)
+            p.tail_y = y - (if p.paper.is_some() { 5.0 } else { 3.0 }) - LINE
+            y -= 4.0
+        } else {
+            inner = std.num.max(inner, wide)
+            p.tail_y = y
+            y += LINE - 2.0
+        }
+    }
+    if has_reactions {
+        p.reactions_y = y
+        y += p.reactions.h
+        let beside = p.reactions.last + GAP + wide
+        inner = std.num.max(inner, std.num.max(p.reactions.w, if beside <= most { beside } else { wide }))
+        if beside > most { y += LINE }
+        p.tail_y = y - LINE + 2.0
+    }
+    if p.talk is .Some(x) { inner = std.num.max(inner, x.at.w - if p.is_bare { 0.0 } else { 2.0 * PAD_X }) }
+    if p.keys is .Some(x) { if grid.w == 0.0 && !p.is_bare { inner = std.num.max(inner, x.wish - 2.0 * PAD_X) } }
+    inner = std.f32.ceil(inner)
+    p.text.widen(inner)
+    if !is_over { y += PAD_Y }
+    let w = inner + 2.0 * PAD_X
+    let low = y
+    if p.talk.is_some() { y += if p.is_bare { TALK_ALONE } else { TALK } }
+    p.bubble = ui.Rect { x: if mine { f.width - SIDE - w } else { left }, y: top, w, h: y - top }
+    p.text_x = p.bubble.x + PAD_X
+    p.media.x = p.text_x
+    p.end_badge(p.text_x + inner)
+    // A click beside a short name is one on the file, too.
+    if p.is_file() || p.ballot.is_some() || p.card.is_some() { p.media.w = inner }
+    if p.sheet is .Some(x) {
+        let sheet = x.clone()
+        sheet.move_to(p.text_x, inner)
+        if p.paper.is_some() { p.media = ui.Rect { w: inner - 2.0 * QUOTE_X, ..sheet.picture } }
+        p.sheet = .Some(move sheet)
+    }
+    if p.source is .Some(x) { p.source = .Some(Source { at: ui.Rect { x: p.text_x, ..x.at }, ..x.clone() }) }
+    if p.answer is .Some(x) { p.answer = .Some(Answer { at: ui.Rect { x: p.text_x, y: answer_y, w: inner, h: x.at.h }, ..x.clone() }) }
+    p.reactions_x = p.text_x
+    if p.check is .Some(x) { p.check = .Some(Check { at: ui.Rect { x: p.text_x, w: inner, ..x.at }, ..move x.clone() }) }
+    if p.talk is .Some(x) { p.put_talk(if p.is_bare { ui.Rect { x: if mine { p.text_x + inner - x.at.w } else { p.text_x }, y: low, w: x.at.w, h: TALK_ALONE } } else { ui.Rect { x: p.bubble.x, y: low, w, h: TALK } }, p.is_bare) }
+    for i in 0..p.pieces.len() { p.pieces[i].at.x += p.bubble.x }
+    let end = p.text_x + inner
+    if is_over {
+        let pill = ui.Rect { x: p.bubble.x + w - EDGE - wide - 2.0 * PILL_X, y: low - EDGE - PILL, w: wide + 2.0 * PILL_X, h: PILL }
+        p.over = .Some(pill)
+        p.tail_y = pill.y + (PILL - LINE + 2.0) / 2.0
+        end = pill.x + pill.w - PILL_X
+    }
+    p.ticks_x = end - SIGN
+    p.move_tail(end - wide)
+    // Without a bubble they are as wide as they want.
+    let keys_w = match p.keys { .Some(x) if p.is_bare => std.num.max(x.wish, inner), _ => w }
+    p.h = y + p.put_keys(f, if !p.is_bare { p.bubble.x } else if mine { p.text_x + inner - keys_w } else { p.text_x }, y, keys_w)
+    p
+}
+
+/// Both give where the next part begins.
+fn Placed.put_media(mut p: Placed, size: ui.Size, y: f32) -> f32 {
+    p.media = ui.Rect { x: 0.0, y, w: size.w, h: size.h }
+    y + size.h + 4.0
+}
+fn Placed.put_sheet(mut p: Placed, y: f32) -> f32 {
+    let .Some(x) = move std.mem.replace(mut p.sheet, .None) else { return y }
+    let h = x.at.h
+    p.sheet = .Some(Sheet { at: ui.Rect { y, ..x.at }, ..move x })
+    y + h + 4.0
+}
+fn Placed.put_grid(mut p: Placed, g: Grid, y: f32, has_above: bool, has_below: bool) -> f32 {
+    p.pieces = g.pieces(y, has_above, has_below || p.talk.is_some())
+    y + g.h + if has_below { 6.0 } else { 0.0 }
+}
+
+/// `BottomInfo::layout`: pin, replies, views, author, "edited", time and the room for the ticks. Returns the width.
+fn Placed.take_tail(mut p: Placed, d: data.Store, pack: lng.Pack, f: Frame, m: data.Message, most: f32) -> f32 needs { parts.text.Shaper } {
+    let x: f32 = 0.0
+    let flags = m.flags.to_u64()
+    if flags & tl.d.Message.PINNED != 0 {
+        p.tail.push((x, .Sign("pin.fill")))
+        x += SIGN + 4.0
+    }
+    let more = m.more.get()
+    if more is .Some(e) {
+        // Those of a post with comments stand below it.
+        if e.replies.get() is .Some(r) && r.replies > 0 && !r.is_comments() && !f.is_thread { x = p.put_count(f, "arrowshape.turn.up.left.fill", r.replies, x, most) }
+        if e.views is .Some(n) && !m.is_local() {
+            let from = x
+            x = p.put_count(f, "eye.fill", std.num.max(n, 1), x, most)
+            p.views = Span { from, till: x }
+        }
+    }
+    if data.is_plan(m.id) && flags & tl.d.Message.SILENT != 0 {
+        p.tail.push((x, .Sign("bell.slash.fill")))
+        x += SIGN + 4.0
+    }
+    let words = when(d, pack, f.peer, m).says(pack, f.now.to_i64())
+    let ticks: f32 = if is_mine(m) || (m.is_local() && !m.is_told()) { SIGN + 6.0 } else { 0.0 }
+    if signature(d, f.peer, m) is .Some(a) {
+        let room = std.num.min(SIGNATURE, most - x - ticks) - small(f, ", $words", most).laid.w
+        let who = small(f, a, std.num.max(room, 0.0))
+        p.is_author_cut = who.text.text != a
+        if !who.text.text.is_empty() { words = "${who.text.text}, $words" }
+    }
+    let time = small(f, words, std.num.max(most - x - ticks, 20.0))
+    let w = time.laid.w
+    p.tail.push((x, .Words(move time)))
+    x + w + ticks
+}
+fn Placed.put_count(mut p: Placed, f: Frame, symbol: str, n: i32, x: f32, most: f32) -> f32 needs { parts.text.Shaper } {
+    p.tail.push((x, .Sign(symbol.clone())))
+    let n = small(f, lng.shorten(n.to_i64()).text, most)
+    let w = n.laid.w
+    p.tail.push((x + SIGN + 2.0, .Words(move n)))
+    x + SIGN + 2.0 + w + 8.0
+}
+fn Placed.move_tail(mut p: Placed, by: f32) {
+    for i in 0..p.tail.len() { p.tail[i].0 += by }
+    p.views = Span { from: p.views.from + by, till: p.views.till + by }
+}
+/// `SchedulePeriodText`
+fn often(pack: lng.Pack, seconds: i32) -> str {
+    let days = (seconds + 86399) / 86400
+    if days <= 1 { lng.repeated_daily.now(pack).to_owned() } else if days <= 7 { lng.repeated_weekly.now(pack).to_owned() } else if days <= 14 { lng.repeated_biweekly.now(pack).to_owned() }
+    else if days <= 30 { lng.repeated_monthly.now(pack).to_owned() } else if days <= 91 { lng.RepeatedEveryMonth { count: lng.Count.of(3) }.now(pack) }
+    else if days <= 182 { lng.RepeatedEveryMonth { count: lng.Count.of(6) }.now(pack) } else { lng.repeated_yearly.now(pack).to_owned() }
+}
+fn small(f: Frame, words: str, width: f32) -> parts.text.Short needs { parts.text.Shaper } { parts.text.short(f.host, parts.text.plain(words), SMALL, width) }
+
+/// A note of the service in the middle.
+fn note(d: data.Store, pack: lng.Pack, f: Frame, m: data.Message) -> Placed needs { parts.text.Shaper } {
+    let t = service_here(d, pack, f.peer, m, f.now)
+    // It takes no room, but a height of 0 means that nobody measured it.
+    if t.text.is_empty() { return Placed { h: 1.0, says: m.id, note: move t } }
+    let most = std.num.max(std.num.min(f.width - 2.0 * FREE, WIDEST), 40.0)
+    let laid = parts.text.lay(f.host, t, TEXT, most)
+    laid.center()
+    let below = reactions.place(f.host, d, f.peer, m, most)
+    Placed { says: m.id, h: laid.h + 20.0 + if below.chips.is_empty() { 0.0 } else { ABOVE + below.h }, reactions_x: (f.width - below.w) / 2.0, reactions_y: 12.0 + laid.h + ABOVE
+        reactions: move below, text_x: (f.width - laid.w) / 2.0, text_y: 12.0, text: move laid, note: move t }
+}

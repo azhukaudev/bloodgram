@@ -1,0 +1,103 @@
+/// The tiny picture that comes inside a message, so that something is there before the first download.
+namespace parts.pictures
+
+/// The head of a JPEG. The server leaves it away, because it is always the same.
+const HEAD: [str; 12] = [
+    "ffd8ffe000104a46494600010100000100010000ffdb004300281c1e231e19282321232d2b28303c64413c37373c7b585d4964918099968f",
+    "808c8aa0b4e6c3a0aadaad8a8cc8ffcbdaeef5ffffff9bc1fffffffaffe6fdfff8ffdb0043012b2d2d3c353c76414176f8a58ca5f8f8f8f8",
+    "f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8ffc00011080000000003",
+    "012200021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b510000201030302040305",
+    "0504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a2526272829",
+    "2a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a9293949596979899",
+    "9aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9",
+    "faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b5110002010204040304070504040001027700",
+    "0102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a3536373839",
+    "3a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6",
+    "a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c030100",
+    "02110311003f00",
+]
+
+/// `ExpandInlineBytes`: the file as it was.
+pub fn tiny_file(bytes: [u8]) -> Option<Vec<u8>> {
+    if bytes.len < 3 || bytes[0] != 1 { return .None }
+    let out = Vec.with_capacity<u8>(625 + bytes.len)
+    for line in HEAD {
+        for i in 0..line.len() / 2 {
+            out.push((std.enc.hex_nibble(line.byte(i * 2)) ?? 0) << 4 | (std.enc.hex_nibble(line.byte(i * 2 + 1)) ?? 0))
+        }
+    }
+    out[164] = bytes[1]
+    out[166] = bytes[2]
+    out.push_bytes(bytes[3..bytes.len])
+    out.push_bytes([0xFFu8, 0xD9])
+    .Some(move out)
+}
+
+/// The tiny picture, larger and soft, ready for `Shelf.put`. It takes about 3 ms, so call it on a worker.
+pub fn tiny(bytes: [u8]) -> Option<native.image.Picture> needs { native.image.Sys } {
+    let .Some(file) = tiny_file(bytes) else { return .None }
+    let small = native.image.read(file) catch { native.image.Unreadable {} => return .None }
+    .Some(soft(small, 4, 4))
+}
+
+/// A whole file as if it were its tiny picture: for what is covered and has none. Also for a worker.
+pub fn blurred(file: [u8]) -> Option<native.image.Picture> needs { native.image.Sys } {
+    let small = native.image.read(file, TINY_SIDE) catch { native.image.Unreadable {} => return .None }
+    .Some(soft(small, 4, 4))
+}
+/// Of those that the server makes.
+const TINY_SIDE: u32 = 40
+
+/// `n` times larger with straight lines between the pixels, then the average of the pixels around each, twice.
+/// Without see-through parts.
+fn soft(p: native.image.Picture, n: u32, radius: u32) -> native.image.Picture {
+    let w = p.width * n
+    let h = p.height * n
+    let out = Vec.filled(w.to_u64() * h.to_u64() * 4, 255u8)
+    for y in 0..h {
+        let (y0, y1, ty) = between(y, n, p.height)
+        for x in 0..w {
+            let (x0, x1, tx) = between(x, n, p.width)
+            for c in 0..3u64 {
+                let a = p.rgba[at(p.width, x0, y0) + c].to_f32() * (1.0 - tx) + p.rgba[at(p.width, x1, y0) + c].to_f32() * tx
+                let b = p.rgba[at(p.width, x0, y1) + c].to_f32() * (1.0 - tx) + p.rgba[at(p.width, x1, y1) + c].to_f32() * tx
+                out[at(w, x, y) + c] = (a * (1.0 - ty) + b * ty + 0.5).to_u8()
+            }
+        }
+    }
+    for _ in 0..2u64 {
+        out = averaged(out, w, h, radius, true)
+        out = averaged(out, w, h, radius, false)
+    }
+    native.image.Picture { width: w, height: h, opaque: true, rgba: move out }
+}
+
+/// The two small pixels around a large one, and how far it is from the first to the second.
+fn between(x: u32, n: u32, count: u32) -> (u32, u32, f32) {
+    let f = std.num.max((x.to_f32() + 0.5) / n.to_f32() - 0.5, 0.0f32)
+    let first = std.num.min(f.to_u32(), count - 1)
+    (first, std.num.min(first + 1, count - 1), f - first.to_f32())
+}
+
+fn at(w: u32, x: u32, y: u32) -> u64 { (y.to_u64() * w.to_u64() + x.to_u64()) * 4 }
+
+fn averaged(src: [u8], w: u32, h: u32, radius: u32, flat: bool) -> Vec<u8> {
+    let out = Vec.filled(src.len, 255u8)
+    let n = if flat { w } else { h }
+    let r = radius.to_i64()
+    let last = n.to_i64() - 1
+    for line in 0..if flat { h } else { w } {
+        for c in 0..3u64 {
+            let sum: u64 = 0
+            for k in -r..=r { sum += src[spot(w, line, std.num.clamp(k, 0, last).to_u32(), flat) + c].to_u64() }
+            for i in 0..n {
+                out[spot(w, line, i, flat) + c] = (sum / (2 * radius.to_u64() + 1)).to_u8()
+                sum += src[spot(w, line, std.num.min(i.to_i64() + r + 1, last).to_u32(), flat) + c].to_u64()
+                sum -= src[spot(w, line, std.num.max(i.to_i64() - r, 0).to_u32(), flat) + c].to_u64()
+            }
+        }
+    }
+    out
+}
+
+fn spot(w: u32, line: u32, i: u32, flat: bool) -> u64 { if flat { at(w, i, line) } else { at(w, line, i) } }

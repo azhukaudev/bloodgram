@@ -1,0 +1,120 @@
+/// Videos and GIFs that play in the chat by themselves, without sound and again and again: `Gif` with `_streamed`, and
+/// `AutoDownload::ShouldAutoPlay`. Only those play that a person can see in the window with the keyboard. In other windows they
+/// stand still, and what nobody sees has no player.
+namespace transfer
+
+/// Files up to so many bytes play by themselves. `kDefaultAutoPlaySize`
+const AUTO_VIDEOS: disk.Kept<Auto> = disk.Kept { name: "auto_videos", of: .Account, first: Auto { people: 52428800, groups: 52428800, channels: 52428800 } }
+const AUTO_GIFS: disk.Kept<Auto> = disk.Kept { name: "auto_gifs", ..AUTO_VIDEOS }
+const AUTO_ROUNDS: disk.Kept<Auto> = disk.Kept { name: "auto_rounds", ..AUTO_VIDEOS }
+/// `AutoPlayTypeFromDocument`
+fn Video.auto(f: Video) -> disk.Kept<Auto> { if f.is_round { AUTO_ROUNDS } else if f.is_gif { AUTO_GIFS } else { AUTO_VIDEOS } }
+/// `kMaxInlineArea`, in pixels
+const MOST_AREA: u64 = 3686400
+/// So many players at once. The original has no limit. Each has a decoder, three threads and up to three parts of 8 MB.
+const MOST_CLIPS: u64 = 6
+
+/// A video on the screen that may play there. `is_pointed`: only because the pointer is on it.
+@derive(Copy, Eq, Hash, Show) pub struct Clip { pub account: u64, peer: data.PeerId, message: i64, document: i64, is_pointed: bool = false }
+
+/// Its player shows it wherever the same file is in that window. Times are in milliseconds.
+@derive(Copy) struct Playing {
+    clip: Clip
+    win: app.Win
+    player: u64
+    at: i64 = 0
+    length: i64
+    is_paused: bool = false
+    is_waiting: bool = false
+    /// It waits for so long that the person hears of it.
+    is_slow: bool = false
+    /// Its player is gone, and there is no other as long as it can be seen.
+    is_broken: bool = false
+}
+
+/// `canPlayInline`, and no player has failed with it.
+fn State.can_loop(s: State, f: Video) -> bool { f.can_play && f.width.to_u64() * f.height.to_u64() <= MOST_AREA && !s.unfit.contains(f.document) }
+/// `Gif::autoplayEligible`, `shouldBePlaying`
+fn State.may_play(s: State, about: data.About, m: data.Message, f: Video, auto: Auto, is_pointed: bool) -> bool { s.can_loop(f) && (is_pointed || !needs_pointer(m)) && auto.takes(about, f.size) }
+
+/// A click on a GIF that does not play by itself: `Gif::playAnimation`. The one before it stops: `checkPlayingAnimations`.
+fn State.start_or_stop(mut s: State, peer: data.PeerId, message: i64) { s.started = if s.started == .Some((peer, message)) { .None } else { .Some((peer, message)) } }
+fn State.is_started(s: State, peer: data.PeerId, message: i64, f: Video) -> bool { s.started == .Some((peer, message)) && s.can_loop(f) }
+
+fn State.clip_in(s: State, win: app.Win, document: i64) -> Option<Playing> { s.clips.get_cloned(s.clips.find_index({ x => x.win == win && x.clip.document == document }) ?? std.u64.MAX) }
+fn State.clip_at(s: State, player: u64) -> Option<u64> { s.clips.find_index({ x => x.player == player }) }
+
+/// These can be seen in the window now. `active`: it has the keyboard, and somebody sits there.
+pub fn watch(mut a: app.Account, win: app.Win, active: bool, clips: Vec<Clip>, mut out: app.Out) { a.transfer.watch(a.data, win, active, clips, mut out) }
+fn State.watch(mut s: State, d: data.Store, win: app.Win, active: bool, clips: Vec<Clip>, mut out: app.Out) {
+    let starts = active && !clips.is_empty()
+    for x in s.clips.clone() {
+        let is_seen = clips.any({ c => c.document == x.clip.document })
+        if if x.win == win { !is_seen } else { starts } {
+            s.end_clip(x.player, mut out)
+            // It does not go on when it comes back into sight.
+            if !is_seen && s.started == .Some((x.clip.peer, x.clip.message)) { s.started = .None }
+        }
+    }
+    for i in 0..s.clips.len() { if s.clips[i].win == win && s.clips[i].is_paused == active {
+        s.clips[i].is_paused = !active
+        out.effects.push(.Media { id: s.clips[i].player, call: if active { .Resume } else { .Pause } })
+    } }
+    if !active { return }
+    for c in clips {
+        // What a person has started or points at plays in any case.
+        if !c.is_pointed && s.started != .Some((c.peer, c.message)) && [x for x in s.clips if !x.is_broken].len() >= MOST_CLIPS { continue }
+        // The viewer may play it.
+        if s.streams.any({ x => x.document == c.document && !x.is_over }) || s.clip_in(win, c.document) is .Some(_) { continue }
+        s.begin_clip(d, win, c, mut out)
+    }
+}
+fn State.begin_clip(mut s: State, d: data.Store, win: app.Win, c: Clip, mut out: app.Out) {
+    let .Some(m) = d.message(c.peer, c.message) else { return }
+    let .Some(f) = loop_in(m) else { return }
+    // As many pixels as in a wide window, so it does not begin again with every width. In the panel all of them are small.
+    let z = laid(f.width, f.height, if c.peer == data.FILMS { WIDEST / 2.0 } else { WIDEST })
+    let options = media.Options { from_ms: begins_at(m), is_loop: true, width: (z.w * SCALE.to_f32()).to_i32(), height: (z.h * SCALE.to_f32()).to_i32() }
+    let .Some(player) = s.play_video(d, c.peer, c.message, options, IN_CHAT, mut out) else { return }
+    s.clips.push(Playing { clip: c, win, player, at: options.from_ms, length: f.duration_ms })
+    s.clip_waits(s.clips.len() - 1, true, mut out)
+}
+fn State.end_clip(mut s: State, player: u64, mut out: app.Out) {
+    let .Some(i) = s.clip_at(player) else { return }
+    if !s.clips[i].is_broken { s.stop_video(player, mut out) }
+    let _ = s.clips.try_remove(i)
+}
+fn State.clip_waits(mut s: State, i: u64, on: bool, mut out: app.Out) {
+    if on && !s.clips[i].is_waiting { out.later("clip-${s.clips[i].player}", CLIP_SLOW_MS, .Transfer(out.at, .Slow { player: s.clips[i].player })) }
+    if !on { s.clips[i].is_slow = false }
+    s.clips[i].is_waiting = on
+}
+/// `kWaitingShowDelay`
+const CLIP_SLOW_MS: u64 = 500
+
+pub fn State.has_clip(s: State, player: u64) -> bool { s.clip_at(player).is_some() }
+/// What the player of a clip says: `Gif::handleStreamingUpdate`, `handleStreamingError`.
+pub fn State.told(mut s: State, player: u64, move e: media.Event, mut out: app.Out) {
+    let .Some(i) = s.clip_at(player) else { return }
+    if s.clips[i].is_broken { return }
+    match e {
+        .Told(.Opened(a)) => {
+            if a.duration_ms > 0 { s.clips[i].length = a.duration_ms }
+            // Its sender said something else.
+            if std.num.max(a.width, 0).to_u64() * std.num.max(a.height, 0).to_u64() > MOST_AREA { s.give_up_clip(i, true, mut out) }
+        },
+        .Told(.At { ms, .. }) => s.clips[i].at = if s.clips[i].length > 0 { ms % s.clips[i].length } else { ms },
+        .Told(.Waits(on)) => s.clip_waits(i, on, mut out),
+        // Another try later may do better.
+        .Trouble(.LoadFailed) => s.give_up_clip(i, false, mut out),
+        .Trouble(.NotStreamable) | .Told(.Broken) => s.give_up_clip(i, true, mut out),
+        .Told(.Shown(_)) | .Told(.Over) | .Wish(_) | .Gone => {},
+    }
+}
+fn State.give_up_clip(mut s: State, i: u64, for_good: bool, mut out: app.Out) {
+    if for_good { let _ = s.unfit.insert(s.clips[i].clip.document) }
+    s.clips[i].is_broken = true
+    s.stop_video(s.clips[i].player, mut out)
+}
+/// How many seconds are left: `Gif::updateStatusText`.
+fn Playing.left(x: Playing) -> i64 { std.num.max(x.length - x.at, 0) / 1000 + 1 }

@@ -1,0 +1,139 @@
+/// Turns the wheel over each box that scrolls. `ui` gives the wheel first to every box with `on_input`, and a `v.scroll` inside of
+/// one gets it only when none of them takes it. So a box can be dead and look right in every picture.
+namespace app
+
+/// A `v.scroll` or a `v.list`, and how far it is scrolled.
+struct Scroller {
+    /// Where it and what is in it stand among the boxes of the window.
+    from: u64
+    end: u64
+    id: ui.Id
+    name: str
+    x: f32
+    y: f32
+    /// Its content is higher than it, and nothing lies over its middle.
+    can_move: bool
+    first: u64
+    top: f32
+}
+fn scrollers(mut r: ui.app.Runner<Win, Msg>, w: Win) -> Vec<Scroller> needs { ui.WindowHost } {
+    let all = Vec.new<Scroller>()
+    let .Some(slot_at) = r.find_slot(w) else { return all }
+    if move r.take_slot(slot_at) is .Some(slot) {
+        let scene: view ui.Scene<Msg> = slot.session.scene
+        let (d, s): (view ui.engine.Decl, view ui.engine.Shown) = (scene.slab.v.decl, scene.slab.shown)
+        // A question or a menu keeps the wheel from all that is below it.
+        let layer = ui.NO_NODE
+        for i in 0..d.len() { if ui.engine.modal_backdrop_cover(d, s, i) is .Some(_) { layer = i.to_u32() } }
+        for i in 0..d.len() {
+            let over: f32 = 0.0
+            let (first, top, is_higher): (u64, f32, bool) = match d.kind[i] {
+                .Scroll => {
+                    over = ui.engine.content_h_laid(d, i, s.laid) - ui.engine.scroll_viewport_h(d, i, s.laid[i])
+                    (0, scene.scroll_of(d.id[i]), over > 1.0)
+                },
+                .List { at } => {
+                    let x = d.lists[at.to_u64()]
+                    let low = s.laid[i].bottom()
+                    for k in i + 1..d.end[i].to_u64() { if d.parent[k] == i.to_u32() { low = std.num.max(low, s.laid[k].bottom()) } }
+                    over = low - s.laid[i].bottom()
+                    (x.first, x.top, x.first > 0 || x.end < x.count || x.top < -1.0 || over > 1.0)
+                },
+                _ => continue,
+            }
+            let (b, c) = (s.presented[i], s.clip[i])
+            let (left, right) = (std.num.max(b.x, 0.0f32), std.num.min(b.right(), scene.vp().w))
+            let (high, low) = (std.num.max(b.y, 0.0f32), std.num.min(b.bottom(), scene.vp().h))
+            if !ui.engine.is_no_clip(c) {
+                left = std.num.max(left, c.x)
+                right = std.num.min(right, c.right())
+                high = std.num.max(high, c.y)
+                low = std.num.min(low, c.bottom())
+            }
+            let (x, y) = ((left + right) / 2.0, (high + low) / 2.0)
+            let can_move = is_higher && right - left > 2.0 && low - high > 2.0 && layer_of(scene, i) == layer && !is_under(scene, i, x, y)
+            all.push(Scroller { from: i, end: d.end[i].to_u64(), id: d.id[i], name: "${kind_at(d, i)} «${words_at(d, i)}» at ${box_text(b)}, from $first, scrolled by $top, $over more below", x, y, can_move, first, top })
+        }
+        r.restore_slot(slot_at, move slot)
+    }
+    all
+}
+/// Which of these have moved.
+fn moved(before: Vec<Scroller>, after: Vec<Scroller>) -> Vec<u64> {
+    let all = Vec.new<u64>()
+    for i in 0..before.len() { if after.any({ x => x.id == before[i].id && (x.first != before[i].first || (x.top - before[i].top).abs() > 0.5) }) { all.push(i) } }
+    all
+}
+/// What is wrong when the wheel was over `k`. Nothing if only it moved, or something in it.
+fn wrong(before: Vec<Scroller>, k: u64, moved: Vec<u64>) -> Option<str> {
+    let (it, is_it) = (before[k].name.clone(), false)
+    for i in moved {
+        if before[i].from < before[k].from || before[i].from >= before[k].end { return .Some("wheel_behind: over $it also moves ${before[i].name}") }
+        is_it = true
+    }
+    if is_it { .None } else { .Some("dead_wheel: $it") }
+}
+const TURN_BY: i32 = 60
+
+/// Down and back over each of them, or the other way round for one that is at its end.
+pub fn Drive.wheels(mut d: Drive, w: Win) -> Vec<str> needs { ui.WindowHost, parts.text.Shaper } {
+    for _ in 0..2 { let _ = d.turn() }
+    let told = Vec.new<str>()
+    for x in scrollers(mut d.r, w) {
+        if !x.can_move { continue }
+        let (way, fault): (i32, Option<str>) = (0, .None)
+        for by in [TURN_BY, 0 - TURN_BY] {
+            let before = scrollers(mut d.r, w)
+            let .Some(k) = before.find_index({ b => b.id == x.id }) else { break }
+            d.wheel(w, x.x.to_i32(), x.y.to_i32(), by)
+            let now = moved(before, scrollers(mut d.r, w))
+            fault = wrong(before, k, now)
+            way = by
+            if !now.is_empty() { break }
+        }
+        if fault is .Some(f) { told.push(f.clone()) }
+        if way == 0 || fault.is_some() { continue }
+        let before = scrollers(mut d.r, w)
+        let .Some(k) = before.find_index({ b => b.id == x.id }) else { continue }
+        d.wheel(w, x.x.to_i32(), x.y.to_i32(), 0 - way)
+        if wrong(before, k, moved(before, scrollers(mut d.r, w))) is .Some(f) { told.push("$f, on the way back") }
+    }
+    told
+}
+
+/// A list, and over its corner a small box with too many lines. `is_dead`: the box around both takes the wheel, as the viewer did.
+fn two(by: f32, is_dead: bool, moves_list: bool, mut v: ui.View<Msg>) {
+    v.stack("all", ui.Box { h: .Fill }) { mut v =>
+        v.list("rows", ui.Box { h: .Fill }, ui.ListAt { first: 0, end: 20, anchor: 0, top: 0.0 - by, sticky: .None, count: 20 }) { mut v => for i in 0..20u64 { v.row_ix(i, ui.Box { h: .Fixed(40.0) }) { mut v => v.text("t", "Row", ui.StyleId.none()) } } }
+        v.stack("over", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 1.0)) }), ..ui.Box.fixed(100.0, 60.0) }) { mut v =>
+            v.scroll("lines", ui.Box { h: .Fixed(60.0) }) { mut v => for i in 0..10u64 { v.row_ix(i, ui.Box { h: .Fixed(20.0) }) { mut v => v.text("t", "Line", ui.StyleId.none()) } } }
+        }
+        if is_dead { v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind { .Wheel { dy, .. } => .Send(.Due(if moves_list && dy > 0.0 { 10 } else { 0 })), _ => .Pass } } }
+    }
+}
+/// What is said when the wheel turns over the small box of `two`.
+fn said_of_wheel(is_dead: bool, moves_list: bool) -> str needs { ui.WindowHost } {
+    let r = ui.app.Runner.open_headless<Win, Msg>(.Scale1x)
+    defer r.close()
+    r.set_idle_wait_ms(0)
+    let by: f32 = 0.0
+    let before = Vec.new<Scroller>()
+    for i in 0..6u64 {
+        if i == 3 {
+            before = scrollers(mut r, .Main)
+            let _ = r.with_window(.Main) { mut sh =>
+                let _ = sh.post_event(ui.engine.EV_MOVE, 0, 50 * 16, 30 * 16)
+                let _ = sh.post_event(ui.engine.EV_SCROLL, 0, 0, 0 - TURN_BY * 16)
+            }
+        }
+        let _ = r.next(mut by, { _s, mut sh => sh.window(.Main, "Wheel", 400.0, 300.0) }, { _w, s, mut v => two(s, is_dead, moves_list, mut v) }, { mut s, move m, mut _c => if m is .Due(n) { s = n.to_f32() } })
+    }
+    let .Some(k) = before.find_index({ x => x.name.starts_with("scroll") }) else { return "no box" }
+    if !before[k].can_move || !before.any({ x => x.name.starts_with("list") && x.can_move }) { return "nothing to scroll" }
+    wrong(before, k, moved(before, scrollers(mut r, .Main))) ?? ""
+}
+test "a box that the wheel does not move is found" { provide { ui.WindowHost } {
+    assert said_of_wheel(false, false) == ""
+    assert said_of_wheel(true, false).starts_with("dead_wheel: scroll «Line»")
+    assert said_of_wheel(true, true).starts_with("wheel_behind: over scroll «Line»")
+} }

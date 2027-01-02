@@ -1,0 +1,115 @@
+/// Who a username, a phone number or an id belongs to, as far as nobody has to be asked. Asking belongs to `links`.
+namespace data
+
+/// `Session::peerByUsername`, by the first of the names.
+pub fn Store.by_username(d: Store, name: str) -> Option<PeerId> {
+    if name.is_empty() { return .None }
+    for p in d.peers.items { if !p.is_min && std.text.eq_ignore_ascii_case(p.username, name) { return .Some(p.id) } }
+    .None
+}
+/// `Session::userByPhone`
+pub fn Store.by_phone(d: Store, digits: str) -> Option<PeerId> {
+    if digits.is_empty() { return .None }
+    for p in d.peers.items { if p.phone == digits { return .Some(p.id) } }
+    .None
+}
+/// `resolveChannelById`: we may go to this channel or group, because we are in it or because everybody may.
+pub fn Store.is_open(d: Store, id: PeerId) -> bool {
+    match d.peers.get(id) { .Some(p) => !p.is_min && (!p.about.is_forbidden || !p.username.is_empty()), .None => false }
+}
+pub fn Store.has_peer(d: Store, id: PeerId) -> bool { d.peers.find(id).is_some() }
+/// `broadcastMonoforum`: the direct messages of a channel, once we have heard of both.
+pub fn Store.direct(d: Store, channel: PeerId) -> Option<PeerId> {
+    match d.peers.get(channel) { .Some(p) => if p.direct is .Some(to) && d.has_peer(to) { .Some(to) } else { .None }, .None => .None }
+}
+
+/// The first message of a thread, from `messages.getDiscussionMessage`: under a post it is in the group of the channel. Nothing if
+/// it was deleted.
+fn Store.thread(mut d: Store, x: tl.messages.DiscussionMessage) -> Option<(PeerId, i64)> {
+    d.add_people(x.users, x.chats)
+    if x.messages.is_empty() { return .None }
+    let peer = peer_of(x.messages[0]) ?? return .None
+    let (id, album) = place_of(x.messages[0])
+    // `groups.find(item)->items.front()`
+    if album != 0 { for m in x.messages {
+        let (other, its) = place_of(m)
+        if its == album { id = std.num.min(id, other) }
+    } }
+    .Some((peer, id))
+}
+fn place_of(m: tl.Message) -> (i64, i64) {
+    match m { .Message(x) => (x.id.to_i64(), x.grouped_id ?? 0), .MessageService(x) => (x.id.to_i64(), 0), .MessageEmpty(x) => (x.id.to_i64(), 0) }
+}
+
+/// `UsernamesInfo::setUsernames`
+fn first_username(one: Option<tl.Str>, all: Option<Vec<tl.Username>>) -> str {
+    let .Some(all) = all else { return one_line(one) }
+    for x in all { if x.is_active() { return x.username.shown() } }
+    ""
+}
+/// `UsernamesInfo::editableUsername`
+fn editable_username(one: Option<tl.Str>, all: Option<Vec<tl.Username>>) -> str {
+    let .Some(all) = all else { return one_line(one) }
+    for x in all { if x.is_editable() { return x.username.shown() } }
+    ""
+}
+/// Those behind the first. A name that is not active leads nowhere.
+fn more_usernames(all: Option<Vec<tl.Username>>) -> Vec<str> {
+    let .Some(all) = all else { return [] }
+    let names: Vec<str> = [x.username.shown() for x in all if x.is_active()]
+    names.slice(std.num.min(1, names.len()), names.len())
+}
+pub fn Store.has_username(d: Store, id: PeerId) -> bool { !d.username(id).is_empty() }
+/// Digits without a plus, or "".
+fn Store.phone(d: Store, id: PeerId) -> str { match d.peers.get(id) { .Some(p) => p.phone.clone(), .None => "" } }
+fn Store.username(d: Store, id: PeerId) -> str { match d.peers.get(id) { .Some(p) => p.username.clone(), .None => "" } }
+
+/// After `channels.updateUsername`. With "" all of them are gone.
+pub fn Store.has_new_name(mut d: Store, id: PeerId, name: str) {
+    let .Some(i) = d.peers.find(id) else { return }
+    // Another name may stand in front of it.
+    if name.is_empty() || d.peers.items[i].username.is_empty() || d.peers.items[i].username == d.peers.items[i].own_name { d.peers.items[i].username = name.clone() }
+    let was = d.peers.items[i].own_name.clone()
+    d.peers.items[i].own_name = name.clone()
+    if name.is_empty() { d.peers.items[i].more_names = [] } else if !was.is_empty() {
+        for k in 0..d.peers.items[i].more_names.len() { if d.peers.items[i].more_names[k] == was { d.peers.items[i].more_names[k] = name.clone() } }
+    }
+}
+pub fn Store.own_name(d: Store, id: PeerId) -> str { match d.peers.get(id) { .Some(p) => p.own_name.clone(), .None => "" } }
+/// `canEditUsername`. The full info says so.
+pub fn Store.can_set_name(d: Store, id: PeerId) -> bool { d.about(id).is_creator && match d.full.get(id) { .Some(f) => f.can_set_name, .None => false } }
+/// What stands before a name: "t.me/".
+pub fn Store.site(d: Store) -> str { d.config.site.replace("https://", "") }
+
+fn Store.more_names(d: Store, id: PeerId) -> Vec<str> { match d.peers.get(id) { .Some(p) => p.more_names.clone(), .None => [] } }
+
+/// `updateUserName`. The name of a contact is ours.
+fn Store.renamed(mut d: Store, x: tl.d.UpdateUserName) {
+    let .Some(i) = d.peers.find(PeerId.user(x.user_id)) else { return }
+    if d.peers.items[i].is_min { return }
+    d.peers.items[i].username = first_username(.None, .Some(x.usernames.clone()))
+    d.peers.items[i].own_name = editable_username(.None, .Some(x.usernames.clone()))
+    d.peers.items[i].more_names = more_usernames(.Some(x.usernames.clone()))
+    if d.peers.items[i].about.is_contact { return }
+    d.peers.items[i].name = full_name(.Some(x.first_name.clone()), .Some(x.last_name.clone()))
+    d.peers.items[i].about.short = one_line(.Some(x.first_name.clone()))
+    d.peers.items[i].about.last = one_line(.Some(x.last_name.clone()))
+}
+/// As the server wrote it, if it has told.
+pub fn Store.own_phone(d: Store) -> Option<view str> from { d } { match d.peers.get(d.me) { .Some(p) => if p.is_min { .None } else { .Some(p.phone) }, .None => .None } }
+
+fn Store.phone_changed(mut d: Store, x: tl.d.UpdateUserPhone) {
+    if d.peers.find(PeerId.user(x.user_id)) is .Some(i) { if !d.peers.items[i].is_min { d.peers.items[i].phone = x.phone.shown() } }
+}
+fn full_name(first: Option<tl.Str>, last: Option<tl.Str>) -> str { "${one_line(first)} ${one_line(last)}".trim() }
+
+/// Who a chat from the server is, and nothing for one that is gone.
+pub fn PeerId.of_chat(c: tl.Chat) -> Option<PeerId> {
+    match c {
+        .Chat(x) => .Some(PeerId.chat(x.id)),
+        .ChatForbidden(x) => .Some(PeerId.chat(x.id)),
+        .Channel(x) => .Some(PeerId.channel(x.id)),
+        .ChannelForbidden(x) => .Some(PeerId.channel(x.id)),
+        _ => .None,
+    }
+}

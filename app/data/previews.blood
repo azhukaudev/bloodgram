@@ -1,0 +1,185 @@
+/// The pages of links in messages: `WebPageData`. A message has its page itself. The server may need a while to look at one, so it
+/// is asked for that message again, and an update can bring the page earlier.
+namespace data
+
+/// The page in this message, if there is one to see.
+pub fn Message.sheet(m: Message) -> Option<view tl.d.WebPage> from { m } {
+    match m.media() { .Some(x) => page_in(x), .None => .None }
+}
+fn page_in(x: tl.MessageMedia) -> Option<view tl.d.WebPage> from { x } {
+    match x { .MessageMediaWebPage(p) => match p.webpage { .WebPage(w) => .Some(w), _ => .None }, _ => .None }
+}
+/// The number of a page that the server still looks at, and until when.
+fn Message.waits(m: Message) -> Option<(i64, i32)> {
+    let .Some(.MessageMediaWebPage(x)) = m.media() else { return .None }
+    let .WebPagePending(w) = x.webpage else { return .None }
+    // One without a number is of a message that is on its way.
+    if w.id == 0 || server_id(m.id) is .None || is_plan(m.id) { return .None }
+    .Some((w.id, if w.date != 0 { w.date } else { std.i32.saturating_add(m.date, PENDING) }))
+}
+/// A message comes into the chat, or it has changed.
+fn Chat.note_page(mut c: Chat, waits: Option<(i64, i32)>) { if waits is .Some((_, at)) { if c.page_at == 0 || at < c.page_at { c.page_at = at } } }
+
+/// `requestWebPageDelayed`, `resolveWebPages`: one message for each page, all at once, and those of a channel together.
+fn Store.ask_pages(mut d: Store, mut out: app.Out) {
+    let next: i32 = 0
+    let asks = Vec.new<(Option<PeerId>, Vec<i64>, Vec<i32>)>()
+    for i in 0..d.chats.items.len() {
+        if d.chats.items[i].page_at == 0 { continue }
+        if d.chats.items[i].page_at <= out.date {
+            let peer = d.chats.items[i].id
+            let channel: Option<PeerId> = if peer.is_channel() { .Some(peer) } else { .None }
+            d.chats.items[i].page_at = 0
+            for (id, waits) in [(m.id, m.waits()) for m in d.chats.items[i].messages] {
+                let .Some((page, at)) = waits else { continue }
+                if d.asked_pages.contains(page) { continue }
+                if at > out.date {
+                    d.chats.items[i].note_page(waits)
+                    continue
+                }
+                d.asked_pages.push(page)
+                let k = asks.find_index({ x => x.0 == channel }) ?? asks.len()
+                if k == asks.len() { asks.push((channel, [], [])) }
+                asks[k].1.push(page)
+                asks[k].2.push(id.to_i32())
+            }
+        }
+        let at = d.chats.items[i].page_at
+        if at != 0 && (next == 0 || at < next) { next = at }
+    }
+    for (channel, pages, ids) in asks {
+        let id = [tl.InputMessage.InputMessageID(tl.d.InputMessageID { id: x }) for x in ids]
+        let _ = match channel {
+            .Some(p) => out.ask(tl.rpc.channels.GetMessages { channel: d.input_channel(p), id: move id }) { f => .Data(.Pages(f, channel, pages.clone())) },
+            .None => out.ask(tl.rpc.messages.GetMessages { id: move id }) { f => .Data(.Pages(f, channel, pages.clone())) },
+        }
+    }
+    if next == d.next_page { return }
+    d.next_page = next
+    if next == 0 { out.never("pages") } else { out.later("pages", (next - out.date).to_u64() * 1000 + 1, .Data(out.at, .Pages)) }
+}
+/// `gotWebPages`: what the server does not know by now has no page.
+fn Store.got_pages(mut d: Store, f: net.For<tl.messages.Messages>, channel: Option<PeerId>, pages: Vec<i64>, a: net.Answer, mut out: app.Out) {
+    d.asked_pages.retain({ x => !pages.contains(x) })
+    match (move try a.read(f)).ok() {
+        .Some(.Messages(x)) => d.pages_in(x.messages, x.users, x.chats, out.date),
+        .Some(.MessagesSlice(x)) => d.pages_in(x.messages, x.users, x.chats, out.date),
+        .Some(.ChannelMessages(x)) => {
+            if channel is .Some(p) { d.arrived(p, x.pts, 0, .Count, mut out) }
+            d.pages_in(x.messages, x.users, x.chats, out.date)
+        },
+        _ => {},
+    }
+    for id in pages { d.show_page(.WebPageEmpty(tl.d.WebPageEmpty { id }), id) }
+}
+fn Store.pages_in(mut d: Store, messages: Vec<tl.Message>, users: Vec<tl.User>, chats: Vec<tl.Chat>, now: i32) {
+    d.add_people(users, chats)
+    for m in messages { if m is .Message(x) { if x.media.get() is .Some(.MessageMediaWebPage(p)) { d.page_changed(p.webpage, now) } } }
+}
+
+/// `WebPageData::applyChanges`, for all messages that have it. One that is known does not begin to wait again.
+fn Store.show_page(mut d: Store, w: tl.WebPage, id: i64) {
+    if w is .WebPagePending(_) { return }
+    let is_whole = w is .WebPage(_)
+    for i in 0..d.chats.items.len() {
+        let peer = d.chats.items[i].id
+        for k in 0..d.chats.items[i].messages.len() {
+            let .Some(.MessageMediaWebPage(x)) = d.chats.items[i].messages[k].media() else { continue }
+            let (has, waits) = match x.webpage { .WebPage(p) => (p.id, false), .WebPagePending(p) => (p.id, true), .WebPageEmpty(p) => (p.id, false), .WebPageNotModified(_) => (0i64, false) }
+            if has != id || (!is_whole && !waits) { continue }
+            let media = tl.MessageMedia.MessageMediaWebPage(tl.d.MessageMediaWebPage { webpage: w.clone(), ..x.clone() })
+            let was = match d.chats.items[i].messages[k].more.get() { .Some(more) => more.to_owned(), .None => More {} }
+            d.chats.items[i].messages[k].more = tl.Opt.of(More { media: tl.Opt.of(media), ..move was })
+            d.news.push(.Changed { peer, id: d.chats.items[i].messages[k].id })
+        }
+    }
+}
+
+fn trimmed(s: Option<tl.Str>) -> str { match s { .Some(x) => x.shown().trim(), .None => "" } }
+
+/// `displayedSiteName`: what stands above all, and else the name in the address of one that has only a description.
+pub fn site_of(w: tl.d.WebPage) -> str {
+    let site = trimmed(w.site_name)
+    if !site.is_empty() || trimmed(w.description).is_empty() || !title_of(w).is_empty() { return site }
+    // `SiteNameFromUrl`
+    let url = w.url.shown()
+    let from = match (try url.find("://")).ok() { .Some(i) => i + 3, .None => 0 }
+    let rest_of = url[from..].clone()
+    let to = match (try rest_of.find("/")).ok() { .Some(i) => i, .None => rest_of.len() }
+    let host = rest_of[..to].clone()
+    let all: Vec<str> = [x.clone() for x in host.split(".") if !x.is_empty()]
+    if all.len() < 2 { return "" }
+    let name = all[all.len() - 2].clone()
+    if !name.is_char_boundary(1) { return "$name.${all[all.len() - 1]}" }
+    let (first, rest): (str, str) = (name[..1].clone(), name[1..].clone())
+    "${std.text.ascii_upper_str(first)}$rest.${all[all.len() - 1]}"
+}
+/// In one line.
+pub fn title_of(w: tl.d.WebPage) -> str {
+    let title = trimmed(w.title).replace("\n", " ")
+    if title.is_empty() { trimmed(w.author).replace("\n", " ") } else { title }
+}
+
+/// `forceSmallMedia`, `forceLargeMedia`, as the person chose in `Link` or the sender in a message.
+pub fn is_small(w: tl.d.WebPage, force_small: bool, force_large: bool) -> bool { force_small || (!force_large && starts_small(w)) }
+/// The same for a message, whose sender may ask for what does not go (`hasLargeMedia`).
+pub fn Message.has_small_page(m: Message) -> bool {
+    let .Some(.MessageMediaWebPage(x)) = m.media() else { return false }
+    let .WebPage(w) = x.webpage else { return false }
+    if can_grow(w) { is_small(w, x.is_force_small_media(), x.is_force_large_media()) } else { starts_small(w) }
+}
+/// `hasLargeMedia` of `WebPageData::applyChanges`: whether its picture can be small and large. The server says so only for some pages.
+pub fn can_grow(w: tl.d.WebPage) -> bool {
+    if !w.photo.is_some() || (w.cached_page.get() is .Some(page) && has_collage(page)) { return false }
+    if w.document.get() is .Some(x) { if !(x is .Document(f) && sort_of(f) == .Video) { return false } }
+    let (has_title, has_text) = (!trimmed(w.title).is_empty(), !trimmed(w.description).is_empty())
+    if allows_resize(w) && (has_title || has_text) { return true }
+    // An author stands where the title would, but does not count as one.
+    let n = (if site_of(w).is_empty() { 0u64 } else { 1 }) + (if has_title { 1 } else { 0 }) + if has_text { 1 } else { 0 }
+    n > 1 && w.is_has_large_media()
+}
+/// `AllowsPhotoResize`
+fn allows_resize(w: tl.d.WebPage) -> bool {
+    if w.attributes is .Some(all) && all.any({ a => a is .WebPageAttributeStory(_) }) { return false }
+    match trimmed(w.r#type) {
+        "telegram_background" | "telegram_channel_boost" | "telegram_chat" | "telegram_group_boost" | "telegram_livestream" | "telegram_megagroup" | "telegram_story" | "telegram_user" | "telegram_videochat" | "telegram_voicechat" => false,
+        _ => true,
+    }
+}
+/// `computeDefaultSmallMedia`
+fn starts_small(w: tl.d.WebPage) -> bool {
+    let (site, title, text, author) = (trimmed(w.site_name), trimmed(w.title), trimmed(w.description), trimmed(w.author))
+    if (site.is_empty() && title.is_empty() && text.is_empty() && author.is_empty()) || !w.photo.is_some() || w.document.is_some() { return false }
+    if w.cached_page.get() is .Some(page) && has_collage(page) { return false }
+    // `ParseWebPageType`
+    let kind = trimmed(w.r#type)
+    let others: Vec<str> = ["video", "gif", "photo", "document", "telegram_story"]
+    if others.contains(kind) || !trimmed(w.embed_url).is_empty() { return false }
+    if kind == "profile" { return true }
+    if site == "Twitter" || site == "Facebook" { return false }
+    // An article with a page of its own. What is only shown like one has a type.
+    !w.cached_page.is_some() || kind.starts_with("telegram_")
+}
+/// `ExtractCollage`
+fn has_collage(p: tl.Page) -> bool {
+    for b in p.blocks { match b {
+        .PageBlockPhoto(_) | .PageBlockVideo(_) | .PageBlockCover(_) | .PageBlockEmbed(_) | .PageBlockEmbedPost(_) | .PageBlockAudio(_) => return false,
+        .PageBlockSlideshow(x) => return are_pictures(x.items),
+        .PageBlockCollage(x) => return are_pictures(x.items),
+        _ => {},
+    } }
+    false
+}
+fn are_pictures(all: Vec<tl.PageBlock>) -> bool { all.len() > 1 && all.all({ b => match b { .PageBlockPhoto(_) | .PageBlockVideo(_) => true, _ => false } }) }
+/// `WebPageType::Video`: a video, maybe on another site.
+pub fn is_film(w: tl.d.WebPage) -> bool {
+    let kind = trimmed(w.r#type)
+    kind == "video" || kind == "gif" || !trimmed(w.embed_url).is_empty()
+}
+/// Two addresses are one if this is: without the way to go there and the last "/".
+pub fn bare_url(url: str) -> str {
+    let s = std.text.ascii_lower_str(url)
+    if s.ends_with("/") { s = s[..s.len() - 1].clone() }
+    for x in ["http://", "https://"] { if s.starts_with(x) { return s[x.len()..].clone() } }
+    s
+}

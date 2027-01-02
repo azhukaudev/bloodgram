@@ -1,0 +1,147 @@
+namespace opening
+
+fn at() -> app.At { app.At {} }
+/// What became of it: the files that open, those that Finder shows, and those for which the person chooses a program.
+fn done(mut d: app.Drive) -> str {
+    let all: Vec<str> = []
+    for e in d.s.out.effects { match e { .OpenFile { path, .. } => all.push("open $path"), .Reveal { path } => all.push("show $path"), .ChooseProgram { path, .. } => all.push("choose $path"), .OpenWith { path, program, .. } => all.push("$path with $program"), _ => {} } }
+    d.s.out.effects.retain({ e => match e { .OpenFile { .. } | .Reveal { .. } | .ChooseProgram { .. } | .OpenWith { .. } => false, _ => true } })
+    std.text.join(all, "|")
+}
+fn asks(d: app.Drive) -> str { std.text.join([q.s.text(d.s.pack).replace("\n", " ") for q in d.s.opening.asks], "|") }
+fn click(mut d: app.Drive, path: str, is_trusted: bool = false) needs { parts.text.Shaper } { d.say(.Opening(at(), .Opened { path: path.clone(), is_trusted })) }
+
+test "which files open, and which ask" {
+    let cases: Vec<(str, Does)> = [
+        ("/a/plan.pdf", .Open), ("/a/PLAN.PDF", .Open), ("/a/x.tar.gz", .Open), ("/a/b.mp3", .Open), ("/a/b.png", .Open)
+        ("/a/b.command", .Ask(.Program)), ("/a/b.App", .Ask(.Program)), ("/a/b.pdf.terminal", .Ask(.Program)), ("/a/b.url", .Ask(.Program)), ("/a/b.xhtml", .Ask(.Program)), ("/a/b.pkg", .Ask(.Program))
+        ("/a/b.svg", .Ask(.Address)), ("/a/b.html", .Ask(.Address)), ("/a/b.docx", .Ask(.Address)), ("/a/b.m3u8", .Ask(.Address))
+        ("/a/b.exe", .Ask(.Unknown)), ("/a/b.unknown", .Ask(.Unknown)), ("/a/b.pdf_", .Ask(.Unknown)), ("/a/b.été", .Ask(.Unknown))
+        // No ending, so nobody knows what macOS would do with it.
+        ("/a/b", .Choose), ("/a.pdf/b", .Choose), ("/a/b.", .Choose), ("/a/b.c d", .Choose), ("/a/b.pdf ", .Choose), ("", .Choose)
+        ("/a/night.tdesktop-theme", .Show), ("/a/night.attheme", .Show)
+    ]
+    for end in MORE_PROGRAMS.split(" ") { cases.push(("/a/b.$end", .Ask(.Program))) }
+    for (path, want) in cases { std.test.assert_eq(path, does(path, false, [], true), want) }
+    // From a verified channel, what is known as harmless opens without a question, and nothing else.
+    assert does("/a/b.svg", true, [], true) == .Open && does("/a/b.pdf", true, [], true) == .Open && does("/a/b", true, [], true) == .Choose
+    assert does("/a/b.command", true, [], true) == .Ask(.Program) && does("/a/b.dmg", true, [], true) == .Ask(.Program) && does("/a/b.exe", true, [], true) == .Ask(.Unknown) && does("/a/b.docm", true, [], true) == .Ask(.Address)
+    // What the person said before.
+    assert does("/a/b.EXE", false, ["exe"], true) == .Open && does("/a/b.xyz", false, ["exe"], true) == .Ask(.Unknown) && does("/a/b.command", false, ["exe", "command"], true) == .Open && does("/a/b.command", false, ["exe"], true) == .Ask(.Program)
+    // The ending is allowed, but the address is another question.
+    assert does("/a/b.xhtml", false, [], true) == .Ask(.Program) && does("/a/b.xhtml", false, ["xhtml"], true) == .Ask(.Address) && does("/a/b.xhtml", false, ["xhtml"], false) == .Open
+    assert does("/a/b.svg", false, ["svg"], true) == .Ask(.Address)
+    assert does("/a/b.svg", false, [], false) == .Open && does("/a/b.exe", false, [], false) == .Ask(.Unknown)
+    // It can have macros.
+    assert does("/a/b.docm", false, [], true) == .Ask(.Address) && does("/a/b.docm", false, [], false) == .Ask(.Unknown) && does("/a/b.docm", false, ["docm"], false) == .Open && does("/a/b.docx", false, [], false) == .Open
+}
+
+test "a question, and what a person answers" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(1)
+    defer d.close()
+    click(mut d, "/a/plan.pdf")
+    assert done(mut d) == "open /a/plan.pdf" && asks(d) == ""
+    click(mut d, "/a/plan")
+    assert done(mut d) == "choose /a/plan" && asks(d) == ""
+    // No is no, and nothing is remembered.
+    click(mut d, "/a/run.command")
+    assert done(mut d) == "" && asks(d) == "This file has the extension .command It may harm your computer. Are you sure you want to run it?"
+    d.save(.Main, "open-program")
+    d.key(.Main, 13)
+    assert done(mut d) == "" && asks(d) != ""
+    d.say(.Opening(at(), .Closed))
+    assert done(mut d) == "" && asks(d) == ""
+    click(mut d, "/a/run.command")
+    d.say(.Opening(at(), .Yes))
+    assert done(mut d) == "open /a/run.command" && asks(d) == "" && d.s.out.kept(TRUSTED).is_empty()
+    // A second answer finds nothing.
+    d.say(.Opening(at(), .Yes))
+    assert done(mut d) == ""
+    // A yes without the tick is for this file alone.
+    click(mut d, "/a/run.exe")
+    d.say(.Opening(at(), .Yes))
+    assert done(mut d) == "open /a/run.exe" && d.s.out.kept(TRUSTED).is_empty()
+    // The tick counts only with a yes.
+    click(mut d, "/a/run.exe")
+    d.say(.Opening(at(), .Ticked))
+    d.save(.Main, "open-unknown")
+    d.say(.Opening(at(), .Closed))
+    click(mut d, "/a/run.exe")
+    assert asks(d) == "This file has .exe extension. Are you sure you want to open it?" && done(mut d) == ""
+    d.say(.Opening(at(), .Ticked))
+    d.key(.Main, 13)
+    assert done(mut d) == "open /a/run.exe" && d.s.out.kept(TRUSTED) == ["exe"]
+    click(mut d, "/a/other.EXE")
+    assert done(mut d) == "open /a/other.EXE" && asks(d) == ""
+    // The other tick is for all files that can tell where a person is.
+    click(mut d, "/a/b.svg")
+    d.light()
+    d.save(.Main, "open-address")
+    assert asks(d) == "Opening this file can potentially expose your IP address to its creator. Continue?"
+    d.say(.Opening(at(), .Ticked))
+    d.say(.Opening(at(), .Ticked))
+    d.say(.Opening(at(), .Yes))
+    assert done(mut d) == "open /a/b.svg" && d.s.out.kept(WARNS)
+    click(mut d, "/a/b.svg")
+    d.say(.Opening(at(), .Ticked))
+    d.say(.Opening(at(), .Yes))
+    assert done(mut d) == "open /a/b.svg" && !d.s.out.kept(WARNS) && d.s.out.kept(TRUSTED) == ["exe"]
+    click(mut d, "/a/b.html")
+    assert done(mut d) == "open /a/b.html"
+    // A newer question takes the place of the older one, and it goes with its place.
+    click(mut d, "/a/b.command")
+    click(mut d, "/a/c.py")
+    assert d.s.opening.asks.len() == 1
+    d.s.opening.leave(app.At { window: 3 })
+    d.s.opening.forget(1)
+    assert d.s.opening.asks.len() == 1
+    d.s.opening.leave(at())
+    assert asks(d) == ""
+} }
+
+fn rows(d: app.Drive) -> Vec<str> { match d.s.opening.menu { .Some(m) => [match x { .Program(p) => p.clone(), .Line => "-", .Other => "other" } for x in m.s.rows()], .None => [] } }
+
+test "a menu of the programs for a file" { provide { ui.WindowHost, ui.desktop.Host.Memory, mac.Others.Memory(true), parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(1)
+    defer d.close()
+    d.say(.Opening(at(), .With { path: "/a/plan.txt", x: 420.0, y: 220.0 }))
+    // Nothing is there to see before macOS has answered.
+    assert rows(d) == [] && d.s.browse()
+    assert rows(d) == ["/a/Words.app", "-", "/a/Code.app", "-", "other"]
+    d.save(.Main, "programs")
+    d.key(.Main, 40)
+    d.say(.Opening(at(), .Reached { is_down: true }))
+    d.say(.Opening(at(), .Picked(2)))
+    assert d.s.opening.menu.is_none() && !d.s.browse() && mac.OthersSeen.opened() == ["/a/plan.txt with /a/Code.app"]
+    // Another one, from all of this Mac. A line is no program.
+    d.say(.Opening(at(), .With { path: "/a/plan.txt", x: 420.0, y: 220.0 }))
+    let _ = d.s.browse()
+    d.say(.Opening(at(), .Picked(4)))
+    assert d.s.opening.menu.is_none() && done(mut d) == "choose /a/plan.txt"
+    d.say(.Opening(at(), .With { path: "/a/plan.txt", x: 420.0, y: 220.0 }))
+    let _ = d.s.browse()
+    d.say(.Opening(at(), .Picked(1)))
+    assert done(mut d) == ""
+    // None for this kind: the choice among all comes at once.
+    d.say(.Opening(at(), .With { path: "/a/plan.odd", x: 420.0, y: 220.0 }))
+    assert d.s.browse() && d.s.opening.menu.is_none() && done(mut d) == "choose /a/plan.odd"
+    // The answer comes too late.
+    d.say(.Opening(at(), .With { path: "/a/plan.txt", x: 420.0, y: 220.0 }))
+    d.s.opening.leave(at())
+    let _ = d.s.browse()
+    assert rows(d) == [] && done(mut d) == ""
+    // What the person chose in the panel.
+    d.take(.ProgramChosen { path: "/a/b", program: "/a/Code.app", always: true })
+    let _ = d.s.browse()
+    assert mac.OthersSeen.opened() == ["/a/plan.txt with /a/Code.app", "/a/b with /a/Code.app", "/a/b always with /a/Code.app"]
+    let w = words("/a/plan.txt", d.s.pack)
+    assert w.ask == "Choose an application to open the document \"plan.txt\"." && w.always == "Always Open With"
+    assert words("/a/plan", d.s.pack).always == ""
+} }
+
+test "a file that no program takes" { provide { ui.desktop.Host.Memory, mac.Others.Memory(false), parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    click(mut d, "/a/plan.pdf")
+    let _ = d.s.browse()
+    assert done(mut d) == "choose /a/plan.pdf"
+} }

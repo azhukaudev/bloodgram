@@ -1,0 +1,473 @@
+namespace intro
+
+fn at() -> app.At { app.At {} }
+fn app_code() -> tl.auth.SentCodeType { .SentCodeTypeApp(tl.d.auth.SentCodeTypeApp { length: 5 }) }
+fn sms() -> tl.auth.SentCodeType { .SentCodeTypeSms(tl.d.auth.SentCodeTypeSms { length: 5 }) }
+fn signed(id: i64) -> tl.auth.Authorization { .Authorization(tl.d.auth.Authorization { user: app.fake.me(id, "Ann") }) }
+
+/// Typed in front of what is there.
+fn typed(text: str) -> ui.FieldChange { ui.FieldChange { operation: .Type, selection: ui.TextField {}.selection, text: text.clone() } }
+/// From the first page to the number, past the QR code.
+fn to_phone(mut d: app.Drive) needs { parts.text.Shaper } {
+    let at = app.At { account: d.s.active }
+    if d.s.intro.step() == .Start { d.say(.Intro(at, .Next)) }
+    assert d.s.intro.step() == .Qr
+    d.say(.Intro(at, .Next))
+    assert d.s.intro.step() == .Phone
+}
+/// On the page of the code, for +999 66 20001.
+fn with_code(way: tl.auth.SentCodeType, call: Option<i32> = .None, others: u64 = 0) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.signed_out(others)
+    let at = app.At { account: others }
+    to_phone(mut d)
+    d.s.intro.phone.code.set("999")
+    d.s.intro.phone.number.set("6620001")
+    d.say(.Intro(at, .Next))
+    assert d.answer { q: tl.rpc.auth.SendCode =>
+        assert q.phone_number.text == "+9996620001"
+        app.fake.sent_code(way, call)
+    }
+    assert d.s.intro.step() == .Code
+    d
+}
+fn say_code(mut d: app.Drive, digits: str) needs { parts.text.Shaper } { d.say(.Intro(app.At { account: d.s.active }, .Pasted { text: digits.clone() })) }
+
+fn land_of(iso: str, name: str, code: str, pattern: str) -> tl.help.Country {
+    tl.help.Country { iso2: tl.Str.of(iso), default_name: tl.Str.of(name), country_codes: [tl.help.CountryCode { country_code: tl.Str.of(code), patterns: .Some([tl.Str.of(pattern)]) }] }
+}
+/// The code of 999 with one pattern, so that a number for tests looks like a real one.
+fn land() -> tl.help.CountriesList {
+    .CountriesList(tl.d.help.CountriesList { hash: 7, countries: [land_of("CH", "Switzerland", "41", "XX XXX XX XX"), land_of("US", "USA", "1", "XXX XXX XXXX"), land_of("AQ", "Testland", "999", "66 X XXXX"), land_of("GS", "South Georgia and the South Sandwich Islands of the far Atlantic", "500", "XXXXX")] })
+}
+
+test "a person signs in with the keyboard alone" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.signed_out()
+    defer d.close()
+    assert d.answer { q: tl.rpc.help.GetCountriesList =>
+        assert q.lang_code.text == "" && q.hash == 0
+        land()
+    }
+    d.save(.Main, "intro-start")
+    assert d.answer { _q: tl.rpc.help.GetNearestDc => tl.NearestDc { country: tl.Str.of("CH"), this_dc: 2, nearest_dc: 4 } }
+    d.key(.Main, 13)
+    assert d.s.out.effects.find_index({ e => e is .DropStaleKeys { account: 0 } }).is_some() && d.s.intro.step() == .Qr
+    d.key(.Main, 13)
+    assert d.s.out.effects.find_index({ e => match e { .Home { account, dc, is_forced } => account == 0 && dc == 4 && !is_forced, _ => false } }).is_some()
+    d.save(.Main, "intro-phone")
+    assert d.s.intro.phone.country == "CH"
+    // Backspace in front of the number goes into the code.
+    d.key(.Main, 127)
+    d.key(.Main, 127)
+    assert d.s.intro.phone.code.value == "" && d.s.intro.phone.country == ""
+    // The fifth digit and those behind it belong to the number.
+    d.typed(.Main, "99966")
+    assert d.s.intro.phone.code.value == "999" && d.s.intro.phone.country == "AQ" && d.s.intro.phone.number.value == "66"
+    d.typed(.Main, "2")
+    d.save(.Main, "intro-phone-typed")
+    d.typed(.Main, "0001")
+    assert d.s.intro.phone.number.value == "66 2 0001"
+    d.key(.Main, 13)
+    d.key(.Main, 13)
+    assert d.answer { q: tl.rpc.auth.SendCode =>
+        assert q.phone_number.text == "+999 66 2 0001" && q.api_id == net.API_ID && q.api_hash.text == net.API_HASH && q.settings.flags == 0
+        app.fake.sent_code(app_code())
+    }
+    assert d.asked<tl.rpc.auth.SendCode>().is_none()
+    d.typed(.Main, "123")
+    d.save(.Main, "intro-code")
+    d.typed(.Main, "45")
+    assert d.answer { q: tl.rpc.auth.SignIn =>
+        assert q.phone_number.text == "9996620001" && q.phone_code_hash.text == "hash" && !q.email_verification.is_some()
+        assert match q.phone_code { .Some(c) => c.text == "12345", .None => false }
+        signed(20001)
+    }
+    d.wait(300)
+    d.save(.Main, "intro-saving")
+    assert d.answer { _q: tl.rpc.messages.GetDialogFilters => tl.messages.DialogFilters { filters: [] } }
+    assert d.s.out.effects.find_index({ e => match e { .SignedIn { account, user } => account == 0 && user is .User(u) && u.id == 20001, _ => false } }).is_some()
+    d.take(.SignedIn { account: 0, user: app.fake.me(20001, "Ann") })
+    assert d.s.accounts[0].stage == .In && d.s.accounts[0].phone == "9996620001" && d.s.accounts[0].data.me.raw == 20001
+    assert d.asked<tl.rpc.updates.GetState>().is_some() && d.s.intro.step() == .Start
+    d.save(.Main, "intro-done")
+} }
+
+test "a number is written as its country wants it" {
+    for (was, caret, groups, want, place) in [
+        ("2345", 4u64, "3 3 4", " 234 5", 6u64), ("234 000 0001", 12, "3 3 4", " 234 000 0001", 13), ("2934 567", 2, "3 3 4", " 293 456 7", 3),
+        ("234 0000001234", 14, "3 3 4", " 234 000 0001234", 16), ("(234", 4, "3 3 4", "(234", 4), ("12-(3) 4", 8, "", "12-(3) 4", 8), ("12ab٣", 6, "", "123", 3), ("", 0, "3 3", "", 0),
+        ("234 ", 4, "3 3 4", " 234", 4),
+    ] {
+        let g: Vec<u64> = [std.num.parse_u64(x)? for x in groups.split(" ") if !x.is_empty()]
+        let w = write_number(was, caret, g)
+        std.test.assert_eq(was, w, Written { text: want.clone(), at: place })
+        // What is written stays as it is.
+        std.test.assert_eq("again", write_number(w.text, w.at, g), w)
+    }
+    std.test.assert_eq("dashes", missing(" 234 5", [3, 3, 4]), "−− −−−−")
+    std.test.assert_eq("all dashes", missing("", [2, 1]), " −− −")
+    let c = lng.Countries.built_in()
+    std.test.assert_eq("four", split_code("+1234", c), Split { code: "1234", more: "" })
+    std.test.assert_eq("a plus and spaces", split_code("+44 00 0000 0000", c), Split { code: "44", more: "0000000000" })
+    std.test.assert_eq("no such code", split_code("00000", c), Split { code: "", more: "00000" })
+    assert write_number("1".repeat(40), 40, []).text.len() == 32
+}
+
+/// Any edits: the digits stay in their order, and the caret behind the same digit.
+test "typing a number loses no digit" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let r = std.rand.seeded(seed)
+    let d = app.Drive.signed_out()
+    assert d.answer { _q: tl.rpc.help.GetCountriesList => land() }
+    to_phone(mut d)
+    d.s.intro.phone.code.set(if r.below(2) == 0 { "999" } else { "1" })
+    let model = ""
+    for _ in 0..80 {
+        let f = d.s.intro.phone.number
+        let to = r.below(f.value.len() + 1)
+        let caret = digits_of(f.value[..to]).len()
+        let change = typed("${r.below(10)}")
+        change.selection.anchor = to
+        change.selection.caret = to
+        if r.below(3) == 0 {
+            change.operation = .Backspace
+            if to > 0 && std.text.is_ascii_digit(f.value.byte(to - 1)) {
+                caret -= 1
+                model = "${model[..caret]}${model[caret + 1..]}"
+            }
+        } else if model.len() < 32 {
+            model = "${model[..caret]}${change.text}${model[caret..]}"
+            caret += 1
+        } else { continue }
+        d.say(.Intro(at(), .Number(move change)))
+        let now = d.s.intro.phone.number
+        std.test.assert_eq("digits", digits_of(now.value), model)
+        std.test.assert_eq("caret", digits_of(now.value[..now.selection.caret]).len(), caret)
+        assert digits_of(d.s.intro.phone.whole(d.s.countries)) == "${d.s.intro.phone.code.value}$model"
+    }
+} }
+
+test "a country is chosen from the list" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.signed_out()
+    defer d.close()
+    d.key(.Main, 13)
+    d.key(.Main, 13)
+    let _ = d.turn()
+    d.say(.Intro(at(), .Countries))
+    d.save(.Main, "intro-countries")
+    // The country of now is on top.
+    assert d.s.intro.list.lines[0].iso2 == "US"
+    for _ in 0..12 { d.key(.Main, 63233) }
+    assert d.s.intro.list.at.chosen == 12 && d.s.intro.list.at.scroll == 13.0 * ROW - LIST
+    d.key(.Main, 63232)
+    d.wheel(.Main, 450, 350, 100000)
+    assert d.s.intro.list.at.scroll == end_of(d.s.intro.list.lines.len())
+    d.save(.Main, "intro-countries-end")
+    d.typed(.Main, "kaz")
+    assert d.s.intro.list.lines.len() == 1 && d.s.intro.list.at.scroll == 0.0
+    d.key(.Main, 13)
+    assert !d.s.intro.list.is_open && d.s.intro.phone.country == "KZ" && d.s.intro.phone.code.value == "7"
+    // The keyboard is in the number, and what the person chose stays.
+    d.typed(.Main, "9")
+    assert d.s.intro.phone.number.value == "9"
+    d.say(.Intro(at(), .Countries))
+    d.typed(.Main, "zzz")
+    d.save(.Main, "intro-countries-none")
+    d.key(.Main, 13)
+    // Esc closes the list and not the page.
+    d.key(.Main, 27)
+    assert !d.s.intro.list.is_open && d.s.intro.step() == .Phone
+    d.key(.Main, 27)
+    assert d.s.intro.step() == .Qr
+    d.key(.Main, 27)
+    assert d.s.intro.step() == .Start
+} }
+
+test "what is wrong with the number" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.signed_out()
+    defer d.close()
+    to_phone(mut d)
+    // Only the code: no request.
+    d.say(.Intro(at(), .Next))
+    assert d.s.intro.wrong == .Some(.Phrase(lng.bad_phone)) && d.asked<tl.rpc.auth.SendCode>().is_none()
+    d.say(.Intro(at(), .Number(typed("99"))))
+    assert d.s.intro.wrong.is_none()
+    for (code, what, want) in [(420i32, "FLOOD_WAIT_300", Option<Wrong>.Some(.Phrase(lng.flood_error))), (420, "FLOOD_PREMIUM_WAIT_3", .Some(.Phrase(lng.flood_error))),
+        (400, "PHONE_NUMBER_INVALID", .Some(.Phrase(lng.bad_phone))), (400, "API_ID_INVALID", .Some(.Server("API_ID_INVALID"))), (406, "UPDATE_APP_TO_LOGIN", .None)] {
+        d.say(.Intro(at(), .Next))
+        assert d.refuse<tl.rpc.auth.SendCode>(code, what)
+        std.test.assert_eq(what, d.s.intro.wrong, want)
+        assert d.s.intro.asked == 0 && d.s.intro.step() == .Phone
+    }
+    d.say(.Intro(at(), .Next))
+    assert d.refuse<tl.rpc.auth.SendCode>(400, "PHONE_NUMBER_INVALID")
+    d.save(.Main, "intro-phone-wrong")
+    assert d.clean(.Main) == ""
+    d.say(.Intro(at(), .Next))
+    assert d.refuse<tl.rpc.auth.SendCode>(400, "PHONE_NUMBER_FLOOD")
+    d.save(.Main, "intro-flood")
+    d.key(.Main, 27)
+    assert d.s.intro.question.is_none() && d.s.intro.step() == .Phone
+    d.say(.Intro(at(), .Next))
+    assert d.refuse<tl.rpc.auth.SendCode>(400, "PHONE_NUMBER_BANNED")
+    d.save(.Main, "intro-banned")
+    d.say(.Intro(at(), .Yes))
+    let mail = ""
+    for e in d.s.out.effects { if e is .Browse { url } { mail = url.clone() } }
+    assert mail.starts_with("mailto:?to=login%40stel.com&subject=Banned%20phone%20number%3A%20%2B1%2099&body=I") && d.s.intro.question.is_none()
+} }
+
+test "who is here already is shown, and no second key is made" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.signed_out(1)
+    let here = app.At { account: 1 }
+    d.s.accounts[0].phone = "9996620001"
+    d.s.accounts[0].data.me = data.PeerId { raw: 20001 }
+    d.say(.Intro(here, .Next))
+    d.s.intro.phone.code.set("999")
+    d.s.intro.phone.number.set("6620001")
+    d.say(.Intro(here, .Next))
+    assert d.asked<tl.rpc.auth.SendCode>().is_none() && d.s.active == 0 && d.s.accounts[1].stage == .Gone && d.s.accounts[0].stage == .In
+    // Their number has changed, so it shows only at the end.
+    let e = with_code(app_code(), .None, 1)
+    e.s.accounts[0].data.me = data.PeerId { raw: 20001 }
+    // Those of the first account.
+    assert e.answer { _q: tl.rpc.messages.GetDialogFilters => tl.messages.DialogFilters { filters: [] } }
+    say_code(mut e, "12345")
+    assert e.answer { _q: tl.rpc.auth.SignIn => signed(20001) }
+    assert e.s.active == 0 && e.s.accounts[1].stage == .Gone && e.asked<tl.rpc.messages.GetDialogFilters>().is_none()
+    assert e.s.out.effects.find_index({ x => x is .SignOut { account: 1 } }).is_some() && e.s.out.effects.find_index({ x => x is .SignedIn { .. } }).is_none()
+} }
+
+test "the kinds of code" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    // By e-mail: the digits go another way.
+    let d = with_code(.SentCodeTypeEmailCode(tl.d.auth.SentCodeTypeEmailCode { email_pattern: tl.Str.of("a***@e***.org"), length: 6 }))
+    defer d.close()
+    d.save(.Main, "intro-email")
+    say_code(mut d, "12 34-56")
+    assert d.answer { q: tl.rpc.auth.SignIn =>
+        assert q.phone_code.is_none()
+        assert match q.email_verification() { .Some(.EmailVerificationCode(c)) => c.code.text == "123456", _ => false }
+        signed(1)
+    }
+    // On Fragment: Enter opens it, and the digits go out by themselves.
+    let f = with_code(.SentCodeTypeFragmentSms(tl.d.auth.SentCodeTypeFragmentSms { url: tl.Str.of("https://fragment.com/numbers"), length: 5 }))
+    defer f.close()
+    f.save(.Main, "intro-fragment")
+    f.key(.Main, 13)
+    assert f.s.out.effects.find_index({ e => match e { .Browse { url } => url == "https://fragment.com/numbers", _ => false } }).is_some()
+    say_code(mut f, "12345")
+    assert f.asked<tl.rpc.auth.SignIn>().is_some()
+    // A server that wants 100 digits, or none.
+    for (n, want) in [(100i32, 32u64), (0, 1), (0 - 1, 1)] {
+        let g = with_code(.SentCodeTypeSms(tl.d.auth.SentCodeTypeSms { length: n }))
+        defer g.close()
+        assert g.s.intro.code.length == want
+        if n == 100 {
+            g.say(.Intro(at(), .Pasted { text: "123456789012" }))
+            g.save(.Main, "intro-code-long")
+        }
+    }
+} }
+
+test "a wrong code is told, and does not go out twice" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_code(sms())
+    defer d.close()
+    say_code(mut d, "11111")
+    // Nothing goes out while the answer is not there.
+    say_code(mut d, "22222")
+    d.wait(299)
+    assert !d.s.intro.is_slow
+    d.wait(1)
+    assert d.s.intro.is_slow
+    d.save(.Main, "intro-code-slow")
+    assert d.refuse<tl.rpc.auth.SignIn>(400, "PHONE_CODE_INVALID")
+    assert d.s.intro.wrong == .Some(.Phrase(lng.bad_code)) && d.s.intro.code.digits.value.is_empty() && !d.s.intro.is_slow
+    d.save(.Main, "intro-code-wrong")
+    d.typed(.Main, "1")
+    assert d.s.intro.wrong.is_none()
+    d.typed(.Main, "1111")
+    assert d.asked<tl.rpc.auth.SignIn>().is_none() && d.s.intro.wrong == .Some(.Phrase(lng.bad_code))
+    // After a flood the same digits may be right.
+    say_code(mut d, "33333")
+    assert d.refuse<tl.rpc.auth.SignIn>(420, "FLOOD_WAIT_9") && d.s.intro.wrong == .Some(.Phrase(lng.flood_error))
+    say_code(mut d, "33333")
+    assert d.refuse<tl.rpc.auth.SignIn>(400, "SOMETHING_NEW") && d.s.intro.wrong == .Some(.Server("SOMETHING_NEW"))
+    say_code(mut d, "44444")
+    assert d.refuse<tl.rpc.auth.SignIn>(400, "PHONE_CODE_EXPIRED")
+    assert d.s.intro.step() == .Phone && d.s.intro.phone.number.value == "6620001"
+} }
+
+test "the digits are those of a field" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_code(sms())
+    defer d.close()
+    d.typed(.Main, "12a3")
+    assert d.s.intro.code.digits.value == "123"
+    // Left, and a digit takes the place of another.
+    d.key(.Main, 63234)
+    d.key(.Main, 63234)
+    d.typed(.Main, "9")
+    assert d.s.intro.code.digits.value == "193" && d.s.intro.code.digits.selection.caret == 2
+    d.key(.Main, 63273)
+    d.typed(.Main, "8")
+    d.key(.Main, 63275)
+    d.key(.Main, 127)
+    assert d.s.intro.code.digits.value == "89"
+    // A box, by a click, and the menu of all by the other button.
+    let boxes = page().child("code").child("boxes")
+    assert d.press(.Main, boxes.index(1)) && d.s.intro.code.digits.selection.caret == 1
+    assert d.press(.Main, boxes.index(0)) && d.s.intro.code.digits.selection.caret == 0
+    d.save(.Main, "intro-code-edit")
+    let .Some((x, y)) = d.middle(.Main, boxes.index(1)) else { assert false }
+    d.click(.Main, x, y, chatlist.RIGHT)
+    assert d.s.intro.has_menu
+    d.save(.Main, "intro-code-menu")
+    d.say(.Intro(at(), .Paste))
+    assert !d.s.intro.has_menu && d.s.out.effects.find_index({ e => e is .Paste { .. } }).is_some()
+    // Not the clipboard of the one who works here.
+    d.s.out.effects.retain({ e => !(e is .Paste { .. }) })
+    d.take(.Pasted { at: at(), text: "Login code: 55555. Do not give it to anyone" })
+    assert match d.asked<tl.rpc.auth.SignIn>() { .Some((_, q)) => q.phone_code() is .Some(c) && c.text == "55555", .None => false }
+} }
+
+test "Telegram calls when the time is over" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_code(sms(), .Some(3725))
+    defer d.close()
+    std.test.assert_eq("hours", call_in(3725, d.s.pack), "Telegram will call you in 1:02:05")
+    d.save(.Main, "intro-call")
+    d.wait(3_665_000)
+    std.test.assert_eq("minutes", d.s.intro.code.call, Call.Waiting { till: 3_726_000_000_000, left: 60 })
+    d.wait(59_000)
+    assert d.asked<tl.rpc.auth.ResendCode>().is_none()
+    d.wait(1000)
+    assert d.s.intro.code.call == .Calling
+    assert d.answer { q: tl.rpc.auth.ResendCode =>
+        assert q.phone_number.text == "9996620001" && q.phone_code_hash.text == "hash" && q.flags == 0 && q.reason.is_none()
+        app.fake.sent_code(.SentCodeTypeCall(tl.d.auth.SentCodeTypeCall { length: 6 }))
+    }
+    assert d.s.intro.code.call == .Called && d.s.intro.code.length == 6
+    d.save(.Main, "intro-called")
+    d.wait(100_000)
+    assert d.asked<tl.rpc.auth.ResendCode>().is_none()
+} }
+
+test "a code by text message instead" { provide { parts.text.Shaper.Fixed } {
+    let d = with_code(app_code(), .Some(5))
+    // No countdown as long as the code is in Telegram.
+    d.wait(10_000)
+    assert d.asked<tl.rpc.auth.ResendCode>().is_none()
+    d.say(.Intro(at(), .BySms))
+    d.say(.Intro(at(), .BySms))
+    assert d.refuse<tl.rpc.auth.ResendCode>(400, "SEND_CODE_UNAVAILABLE") && d.s.intro.wrong.is_none()
+    assert d.asked<tl.rpc.auth.ResendCode>().is_none()
+    d.say(.Intro(at(), .BySms))
+    assert d.refuse<tl.rpc.auth.ResendCode>(420, "FLOOD_WAIT_9") && d.s.intro.wrong == .Some(.Phrase(lng.flood_error))
+    d.say(.Intro(at(), .BySms))
+    assert d.answer { _q: tl.rpc.auth.ResendCode => app.fake.sent_code(sms(), .Some(2)) }
+    assert d.s.intro.code.way == .Phone
+    d.wait(2000)
+    assert d.s.intro.code.call == .Calling
+} }
+
+test "going back drops the question, and a late answer changes nothing" { provide { parts.text.Shaper.Fixed } {
+    let d = with_code(sms(), .Some(2))
+    say_code(mut d, "12345")
+    let .Some((ticket, _)) = d.asked<tl.rpc.auth.SignIn>() else { assert false }
+    d.say(.Intro(at(), .Back))
+    assert d.s.out.effects.find_index({ e => match e { .Cancel { ticket: t, .. } => t == ticket, _ => false } }).is_some()
+    let w = tl.Out.new()
+    signed(20001).write(mut w)
+    d.take(.Answer { ticket, answer: net.Answer.new(std.bytes.Bytes.into_vec(move w.b)) })
+    d.wait(5000)
+    assert d.s.intro.step() == .Phone && d.s.intro.user.is_none() && d.asked<tl.rpc.auth.ResendCode>().is_none()
+    // The number is still there. A second code has a page of its own.
+    d.say(.Intro(at(), .Next))
+    assert d.answer { _q: tl.rpc.auth.SendCode => app.fake.sent_code(app_code()) }
+    assert d.s.intro.code.digits.value.is_empty() && d.s.intro.code.sent.is_empty() && d.s.intro.code.call == .Never
+    // A code out of a link of Telegram.
+    d.say(.Intro(at(), .Filled { code: "54321" }))
+    assert match d.asked<tl.rpc.auth.SignIn>() { .Some((_, q)) => q.phone_code() is .Some(c) && c.text == "54321", .None => false }
+} }
+
+test "a click on a sign-in link gives the code once" { provide { parts.text.Shaper.Fixed } {
+    let link = links.Click { url: "tg://login?code=54321" }
+    let d = with_code(app_code())
+    d.say(.Links(at(), .Clicked(link.clone())))
+    assert d.s.intro.code.digits.value == "54321"
+    assert match d.asked<tl.rpc.auth.SignIn>() { .Some((_, q)) => q.phone_code() is .Some(c) && c.text == "54321", .None => false }
+    // Again while the first one is on its way, and on a page that waits for no code.
+    d.say(.Links(at(), .Clicked(link.clone())))
+    assert d.refuse<tl.rpc.auth.SignIn>(400, "PHONE_CODE_INVALID") && d.asked<tl.rpc.auth.SignIn>().is_none()
+    d.say(.Intro(at(), .Back))
+    d.say(.Links(at(), .Clicked(link.clone())))
+    assert d.s.intro.step() == .Phone && d.asked<tl.rpc.auth.SignIn>().is_none()
+} }
+
+test "nobody is let in without a place on the disk" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_code(sms())
+    defer d.close()
+    say_code(mut d, "12345")
+    assert d.answer { _q: tl.rpc.auth.SignIn => signed(20001) }
+    // The folders may fail.
+    assert d.refuse<tl.rpc.messages.GetDialogFilters>(500, "INTERNAL")
+    d.s.out.effects.clear()
+    d.take(.NotSaved { account: 0, why: std.sys.io_of(std.os.ENOSPC, "/a") })
+    d.save(.Main, "intro-not-saved")
+    // The server has let the person in: there is no way back that would lose the account.
+    d.say(.Intro(at(), .Closed))
+    d.say(.Intro(at(), .Back))
+    assert d.s.intro.question == .Some(.NotSaved { why: "You are signed in, but Bloodgram can't save your account.\n\nThe disk is full. Make some room and try again." }) && d.s.intro.step() == .Code
+    d.say(.Intro(at(), .Yes))
+    assert d.s.out.effects.find_index({ e => e is .SignedIn { account: 0, .. } }).is_some()
+    // A wrong user never gets in.
+    let e = with_code(sms())
+    say_code(mut e, "12345")
+    assert e.answer { _q: tl.rpc.auth.SignIn => tl.auth.Authorization.Authorization(tl.d.auth.Authorization { user: app.fake.user(5, "Bob") }) }
+    assert e.s.intro.user.is_none() && e.s.intro.wrong.is_some()
+} }
+
+test "updates of an account that nobody signed in to do not reach its data" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.signed_out()
+    d.take(.Updates { account: 0, updates: app.fake.update(1, 5, 5, "Hi") })
+    assert d.s.accounts[0].data.chats.items.is_empty() && d.asked<tl.rpc.updates.GetState>().is_none()
+} }
+
+test "signing in looks the same in light, and holds long names" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.signed_out()
+    defer d.close()
+    assert d.answer { _q: tl.rpc.help.GetCountriesList => land() }
+    d.light()
+    to_phone(mut d)
+    d.say(.Intro(at(), .Prefix(typed("999"))))
+    d.say(.Intro(at(), .Number(typed("66"))))
+    d.save(.Main, "intro-phone-light")
+    d.say(.Intro(at(), .Countries))
+    d.say(.Intro(at(), .List(.Moved(3))))
+    d.save(.Main, "intro-countries-light")
+    d.say(.Intro(at(), .List(.Chosen(3))))
+    d.save(.Main, "intro-phone-long")
+    let e = with_code(app_code())
+    defer e.close()
+    e.light()
+    e.save(.Main, "intro-code-light")
+    // The smallest window.
+    let f = app.Drive.signed_out()
+    defer f.close()
+    assert f.answer { _q: tl.rpc.help.GetCountriesList => land() }
+    f.say(.Shell(.Sized { win: .Main, w: 380.0, h: 480.0 }))
+    to_phone(mut f)
+    f.save(.Main, "intro-phone-small")
+    f.say(.Intro(at(), .Countries))
+    f.save(.Main, "intro-countries-small")
+} }
+
+test "the server hears the pair of this program" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.signed_out()
+    d.s.out.api = net.Api { id: 77, hash: "0123456789abcdef0123456789abcdef" }
+    d.say(.Intro(at(), .Next))
+    let .Some((_, qr)) = d.asked<tl.rpc.auth.ExportLoginToken>() else { assert false }
+    assert qr.api_id == 77 && qr.api_hash.text == d.s.out.api.hash
+    d.s.intro.phone.code.value = "999"
+    d.s.intro.phone.number.value = "6620001"
+    d.s.out.at = at()
+    d.s.intro.send_phone(d.s.accounts, d.s.countries, mut d.s.out)
+    let .Some((_, q)) = d.asked<tl.rpc.auth.SendCode>() else { assert false }
+    assert q.api_id == 77 && q.api_hash.text == d.s.out.api.hash
+} }

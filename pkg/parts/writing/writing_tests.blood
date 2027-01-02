@@ -1,0 +1,435 @@
+namespace parts.writing
+
+struct Desk { s: State = State {}, out: Vec<Ask> = [] }
+
+fn desk(t: str = "") -> Desk needs { parts.text.Shaper } { let d = Desk {}; d.s.set(parts.text.plain(t)); d.look(); d }
+fn Desk.look(mut d: Desk) needs { parts.text.Shaper } { d.s.settle(0, 300.0) }
+fn Desk.say(mut d: Desk, m: Msg) needs { parts.text.Shaper } { d.s.on(m, mut d.out); d.look() }
+fn Desk.write(mut d: Desk, t: str) needs { parts.text.Shaper } {
+    let i: u64 = 0
+    while i < t.len() {
+        let n = std.text.next_grapheme(t, i)
+        d.say(.Text { text: t[i..n].clone() })
+        i = n
+    }
+}
+fn Desk.key(mut d: Desk, key: ui.KeyIn) needs { parts.text.Shaper } { d.say(.Key { key, mods: ui.Mods {} }) }
+fn Desk.with(mut d: Desk, key: ui.KeyIn, mods: ui.Mods) needs { parts.text.Shaper } { d.say(.Key { key, mods }) }
+fn Desk.cmd(mut d: Desk, c: u32, shift: bool = false) needs { parts.text.Shaper } { d.with(.Char { ch: c }, ui.Mods { cmd: true, shift }) }
+fn Desk.line(mut d: Desk) needs { parts.text.Shaper } { d.with(.Enter, ui.Mods { shift: true }) }
+fn Desk.pick(mut d: Desk, part: str) needs { parts.text.Shaper } {
+    d.s.from = d.s.text.text.find(part) ?? 0
+    d.s.to = d.s.from + part.len()
+    d.look()
+}
+/// Presses the arrow of the first quote.
+fn Desk.fold(mut d: Desk) needs { parts.text.Shaper } {
+    let p = d.s.laid.panels[0]
+    d.say(.Down { x: PAD_X + d.s.laid.w - 12.0, y: PAD_Y + p.y + p.h - 5.0 - d.s.scroll, clicks: 1, extend: false })
+}
+/// The marks as "kind from to", in the order of the letters.
+fn Desk.marks(d: Desk) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in d.s.text.marks {
+        let k = match m.kind { .Bold => "bold", .Italic => "italic", .Code => "code", .Pre => "pre", .Quote { folded } => if folded { "folded" } else { "quote" }, .Link => "link", .Emoji { .. } => "emoji", _ => "other" }
+        out.push("$k ${m.from} ${m.to}")
+    }
+    out.sort()
+    out
+}
+
+test "a style goes on for the letters typed after the shortcut" { provide { parts.text.Shaper.Fixed } {
+    let d = desk()
+    d.write("ab ")
+    d.cmd('b')
+    assert d.s.styles() == [.Bold]
+    d.write("cd")
+    d.cmd('b')
+    d.write(" e")
+    assert d.s.text.text == "ab cd e" && d.marks() == ["bold 3 5"]
+} }
+
+test "undo takes back words and styles, redo puts them back" { provide { parts.text.Shaper.Fixed } {
+    let d = desk()
+    d.write("one two")
+    d.with(.Left, ui.Mods { opt: true, shift: true })
+    d.cmd('i')
+    assert d.marks() == ["italic 4 7"]
+    d.cmd('z')
+    assert d.marks().is_empty() && d.s.text.text == "one two"
+    d.cmd('z')
+    assert d.s.text.text == "one "
+    d.cmd('z', true)
+    d.cmd('z', true)
+    assert d.s.text.text == "one two" && d.marks() == ["italic 4 7"]
+} }
+
+test "a text from elsewhere can be taken back" { provide { parts.text.Shaper.Fixed } {
+    let d = desk()
+    d.write("one")
+    d.s.swap(parts.text.plain("two"))
+    assert d.s.text.text == "two" && d.s.from == 3 && d.s.to == 3
+    // The same again is no change.
+    d.s.swap(parts.text.plain("two"))
+    d.cmd('z')
+    assert d.s.text.text == "one"
+    d.cmd('z', true)
+    assert d.s.text.text == "two"
+} }
+
+test "a word that is being composed is shown, and only the finished one is kept" { provide { parts.text.Shaper.Fixed } {
+    let d = desk()
+    d.write("a ")
+    let x = d.s.caret_rect().x
+    d.say(.Half { text: "に", caret: 3 })
+    d.say(.Half { text: "にほん", caret: 9 })
+    assert d.s.text.text == "a " && d.s.caret_rect().x == x + 3.0 * 7.0
+    d.say(.Text { text: "日本" })
+    assert d.s.text.text == "a 日本" && d.s.half == ""
+    d.say(.Half { text: "x", caret: 1 })
+    d.say(.Half { text: "", caret: 0 })
+    assert d.s.text.text == "a 日本"
+    d.cmd('z')
+    assert d.s.text.text == "a "
+} }
+
+test "composing over bold letters stays bold" { provide { parts.text.Shaper.Fixed } {
+    let d = desk("a bold c")
+    d.pick("bold")
+    d.cmd('b')
+    d.say(.Half { text: "に", caret: 3 })
+    d.say(.Text { text: "日本" })
+    assert d.s.text.text == "a 日本 c" && d.marks() == ["bold 2 8"]
+} }
+
+test "code over whole lines is a block, in a line it is not" { provide { parts.text.Shaper.Fixed } {
+    let d = desk("one two\nthree\nfour")
+    d.pick("two")
+    d.cmd('m', true)
+    assert d.marks() == ["code 4 7"]
+    d.pick("three\nfour")
+    d.cmd('m', true)
+    assert d.marks() == ["code 4 7", "pre 8 18"]
+    // Off again, for one line of it.
+    d.pick("four")
+    d.cmd('m', true)
+    assert d.marks() == ["code 4 7", "pre 8 13"]
+} }
+
+test "a quote in the middle of a line gets lines of its own" { provide { parts.text.Shaper.Fixed } {
+    let d = desk("a quote b")
+    d.pick("quote")
+    d.cmd('.', true)
+    assert d.s.text.text == "a \nquote\n b" && d.marks() == ["quote 3 8"]
+    assert d.s.span() == (3, 8)
+    d.cmd('.', true)
+    assert d.marks().is_empty()
+} }
+
+test "code and other styles do not meet" { provide { parts.text.Shaper.Fixed } {
+    let d = desk("one two three")
+    d.pick("one two")
+    d.cmd('b')
+    d.pick("two")
+    d.cmd('m', true)
+    assert d.marks() == ["bold 0 4", "code 4 7"]
+    d.pick("one two three")
+    d.cmd('i')
+    assert d.marks() == ["bold 0 4", "code 4 7", "italic 0 4", "italic 7 13"]
+    d.cmd('n', true)
+    assert d.marks().is_empty()
+} }
+
+test "writing in a quote, and three ways out of it" { provide { parts.text.Shaper.Fixed } {
+    let d = desk("q")
+    d.cmd('a')
+    d.cmd('.', true)
+    d.key(.Right)
+    d.write("r")
+    d.line()
+    d.write("s")
+    assert d.s.text.text == "qr\ns" && d.marks() == ["quote 0 4"]
+    // Down at the end of the text.
+    d.key(.Down)
+    d.write("x")
+    assert d.s.text.text == "qr\ns\nx" && d.marks() == ["quote 0 4"]
+    d.cmd('z'); d.cmd('z')
+    assert d.s.text.text == "qr\ns" && d.s.to == 4
+    // The third empty line.
+    d.line(); d.line()
+    assert d.marks() == ["quote 0 6"]
+    d.line()
+    d.write("y")
+    assert d.s.text.text == "qr\ns\ny" && d.marks() == ["quote 0 4"]
+    // Backspace at its start: the caret leaves, or the first block becomes plain.
+    d.s.go(0, false)
+    d.key(.Up)
+    assert d.s.text.text == "\nqr\ns\ny" && d.s.to == 0 && d.marks() == ["quote 1 5"]
+    d.s.go(1, false)
+    d.key(.Backspace)
+    assert d.s.to == 0 && d.marks() == ["quote 1 5"]
+    d.with(.Delete, ui.Mods {})
+    d.key(.Backspace)
+    assert d.s.text.text == "qr\ns\ny" && d.marks().is_empty()
+} }
+
+test "typing at the start of a quote stays in it" { provide { parts.text.Shaper.Fixed } {
+    let d = desk("a\nquote")
+    d.pick("quote")
+    d.cmd('.', true)
+    d.s.go(2, false)
+    d.write("my ")
+    assert d.s.text.text == "a\nmy quote" && d.marks() == ["quote 2 10"]
+} }
+
+test "smileys turn into emoji, and Backspace brings them back" { provide { parts.text.Shaper.Fixed } {
+    let d = desk()
+    d.write("a -- :-)")
+    let turned = d.s.text.text.clone()
+    assert turned.starts_with("a \u{2014} ") && !turned.contains(":-)")
+    d.key(.Backspace)
+    assert d.s.text.text == "a \u{2014} :-)"
+    d.key(.Backspace)
+    assert d.s.text.text == "a \u{2014} :-"
+    // Not in code, and not when the settings say no.
+    let c = desk()
+    c.cmd('m', true)
+    c.write("i-- :-)")
+    assert c.s.text.text == "i-- :-)"
+    let n = desk()
+    n.s.habits.emoji = false
+    n.write(":-) --")
+    assert n.s.text.text == ":-) \u{2014}"
+} }
+
+test "Enter sends or makes a line, as the settings say" { provide { parts.text.Shaper.Fixed } {
+    let d = desk("a")
+    let shift = ui.Mods { shift: true }
+    let cmd = ui.Mods { cmd: true }
+    let both = ui.Mods { cmd: true, shift: true }
+    for (send, mods, sends) in [(SendKey.Enter, ui.Mods {}, true), (.Enter, shift, false), (.Enter, cmd, false), (.Enter, both, true), (.CmdEnter, ui.Mods {}, false), (.CmdEnter, shift, false), (.CmdEnter, cmd, true), (.CmdEnter, both, true)] {
+        d.s.set(parts.text.plain("a"))
+        d.look()
+        d.out.clear()
+        d.s.habits.send = send
+        d.with(.Enter, mods)
+        assert (d.out == [Ask.Send]) == sends
+        assert (d.s.text.text == "a\n") == !sends
+    }
+} }
+
+test "suggestions take the keys and replace the word" { provide { parts.text.Shaper.Fixed } {
+    let d = desk()
+    d.write("hi @an")
+    assert d.s.word() == .Some((3, "@an"))
+    d.s.suggesting = true
+    d.key(.Down)
+    d.key(.Enter)
+    assert d.out == [Ask.Suggest { key: .Down }, Ask.Suggest { key: .Enter }] && d.s.text.text == "hi @an"
+    d.s.replace(3, 6, parts.text.plain("@andrew "))
+    d.look()
+    assert d.s.text.text == "hi @andrew " && d.s.word() is .None
+} }
+
+test "copying keeps the marks, and pasted quotes stand alone" { provide { parts.text.Shaper.Fixed } {
+    let d = desk("x bold")
+    d.pick("bold")
+    d.cmd('b')
+    d.cmd('c')
+    let assert .Copy { text: kept } = d.out[0].clone()
+    d.key(.Right)
+    d.s.paste(kept)
+    d.look()
+    assert d.s.text.text == "x boldbold" && d.marks() == ["bold 2 10"]
+    d.cmd('v'); d.cmd('v', true)
+    assert d.out[1] == Ask.Paste { plain: false } && d.out[2] == Ask.Paste { plain: true }
+    let q = parts.text.plain("quote")
+    q.mark(0, 5, .Quote { folded: false })
+    d.s.go(1, false)
+    d.s.paste(q)
+    d.look()
+    assert d.s.text.text == "x\nquote\n boldbold" && d.marks() == ["bold 9 17", "quote 2 7"]
+} }
+
+test "a link is made, and changed from any place in it" { provide { parts.text.Shaper.Fixed } {
+    let d = desk("see here now")
+    d.pick("here")
+    d.cmd('k')
+    assert d.out == [Ask.Link { text: parts.text.plain("here"), address: "" }]
+    d.s.link(parts.text.plain("here"), "nothing")
+    assert d.marks().is_empty()
+    d.s.link(parts.text.plain("here"), "a.b")
+    d.look()
+    assert d.marks() == ["link 4 8"]
+    d.s.go(6, false)
+    d.out.clear()
+    d.cmd('k')
+    assert d.out[0] is .Link { address, .. } && address == "a.b"
+    d.s.link(parts.text.plain("there"), "c.d")
+    d.look()
+    assert d.s.text.text == "see there now" && d.marks() == ["link 4 9"] && d.s.text.marks[0].data == "c.d"
+} }
+
+fn moments(d: Desk) -> str { std.text.join([if m.kind is .Date { at, flags } { "${m.from}-${m.to} $at $flags" } else { "other" } for m in d.s.text.marks], ", ") }
+test "a moment is given to words, changed, and takes the place of a link" { provide { parts.text.Shaper.Fixed } {
+    let d = desk("see you tomorrow")
+    d.cmd('d', true)
+    // There are no words for it.
+    assert d.out.is_empty()
+    d.pick("tomorrow")
+    d.cmd('d', true)
+    assert d.out == [Ask.Date { at: 0 }]
+    d.s.date(1800000000)
+    d.look()
+    std.test.assert_eq("given", moments(d), "8-16 1800000000 0")
+    // Both keys lead to the moment from any place in it.
+    let keys: Vec<u32> = ['d', 'k']
+    for key in keys {
+        d.s.go(10, false)
+        d.out.clear()
+        d.cmd(key, key == 'd')
+        assert d.out == [Ask.Date { at: 1800000000 }]
+    }
+    d.s.date(5)
+    std.test.assert_eq("changed", moments(d), "8-16 5 0")
+    // How it is shown stays.
+    d.s.text.marks[0].kind = .Date { at: 5, flags: 34 }
+    d.s.go(9, false)
+    d.s.date(6)
+    std.test.assert_eq("shown", moments(d), "8-16 6 34")
+    // One text is a link or a moment.
+    let e = desk("see here now")
+    e.pick("here")
+    e.s.link(parts.text.plain("here"), "a.b")
+    e.s.go(6, false)
+    e.s.date(7)
+    std.test.assert_eq("in place of a link", moments(e), "4-8 7 0")
+    e.s.from = 0
+    e.s.to = 12
+    e.s.link(parts.text.plain("see here now"), "c.d")
+    assert e.marks() == ["link 0 12"]
+} }
+
+test "a custom emoji goes away whole" { provide { parts.text.Shaper.Fixed } {
+    let d = desk()
+    d.write("a")
+    let e = parts.text.plain("🙂")
+    e.mark(0, 4, .Emoji { id: 7 })
+    d.s.paste(e)
+    d.look()
+    d.write("b")
+    assert d.marks() == ["emoji 1 5"]
+    d.key(.Backspace)
+    d.key(.Backspace)
+    assert d.s.text.text == "a" && d.marks().is_empty()
+} }
+
+test "the field grows to its limit and then scrolls" { provide { parts.text.Shaper.Fixed } {
+    let d = desk()
+    let h = d.s.size.h
+    assert !d.s.rolls(40.0) && !d.s.rolls(-40.0)
+    d.line()
+    assert d.s.size.h > h
+    for _ in 0..30u64 { d.line() }
+    assert d.s.size.h == 200.0 && d.s.caret_rect().bottom() <= 200.0
+    // At its end it leaves the wheel to what is around it.
+    assert !d.s.rolls(40.0) && d.s.rolls(-40.0)
+    // The wheel moves the text, and the next letter brings the caret back.
+    d.say(.Wheel { dy: -5000.0 })
+    assert d.s.scroll == 0.0 && d.s.caret_rect().y > 200.0 && !d.s.rolls(-40.0) && d.s.rolls(40.0)
+    d.write("a")
+    assert d.s.caret_rect().bottom() <= 200.0
+    for _ in 0..31u64 { d.key(.Up) }
+    assert d.s.to == 0
+} }
+
+test "Cmd and Backspace delete to the start of the line" { provide { parts.text.Shaper.Fixed } {
+    let d = desk("one\ntwo")
+    d.with(.Backspace, ui.Mods { cmd: true })
+    assert d.s.text.text == "one\n"
+} }
+
+test "the arrow of a long quote folds it, and the head of code asks for its language" { provide { parts.text.Shaper.Fixed } {
+    let d = desk("before\n1\n2\n3\n4\n5\nend\nx\ny")
+    d.pick("1\n2\n3\n4\n5")
+    d.cmd('.', true)
+    assert d.s.laid.panels[0].can_fold && !d.s.laid.panels[0].folded && d.s.laid.lines.len() == 9
+    d.s.go(0, false)
+    d.look()
+    d.fold()
+    assert d.marks() == ["folded 7 16"] && d.s.laid.lines.len() == 7
+    // The caret in it opens it.
+    d.s.go(8, false)
+    d.look()
+    assert d.s.laid.lines.len() == 9
+    d.pick("x\ny")
+    d.cmd('m', true)
+    let code = d.s.laid.panels[1]
+    d.say(.Down { x: 40.0, y: PAD_Y + code.y + 8.0 - d.s.scroll, clicks: 1, extend: false })
+    assert d.out == [Ask.Language { at: 21, name: "" }]
+    d.s.language(21, "blood")
+    assert d.s.text.marks[1].data == "blood"
+    // A press on the arrow while a word is being composed: the word is kept, and the right quote unfolds.
+    d.s.go(0, false)
+    d.look()
+    d.say(.Half { text: "zz", caret: 2 })
+    d.fold()
+    assert d.s.text.text.starts_with("zzbefore") && d.marks() == ["pre 23 26", "quote 9 18"]
+} }
+
+test "dragging after a double click takes whole words, both ways" { provide { parts.text.Shaper.Fixed } {
+    let d = desk("one two three")
+    d.say(.Down { x: PAD_X + 5.2 * 7.0, y: 15.0, clicks: 2, extend: false })
+    assert d.s.span() == (4, 7)
+    d.say(.Move { x: PAD_X + 9.2 * 7.0, y: 15.0 })
+    assert d.s.span() == (4, 13)
+    d.say(.Move { x: PAD_X + 1.2 * 7.0, y: 15.0 })
+    assert d.s.span() == (0, 7)
+} }
+
+test "any keys leave a sound text" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let r = std.rand.seeded(seed)
+    let d = desk()
+    for _ in 0..500u64 {
+        let mods = ui.Mods { shift: r.below(3) == 0, opt: r.below(4) == 0, cmd: r.below(8) == 0 }
+        match r.below(20) {
+            0 | 1 | 2 | 3 => d.write(["a", "é", "👨‍👩‍👧", " ", "日", "ש", "@", ":", ")", "-"][r.below(10)])
+            4 => d.with(.Left, mods)
+            5 => d.with(.Right, mods)
+            6 => d.with(.Up, mods)
+            7 => d.with(.Down, mods)
+            8 => d.with(.Backspace, mods)
+            9 => d.with(.Delete, mods)
+            10 => d.line()
+            11 => { let e = parts.text.plain("🙂"); e.mark(0, 4, .Emoji { id: 1 }); d.s.paste(e); d.look() }
+            12 => d.cmd("biu".byte(r.below(3)).to_u32())
+            13 | 14 => d.cmd("xmpn..m".byte(r.below(7)).to_u32(), true)
+            15 => d.cmd('z', r.below(2) == 0)
+            16 => d.say(.Half { text: "zz", caret: 1 })
+            17 => {
+                let t = parts.text.plain(["p q", "p\nq", "\n", "one\n\ntwo\n"][r.below(4)])
+                let kinds: [parts.text.Kind; 4] = [.Bold, .Pre, .Quote { folded: true }, .Quote { folded: false }]
+                let k = kinds[r.below(4)]
+                t.mark(r.below(t.text.len()), t.text.len(), k)
+                d.s.paste(t)
+                d.look()
+            }
+            18 => d.say(.Down { x: r.below(300).to_f32(), y: r.below(200).to_f32(), clicks: 1 + r.below(3).to_u32(), extend: mods.shift })
+            _ => d.say([Msg.Up, Msg.Move { x: r.below(300).to_f32(), y: r.below(200).to_f32() }][r.below(2)].clone())
+        }
+        let t = d.s.text.text
+        let n = t.len()
+        assert d.s.from <= n && d.s.to <= n && t.is_char_boundary(d.s.from) && t.is_char_boundary(d.s.to)
+        let end: u64 = 0
+        for m in d.s.text.marks {
+            assert m.from < m.to && m.to <= n && t.is_char_boundary(m.from) && t.is_char_boundary(m.to)
+            if m.kind is .Code || m.kind is .Pre { for o in d.s.text.marks { assert o == m || o.to <= m.from || o.from >= m.to || (m.kind is .Code && o.kind is .Quote { .. }) } }
+            if !block(m.kind) { continue }
+            // A block has whole lines, and no two share one.
+            assert (m.from == 0 || t.byte(m.from - 1) == '\n') && (m.to == n || t.byte(m.to) == '\n')
+            assert m.from >= end
+            end = m.to + 1
+        }
+        assert d.s.size.h <= 200.0 && d.s.scroll >= 0.0
+    }
+} }

@@ -1,0 +1,140 @@
+/// Language files, `*.strings` (lang/lang_file_parser.cpp).
+namespace lng
+
+pub struct FileValue { pub key: str, pub value: str }
+/// The values before the first error, and that error, or nothing.
+pub struct File { pub values: Vec<FileValue> = [], pub error: str = "" }
+
+/// `FileParser`
+pub fn parse_file(raw: [u8]) -> File {
+    let s = Scan { b: strip_comments(std.bytes.of_str(file_text(raw))) }
+    if s.b.is_empty() { return File { error: "Got empty lang file content" } }
+    let out = File {}
+    while s.at < s.b.len() && s.skip() {
+        match next_value(mut s) {
+            .Ok(one) => { out.values.push(one) }
+            .Err(why) => {
+                out.error = why.why
+                break
+            }
+        }
+    }
+    out
+}
+
+priv struct Wrong { why: str }
+
+priv fn next_value(mut s: Scan) -> Result<FileValue, Wrong> {
+    if s.b[s.at] != '"' { return .Err(Wrong { why: "Expected quote before key name!" }) }
+    s.at += 1
+    let start = s.at
+    while s.at < s.b.len() && (is_name(s.b[s.at]) || s.b[s.at] == '#') { s.at += 1 }
+    let name = std.text.from_utf8_slice(s.b[start..s.at]) ?? ""
+    let end_of_file = "Unexpected end of file in key '$name'!"
+    if s.at == s.b.len() || s.b[s.at] != '"' { return .Err(Wrong { why: "Expected quote after key name '$name'!" }) }
+    s.at += 1
+    if !s.skip() { return .Err(Wrong { why: end_of_file }) }
+    if s.b[s.at] != '=' { return .Err(Wrong { why: "'=' expected in key '$name'!" }) }
+    s.at += 1
+    if !s.skip() { return .Err(Wrong { why: end_of_file }) }
+    if s.b[s.at] != '"' { return .Err(Wrong { why: "Expected string after '=' in key '$name'!" }) }
+    s.at += 1
+    let value: Vec<u8> = []
+    let from = s.at
+    while s.at < s.b.len() && s.b[s.at] != '"' {
+        let c = s.b[s.at]
+        if c == '\n' { return .Err(Wrong { why: "Unexpected end of string in key '$name'!" }) }
+        if c == '\\' {
+            if s.at + 1 >= s.b.len() { return .Err(Wrong { why: end_of_file }) }
+            let next = s.b[s.at + 1]
+            if next == '"' || next == '\\' || next == 'n' {
+                value.push_bytes(s.b[from..s.at])
+                s.at += 1
+                from = s.at
+                if next == 'n' {
+                    value.push('\n')
+                    from += 1
+                }
+            }
+        }
+        s.at += 1
+    }
+    if s.at >= s.b.len() { return .Err(Wrong { why: end_of_file }) }
+    value.push_bytes(s.b[from..s.at])
+    s.at += 1
+    if !s.skip() { return .Err(Wrong { why: end_of_file }) }
+    if s.b[s.at] != ';' { return .Err(Wrong { why: "';' expected after \"value\" in key '$name'!" }) }
+    s.at += 1
+    .Ok(FileValue { key: move name, value: std.text.from_utf8(value) ?? "" })
+}
+
+/// The text of a language file, which is in UTF-8 or UTF-16. Bytes that are neither become U+FFFD.
+priv fn file_text(raw: [u8]) -> str {
+    if raw.len() < 3 { return "" }
+    let little = (raw[0] == 0xff && raw[1] == 0xfe) || raw[1] == 0
+    if !little && raw[0] != 0 && !(raw[0] == 0xfe && raw[1] == 0xff) {
+        return shown(if raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf { raw[3..] } else { raw })
+    }
+    let units: Vec<u16> = []
+    for i in 0..raw.len() / 2 {
+        let (a, b) = (raw[2 * i].to_u16(), raw[2 * i + 1].to_u16())
+        let unit = if little { b << 8 | a } else { a << 8 | b }
+        if i > 0 || unit != 0xfeff { units.push(unit) }
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+priv fn shown(raw: [u8]) -> str { tl.Str.of_bytes(raw).shown() }
+
+/// `base::parse::stripComments`: a comment becomes a space, and so does every line of a long one.
+priv fn strip_comments(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let quoted = false
+    // The byte that opened the comment we are in, `/` or `*`, or 0.
+    let inside: u8 = 0
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < b.len() {
+        let c = b[at]
+        let next = if at + 1 < b.len() { b[at + 1] } else { 0 }
+        if inside == 0 && c == '"' && !(at > 0 && b[at - 1] == '\\' && !(at > 1 && b[at - 2] == '\\')) { quoted = !quoted }
+        if quoted {
+            at += 1
+        } else if inside == 0 && c == '/' && (next == '/' || next == '*') {
+            out.push_bytes(b[from..at])
+            from = at
+            inside = next
+            at += 2
+        } else if inside == '*' && c == '*' && next == '/' {
+            at += 2
+            out.push(' ')
+            from = at
+            inside = 0
+        } else if inside != 0 && (c == '\n' || (c == '\r' && next == '\n')) {
+            if at > from { out.push(' ') }
+            from = at
+            at += if c == '\n' { 1 } else { 2 }
+            if inside == '/' {
+                inside = 0
+            } else {
+                out.push_bytes(b[from..at])
+                from = at
+            }
+        } else {
+            at += 1
+        }
+    }
+    if inside == 0 && b.len() > from { out.push_bytes(b[from..]) }
+    out
+}
+
+/// Bytes and a place in them.
+priv struct Scan { b: Vec<u8>, at: u64 = 0 }
+
+/// `skipWhitespaces`: false at the end.
+priv fn Scan.skip(mut s: Scan) -> bool {
+    while s.at < s.b.len() && (s.b[s.at] == ' ' || s.b[s.at] == '\n' || s.b[s.at] == '\t' || s.b[s.at] == '\r') { s.at += 1 }
+    s.at < s.b.len()
+}
+
+/// Whether a name can have this byte.
+priv fn is_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }

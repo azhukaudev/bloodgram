@@ -1,0 +1,296 @@
+/// What the list looks like.
+namespace choose
+
+const WIDTH: f32 = 380.0
+const ROW: f32 = 44.0
+const FACE: f32 = 32.0
+const PAD: f32 = 8.0
+const SIGN: f32 = 18.0
+/// Rows that can be seen when the window has room for them.
+const ROWS: f32 = 7.0
+/// Everything in the panel but the chips and the rows, and some of the window around it.
+const REST: f32 = 220.0
+const CHIP: f32 = 24.0
+const CHIP_FACE: f32 = 18.0
+const GAP: f32 = 4.0
+const LINK: f32 = 32.0
+/// The comment grows up to this.
+const COMMENT: f32 = 90.0
+const COMMENT_LINE: f32 = 36.0
+/// A line to tick, and what is between it and the next thing.
+const TICK: f32 = 38.0
+/// So many lines of chips stay in sight, the rest scrolls.
+const CHIP_LINES: f32 = 2.0
+
+/// A row for the width of the list. `note` tells apart who has the same name.
+struct Shown { item: Item, words: str, more: str, host: u64, width: f32, name: parts.text.Short, note: parts.text.Short, is_refused: bool }
+struct Chip { item: Item, words: str, host: u64, name: parts.text.Short, x: f32 = 0.0, y: f32 = 0.0 }
+fn Chip.width(c: Chip) -> f32 { CHIP_FACE + GAP * 3.0 + c.name.laid.w + 14.0 + GAP }
+
+fn comment_id() -> ui.Id { panel().child("comment").child("in").child("field") }
+fn panel() -> ui.Id { ui.Id.root().child("window").child("choose").child("center").child("middle").child("panel").child("body") }
+
+fn List.word(b: List, d: data.Store, p: lng.Pack, x: Item) -> str {
+    match x {
+        .Kind(key) => match b.ask.kinds.find_index({ k => k.key == key }) { .Some(i) => b.ask.kinds[i].name.clone(), .None => "" },
+        // Among the members of a group one is a person like the others.
+        .Chat(peer) => if peer == d.me && b.ask.goal.group() is .Some(_) { d.name(peer).to_owned() } else { d.title(p, peer) },
+    }
+}
+
+pub fn settle(mut s: State, mut all: Vec<app.Account>, p: lng.Pack, windows: shell.State, host: u64, mut out: app.Out) needs { parts.text.Shaper } {
+    let here = out.at
+    for i in 0..s.boxes.len() {
+        let z = windows.size(s.boxes[i].at.win(), out)
+        out.at = s.boxes[i].at
+        s.boxes[i].s.settle(mut all[s.boxes[i].at.account].data, p, host, z, mut out)
+    }
+    out.at = here
+}
+fn List.settle(mut b: List, mut d: data.Store, p: lng.Pack, host: u64, window: ui.Size, mut out: app.Out) needs { parts.text.Shaper } {
+    b.sort_contacts(d, mut out)
+    b.find(d, p, out.date)
+    let width = std.num.min(WIDTH, window.w - 40.0)
+    b.settle_chips(d, p, host, width)
+    b.settle_folders(d, p, host)
+    let tabs = TABS + 14.0
+    // The rows take the place of the folders, so nothing jumps while the person types.
+    let (above, extra) = if !b.tabs.is_empty() { (tabs, 0.0f32) } else { (0.0f32, if b.has_folders(d) { tabs } else { 0.0 }) }
+    let chips = if b.chips.is_empty() { 0.0 } else { std.num.min(b.height, CHIP_LINES * (CHIP + GAP)) + 14.0 }
+    let below: f32 = 0.0
+    if b.has_comment() {
+        let can = b.ask.goal.hides_parts(d)
+        let ticks = (if can.names { TICK } else { 0.0 }) + if can.captions { TICK } else { 0.0 }
+        // In a low window the buttons stay in sight, and a long comment scrolls earlier.
+        b.comment.settle(host, width, std.num.clamp(window.h - REST - chips - above - ticks - 14.0 - ROW * 2.0, COMMENT_LINE, COMMENT))
+        below = b.comment.size.h + 14.0 + ticks
+    }
+    b.size = ui.Size { w: width, h: std.num.clamp(window.h - REST - chips - below - above, ROW * 2.0, ROW * ROWS + extra) }
+    if !b.is_asking() { b.want_members(mut d, mut out) } else if b.ask.goal.group() is .Some(_) && b.is_near_end() { b.ask_more(d, mut out) }
+    let old = std.mem.replace(mut b.shown, [])
+    let room = width - PAD * 3.0 - FACE - (if b.ask.many { SIGN + PAD } else { 0.0 }) - if b.has_letters() { LETTER + PAD } else { 0.0 }
+    let (first, end) = b.seen()
+    for i in first..end {
+        let item = b.rows[i].clone()
+        let words = b.word(d, p, item)
+        let (more, is_refused) = match item { .Chat(peer) => (b.note(d, p, peer, mut out), b.ask.goal.refuses(d, p, peer).is_some()), .Kind(_) => ("", false) }
+        if old.find_index({ x => x.item == item && x.words == words && x.more == more && x.host == host && x.width == width }) is .Some(k) {
+            if move old.try_remove(k) is .Some(x) {
+                x.is_refused = is_refused
+                b.shown.push(move x)
+            }
+            continue
+        }
+        let name = parts.text.short(host, parts.text.plain(words.replace("\n", " ")), 13.0, room)
+        b.shown.push(Shown { item: move item, name, note: parts.text.short(host, parts.text.plain(more), 11.5, room), words, more, host, width, is_refused })
+    }
+}
+/// The username of somebody whom the server found, and of a contact when they were here.
+fn List.note(b: List, d: data.Store, p: lng.Pack, peer: data.PeerId, mut out: app.Out) -> str {
+    let name = d.username(peer)
+    if !name.is_empty() && b.made.found.contains(peer) && !is_listed(d, peer) && !(b.is_contacts() && d.about(peer).is_contact) { return "@$name" }
+    if !b.is_contacts() { return "" }
+    out.ages(d.status_ages(p, peer, out.date))
+    d.presence(p, peer, out.date)
+}
+/// Puts the chips side by side, and where the line ends into the next.
+fn List.settle_chips(mut b: List, d: data.Store, p: lng.Pack, host: u64, width: f32) needs { parts.text.Shaper } {
+    b.height = 0.0
+    let old = std.mem.replace(mut b.chips, [])
+    if !b.ask.many { return }
+    let (x, y): (f32, f32) = (0.0, 0.0)
+    for item in b.ask.chosen {
+        let words = b.word(d, p, item)
+        let known = old.find_index({ c => c.item == item && c.words == words && c.host == host })
+        let chip = Chip { item: item.clone(), words: words.clone(), host, name: if known is .Some(k) { std.mem.replace(mut old[k].name, parts.text.Short {}) } else { parts.text.short(host, parts.text.plain(words.replace("\n", " ")), 11.5, 140.0) } }
+        let w = chip.width()
+        if x > 0.0 && x + w > width {
+            x = 0.0
+            y += CHIP + GAP
+        }
+        chip.x = x
+        chip.y = y
+        x += w + GAP
+        b.chips.push(move chip)
+    }
+    if !b.chips.is_empty() { b.height = y + CHIP }
+}
+fn List.top(b: List) -> f32 { std.num.min(b.scroll, std.num.max(b.rows.len().to_f32() * ROW - b.size.h, 0.0)) }
+/// The rows in sight.
+fn List.seen(b: List) -> (u64, u64) {
+    let first = (b.top() / ROW).to_u64()
+    (first, std.num.min(first + (b.size.h / ROW).to_u64() + 2, b.rows.len()))
+}
+fn List.is_waiting(b: List) -> bool { b.is_asking() && match b.answers.get_view(b.asked()) { .Some(a) => a.ticket != 0, .None => false } }
+
+/// Over the whole window, so `app.draw` calls it last.
+pub fn draw(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let .Some(i) = s.placed(at) else { return }
+    let b = s.boxes[i].s
+    let p = a.pack
+    let t = a.look.colors()
+    let theme = a.look.kit()
+    let title = if b.ask.title.is_empty() { b.ask.goal.title(p) } else { b.ask.title.clone() }
+    ui.kit.dialog(mut v, "choose", true, "", theme, .Choose(at, .Beside)) { mut v => v.col("body", ui.Box { gap: 14.0 }) { mut v =>
+        // The dialog has one for a press beside it and for Esc, and here they differ. The inner one counts.
+        v.key(.Escape, ui.Mods {}, .Choose(at, .Escaped))
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("title", title, .Fill, .Hug, v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }))
+            if b.ask.most is .Some(most) { if b.ask.many { v.text("count", "${b.count()} / $most", v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO) })) } }
+            b.draw_order(a, at, mut v)
+        }
+        if !b.ask.about.is_empty() { v.text_box("about", b.ask.about, .Fill, .Hug, v.style(ui.Style { color: .Some(t.text) })) }
+        if !b.chips.is_empty() { draw_chips(b, a, at, mut v, mut seen) }
+        let look = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, focus_for: v.scope_id().child("query"), bg: .Some(t.bg), border_w: 1.0, border: .Some(t.border) })
+        v.field("query", lng.participant_filter.now(p), b.query, ui.FieldSpec { style: look }) { move x => .Choose(at, .Typed { text: move x }) }
+        v.on_key(.Escape, ui.Mods {}, .Choose(at, .Escaped))
+        for (key, step) in chatlist.STEPS { if step != .Home && step != .End { v.on_key(key, ui.Mods {}, .Choose(at, .Stepped { step, height: b.size.h })) } }
+        v.on_key(.Enter, ui.Mods {}, .Choose(at, .Entered { has_cmd: false }))
+        v.on_key(.Enter, ui.Mods { cmd: true }, .Choose(at, .Entered { has_cmd: true }))
+        // The field has nothing to take away.
+        if b.query.is_empty() && b.ask.many && !b.ask.chosen.is_empty() { v.on_key(.Backspace, ui.Mods {}, .Choose(at, .Removed(b.ask.chosen[b.ask.chosen.len() - 1].clone()))) }
+        if !b.tabs.is_empty() {
+            for is_back in [false, true] { v.key(.Tab, ui.Mods { ctrl: true, shift: is_back }, .Choose(at, .Turned { is_back })) }
+            draw_folders(b, a, at, mut v, mut seen)
+        }
+        draw_rows(b, a, at, mut v, mut seen)
+        if b.has_comment() { draw_comment(b, a, at, mut v, mut seen) }
+        let cancel = (if b.ask.goal is .Contacts || (b.ask.goal is .Link { .. } && !b.ask.many) { lng.close } else if b.ask.goal is .Link { .. } || (b.ask.goal is .Add { is_new, .. } && is_new) { lng.create_group_skip } else { lng.cancel }).now(p)
+        let done = if b.ask.goal.done_word(b.count(), p) is .Some(word) { word } else if b.ask.goal.sends() { lng.send_button.now(p).to_owned() } else if b.ask.done.is_empty() { lng.settings_save.now(p).to_owned() } else { b.ask.done.clone() }
+        let address: Option<Address> = if b.ask.chosen.is_empty() { b.ask.goal.address(a.data(at)) } else { .None }
+        let left: Vec<str> = []
+        // Also while nothing is awaited, or the buttons would jump when the ring comes.
+        if b.is_asking() { left.push("") }
+        if b.ask.goal.sends() && !b.ask.many { left.push(lng.context_select_msg.now(p).to_owned()) }
+        if b.ask.goal is .Contacts { left.push(lng.profile_add_contact.now(p).to_owned()) }
+        let right: Vec<str> = []
+        if b.has_comment() { right.push("") }
+        if address.is_some() { right.push("") }
+        right.push(cancel.to_owned())
+        if b.ask.many { right.push(done.clone()) }
+        app.answers(left, right, mut v, { mut v =>
+            if b.is_waiting() { ui.kit.spinner(mut v, "wait", 16.0, t.muted) }
+            if b.ask.goal.sends() && !b.ask.many { ui.kit.button(mut v, "many", lng.context_select_msg.now(p), ui.kit.ButtonStyle { kind: .Ghost }, theme, .Choose(at, .Many)) }
+            if b.ask.goal is .Contacts { ui.kit.button(mut v, "add", lng.profile_add_contact.now(p), ui.kit.ButtonStyle { kind: .Ghost }, theme, .Contacts(at, .Add {})) }
+        }) { mut v =>
+            if b.has_comment() { ui.kit.icon_button(mut v, "quiet", (if b.quiet { lng.shortcuts_just_send } else { lng.send_silent_message }).now(p), if b.quiet { "bell.slash.fill" } else { "bell" }, .Md, if b.quiet { .Secondary } else { .Ghost }, theme, .Choose(at, .Hush)) }
+            if address is .Some(x) {
+                // `ui.kit.icon_button` does not tell that Cmd is held.
+                v.row("copy", ui.Box { w: .Fixed(LINK), h: .Fixed(LINK), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(t.border) }) }) { mut v =>
+                    v.on_click(.Choose(at, .CopyLink { is_private: false }))
+                    v.describe_label(lng.share_copy_link.now(p))
+                    v.icon("s", "link", ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { weight: 1, pt_size: 13.0, tint: .Color { color: t.text } })
+                }
+                if x is .Post { .. } { v.on_input_masked(ui.InputMask.of(.Down)) { move e => match e.kind { .Down { button: .Left, .. } => if e.mods.cmd { .Send(.Choose(at, .CopyLink { is_private: true })) } else { .Pass }, _ => .Pass } } }
+            }
+            ui.kit.button(mut v, "cancel", cancel, ui.kit.ButtonStyle {}, theme, .Choose(at, .Closed))
+            if b.ask.many { ui.kit.button(mut v, "done", done, ui.kit.ButtonStyle { kind: .Primary }, theme, .Choose(at, .Done)) }
+        }
+    } }
+    b.draw_menu(a, at, mut v)
+}
+
+fn draw_comment(b: List, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let p = a.pack
+    let (t, kit) = (a.look.colors(), a.look.kit())
+    let can = b.ask.goal.hides_parts(a.data(at))
+    if can.names { ui.kit.checkbox(mut v, "names", lng.forward_action_hide_senders.now(p), if b.how == .Named { .Unchecked } else { .Checked }, .Choose(at, .Hide(if b.how == .Named { .Nameless } else { .Named })), kit) }
+    // Without captions there are no names either.
+    if can.captions { ui.kit.checkbox(mut v, "captions", lng.forward_action_hide_captions.now(p), if b.how == .Bare { .Checked } else { .Unchecked }, .Choose(at, .Hide(if b.how == .Bare { .Nameless } else { .Bare })), kit) }
+    v.stack("comment", ui.Box { w: .Fixed(b.comment.size.w), h: .Fixed(b.comment.size.h), style: v.style(ui.Style { bg: .Some(t.bg), radius: 6.0, border_w: 1.0, border: .Some(t.border) }) }) { mut v =>
+        seen.within(v)
+        v.scope("in", { move m: parts.writing.Msg => app.Msg.Choose(at, .Comment(move m)) }) { mut v =>
+            parts.writing.draw(b.comment, parts.writing.Colors { ink: a.look.ink(), hint: t.muted, caret: t.text }, lng.photos_comment.now(p), mut v, { spot, mut v =>
+                transfer.in_field(a, at, spot, mut v, mut seen)
+            })
+        }
+    }
+}
+
+fn draw_rows(b: List, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let p = a.pack
+    let t = a.look.colors()
+    let n = b.rows.len()
+    if n == 0 {
+        return v.col("rows", ui.Box { h: .Fixed(b.size.h), align: .Center, justify: .Center }) { mut v =>
+            // Not before the server has answered.
+            let is_early = b.is_asking() && !b.answers.contains(b.asked()) || b.is_waiting()
+            if !is_early { v.text("none", if b.ask.goal.group() is .Some(_) || (b.is_contacts() && !a.data(at).contacts.is_loaded) { (if b.words.is_empty() { lng.contacts_loading } else { lng.blocked_list_not_found }).now(p) } else if b.ask.from == .Chats { lng.bot_chats_not_found.now(p) } else if b.words.is_empty() { lng.contacts_not_found.now(p) } else { lng.blocked_list_not_found.now(p) }, v.style(ui.Style { color: .Some(t.muted) })) }
+        }
+    }
+    let top = b.top()
+    let most = std.num.max(n.to_f32() * ROW - b.size.h, 0.0)
+    let (first, end) = b.seen()
+    let pad = ui.Insets.xy(PAD, 0.0)
+    let plain = v.style(ui.Style { pad, radius: 6.0, hover_bg: if b.marked is .None { .Some(t.border) } else { .None } })
+    let marked = v.style(ui.Style { pad, radius: 6.0, bg: .Some(t.border) })
+    v.list("rows", ui.Box { h: .Fixed(b.size.h) }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW - top, sticky: .None, count: n }) { mut v =>
+        seen.within(v)
+        for i in first..end {
+            let item = b.rows[i]
+            let .Some(k) = b.shown.find_index({ x => x.item == item }) else { continue }
+            let x = b.shown[k]
+            let is_chosen = b.ask.chosen.contains(item)
+            let ink = parts.text.Ink { text: if x.is_refused && !is_chosen { t.subtle } else { t.text }, ..a.look.ink() }
+            v.col(item.name(), ui.Box { h: .Fixed(ROW) }) { mut v =>
+                v.row("row", ui.Box { h: .Fill, gap: PAD, align: .Center, style: if b.marked == .Some(item.clone()) { marked } else { plain } }) { mut v =>
+                    v.on_click(.Choose(at, .Pressed(item.clone())))
+                    v.describe_label(if x.more.is_empty() { x.words.clone() } else { "${x.words}, ${x.more}" })
+                    v.on_right_click(.Choose(at, .Marked(item.clone())))
+                    if b.has_letters() { v.text_box("letter", b.letter(a.data(at), i), .Fixed(LETTER), .Hug, v.style(ui.Style { color: .Some(t.muted), text_align: .Some(.Center), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })) }
+                    draw_face(b, item, a, at, FACE, mut v, mut seen)
+                    v.col("text", ui.Box { gap: 1.0 }) { mut v =>
+                        x.name.draw(mut v, "name", ink)
+                        if !x.more.is_empty() { x.note.draw(mut v, "note", parts.text.Ink { text: if is_here(b, a, at, item) { parts.text.readable(t.accent, t.surface, t.text) } else { t.muted }, ..ink }) }
+                    }
+                    if b.ask.many { v.icon("mark", if is_chosen { "checkmark.circle.fill" } else { "circle" }, ui.Size { w: SIGN, h: SIGN }, ui.IconSpec { weight: 1, pt_size: 15.0, tint: .Color { color: if is_chosen { t.accent } else { t.subtle } } }) }
+                }
+                v.on_input_masked(ui.InputMask.of(.Move)) { move _e => if b.marked is .None { .Pass } else { .Send(.Choose(at, .Pointed)) } }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind {
+        .Wheel { dy, .. } => .Send(.Choose(at, .Scrolled { by: std.num.clamp(top + dy, 0.0, most) - b.scroll })),
+        _ => .Pass,
+    } }
+}
+/// A key that stays when the rows change.
+fn Item.name(x: Item) -> str { match x { .Kind(key) => "k$key", .Chat(peer) => "c${peer.raw}" } }
+
+fn draw_face(b: List, x: Item, a: app.State, at: app.At, side: f32, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let symbol = match x {
+        .Chat(peer) => return if peer == a.data(at).me && b.ask.goal.group() is .None { saved(side, mut v) } else { transfer.face(a, at, peer, "face", side, mut v, mut seen) },
+        .Kind(key) => match b.ask.kinds.find_index({ k => k.key == key }) { .Some(i) => b.ask.kinds[i].symbol.clone(), .None => "" },
+    }
+    signed(symbol, side, mut v)
+}
+/// The face of Saved Messages.
+pub fn saved(side: f32, mut v: ui.View<app.Msg>) { signed("bookmark.fill", side, mut v) }
+fn signed(symbol: str, side: f32, mut v: ui.View<app.Msg>) {
+    let circle = v.style(ui.Style { corners: .Circle, bg: .Some(parts.pictures.avatar_color(5)) })
+    v.row("face", ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: circle }) { mut v =>
+        v.icon("s", symbol, ui.Size { w: side * 0.5, h: side * 0.5 }, ui.IconSpec { weight: 1, pt_size: side * 0.42, tint: .Color { color: ui.Color.srgb(255, 255, 255, 1.0) } })
+    }
+}
+
+fn draw_chips(b: List, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let t = a.look.colors()
+    let pill = v.style(ui.Style { corners: .Capsule, bg: .Some(t.border), hover_bg: .Some(t.subtle), pad: ui.Insets { left: 3.0, top: 0.0, right: 8.0, bottom: 0.0 } })
+    v.scroll("chips", ui.Box { h: .Fixed(std.num.min(b.height, CHIP_LINES * (CHIP + GAP))) }) { mut v =>
+        seen.within(v)
+        v.stack("all", ui.Box.fixed(b.size.w, b.height)) { mut v =>
+            for c in b.chips {
+                v.col(c.item.name(), ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: c.x, top: c.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.row("chip", ui.Box { w: .Fixed(c.width()), h: .Fixed(CHIP), gap: GAP, align: .Center, style: pill }) { mut v =>
+                        v.on_click(.Choose(at, .Removed(c.item.clone())))
+                        draw_face(b, c.item, a, at, CHIP_FACE, mut v, mut seen)
+                        c.name.draw(mut v, "name", a.look.ink())
+                        v.space()
+                        v.icon("x", "xmark", ui.Size { w: 10.0, h: 10.0 }, ui.IconSpec { weight: 1, pt_size: 8.0, tint: .Color { color: t.muted } })
+                        v.describe_label(c.words)
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,95 @@
+/// mtproto/proxy_check.cpp: whether a proxy works, and how long it takes. A check connects to the main data centre through
+/// the proxy as a session would, and stops there. `Sessions.check_proxy` starts one, and `Event.ProxyChecked` is its end.
+namespace mtp
+
+/// `NotTested`: there is no way to try, such as no page for a proxy of type "Web".
+@derive(Copy, Eq)
+pub enum CheckResult { NotTested, Unavailable, Available { ping: i64 } }
+
+/// `Instance::Fields::kDefaultMainDc`
+const DEFAULT_MAIN_DC: i32 = 2
+
+/// Where a check tries to connect. An MTProto proxy finds the way itself.
+fn check_targets(options: DcOptions, main_dc: i32, proxy: ProxyData, try_ipv6: bool) -> Vec<Target> {
+    let r = Vec.new<Target>()
+    if !proxy.valid() { return r }
+    let dc = if main_dc == 0 { DEFAULT_MAIN_DC } else { main_dc }
+    if proxy.is_mtproto() { return [Target { protocol: .Tcp, ip: ascii_text(proxy.host), port: proxy.port.to_i32(), secret: proxy.secret(), dc_id: dc.to_i16(), check_for_key: false }] }
+    let protocol: Protocol = if proxy.kind == .Http { .Http } else { .Tcp }
+    let routes = options.lookup(dc, .Regular, true)
+    for ipv6 in [false, true] {
+        if ipv6 && !try_ipv6 { continue }
+        let .Some(i) = routes.find_index({ x => x.ipv6 == ipv6 && x.protocol == protocol }) else { continue }
+        let e = routes[i].endpoint.clone()
+        r.push(Target { protocol, ip: e.ip, port: e.port, secret: e.secret, dc_id: dc.to_i16(), check_for_key: false })
+    }
+    r
+}
+
+/// A check on its thread. It has a number like a worker, and its connections are links of that number.
+struct Probe { worker: u64, links: Vec<u64>, timer: Timer = Timer {} }
+
+/// True if it was the last one.
+fn Probe.lost(mut p: Probe, link: u64) -> bool {
+    p.links.retain({ x => x != link })
+    p.links.is_empty()
+}
+
+/// `StartProxyCheck`: the number of the check. Without a `timeout` in milliseconds it takes as long as the system tries.
+pub fn Office.check_proxy(mut o: Office, proxy: ProxyData, try_ipv6: bool, timeout: i64, mut h: Hub) -> u64 {
+    o.last_worker += 1
+    let id = o.last_worker
+    o.checks.push(id)
+    let to = check_targets(h.net.options, o.main_dc, proxy, try_ipv6)
+    if to.is_empty() {
+        h.net.posts.push(.ProxyChecked { id, result: .NotTested })
+        return id
+    }
+    // No session has this number.
+    let _ = h.homes.insert(id, Home { place: OTHER_PLACE, session: 0 })
+    h.net.posts.push(.Work { dc: 0, worker: id, job: .Check { proxy: proxy.clone(), to: move to, timeout } })
+    id
+}
+
+/// Nobody wants to know any more: no event comes.
+pub fn Office.cancel_check(mut o: Office, id: u64, mut h: Hub) { if o.forget_check(id) { h.net.posts.push(.Work { dc: 0, worker: id, job: .Finish }) } }
+
+/// False if it was canceled.
+fn Office.forget_check(mut o: Office, id: u64) -> bool {
+    let .Some(i) = o.checks.find_index({ x => x == id }) else { return false }
+    let _ = o.checks.try_remove(i)
+    true
+}
+
+fn Crew.probe(c: Crew, worker: u64) -> Option<u64> { c.probes.find_index({ x => x.worker == worker }) }
+
+fn Crew.start_probe(mut c: Crew, worker: u64, proxy: ProxyData, to: [Target], timeout: i64)
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    let p = Probe { worker, links: [] }
+    for i in 0..to.len() { p.links.push(i + 1) }
+    if timeout > 0 { p.timer.once(timeout) }
+    c.probes.push(move p)
+    for i in 0..to.len() { c.open_link(worker, i + 1, to[i], proxy) }
+}
+
+/// `ProxyChecker::finish`
+fn Crew.end_probe(mut c: Crew, worker: u64, result: CheckResult) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, MainThread } {
+    if !c.drop_probe(worker) { return }
+    Shared.with_mutex(c.hub, { mut h => h.forget_worker(worker) })
+    c.post(.ProxyChecked { id: worker, result })
+}
+
+/// False if there is none.
+fn Crew.drop_probe(mut c: Crew, worker: u64) -> bool needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, MainThread } {
+    let .Some(k) = c.probe(worker) else { return false }
+    let .Some(p) = c.probes.try_remove(k) else { return false }
+    for link in p.links { c.close_link(worker, link) }
+    true
+}
+
+/// A connection of a check failed.
+fn Crew.probe_lost(mut c: Crew, k: u64, link: u64) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, MainThread } {
+    let worker = c.probes[k].worker
+    c.close_link(worker, link)
+    if c.probes[k].lost(link) { c.end_probe(worker, .Unavailable) }
+}

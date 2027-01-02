@@ -1,0 +1,368 @@
+/// Signs that people type to style a text: `**bold**`, a line that begins with `> `. A text keeps them until it is sent.
+namespace parts.text
+
+/// What `getTextWithAppliedMarkdown` makes of a text that is sent: the signs go and marks take their place. `was` is the
+/// text before, when a message is edited: if that had lines with `> `, such lines stay as they are.
+pub fn typed(t: Rich, was: str = "") -> Rich {
+    let runs = runs(t)
+    let out = signs_applied(t, runs)
+    if can_quote(t.text, runs) && !has_quote_sign(was) { quote_lines(mut out) }
+    out
+}
+
+/// A sign goes around a text. Before the first one and after the last one stands nothing, a separator or a character of
+/// `beside`. Inside, no character of `apart` stands next to it.
+priv struct Sign { text: str, kind: Kind, beside: str, apart: str }
+
+// Of two signs at one place the first in this list counts.
+priv const SIGNS: [Sign; 6] = [
+    Sign { text: "**", kind: .Bold, beside: "`~/", apart: "*" }
+    Sign { text: "__", kind: .Italic, beside: "`*~/", apart: "_" }
+    Sign { text: "~~", kind: .Strike, beside: "`*~/", apart: "~" }
+    Sign { text: "`", kind: .Code, beside: "*~/", apart: "`\n\r" }
+    Sign { text: "```", kind: .Pre, beside: "*~/", apart: "`" }
+    Sign { text: "||", kind: .Spoiler, beside: "|*~/", apart: "|" }
+]
+priv const NONE: u64 = std.u64.MAX
+
+/// `Separators`
+priv fn separates(c: u32) -> bool {
+    if c < 0x80 { return has(" \u{10}\n\r\t.,:;<>|'\"[]{}!?%^()-+=", c) }
+    match c {
+        0xab | 0xbb | 0x2018 | 0x2019 | 0x201c | 0x201d | 0x2026 | 0x2028 | 0x2029 => true
+        _ => false
+    }
+}
+
+/// Whether an ASCII character is one of `list`.
+priv fn has(list: str, c: u32) -> bool {
+    for i in 0..list.len() { if list.byte(i).to_u32() == c { return true } }
+    false
+}
+
+/// Whether the sign at `at` can open or close a text. Only the run `lo..hi` counts, not what is around it.
+priv fn Sign.fits(s: Sign, text: str, lo: u64, hi: u64, at: u64, opens: bool) -> bool {
+    if at > lo {
+        let c = std.text.decode_char(text, text.floor_char_boundary(at - 1)).c
+        if s.kind == .Pre && c != '\n' && c != '\r' { return false }
+        if opens && !s.outside(c) || !opens && has(s.apart, c) { return false }
+    }
+    let end = at + s.text.len()
+    if end < hi {
+        let c = std.text.decode_char(text, end).c
+        // The original lets anything follow a text that is struck through.
+        if opens && has(s.apart, c) || !opens && s.kind != .Strike && !s.outside(c) { return false }
+    }
+    true
+}
+
+priv fn Sign.outside(s: Sign, c: u32) -> bool { separates(c) || has(s.beside, c) }
+
+/// `TagSearchItem`: where a sign stands next in a run.
+@derive(Copy)
+priv struct Next { at: u64 = NONE, from: u64 = 0, found: bool = false, opens: bool = false, closes: bool = false }
+
+priv fn Next.skip(mut n: Next, to: u64) {
+    if n.found && n.at < to { n.found = false }
+    n.from = std.num.max(n.from, to)
+}
+
+priv fn Next.find(mut n: Next, s: Sign, text: str, lo: u64, hi: u64, opens: bool) -> u64 {
+    if n.found {
+        if n.at == NONE || (if opens { n.opens } else { n.closes }) { return n.at }
+        if s.fits(text, lo, hi, n.at, opens) {
+            if opens { n.opens = true } else { n.closes = true }
+            return n.at
+        }
+    }
+    n.found = true
+    n.opens = opens
+    n.closes = !opens
+    loop {
+        n.at = place(text, s.text, n.from, hi)
+        if n.at == NONE { break }
+        n.from = n.at + s.text.len()
+        if s.fits(text, lo, hi, n.at, opens) { break }
+    }
+    n.at
+}
+
+/// Compares bytes, as `from` can lie inside a character.
+priv fn place(text: str, what: str, from: u64, hi: u64) -> u64 {
+    loop (i: u64 = from) {
+        if i + what.len() > hi { break NONE }
+        let same = true
+        for k in 0..what.len() {
+            if text.byte(i + k) != what.byte(k) { same = false; break }
+        }
+        if same { break i }
+        continue(i + 1)
+    }
+}
+
+priv fn line_end(text: str, from: u64, hi: u64) -> u64 {
+    for i in from..hi { if text.byte(i) == '\n' || text.byte(i) == '\r' { return i } }
+    NONE
+}
+
+/// Two signs and what is between them. `to` is `NONE` while there is no second one.
+@derive(Copy)
+priv struct Pair { sign: u64, from: u64, to: u64 = NONE }
+
+/// `MarkdownTagAccumulator`
+priv struct Pairs { all: Vec<Pair> = [], open: Vec<u64> = [] }
+
+priv fn Pairs.feed(mut p: Pairs, text: str, lo: u64, hi: u64) {
+    let next: [Next; 6] = [Next { from: lo }; 6]
+    let tried: u64 = 0
+    loop {
+        while tried < p.open.len() {
+            let i = p.open[tried]
+            let k = p.all[i].sign
+            let n = SIGNS[k].text.len()
+            next[k].skip(p.all[i].from + n + 1)
+            let at = next[k].find(SIGNS[k], text, lo, hi, false)
+            if SIGNS[k].kind == .Code && line_end(text, std.num.max(lo, p.all[i].from + 1), hi) < at {
+                // Code stays in its line. The sign that was found counts as seen, also when it stands in a later line.
+                p.open.remove(tried) ?? return
+                continue
+            }
+            if at == NONE { tried += 1; continue }
+            p.all[i].to = at + n
+            next[k].skip(at + n)
+            p.open.remove(tried) ?? return
+        }
+        let first: u64 = NONE
+        let sign: u64 = 0
+        for k in 0..SIGNS.len() {
+            let at = next[k].find(SIGNS[k], text, lo, hi, true)
+            if at < first { first = at; sign = k }
+        }
+        if first == NONE { return }
+        p.open.push(p.all.len())
+        p.all.push(Pair { sign, from: first })
+    }
+}
+
+/// The original looks for signs in each run of its document by itself: between emoji and changes of style. A pair can
+/// go over emoji, but not over a styled text.
+@derive(Copy)
+priv struct Stretch { from: u64, to: u64, styled: bool }
+
+priv fn runs(t: Rich) -> Vec<Stretch> {
+    let styled: Vec<Stretch> = []
+    for m in t.marks {
+        let last = styled.len()
+        if last > 0 && m.from <= styled[last - 1].to {
+            styled[last - 1].to = std.num.max(styled[last - 1].to, m.to)
+        } else {
+            styled.push(Stretch { from: m.from, to: m.to, styled: true })
+        }
+    }
+    let out: Vec<Stretch> = []
+    let at: u64 = 0
+    let next: u64 = 0
+    let emoji = emoji.find_all(t.text)
+    for i in 0..=styled.len() {
+        let s = if i < styled.len() { styled[i] } else { Stretch { from: t.text.len(), to: t.text.len(), styled: true } }
+        while next < emoji.len() && emoji[next].from < s.from {
+            if emoji[next].from > at { out.push(Stretch { from: at, to: emoji[next].from, styled: false }) }
+            at = std.num.max(at, emoji[next].to)
+            next += 1
+        }
+        if s.from > at { out.push(Stretch { from: at, to: s.from, styled: false }) }
+        if s.to > s.from { out.push(s) }
+        at = s.to
+        while next < emoji.len() && emoji[next].from < at { next += 1 }
+    }
+    out
+}
+
+/// `applyMarkdownTags`
+priv fn signs_applied(t: Rich, runs: [Stretch]) -> Rich {
+    let out = t.clone()
+    let pairs = Pairs {}
+    for r in runs {
+        if r.styled { pairs.open.clear() } else { pairs.feed(t.text, r.from, r.to) }
+    }
+    if pairs.all.is_empty() { return out }
+    let links = parse.links(t.text, parse.Find { hashtags: false, mentions: false, commands: false })
+    let next_link: u64 = 0
+    let gone: Vec<tl.Span> = []
+    let done: u64 = 0
+    for p in pairs.all {
+        // Pairs inside of another one stay as they were typed.
+        if p.to == NONE || p.from < done { continue }
+        // Signs that belong to an address, as in "http://test.com/__a__/b", are none. Only the first address counts here.
+        while next_link < links.len() && links[next_link].hi <= p.from { next_link += 1 }
+        if next_link < links.len() {
+            let l = links[next_link]
+            if l.lo < p.to && (l.hi > p.to || l.lo < p.from) { continue }
+        }
+        let s = SIGNS[p.sign]
+        let from = p.from + s.text.len()
+        let to = p.to - s.text.len()
+        let data = ""
+        if s.kind == .Pre {
+            data = language_line(t.text[from..to])
+            if !data.is_empty() {
+                from += data.len() + 1
+            } else if t.text.byte(from) == '\n' && (p.from == 0 || line_begins(t.text, p.from, gone)) {
+                from += 1
+            }
+            if from < to && t.text.byte(to - 1) == '\n' && (p.to == t.text.len() || t.text.byte(p.to) == '\n') { to -= 1 }
+        }
+        gone.push(tl.Span { from: p.from, to: from })
+        gone.push(tl.Span { from: to, to: p.to })
+        if from < to { out.marks.push(Mark { from, to, kind: s.kind, data }) }
+        done = p.to
+    }
+    out.drop(gone)
+    out
+}
+
+/// Whether what is left of the text before `at` is empty or ends with a line.
+priv fn line_begins(text: str, at: u64, gone: [tl.Span]) -> bool {
+    let end = at
+    let i = gone.len()
+    while i > 0 && gone[i - 1].to == end {
+        end = gone[i - 1].from
+        i -= 1
+    }
+    end == 0 || text.byte(end - 1) == '\n'
+}
+
+/// `ReadPreLanguageName`: the first line of a block of code, when it can be the name of a language.
+priv fn language_line(code: str) -> str {
+    for i in 0..code.len() {
+        match code.byte(i) {
+            '\n' | '\r' => return std.text.ascii_lower_str(code[0..i].clone())
+            '+' | '-' => {}
+            c => if !std.text.is_ascii_alnum(c) { return "" }
+        }
+    }
+    ""
+}
+
+/// Cuts these stretches out. They are sorted and do not touch each other's insides.
+priv fn Rich.drop(mut t: Rich, gone: [tl.Span]) {
+    if gone.is_empty() { return }
+    let text = std.text.with_capacity(t.text.len())
+    // Where each byte of the old text is in the new one.
+    let at = Vec.with_capacity<u64>(t.text.len() + 1)
+    let done: u64 = 0
+    for i in 0..=gone.len() {
+        let g = if i < gone.len() { gone[i] } else { tl.Span { from: t.text.len(), to: t.text.len() } }
+        for k in done..g.from { at.push(text.len() + k - done) }
+        let kept: view str = t.text[done..g.from]
+        text.push(kept)
+        for _ in g.from..g.to { at.push(text.len()) }
+        done = g.to
+    }
+    at.push(text.len())
+    t.text = move text
+    let marks = [Mark { from: at[m.from], to: at[m.to], kind: m.kind, data: m.data.clone() } for m in t.marks]
+    t.marks = joined([m.clone() for m in marks if m.from < m.to])
+}
+
+/// `_hasQuoteCandidate`: a line that begins with `> ` only because the signs before it are gone is not enough.
+priv fn can_quote(text: str, runs: [Stretch]) -> bool {
+    for r in runs {
+        let from = r.from
+        loop {
+            let at = if from < r.to && text.byte(from) == '\\' { from + 1 } else { from }
+            if at < r.to && text.byte(at) == '>' && (at + 1 == r.to || text.byte(at + 1) == ' ') { return true }
+            let end = line_end(text, from, r.to)
+            if end == NONE { break }
+            from = end + 1
+        }
+    }
+    false
+}
+
+/// `HasQuotePrefix`
+priv fn has_quote_sign(text: str) -> bool {
+    for line in text.split("\n") {
+        if line.starts_with("> ") || line.starts_with("\\> ") { return true }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct Row { from: u64, to: u64, escaped: bool }
+
+/// `ApplyMarkdownBlockquotes`: lines with `> ` become quotes, and `\> ` is how to write such a line.
+priv fn quote_lines(mut t: Rich) {
+    let lines: Vec<Row> = []
+    // Quotes do not end with empty lines, so these wait for one that is not empty.
+    let sure: u64 = 0
+    let from: u64 = 0
+    while from < t.text.len() {
+        let to = t.text.find_from("\n", from) catch { NotFound => t.text.len() }
+        let line = Row { from, to, escaped: t.text[from..to].starts_with("\\> ") }
+        from = to + 1
+        let s: view str = t.text[line.from..line.to]
+        if !line.escaped && s != ">" && !s.starts_with("> ") { continue }
+        let last = lines.len()
+        let goes_on = !line.escaped && last > 0 && !lines[last - 1].escaped && lines[last - 1].to + 1 == line.from
+        if !goes_on { lines.truncate(sure) }
+        if !t.allows(line, goes_on) { continue }
+        let empty = !line.escaped && blank(s[1..s.len()])
+        if !empty || goes_on {
+            lines.push(line)
+            if !empty { sure = lines.len() }
+        }
+    }
+    lines.truncate(sure)
+    if lines.is_empty() { return }
+
+    let gone: Vec<tl.Span> = []
+    let quotes: Vec<Mark> = []
+    let end: Option<u64> = .None
+    for l in lines {
+        let start = l.from + if l.escaped { 1 } else { std.num.min(2, l.to - l.from) }
+        gone.push(tl.Span { from: l.from, to: start })
+        if l.escaped { end = .None; continue }
+        if end is .Some(e) && e + 1 == l.from {
+            quotes[quotes.len() - 1].to = l.to
+        } else {
+            quotes.push(Mark { from: start, to: l.to, kind: .Quote { folded: false } })
+        }
+        end = .Some(l.to)
+    }
+    for q in quotes { t.marks.push(q.clone()) }
+    t.drop(gone)
+}
+
+/// `AllowsPrefix`: a sign that has a style of its own is a text, unless the style comes from the line before and goes on.
+priv fn Rich.allows(t: Rich, l: Row, goes_on: bool) -> bool {
+    let end = std.num.min(l.to, l.from + if l.escaped { 3 } else { 2 })
+    let styled = false
+    for m in t.marks {
+        if m.from >= l.to || m.to <= l.from { continue }
+        if m.kind is .Pre | .Quote { .. } { return false }
+        if m.from >= end { continue }
+        if !goes_on || !(m.kind is .Bold | .Italic | .Underline | .Strike | .Spoiler) { return false }
+        styled = true
+    }
+    if !styled { return true }
+    for m in t.marks {
+        if (m.from >= l.from && m.from <= end) || (m.to >= l.from && m.to <= end) { return false }
+    }
+    true
+}
+
+fn blank(s: str) -> bool {
+    loop (i: u64 = 0) {
+        if i >= s.len() { break true }
+        let c = std.text.decode_char(s, i)
+        if !is_space(c.c) { break false }
+        continue(i + c.len)
+    }
+}
+
+/// `QChar::isSpace`
+fn is_space(c: u32) -> bool {
+    c == 0x20 || (c >= 9 && c <= 13) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}

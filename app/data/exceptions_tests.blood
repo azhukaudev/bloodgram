@@ -1,0 +1,83 @@
+namespace data
+
+fn differing(k: NotifyKind, d: app.Drive) -> Vec<u64> { let all = [p.raw for p in d.s.accounts[0].data.exceptions(k)]; all.sort(); all }
+/// The answer about one kind: these people are muted until then.
+fn except(ids: Vec<i64>, until: i32) -> tl.Updates {
+    .Updates(tl.d.Updates { updates: [mute(one(id), .Some(until)) for id in ids], users: [app.fake.user(id, "Person $id") for id in ids], chats: [], date: 1_700_002_000, seq: 0 })
+}
+
+test "the exceptions come from the server, once, and go one by one or all together" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    act(mut d) { mut s, mut out => s.look_notices(mut out) }
+    assert d.answer { q: tl.rpc.account.GetNotifyExceptions =>
+        assert q.peer.get() is .Some(x) && x is .InputNotifyUsers && !q.is_compare_sound() && !q.is_compare_stories()
+        // Two of them are not in the list of chats.
+        except([2, 40, 41], std.i32.MAX)
+    }
+    assert d.answer { q: tl.rpc.account.GetNotifyExceptions => assert q.peer.get() is .Some(x) && x is .InputNotifyChats; except([], 0) }
+    assert d.refuse<tl.rpc.account.GetNotifyExceptions>(400, "X")
+    assert differing(.Users, d) == [2, 40, 41] && differing(.Groups, d).is_empty() && is_muted(d, 40)
+    // Only the one that was refused is asked for again.
+    act(mut d) { mut s, mut out => s.look_notices(mut out) }
+    assert d.answer { q: tl.rpc.account.GetNotifyExceptions => assert q.peer.get() is .Some(x) && x is .InputNotifyBroadcasts; except([], 0) }
+    assert d.asked<tl.rpc.account.GetNotifyExceptions>().is_none()
+    // An own sound alone does not make one.
+    act(mut d) { mut s, mut out => s.set_sound(Room.whole(PeerId.user(3)), false, mut out) }
+    assert differing(.Users, d) == [2, 40, 41]
+    d.wait(1000)
+    assert d.answer { _q: tl.rpc.account.UpdateNotifySettings => true }
+
+    act(mut d) { mut s, mut out => s.drop_exception(PeerId.user(40), mut out) }
+    assert differing(.Users, d) == [2, 41] && !is_muted(d, 40)
+    d.wait(1000)
+    assert d.answer { q: tl.rpc.account.UpdateNotifySettings =>
+        assert q.peer is .InputNotifyPeer(p) && p.peer is .InputPeerUser(u) && u.user_id == 40
+        assert q.settings.mute_until is .None && q.settings.silent is .None && q.settings.show_previews is .None && q.settings.sound.get() is .None
+        true
+    }
+    act(mut d) { mut s, mut out => s.clear_exceptions(.Users, mut out) }
+    assert differing(.Users, d).is_empty() && !is_muted(d, 2) && !is_muted(d, 41)
+    d.wait(1000)
+    for _ in 0..2 { assert d.answer { q: tl.rpc.account.UpdateNotifySettings => assert q.settings.mute_until is .None; true } }
+    assert d.asked<tl.rpc.account.UpdateNotifySettings>().is_none()
+} }
+
+test "a whole kind is muted and loses its sound, and the server hears of it once" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    hear(mut d, .UpdateNotifySettings(tl.d.UpdateNotifySettings { peer: .NotifyUsers, notify_settings: tl.PeerNotifySettings { show_previews: .Some(true), mute_until: .Some(0), other_sound: tl.Opt.of(tl.NotificationSound.NotificationSoundRingtone(tl.d.NotificationSoundRingtone { id: 7 })) } }))
+    act(mut d) { mut s, mut out => s.mute(PeerId.user(2), .Off, mut out) }
+    act(mut d) { mut s, mut out => s.mute_kind(.Users, .Forever, mut out) }
+    act(mut d) { mut s, mut out => s.set_kind_sound(.Users, false, mut out) }
+    assert is_muted(d, 1) && !is_muted(d, 2) && !heard(d, 1) && !d.s.accounts[0].data.is_kind_on(.Users, d.s.out.date) && d.s.accounts[0].data.is_kind_on(.Groups, d.s.out.date)
+    // The program does not end before it is said.
+    assert d.s.accounts[0].data.owes(d.s.out)
+    d.wait(1000)
+    // First the chats, then their kinds.
+    assert d.answer { q: tl.rpc.account.UpdateNotifySettings => assert q.peer is .InputNotifyPeer(_); true }
+    assert d.answer { q: tl.rpc.account.UpdateNotifySettings =>
+        assert q.peer is .InputNotifyUsers && q.settings.mute_until == .Some(std.i32.MAX) && q.settings.show_previews == .Some(true)
+        assert q.settings.sound.get() is .Some(x) && x is .NotificationSoundNone
+        true
+    }
+    assert !d.s.accounts[0].data.owes(d.s.out)
+    // The tone is as it was.
+    act(mut d) { mut s, mut out => s.set_kind_sound(.Users, true, mut out) }
+    act(mut d) { mut s, mut out => s.mute_kind(.Users, .Off, mut out) }
+    d.wait(1000)
+    assert d.answer { q: tl.rpc.account.UpdateNotifySettings => assert q.settings.mute_until == .Some(0) && q.settings.sound.get() is .Some(x) && x is .NotificationSoundRingtone(r) && r.id == 7; true }
+    assert !is_muted(d, 1) && heard(d, 1) && d.asked<tl.rpc.account.UpdateNotifySettings>().is_none()
+} }
+
+test "whether there is a notice when a contact joins" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    assert d.s.accounts[0].data.tells_joined()
+    act(mut d) { mut s, mut out => s.look_notices(mut out) }
+    assert d.answer { _q: tl.rpc.account.GetContactSignUpNotification => true }
+    // What it says is whether they come without one.
+    assert !d.s.accounts[0].data.tells_joined()
+    act(mut d) { mut s, mut out => s.tell_joined(true, mut out) }
+    assert d.answer { q: tl.rpc.account.SetContactSignUpNotification => assert !q.silent; true }
+    assert d.s.accounts[0].data.tells_joined()
+    act(mut d) { mut s, mut out => s.tell_joined(false, mut out) }
+    assert d.refuse<tl.rpc.account.SetContactSignUpNotification>(400, "X") && d.s.accounts[0].data.tells_joined()
+} }

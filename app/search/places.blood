@@ -1,0 +1,97 @@
+/// Where the search in a chat looks, and the menu that switches: `Dialogs::ChatSearchIn`. The whole group can be searched while its
+/// topic stays open. All own chats are searched in the column of the chats, where the words go then, and so are the public posts with a
+/// hashtag.
+/// Still to come: communities.
+namespace search
+
+/// `ChatSearchTab`, in the order of the menu.
+@derive(Copy, Eq, Show) enum Place { Topic, Chat, Mine, Posts }
+/// `x` and `y` are in the window.
+struct PlaceMenu { x: f32, y: f32, state: ui.kit.MenuState = ui.kit.MenuState { open: true } }
+
+fn Place.name(p: Place, a: data.About) -> lng.Key { match p {
+    .Topic => lng.search_tab_this_topic,
+    .Chat => if a.is_group() { lng.search_tab_this_group } else if a.kind == .Channel { lng.search_tab_this_channel } else { lng.search_tab_this_chat },
+    .Mine => lng.search_tab_my_messages,
+    .Posts => lng.search_tab_public_posts,
+} }
+
+fn Inside.place(s: Inside) -> Place { if s.room.part is .Topic(_) { .Topic } else { .Chat } }
+fn Inside.places(s: Inside) -> Vec<Place> {
+    let all: Vec<Place> = if s.topic != 0 || s.place() == .Topic { [.Topic, .Chat, .Mine] } else { [.Chat, .Mine] }
+    let q = s.query.trim()
+    if is_tag(q) && q.len() > 1 { all.push(.Posts) }
+    all
+}
+fn Inside.entries(s: Inside, d: data.Store, pack: lng.Pack) -> Vec<ui.kit.MenuEntry> {
+    [ui.kit.MenuEntry.Action { id: "", label: x.name(d.about(s.room.peer)).now(pack).to_owned(), shortcut: if x == s.place() { "✓" } else { "" } } for x in s.places()]
+}
+fn Inside.reach(mut s: Inside, is_down: bool) { if move std.mem.replace(mut s.menu, .None) is .Some(was) {
+    let m = move was
+    let list = [ui.kit.MenuEntry.Action { id: "", label: "" } for _x in s.places()]
+    let _ = if is_down { m.state.move_next(list) } else { m.state.move_prev(list) }
+    s.menu = .Some(move m)
+} }
+
+/// `Widget::applySearchState` with another tab: the same words, and at once.
+fn State.turn_to(mut s: State, i: u64, x: Place, d: data.Store, mut out: app.Out) {
+    s.inside[i].s.menu = .None
+    if x == s.inside[i].s.place() { return out.focus(out.at.win(), inside_id()) }
+    if x == .Mine || x == .Posts {
+        let query = s.inside[i].s.query.clone()
+        s.leave_inside(out.at, mut out)
+        return out.search_all(move query, x == .Posts)
+    }
+    s.inside[i].s.turn(x, d, mut out)
+    out.focus(out.at.win(), inside_id())
+}
+/// Looks for these words in all chats of the account, or in public posts. The list is in the main window.
+pub fn app.Out.search_all(mut o: app.Out, move text: str, is_posts: bool = false) {
+    if o.at.window != 0 {
+        o.effects.push(.Say(.Account { index: o.at.account }))
+        o.effects.push(.Say(.Shell(.Front)))
+    }
+    o.effects.push(.Say(.Search(app.At { account: o.at.account }, .Sought { text: move text, is_posts })))
+}
+fn Inside.turn(mut s: Inside, x: Place, d: data.Store, mut out: app.Out) {
+    let (part, topic): (data.RoomPart, i64) = match s.room.part { .Topic(root) if x == .Chat => (.Whole, root), .Whole if x == .Topic => (.Topic(s.topic), 0), _ => return }
+    s.room = data.Room { part, ..s.room }
+    s.topic = topic
+    // What was found belongs to the other place.
+    s.drop(mut out)
+    s.is_listed = false
+    s.starts = Map.new<Wish, Found>()
+    s.typed = Set.new<Wish>()
+    s.is_list_due = topic != 0
+    s.look(d, mut out)
+}
+/// The chat goes from topic to topic, and the search in the whole group stays. Anything else ends it.
+pub fn State.lift(mut s: State, at: app.At) -> Option<Inside> {
+    let .Some(i) = s.inside_at(at) else { return .None }
+    if !s.inside[i].s.is_moving { return .None }
+    let .Some(x) = move s.inside.try_remove(i) else { return .None }
+    let search = move x.s
+    search.is_moving = false
+    .Some(move search)
+}
+
+/// First in the head of the chat, so its menu knows where to open.
+fn Inside.draw_place(s: Inside, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let t = a.look.colors()
+    let x = a.chat_end(at) - a.chat_size(at).w + a.chat_lead(at)
+    let name = s.place().name(a.data(at).about(s.room.peer)).now(a.pack)
+    v.row("place", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 4.0, align: .Center, style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(t.surface), pad: ui.Insets.xy(6.0, 0.0) }) }) { mut v =>
+        v.on_click(.Search(at, .Inside(.Places { x, y: shell.bar(a, at) + 40.0 })))
+        v.describe_label("${lng.dlg_search_in.now(a.pack)}: $name")
+        if s.has_names(a, at) { v.text("text", name, v.style(ui.Style { color: .Some(t.muted), font: ui.Font { size_pt: 11.5, face: ui.FACE_MEDIUM } })) }
+        v.system_symbol("more", "chevron.down", 10.0, 9.0, ui.FACE_MEDIUM, .Color { color: t.muted })
+    }
+}
+/// Lies over the window.
+pub fn draw_places(a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    if a.search.naming is .Some(q) && q.at == at { q.draw(a, at, mut v) }
+    let .Some(i) = a.search.inside_at(at) else { return }
+    let s = a.search.inside[i].s
+    let .Some(m) = s.menu else { return }
+    app.draw_menu(mut v, m.x, m.y, m.state, a.out.slide, s.entries(a.data(at), a.pack), a.look.kit(), .Search(at, .Inside(.Away)), { is_down => .Search(at, .Inside(.Reached { is_down })) }, { i => .Search(at, .Inside(.Turned(i))) })
+}

@@ -1,0 +1,285 @@
+/// The photos and videos of a group (77), from the row on its page to the grid.
+namespace gallery
+
+const GARDEN: data.PeerId = data.PeerId { raw: 2 << 48 | 77 }
+fn at() -> app.At { app.At {} }
+
+/// 320 pixels wide in its smaller size, as a grid asks for it.
+fn picture(id: i32, flags: u32 = 0, chat: data.PeerId = GARDEN) -> tl.Message needs { std.sys.Fs } fails { std.sys.IoError } {
+    let photo = transfer.photo_with(id.to_i64(), [transfer.tiny_size()?, transfer.size("m", 320, 240, 20_000), transfer.size("y", 1280, 960, 300_000)])
+    transfer.sent_photo(id, transfer.media(photo, flags), "", chat)
+}
+fn film(id: i32) -> tl.Message needs { std.sys.Fs } fails { std.sys.IoError } { transfer.sent_photo(id, transfer.clip(id.to_i64(), transfer.thumbs()?), "", GARDEN) }
+fn id_of(m: tl.Message) -> i64 { match m { .Message(x) => x.id.to_i64(), _ => 0 } }
+fn has(m: tl.Message, kind: data.SharedKind, words: str) -> bool {
+    let .Some(x) = data.Message.of(m) else { return false }
+    x.is_shared(kind) && "${x.text.text} ${match transfer.file_in(x) { .Some(f) => transfer.title_of(f, lng.Pack.english()), .None => "" }}".contains(words)
+}
+/// Answers whatever is asked about what the group shares, which has `all`, from old to new. Gives the number of answers.
+fn serve(mut d: app.Drive, all: Vec<tl.Message>) -> u64 needs { parts.text.Shaper } {
+    let n: u64 = 0
+    while d.answer({ q: tl.rpc.messages.Search =>
+        let kind: data.SharedKind = match q.filter { .InputMessagesFilterVideo => .Video, .InputMessagesFilterDocument => .File, .InputMessagesFilterUrl => .Link, .InputMessagesFilterMusic => .Song, .InputMessagesFilterRoundVoice => .Voice, _ => .Photo }
+        let of_kind = [m.clone() for m in all if has(m, kind, q.q.text)]
+        let newer: i64 = 0
+        for m in of_kind { if q.offset_id != 0 && id_of(m) >= q.offset_id.to_i64() { newer += 1 } }
+        let (from, len) = (newer + q.add_offset.to_i64(), of_kind.len().to_i64())
+        let messages = [of_kind[(len - 1 - i).to_u64()].clone() for i in std.num.max(from, 0)..std.num.max(std.num.min(from + q.limit.to_i64(), len), 0)]
+        tl.messages.Messages.ChannelMessages(tl.d.messages.ChannelMessages { pts: 1, count: len.to_i32(), messages, topics: [], chats: [], users: [] })
+    }) {
+        n += 1
+        assert n < 100
+    }
+    n
+}
+/// The page of the group, in a window without the chat.
+fn garden(all: Vec<tl.Message>) -> app.Drive needs { ui.WindowHost, parts.text.Shaper } {
+    let d = app.Drive.with_chats(2)
+    d.s.accounts[0].data.add_people([app.fake.user(2, "Ada Moss"), app.fake.me(9, "Me")], [app.fake.group(77, "Garden club")])
+    d.say(.Profile(at(), .Asked(data.Room.whole(GARDEN))))
+    let _ = serve(mut d, all)
+    let _ = d.turn()
+    d
+}
+fn enter(mut d: app.Drive, kind: data.SharedKind, all: Vec<tl.Message>) needs { ui.WindowHost, parts.text.Shaper } {
+    d.say(.Profile(at(), .Media(.Opened(kind))))
+    let _ = serve(mut d, all)
+    let _ = d.turn()
+}
+fn resize(mut d: app.Drive, w: i32, h: i32 = 700) needs { ui.WindowHost, parts.text.Shaper } {
+    let _ = d.turn()
+    let _ = d.r.with_window(.Main) { mut sh => let _ = sh.post_event(ui.engine.EV_RESIZE, 0, w * 16, h * 16) }
+    for _ in 0..4 { let _ = d.turn() }
+}
+fn shown(d: app.Drive) -> view State from { d } { d.s.profile.all[0].gallery }
+fn scrolled(d: app.Drive) -> f32 { d.s.profile.all[0].page().scroll }
+/// Of a picture in the window.
+fn cell_id(d: app.Drive, id: i64, is_beside: bool = false) -> ui.Id {
+    let s: view State = d.s.profile.all[0].gallery
+    let k = s.list.ids.find_index({ x => x == id }) ?? 0
+    profile.pictures_id(d.s.profile.all[0], is_beside).index(k / grid(s.size.w).n).index(key_of(Spot { id }))
+}
+fn comes(mut d: app.Drive, m: tl.Message) needs { parts.text.Shaper } {
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateNewChannelMessage(tl.d.UpdateNewChannelMessage { message: m.clone(), pts: 0, pts_count: 0 }), date: 1_700_002_000 }) })
+}
+/// Loads what the window wants to show.
+fn load(mut d: app.Drive) needs { std.sys.Clock, ui.WindowHost, parts.text.Shaper, native.image.Sys } fails { native.image.Unreadable } {
+    for _ in 0..200 {
+        let _ = d.turn()
+        let _ = d.pictures()
+        let .Some((_, q)) = move d.asked<tl.rpc.upload.GetFile>() else { continue }
+        let (n, size): (i64, u64) = match q.location { .InputPhotoFileLocation(x) => (x.id, 20_000), .InputDocumentFileLocation(x) => (x.id, 9_000), _ => (0, 0) }
+        let file = transfer.file_of_size(n, 320, 240, size)?
+        let from = std.num.min(q.offset.to_u64(), file.len())
+        let bytes = file[from..std.num.min(from + q.limit.to_u64(), file.len())].to_vec()
+        assert d.answer { _q: tl.rpc.upload.GetFile => transfer.part(bytes.clone()) }
+    }
+    transfer.faded(mut d)
+}
+
+test "a row says how many there are, and leads to them" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+    let all = [picture(i)? for i in 1..41i32]
+    let d = garden(all)
+    defer d.close()
+    let store = d.s.accounts[0].data
+    let room = data.Room.whole(GARDEN)
+    // There is no row for what the group does not have.
+    assert kinds(store, room) == [.Photo] && title(store, d.s.pack, room, .Photo) == "40 photos"
+    let rows = profile.details_id()
+    assert !d.press(.Main, rows.child(symbol(.Video)).child("open")) && d.press(.Main, rows.child(symbol(.Photo)).child("open"))
+    let _ = serve(mut d, all)
+    let _ = d.turn()
+    let s = shown(d)
+    assert s.is_known && s.list.is_whole && s.list.ids.len() == 40 && s.list.ids[0] == 40
+    // A square is a square, and the first one is the newest.
+    let assert .Some(r) = d.rect(.Main, cell_id(d, 40))
+    assert r.w == r.h && r.w == grid(shown(d).size.w).side
+    // The way back is the page of the group.
+    d.say(.Profile(at(), .Back))
+    assert d.s.profile.all[0].page().part == .About
+    d.say(.Profile(at(), .Media(.Opened(.Photo))))
+    assert d.asked<tl.rpc.messages.Search>() is .None && shown(d).list.ids.len() == 40
+} }
+
+test "a click opens one, and the other button has its menu" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+    let covered = tl.d.MessageMediaPhoto.SPOILER
+    let all: Vec<tl.Message> = [picture(1)?, picture(2, covered)?, picture(3)?]
+    let d = garden(all)
+    defer d.close()
+    enter(mut d, .Photo, all)
+    let assert .Some(r) = d.rect(.Main, cell_id(d, 3))
+    d.click(.Main, (r.x + 40.0).to_i32(), (r.y + 40.0).to_i32(), 1 << 16)
+    let assert .Some(m) = d.s.actions.menu
+    assert m.ask.id == 3 && m.all[0] == .Go && m.all.contains(.Forward) && !m.all.contains(.Apart) && !m.all.contains(.ShowFile)
+    // The menu is closed, and the keyboard is on the picture again.
+    d.key(.Main, 27)
+    assert d.s.actions.menu is .None && profile.focused(mut d) == .Some(cell_id(d, 3).child("open"))
+    assert !d.s.viewer.is_over(.Main)
+    assert d.press(.Main, cell_id(d, 3))
+    assert d.s.viewer.is_over(.Main)
+    d.say(.Viewer(.Closed))
+    // One that is covered stays so, and opens in the chat.
+    assert d.press(.Main, cell_id(d, 2))
+    assert !d.s.viewer.is_over(.Main) && d.s.open[0].s.peer == GARDEN
+} }
+
+test "what was at the top stays there, and the number is right" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+    let all = [picture(i)? for i in 1..301i32]
+    let d = garden(all)
+    defer d.close()
+    enter(mut d, .Photo, all)
+    let _ = serve(mut d, all)
+    let g = grid(shown(d).size.w)
+    assert g.n > 3 && !shown(d).is_moving
+    d.say(.Profile(at(), .Media(.Scrolled(g.step() * 5.0 + 7.0))))
+    assert shown(d).is_moving && scrolled(d) == g.step() * 5.0 + 7.0
+    let top = shown(d).list.ids[g.n * 5]
+    comes(mut d, picture(400)?)
+    let s = shown(d)
+    let k = s.list.ids.find_index({ x => x == top }) ?? 0
+    assert s.list.ids[0] == 400 && k == g.n * 5 + 1 && (k / g.n).to_f32() * g.step() + 7.0 == scrolled(d)
+    assert title(d.s.accounts[0].data, d.s.pack, data.Room.whole(GARDEN), .Photo) == "301 photos"
+    // In a window of another width too.
+    resize(mut d, 700)
+    let g = grid(shown(d).size.w)
+    let k = shown(d).list.ids.find_index({ x => x == top }) ?? 0
+    let line = (scrolled(d) / g.step()).to_u64()
+    assert line == k / g.n
+    // The date goes by itself, and then nothing happens any more.
+    d.wait(1100)
+    assert !shown(d).is_moving
+    let _ = serve(mut d, all)
+    for _ in 0..3 { d.say(.Woke) }
+    assert !d.s.out.effects.any({ e => e is .Say(_) })
+} }
+
+test "the menu in the head leads to the other kinds" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+    let all: Vec<tl.Message> = [picture(1)?, film(2)?, film(3)?]
+    let d = garden(all)
+    defer d.close()
+    enter(mut d, .Photo, all)
+    assert d.press(.Main, profile.page_id(false).child("head").child("title"))
+    let assert .Some(m) = shown(d).menu
+    let assert .Some(r) = d.rect(.Main, profile.page_id(false).child("head").child("title"))
+    assert std.num.max(m.x, r.x) - std.num.min(m.x, r.x) <= 8.0
+    d.key(.Main, ui.engine.HOST_KEY_DOWN)
+    d.key(.Main, ui.engine.HOST_KEY_DOWN)
+    d.key(.Main, 13)
+    let _ = serve(mut d, all)
+    assert shown(d).menu is .None && d.s.profile.all[0].page().part == .Media(.Video) && shown(d).list.ids == [3, 2]
+    // The way back does not go over the kinds.
+    d.say(.Profile(at(), .Back))
+    assert d.s.profile.all[0].page().part == .About
+} }
+
+test "after an error only the person asks again" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+    let all: Vec<tl.Message> = [picture(1)?]
+    let d = garden(all)
+    defer d.close()
+    d.say(.Profile(at(), .Media(.Opened(.Photo))))
+    while d.refuse<tl.rpc.messages.Search>(400, "CHANNEL_PRIVATE") {}
+    d.say(.Woke)
+    assert shown(d).is_refused && d.asked<tl.rpc.messages.Search>() is .None
+    assert d.press(.Main, profile.page_id(false).index(2).child("none").child("failed").child("again"))
+    assert serve(mut d, all) > 0 && shown(d).list.ids == [1] && !shown(d).is_refused
+} }
+
+test "the saved messages have a page with their pictures" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(2)
+    defer d.close()
+    let me = data.PeerId.user(9)
+    d.s.accounts[0].data.add_people([app.fake.me(9, "Me")], [])
+    d.s.accounts[0].data.me = me
+    d.say(.Profile(at(), .Asked(data.Room.whole(me))))
+    let all: Vec<tl.Message> = [picture(1, 0, me)?, picture(2, 0, me)?]
+    let _ = serve(mut d, all)
+    assert d.s.profile.all[0].is_saved(d.s.accounts[0].data) && kinds(d.s.accounts[0].data, data.Room.whole(me)) == [.Photo]
+    d.save(.Main, "saved")
+    // That of oneself is another one.
+    d.say(.Settings(at(), .Menu))
+    d.say(.Settings(at(), .Picked(.Own)))
+    assert !d.s.profile.all[0].is_saved(d.s.accounts[0].data) && d.s.profile.all[0].pages.len() == 2
+} }
+
+/// The lines fill the page, and nothing is missing on the screen wherever somebody scrolls.
+test "a grid for every width"(seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..2000 {
+        let w = 200.0 + r.below(20000).to_f32() / 10.0
+        let g = grid(w)
+        let used = g.side * g.n.to_f32() + GAP * (g.n - 1).to_f32()
+        assert g.n >= 3 && used <= w && w - used < g.n.to_f32() && (g.n == 3 || g.side >= CELL - 1.0) && g.left * 2.0 <= w - used
+    }
+}
+test "whoever scrolls sees every line"(seed: u64) { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+    let r = std.rand.seeded(seed)
+    let all = [picture(i * 2)? for i in 1..260i32]
+    let d = garden(all)
+    defer d.close()
+    enter(mut d, .Photo, all)
+    for i in 0..40i32 {
+        match r.below(6) {
+            0 => resize(mut d, 600 + r.below(900).to_i32(), 400 + r.below(500).to_i32()),
+            1 => {
+                all.push(picture(1000 + i)?)
+                comes(mut d, all[all.len() - 1])
+            },
+            _ => d.say(.Profile(at(), .Media(.Scrolled(r.below(2600).to_f32() - 900.0)))),
+        }
+        let _ = serve(mut d, all)
+        let _ = d.turn()
+        let s = shown(d).clone()
+        let (g, top) = (grid(s.size.w), scrolled(d))
+        assert top >= 0.0 && top <= s.most()
+        // The list is the newest ones without a gap, and it goes on long before its end comes into the window.
+        for k in 0..s.list.ids.len() { assert s.list.ids[k] == id_of(all[all.len() - 1 - k]) }
+        assert s.list.is_whole == (s.list.ids.len() == all.len()) && (s.list.is_whole || s.most() - top > s.size.h)
+        // What stands in the middle of the window is there.
+        let k = ((top + s.size.h / 2.0) / g.step()).to_u64() * g.n
+        if k < s.list.ids.len() { assert d.rect(.Main, cell_id(d, s.list.ids[k])) is .Some(x) && x.w == g.side }
+    }
+} }
+
+test "how the pages look" { provide { std.sys.Clock.Live, ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv, std.sys.SystemFs, native.image.Sys } {
+    let all = [picture(i, if i % 11 == 0 { tl.d.MessageMediaPhoto.SPOILER } else { 0 })? for i in 1..81i32]
+    for i in 100..120i32 { all.push(film(i)?) }
+    let d = garden(all)
+    defer d.close()
+    d.save(.Main, "rows")
+    d.light()
+    d.save(.Main, "rows-light")
+    d.light(false)
+    enter(mut d, .Photo, all)
+    load(mut d)?
+    d.save(.Main, "photos")
+    d.say(.Profile(at(), .Media(.Scrolled(333.0))))
+    load(mut d)?
+    d.say(.Profile(at(), .Media(.Scrolled(1.0))))
+    d.save(.Main, "photos-date")
+    assert d.press(.Main, profile.page_id(false).child("head").child("title"))
+    d.save(.Main, "kinds")
+    d.say(.Profile(at(), .Media(.Turned(1))))
+    let _ = serve(mut d, all)
+    d.light()
+    load(mut d)?
+    d.save(.Main, "videos-light")
+    d.light(false)
+    resize(mut d, 380, 480)
+    load(mut d)?
+    d.save(.Main, "small")
+} }
+test "how a page looks beside its chat" { provide { std.sys.Clock.Live, ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv, std.sys.SystemFs, native.image.Sys } {
+    let all = [picture(i)? for i in 1..81i32]
+    let d = app.Drive.with_chats(2)
+    defer d.close()
+    d.s.accounts[0].data.add_people([app.fake.user(2, "Ada Moss"), app.fake.me(9, "Me")], [app.fake.group(77, "Garden club")])
+    profile.wide(mut d, 1300.0)
+    d.say(.Chatlist(at(), .Chosen(GARDEN)))
+    d.say(.Profile(at(), .Asked(data.Room.whole(GARDEN))))
+    let _ = serve(mut d, all)
+    d.save(.Main, "rows-beside")
+    enter(mut d, .Photo, all)
+    load(mut d)?
+    d.save(.Main, "photos-beside")
+    assert d.rect(.Main, cell_id(d, 80, true)) is .Some(r) && r.w == grid(shown(d).size.w).side
+} }

@@ -1,0 +1,114 @@
+/// An ordinary emoji that stands alone in a message, and moves.
+namespace chat
+
+fn sticker(id: i64, size: u64, reference: u8 = 1) -> tl.Document {
+    let x = tl.d.DocumentAttributeSticker { alt: tl.Str.of("🙂"), stickerset: .InputStickerSetID(tl.d.InputStickerSetID { id: 40, access_hash: 3 }) }
+    .Document(tl.d.Document { id, access_hash: 1, file_reference: [reference], date: 1, dc_id: 2, mime_type: tl.Str.of("application/x-tgsticker"), size: size.to_i64(), attributes: [.DocumentAttributeSticker(x)] })
+}
+/// `all`: the emoji and their documents, each so large.
+fn set_of(all: Vec<(str, i64)>, size: u64, reference: u8 = 1) -> tl.messages.StickerSet {
+    let set = tl.StickerSet { id: 40, access_hash: 3, title: tl.Str.of("Set"), short_name: tl.Str.of("set"), count: 2, hash: 1 }
+    // 99 is no document of the set.
+    .StickerSet(tl.d.messages.StickerSet { set, packs: [tl.StickerPack { emoticon: tl.Str.of(x.0), documents: [99, x.1] } for x in all], keywords: [], documents: [sticker(x.1, size, reference) for x in all] })
+}
+/// The server says which emoji move.
+fn tell_set(mut d: app.Drive, all: Vec<(str, i64)>, size: u64) needs { parts.text.Shaper } {
+    d.s.out.at = at()
+    d.s.accounts[0].data.ask_moving(mut d.s.out)
+    assert d.answer { q: tl.rpc.messages.GetStickerSet =>
+        assert q.hash == 0 && q.stickerset is .InputStickerSetAnimatedEmoji
+        set_of(all, size)
+    }
+}
+fn tones(d: app.Drive) -> Vec<u64> { [m.tone for m in d.seen[0].1.movers] }
+
+test "one emoji alone is as large as its sticker, before the file is here" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemFs, std.sys.SystemEnv, native.image.Sys } {
+    let d = talk([said(1, "👍"), said(2, "👍🏽"), said(3, "👍👍"), said(4, "👍 yes"), said(5, "🎉"), said(6, "🙂", [smile(0, 5)])])
+    defer d.close()
+    let _ = d.turn()
+    resize(mut d, 900, 860)
+    let small = heights(d)
+    let file = std.sys.Fs.read(TINY)?
+    let size = file.len()
+    // The window looks for it as soon as it knows the set.
+    d.kept.insert("0 file 2 21", (move file, true))
+    assert ids_of(boxes(mut d)) == [5]
+    tell_set(mut d, [("👍", 21), ("❤️", 22)], size)
+    let was = heights(d)
+    // The one with a tone has the same document.
+    assert ids_of(boxes(mut d)) == [21, 21, 5] && tones(d).contains(3)
+    // The day stands over the first one.
+    assert was[1] >= 112.0 && was[0] - was[1] == small[0] - small[1] && was[2..6] == small[2..6]
+    d.save(.Main, "alone-before")
+    show_all(mut d, [5])?
+    assert heights(d) == was
+    assert are_there(d)
+    // The same answer changes nothing.
+    let version = d.s.accounts[0].data.emoji_version()
+    tell_set(mut d, [("👍", 21), ("❤️", 22)], size)
+    assert d.s.accounts[0].data.emoji_version() == version
+    // With the switch off it is a text.
+    d.say(.Settings(at(), .LargeEmoji(false)))
+    assert ids_of(boxes(mut d)) == [5] && heights(d)[0] < small[0]
+    d.say(.Settings(at(), .LargeEmoji(true)))
+    // It is copied as the emoji that it is.
+    assert heights(d) == was
+    d.say(.Actions(at(), .Open(actions.Ask { peer: GROUP, id: 2, x: 300.0, y: 300.0 })))
+    let assert .Some(m) = d.s.actions.menu
+    d.say(.Actions(at(), .Picked(m.all.find_index({ x => x == .CopyText }) ?? 0)))
+    assert took(mut d).text == "👍🏽"
+} }
+
+test "the set is asked for again after two hours, and an error leaves the old one" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = talk([said(1, "👍")])
+    defer d.close()
+    tell_set(mut d, [("👍", 21)], 100)
+    d.wait(7_199_000)
+    assert d.asked<tl.rpc.messages.GetStickerSet>() is .None
+    d.wait(1_000)
+    assert d.refuse<tl.rpc.messages.GetStickerSet>(400, "STICKERSET_INVALID")
+    assert ids_of(boxes(mut d)) == [21]
+    d.wait(7_200_000)
+    assert d.answer { _q: tl.rpc.messages.GetStickerSet => set_of([("🎉", 23)], 100) }
+    assert boxes(mut d).is_empty()
+} }
+
+test "it moves once, after a click again, and when the chat is opened again" { provide { ui.WindowHost, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, native.rust.Sys, native.media.Sys, native.image.Sys, parts.text.Shaper.Live } {
+    let file = std.sys.Fs.read("pkg/parts/pictures/fixtures/cocoon.tgs")?
+    let g = app.Animator.open()
+    let d = talk([said(1, "Words"), said(2, "👍"), said(3, "👍🏽")])
+    tell_set(mut d, [("👍", 21)], file.len())
+    for _ in 0..3 { reactions.go_on(mut d, mut g) }
+    // A new reference comes from the set. Both messages wait for one file.
+    assert d.refuse<tl.rpc.upload.GetFile>(400, "FILE_REFERENCE_EXPIRED")
+    assert d.answer { q: tl.rpc.messages.GetStickerSet =>
+        assert q.stickerset is .InputStickerSetID(x) && x.id == 40
+        set_of([("👍", 21)], file.len(), 2)
+    }
+    assert d.answer { q: tl.rpc.upload.GetFile =>
+        assert q.location is .InputDocumentFileLocation(x) && x.file_reference == [2u8]
+        tl.upload.File.File(tl.d.upload.File { r#type: .FilePng, mtime: 0, bytes: file.clone() })
+    }
+    assert reactions.until(mut d, mut g, reactions.all_here) && reactions.moves(mut d, mut g)
+    d.save(.Main, "alone")
+    assert rests(mut d, mut g)
+    let first = boxes(mut d)[0].1
+    d.click(.Main, (first.x + first.w / 2.0).to_i32(), (first.y + first.h / 2.0).to_i32())
+    reactions.go_on(mut d, mut g)
+    assert reactions.moves(mut d, mut g) && rests(mut d, mut g)
+    // Another chat, and back.
+    d.say(.Chatlist(at(), .Chosen(data.PeerId.user(1))))
+    let _ = d.turn()
+    d.s.out.now += 1
+    d.say(.Chatlist(at(), .Chosen(GROUP)))
+    assert reactions.until(mut d, mut g, reactions.all_here) && reactions.moves(mut d, mut g)
+    d.s.out.is_calm = true
+    assert !reactions.moves(mut d, mut g)
+    d.close()
+    g.close()
+} }
+/// It comes to an end by itself.
+fn rests(mut d: app.Drive, mut g: app.Animator) -> bool needs { ui.WindowHost, native.rust.Sys, native.media.Sys, native.image.Sys, parts.text.Shaper } {
+    for _ in 0..600 { if !reactions.moves(mut d, mut g) { return true } }
+    false
+}

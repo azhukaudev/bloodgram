@@ -1,0 +1,65 @@
+/// Who could not be added to a group or a channel gets its invite link: `ChatInviteForbidden`, `InviteForbiddenController`.
+/// Still to come: the offer of Premium, with which some of them could be added.
+namespace create
+
+/// The link is on its way to them. It may have to be made first.
+struct Sending { at: app.At, peer: data.PeerId, to: Vec<data.PeerId>, paid: data.Paid, has_asked: bool = false }
+
+/// Says who they are and offers the link. Without the right to have one it only says so.
+pub fn offer_link(peer: data.PeerId, missing: Vec<tl.MissingInvitee>, d: data.Store, p: lng.Pack, mut out: app.Out) {
+    let all = [data.PeerId.user(x.user_id) for x in missing if d.has_peer(data.PeerId.user(x.user_id))]
+    if all.is_empty() { return }
+    let can = d.can_have_link(peer)
+    let is_channel = d.about(peer).kind == .Channel
+    let count = lng.Count.of(all.len().to_i64())
+    let user = d.name(all[0]).to_owned()
+    let about = if all.len() == 1 { if !can { lng.ViaLinkCantOne { user }.now(p) } else if is_channel { lng.ViaLinkChannelOne { user }.now(p) } else { lng.ViaLinkGroupOne { user }.now(p) } }
+        else { if !can { lng.ViaLinkCantMany { count }.now(p) } else if is_channel { lng.ViaLinkChannelMany { count }.now(p) } else { lng.ViaLinkGroupMany { count }.now(p) } }
+    // `premiumAllowsWrite`: nobody without Premium may write to them.
+    let closed = [data.PeerId.user(x.user_id) for x in missing if x.is_premium_required_for_pm()]
+    let chosen: Vec<choose.Item> = [.Chat(x) for x in all if can && !closed.contains(x)]
+    out.choose(choose.Ask { title: (if can { lng.profile_add_via_link } else { lng.via_link_cant }).now(p).to_owned(), about: about.replace("**", ""), goal: .Link { peer, closed: move closed }, from: .People, many: can
+        chosen: move chosen, only: .Some(move all), done: lng.via_link_send.now(p).to_owned() })
+}
+fn State.send(mut s: State, peer: data.PeerId, to: Vec<data.PeerId>, mut d: data.Store, mut out: app.Out) {
+    if to.is_empty() || s.sending.any({ x => x.at == out.at && x.peer == peer }) { return }
+    let .Some(paid) = d.pay([(x, 1u64) for x in to], .Create(out.at, .Send { peer, to: to.clone() }), mut out) else { return }
+    // `requestFullPeer`: the link may be there already.
+    if d.link(peer).is_empty() { d.want_full(peer, mut out) }
+    s.sending.push(Sending { at: out.at, peer, to: to.clone(), paid: move paid })
+}
+/// Goes on when the answers are there.
+pub fn follow(mut s: State, mut all: Vec<app.Account>, p: lng.Pack, mut out: app.Out) {
+    // The photo is shown only in the form.
+    let now: Option<(u64, i64)> = match s.form { .Some(x) if x.file != 0 => .Some((x.at.account, x.file)), _ => .None }
+    if s.shown != now {
+        if s.shown is .Some((account, file)) && account < all.len() { all[account].transfer.disown([file]) }
+        s.shown = now
+    }
+    if s.sending.is_empty() { return }
+    let here = out.at
+    let rest: Vec<Sending> = []
+    for x in std.mem.replace(mut s.sending, []) {
+        out.at = x.at
+        if x.step(mut all[x.at.account].data, p, mut out) is .Some(x) { rest.push(x) }
+    }
+    s.sending = move rest
+    out.at = here
+}
+/// None: it is over.
+fn Sending.step(x: Sending, mut d: data.Store, p: lng.Pack, mut out: app.Out) -> Option<Sending> {
+    let link = d.link(x.peer)
+    if !link.is_empty() {
+        for to in x.to { let _ = d.send_text(data.Room.whole(to), parts.text.plain(link), data.Link {}, mut out, .None, true, x.paid.manner(to, data.Manner {})) }
+        out.note((if x.to.len() == 1 { lng.ViaLinkSharedOne { user: d.name(x.to[0]).to_owned() }.now(p) } else { lng.ViaLinkSharedMany { count: lng.Count.of(x.to.len().to_i64()) }.now(p) }).replace("**", ""))
+        return .None
+    }
+    if d.is_asking_full(x.peer) || d.is_making_link(x.peer) { return .Some(x.clone()) }
+    // One of the two has failed. The original says nothing, and one would believe that the link has gone out.
+    if x.has_asked || !d.is_full(x.peer) {
+        out.note("${lng.profile_add_via_link.now(p)}: ${lng.attach_failed.now(p)}")
+        return .None
+    }
+    d.make_link(x.peer, false, mut out)
+    .Some(Sending { has_asked: true, ..x.clone() })
+}

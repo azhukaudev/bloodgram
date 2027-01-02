@@ -1,0 +1,361 @@
+/// Who the accounts are, for the network and on the disk: main/main_account.cpp and main/main_domain.cpp.
+///
+/// An account is written each time its keys, its main data centre or its person change. Two orders matter. Signing in: first the
+/// file, then `Input.SignedIn`, or the server keeps a session that nobody has the key of. Signing out: first the file says that
+/// all its keys have to die, then the server is asked, and the folder goes when the last key is dead.
+namespace net
+
+/// `MTP::Instance::Fields::kDefaultMainDc`
+const FIRST_DC: i32 = 2
+/// How long to wait when the disk did not take it, in milliseconds.
+const AGAIN: i64 = 30000
+
+@derive(Copy, Eq) enum Parting {
+    No
+    /// The server was asked with this request.
+    Asked { id: i32 }
+    /// The state has to hear that it is gone.
+    Over
+    /// Only its dying keys are left.
+    Gone
+}
+
+/// One account.
+linear struct Line {
+    s: mtp.Sessions
+    /// See `Bridge.guest`.
+    guest: u64
+    home: i32
+    /// `_mainDcIdForced`: false while `home` is only a guess.
+    is_known: bool
+    user: u64
+    phone: str
+    /// The server has signed this person in, and the disk does not know yet.
+    joining: Option<tl.User> = .None
+    parting: Parting
+    /// What waits for an answer.
+    desk: Desk
+    /// What the desk has for the state.
+    told: Vec<Todo> = []
+    is_online: bool = false
+    /// The server has to forget these. A `Reaper` sees to it.
+    dying: Vec<disk.DcKey>
+    /// When to write it down, in milliseconds of `mtp.now`. 0 when the disk knows all.
+    due: i64 = 0
+    /// How each data centre is connected now.
+    ways: Vec<(i32, journal.Way)> = []
+    /// Of the last write, until the disk has answered. 0 when nothing is on its way.
+    ticket: u64 = 0
+}
+
+/// `DcOptions::serialize`: the addresses that the server gave.
+@derive(std.Json) pub struct Servers { list: Vec<Server> = [] }
+@derive(std.Json) struct Server { dc: i32, flags: u32, ip: str, port: i32, secret: str }
+const SERVERS: disk.Kept<Servers> = disk.Kept { name: "servers", of: .Account, first: Servers {} }
+
+fn Servers.into(x: Servers, mut o: mtp.DcOptions) {
+    if x.list.is_empty() { return }
+    o.endpoints.clear()
+    for s in x.list { let _ = o.add(s.dc, mtp.Endpoint { flags: s.flags, ip: s.ip.clone(), port: s.port, secret: disk.unhex(s.secret) ?? [] }) }
+}
+
+/// The 256 bytes of a key.
+fn bytes_of(k: disk.DcKey) -> Option<[u8; 256]> {
+    let b = disk.unhex(k.bytes)?
+    if b.len() != mtp.AUTH_KEY_SIZE { return .None }
+    let r: [u8; 256] = [0u8; 256]
+    for i in 0..256 { r[i] = b[i] }
+    .Some(r)
+}
+
+/// Makes the accounts of the state from those on the disk, or a new one if nobody is signed in. Comes before `.Started`.
+pub fn Wire.start(mut w: Wire, logins: Vec<(u64, disk.Login)>, mut s: app.State) needs { Engine } {
+    w.obey(s.out.values.get(proxies.PROXIES, 0))
+    let has_people = logins.find_index({ x => x.1.user != 0 }).is_some()
+    let new: Option<u64> = .None
+    for i in 0..logins.len() {
+        let x = logins[i].1.clone()
+        // A sign-in that was not finished goes on with its keys, `Domain::removeRedundantAccounts` else.
+        let stage: app.Stage = if x.user != 0 { .In } else if has_people || new.is_some() || x.is_over() { .Gone } else { .New }
+        if stage == .New { new = .Some(i) }
+        let a = app.Account { stage, phone: x.phone.clone() }
+        a.data.me = data.PeerId { raw: x.user }
+        s.accounts.push(move a)
+        let o = w.ground.options.clone()
+        s.out.values.get(SERVERS, i).into(mut o)
+        if stage == .Gone { x = disk.Login { dying: joined(x.dying, x.keys) } }
+        w.add(x, move o, if stage == .Gone { .Gone } else { .No })
+    }
+    s.active = if has_people { s.last_shown() } else { new ?? s.add_account() }
+}
+fn joined(a: Vec<disk.DcKey>, b: Vec<disk.DcKey>) -> Vec<disk.DcKey> {
+    let r = a.clone()
+    for k in b { r.push(k.clone()) }
+    r
+}
+
+/// `Domain::add`: a new account knows what the one beside it knows of the servers.
+fn Wire.connect(mut w: Wire, account: u64, like: u64, out: app.Out) needs { Engine } {
+    let o = w.ground.options.clone()
+    let x = disk.Login {}
+    if like < w.lines.len_linear() {
+        out.values.get(SERVERS, like).into(mut o)
+        if w.lines[like].is_known { x.home = w.lines[like].home }
+    }
+    assert account == w.lines.len_linear()
+    w.add(x, move o, .No)
+}
+
+fn Wire.sessions(w: Wire, move o: mtp.DcOptions) -> mtp.Sessions needs { Engine } {
+    mtp.Sessions.new(mtp.Net.new(move o, w.ground.info.clone()), w.ground.how.clone(), w.time, w.ground.cores, w.number())
+}
+
+fn Wire.add(mut w: Wire, x: disk.Login, move o: mtp.DcOptions, parting: Parting) needs { Engine } {
+    let home = if x.home != 0 { x.home } else { FIRST_DC }
+    let s = w.sessions(move o)
+    s.change { mut o, mut h =>
+        for k in x.keys { if bytes_of(k) is .Some(b) { h.add_key(k.dc, b) } }
+        if parting == .No {
+            o.set_main_dc(home, mut h)
+            o.set_phone(x.phone, mut h)
+            o.request_config(mut h)
+        }
+    }
+    // `.Gone`: the file may still call the keys good ones, or have none left and go.
+    w.lines.push_linear(Line { s: move s, guest: w.bridge.guest(), desk: Desk.new(home), home, is_known: x.home != 0, user: x.user, phone: x.phone.clone(), parting, dying: x.dying.clone(), due: if parting == .Gone { 1 } else { 0 } })
+    w.doom(w.lines.len_linear() - 1, x.dying)
+}
+
+fn Line.keys(mut l: Line) -> Vec<disk.DcKey> needs { Engine } {
+    let r = Vec.new<disk.DcKey>()
+    l.s.change { mut _o, mut h => for k in h.keys() { r.push(disk.DcKey { dc: k.dc_id, bytes: std.enc.hex_str(k.data) }) } }
+    r
+}
+fn Line.servers(mut l: Line) -> Servers needs { Engine } {
+    let r = Servers {}
+    l.s.change { mut _o, mut h =>
+        let all = h.net.options.endpoints
+        for i in 0..all.len() { for e in all.values[i] { r.list.push(Server { dc: all.keys[i].to_i32(), flags: e.flags, ip: e.ip.clone(), port: e.port, secret: std.enc.hex_str(e.secret) }) } }
+    }
+    r
+}
+
+/// It has to be written.
+fn Line.changed(mut l: Line) { l.due = 1 }
+/// Nobody hears that they are signed out before the disk had its turn, or a crash would bring them back.
+fn Line.has_news(l: Line) -> bool { l.parting == .Over && l.ticket == 0 && l.due != 1 }
+
+/// Does what the desk has decided. What is for the state stays in `told`.
+fn Line.work(mut l: Line) needs { Engine } {
+    for x in move l.desk.take() { match move x {
+        .Send { dc, id, call, after } => {
+            // It would begin again, with a new key.
+            if l.parting == .Over || l.parting == .Gone { continue }
+            let r = request(id, move call)
+            r.after = after
+            l.s.change { mut _o, mut h => { let _ = h.net.callbacks.insert(id) } }
+            l.s.send(dc, move r, 0)
+        },
+        .Cancel { dc, id } => l.s.change { mut o, mut h =>
+            let _ = h.net.callbacks.remove(id)
+            o.cancel(dc, id, mut h)
+        },
+        .Home { dc } => {
+            if dc != l.home {
+                l.is_online = false
+                l.told.push(.Home { dc })
+            }
+            l.home = dc
+            l.is_known = true
+            l.s.change { mut o, mut h => o.set_main_dc(dc, mut h) }
+            l.changed()
+        },
+        .Kill { dc } => l.s.change { mut o, mut h => o.kill(dc, mut h) },
+        .NotInited { dc } => l.s.change { mut _o, mut h => for i in 0..h.net.dcenters.values.len() {
+            let id = h.net.dcenters.values[i].id
+            if id == dc || id == mtp.real_dc_id(dc) { h.net.dcenters.values[i].connection_inited = false }
+        } },
+        x => l.told.push(move x),
+    } }
+}
+
+/// `suggestMainDcId`, and `setMainDcId` when `is_forced`.
+fn Line.move_to(mut l: Line, dc: i32, is_forced: bool) needs { Engine } {
+    if dc <= 0 || dc >= mtp.TEMPORARY_MAIN_DC || (l.is_known && !is_forced) || l.parting != .No { return }
+    l.desk.set_home(dc)
+    l.work()
+}
+
+fn Line.join(mut l: Line, move user: tl.User) {
+    if user is .User(u) {
+        l.user = u.id.to_u64()
+        l.phone = if u.phone is .Some(p) { intro.digits_of(p.shown()) } else { "" }
+    }
+    l.is_known = true
+    l.joining = .Some(move user)
+    l.changed()
+}
+
+/// `setUserPhone`: some addresses are only for some countries.
+fn Line.set_phone(mut l: Line, phone: str) needs { Engine } {
+    l.s.change { mut o, mut h => o.set_phone(phone, mut h) }
+}
+
+/// `Session::Session`: a new number has a new country, maybe.
+fn Line.renumber(mut l: Line, move phone: str) needs { Engine } {
+    if l.parting != .No { return }
+    l.set_phone(phone)
+    if !phone.is_empty() { l.s.change { mut o, mut h => o.request_config(mut h) } }
+    l.phone = move phone
+    l.changed()
+}
+
+/// `Instance::Private::logout`. Without a connection nobody waits: the keys die when there is one.
+fn Line.sign_out(mut l: Line, mut out: app.Out, is_forced: bool = false) needs { Engine } {
+    if l.parting != .No { return }
+    l.joining = .None
+    l.changed()
+    if !l.is_online || is_forced {
+        l.parting = .Over
+        return
+    }
+    let dcs: Vec<i32> = [l.home]
+    for k in l.keys() { if k.dc != l.home { dcs.push(mtp.shift_dc_id(k.dc, mtp.LOGOUT_DC_SHIFT)) } }
+    for dc in dcs {
+        let id = out.ticket().to_i32()
+        if dc == l.home { l.parting = .Asked { id } }
+        // The person does not wait until a busy server has time.
+        l.desk.send(id, call_of(tl.rpc.auth.LogOut.ID), if dc == l.home { 0 } else { dc }, 0, .All)
+    }
+    l.work()
+}
+fn call_of(id: u32) -> Vec<u8> {
+    let r = Vec.new<u8>()
+    r.push_u32_le(id)
+    r
+}
+/// Whether this answers `sign_out`. An error is as good as an answer.
+fn Line.is_goodbye(mut l: Line, id: i32) -> bool {
+    let .Asked { id: asked } = l.parting else { return false }
+    if asked != id { return false }
+    l.parting = .Over
+    true
+}
+fn Line.set_online(mut l: Line, on: bool) {
+    l.is_online = on
+    if !on && l.parting is .Asked { .. } { l.parting = .Over }
+}
+
+/// `Account::destroyStaleAuthorizationKeys`: keys of a sign-in that the last run of the program did not finish.
+fn Wire.drop_stale_keys(mut w: Wire, i: u64) needs { Engine } {
+    let is_stale = false
+    w.lines[i].s.change { mut _o, mut h => for k in h.keys() { if k.kind == .ReadFromFile { is_stale = true } } }
+    if !is_stale || w.lines[i].parting != .No { return }
+    let keys = w.bury(i)
+    let home = w.lines[i].home
+    w.lines[i].s.change { mut o, mut h =>
+        o.set_main_dc(home, mut h)
+        o.request_config(mut h)
+    }
+    // `Intro::Widget` asks again when it gets another `MTP::Instance`.
+    w.lines[i].desk.again()
+    w.lines[i].work()
+    w.doom(i, keys)
+}
+/// New sessions without keys instead of the old ones, `Account::resetAuthorizationKeys`. All its keys have to die.
+fn Wire.bury(mut w: Wire, i: u64) -> Vec<disk.DcKey> needs { Engine } {
+    let keys = w.lines[i].keys()
+    let o = w.ground.options.clone()
+    w.lines[i].servers().into(mut o)
+    let new = w.sessions(move o)
+    mtp.Sessions.close(std.mem.replace(mut w.lines[i].s, move new))
+    w.bridge.page.forget_account(w.lines[i].guest)
+    w.lines[i].guest = w.bridge.guest()
+    w.web.cancel(i, .None)
+    w.lines[i].is_online = false
+    w.lines[i].dying = joined(w.lines[i].dying, keys)
+    w.lines[i].changed()
+    w.check_again(i)
+    keys
+}
+fn Wire.doom(mut w: Wire, account: u64, keys: Vec<disk.DcKey>) needs { Engine } {
+    if keys.is_empty() { return }
+    let i = w.reapers.find_index({ x => x.account == account }) ?? w.reapers.len_linear()
+    if i == w.reapers.len_linear() {
+        let o = w.ground.options.clone()
+        w.lines[account].servers().into(mut o)
+        w.reapers.push_linear(Reaper.new(account, w.sessions(move o), w.bridge.guest()))
+    }
+    w.reapers[i].add(keys)
+}
+fn Wire.reap(mut w: Wire) needs { Engine } {
+    let i: u64 = 0
+    while i < w.reapers.len_linear() {
+        let a = w.reapers[i].account
+        for k in w.reapers[i].hear(mut w.bridge) {
+            if w.lines[a].dying.find_index({ x => x == k }) is .Some(n) { let _ = w.lines[a].dying.try_remove(n) }
+            w.lines[a].changed()
+        }
+        if !w.reapers[i].doomed.is_empty() {
+            i += 1
+            continue
+        }
+        let guest = w.reapers[i].guest
+        if w.reapers.try_remove(i) is .Some(x) { Reaper.close(move x) }
+        w.bridge.page.forget_account(guest)
+    }
+}
+
+/// Tells the state who is on the disk now and who is gone. Comes before `perform`. True if anybody is.
+pub fn Wire.settle(mut w: Wire, d: disk.Disk, mut s: app.State) -> bool needs { Engine, parts.text.Shaper } {
+    let any = false
+    for x in d.next(mut s.out.values, s.out.now) {
+        // Whoever has signed out since then has no files any more.
+        if x is .Plain { account, window, path } { if s.accounts[account].stage == .In { s.out.effects.push(.OpenFile { at: app.At { account, window }, path: path.clone() }) } }
+        let .Login { ticket, why } = x else { continue }
+        let .Some(i) = w.lines.find_index({ l => l.ticket == ticket }) else { continue }
+        w.lines[i].ticket = 0
+        if why.is_some() { w.lines[i].due = mtp.now() + AGAIN }
+        let .Some(user) = std.mem.take(mut w.lines[i].joining) else { continue }
+        any = true
+        if why is .Some(e) {
+            w.lines[i].user = 0
+            w.lines[i].phone = ""
+            app.take(mut s, .NotSaved { account: i, why: e.clone() })
+        } else { app.take(mut s, .SignedIn { account: i, user }) }
+    }
+    for i in 0..w.lines.len_linear() { if w.lines[i].has_news() {
+        any = true
+        let keys = w.bury(i)
+        w.lines[i].desk = Desk.new(w.lines[i].home)
+        w.lines[i].parting = .Gone
+        w.doom(i, keys)
+        app.take(mut s, .SignedOut { account: i })
+    } }
+    any
+}
+
+/// Gives the disk what it does not know yet. Comes after `perform`. With `all` also what waits for another try.
+pub fn Wire.save(mut w: Wire, mut d: disk.Disk, all: bool = false) needs { Engine } {
+    for i in 0..w.lines.len_linear() {
+        if w.lines[i].due == 0 || (!all && w.lines[i].due > mtp.now()) { continue }
+        w.lines[i].due = 0
+        let keys = w.lines[i].keys()
+        let is_leaving = w.lines[i].parting != .No
+        let x = disk.Login { dying: w.lines[i].dying.clone() }
+        if is_leaving { x.dying = joined(x.dying, keys) } else {
+            x.user = w.lines[i].user
+            x.phone = w.lines[i].phone.clone()
+            x.home = if w.lines[i].is_known { w.lines[i].home } else { 0 }
+            x.keys = move keys
+        }
+        if x.is_over() && x.dying.is_empty() {
+            // A new account has nothing to write before it has a key.
+            if is_leaving { d.forget(i) }
+            continue
+        }
+        w.last_write += 1
+        w.lines[i].ticket = w.last_write
+        d.login(i, x, w.last_write, w.lines[i].parting == .Gone)
+    }
+}

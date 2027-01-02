@@ -1,0 +1,154 @@
+/// What waits to be read, as the lists, the folders and the Dock count it: `Dialogs::UnreadState`.
+/// The number of a group with topics comes from its topics. Its own number only says how far the whole group was read.
+namespace data
+
+/// `quiet`: how many of `chats` are muted, and `quiet_messages` how many of `messages`. A chat with only the mark is one of `marks`.
+@derive(Copy, Eq, Show) struct Waiting { messages: i32 = 0, quiet_messages: i32 = 0, chats: i32 = 0, quiet: i32 = 0, marks: i32 = 0, mention: bool = false, reaction: bool = false, votes: bool = false }
+
+/// `NotifySettings::isMuted`: a topic without settings of its own follows its group.
+pub fn Store.mute_until_in(d: Store, room: Room) -> Option<i32> {
+    if room.part is .Topic(root) { if d.topic(room.peer, root) is .Some(t) { if until(t.notify) is .Some(x) { return .Some(x) } } }
+    d.mute_until(room.peer)
+}
+pub fn Store.is_muted_in(d: Store, room: Room, now: i32) -> bool { match d.mute_until_in(room) { .Some(t) => t > now, .None => true } }
+
+/// `NotifySettings::request`: a topic that the server has still to tell about can have settings of its own.
+pub fn Store.knows_notify_in(mut d: Store, room: Room, mut out: app.Out) -> bool {
+    if !d.knows_notify(room.peer, mut out) { return false }
+    let .Topic(root) = room.part else { return true }
+    if d.topic(room.peer, root).is_some() { return true }
+    let .Some(f) = d.forums.get(room.peer) else { return true }
+    !(f.stale.contains(root) || f.renewing != 0 || f.page != 0)
+}
+
+/// `RepliesList::displayedUnreadCount`: nobody has read any of it, so the number would be that of all its messages.
+fn ForumTopic.shown_unread(t: ForumTopic) -> i32 { if t.read_till > 1 { t.unread ?? 0 } else { 0 } }
+
+/// `MainList::unreadState` of the topics.
+fn Store.waiting_topics(d: Store, peer: PeerId, now: i32) -> Waiting {
+    let w = Waiting {}
+    let .Some(f) = d.forums.get(peer) else { return w }
+    let is_quiet = d.is_muted(peer, now)
+    for t in f.topics { if t.sort != 0 {
+        if t.mentions > 0 { w.mention = true }
+        if t.reactions > 0 { w.reaction = true }
+        let n = t.shown_unread()
+        if n <= 0 { continue }
+        w.messages += n
+        w.chats += 1
+        if match until(t.notify) { .Some(x) => x > now, .None => is_quiet } {
+            w.quiet += 1
+            w.quiet_messages += n
+        }
+    } }
+    w
+}
+/// `History::chatListUnreadState`: a group with topics is one chat, and muted when all of them are.
+fn Store.waiting(d: Store, peer: PeerId, now: i32) -> Waiting {
+    if d.about(peer).is_forum {
+        let w = d.waiting_topics(peer, now)
+        return Waiting { chats: std.num.min(w.chats, 1), quiet: if w.chats > 0 && w.chats == w.quiet { 1 } else { 0 }, ..w }
+    }
+    let .Some(c) = d.chats.get(peer) else { return Waiting {} }
+    let e = c.entry
+    let is_there = c.unread > 0
+    let is_quiet = is_there && d.is_muted(peer, now)
+    Waiting { messages: std.num.max(c.unread, 0), quiet_messages: if is_quiet { c.unread } else { 0 }, chats: if is_there { 1 } else { 0 }, quiet: if is_quiet { 1 } else { 0 }, marks: if !is_there && e.is_marked { 1 } else { 0 }, mention: e.mentions > 0, reaction: e.reactions > 0, votes: e.votes > 0 }
+}
+/// `computeUnreadBadge`, `computeUnreadBadgeMuted`, for the number on the Dock and beside an account: the messages of all chats
+/// in the list, or the chats that have some, and one for each with only the mark. `has_muted`: what is muted counts, too. All
+/// that is in the archive is.
+pub fn Store.waits_in_all(d: Store, has_muted: bool, counts_messages: bool, now: i32) -> Badges {
+    let all = if counts_messages { d.unseen() } else { d.archived.rest }
+    let loud: i32 = 0
+    for c in d.chats.items { if c.sort != 0 || c.pin != 0 {
+        let w = d.waiting(c.id, now)
+        let (n, quiet) = if counts_messages { (w.messages, w.quiet_messages) } else { (w.chats, w.quiet) }
+        all += n + w.marks
+        if c.place == .Archive { continue }
+        loud += n - quiet
+        if !d.is_muted(c.id, now) { loud += w.marks }
+    } }
+    Badges { count: if has_muted { all } else { loud }, is_muted: has_muted && loud == 0 }
+}
+
+/// `BadgesState`, for a chat: `BadgesForUnread` with messages, and the muted ones counted, too.
+@derive(Copy, Eq, Show) pub struct Badges {
+    /// 0 with `is_unread`: only the mark.
+    pub count: i32 = 0
+    pub is_unread: bool = false
+    pub is_muted: bool = false
+    pub mention: bool = false
+    pub reaction: bool = false
+    pub votes: bool = false
+}
+/// `History::chatListBadgesState`. Of a group with topics it counts them, and the muted ones only when there are no others.
+pub fn Store.badges(d: Store, peer: PeerId, now: i32) -> Badges {
+    let .Some(c) = d.chats.get(peer) else { return Badges {} }
+    let is_muted = d.is_muted(peer, now)
+    if c.is_cleared { return Badges { is_muted } }
+    if d.about(peer).is_forum {
+        let w = d.waiting_topics(peer, now)
+        let loud = w.chats - w.quiet
+        return Badges { count: if loud > 0 { loud } else { w.chats }, is_unread: w.chats > 0, is_muted: if w.chats > 0 { loud == 0 } else { is_muted }, mention: w.mention, reaction: w.reaction }
+    }
+    let w = d.waiting(peer, now)
+    Badges { count: w.messages, is_unread: w.messages + w.marks > 0, is_muted, mention: w.mention, reaction: w.reaction, votes: w.votes }
+}
+/// `ForumTopic::chatListBadgesState`. One that nobody has read has no number, only the mark, if its last message is newer than
+/// what was read of the group.
+pub fn Store.topic_badges(d: Store, peer: PeerId, root: i64, now: i32) -> Badges {
+    let .Some(t) = d.topic(peer, root) else { return Badges {} }
+    let count = t.shown_unread()
+    let is_new = count == 0 && t.read_till <= 1 && d.is_in(peer) && t.top is .Some(top) && top > d.read_to(peer)
+    Badges { count, is_unread: count > 0 || is_new, is_muted: d.is_muted_in(Room { peer, part: .Topic(root) }, now), mention: t.mentions > 0, reaction: t.reactions > 0 }
+}
+
+// -- Reading the whole group
+
+/// `setInboxReadTill`
+fn Store.grow_read(mut d: Store, i: u64, till: i64) {
+    let was = d.chats.items[i].read_till
+    if till <= was { return }
+    d.chats.items[i].read_till = till
+    if d.chats.items[i].is_known { d.read_topics_with(d.chats.items[i].id, was, till) }
+}
+/// `tryMarkForumIntervalRead`: where the admins chose tabs, whoever reads the group has read its topics, too.
+fn Store.read_topics_with(mut d: Store, peer: PeerId, was: i64, till: i64) {
+    let a = d.about(peer)
+    if !a.is_forum || !a.has_tabs { return }
+    let .Some(i) = d.forums.find(peer) else { return }
+    let .Some(c) = d.chats.get(peer) else { return }
+    let is_all = c.has_end() && c.last_loaded() is .Some(r) && r.from <= till + 1
+    if is_all {
+        let left = Map.new<i64, i32>()
+        for m in d.between(peer, till + 1, END) { if m.is_regular() && !m.is_out() { left.insert(m.topic(), (left.lookup(m.topic()) ?? 0) + 1) } }
+        for k in 0..d.forums.items[i].topics.len() { d.forums.items[i].topics[k].read_to(till, .Some(left.lookup(d.forums.items[i].topics[k].id) ?? 0)) }
+        return
+    }
+    if c.range_at(till) is .Some(r) && r.from <= was + 1 {
+        let read: Vec<(i64, i64)> = [(m.topic(), m.id) for m in d.between(peer, was + 1, till) if m.is_regular() && !m.is_out()]
+        for (root, id) in read { if d.forums.items[i].find(root) is .Some(k) { if (d.forums.items[i].topics[k].unread ?? 0) > 0 {
+            let n = d.forums.items[i].topics[k].unread ?? 0
+            d.forums.items[i].topics[k].read_to(id, .Some(n - 1))
+        } } }
+        return
+    }
+    // Only the server can count, and it has not heard of it yet.
+    d.forums.items[i].is_unsure = true
+}
+/// `validateMonoAndForumUnread`: now it has.
+fn Store.recount_topics(mut d: Store, peer: PeerId, till: i64) {
+    let .Some(i) = d.forums.find(peer) else { return }
+    if !d.forums.items[i].is_unsure { return }
+    d.forums.items[i].is_unsure = false
+    if !d.about(peer).has_tabs { return }
+    for k in 0..d.forums.items[i].topics.len() { if (d.forums.items[i].topics[k].unread ?? 0) > 0 { d.forums.items[i].topics[k].read_to(till, .None) } }
+    d.owe_topics(peer)
+}
+/// `ForumTopic::readTillEnd`, for each topic with something unread.
+fn Store.read_topics(mut d: Store, peer: PeerId, mut out: app.Out) {
+    let .Some(f) = d.forums.get(peer) else { return }
+    let all: Vec<(i64, i64)> = [(t.id, t.top ?? 0) for t in f.topics if d.topic_badges(peer, t.id, 0).is_unread]
+    for (root, top) in all { d.read_topic(peer, root, top, mut out) }
+}

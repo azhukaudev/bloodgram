@@ -1,0 +1,105 @@
+/// What the settings lead to. No test reads or changes a proxy of this Mac, except that `proxy_settings` must not fail.
+namespace mac
+
+priv fn hex_text(s: str) -> str fails { std.Malformed } { if s == "-" { "" } else { std.text.from_utf8(std.enc.hex_decode_vec(s)?)? } }
+priv fn at(kind: ProxyKind, host: str, port: str) -> SystemProxy fails { std.Malformed } { SystemProxy { kind, host: hex_text(host)?, port: port_of(port) } }
+
+/// fixtures/proxy.cpp makes the lines with the code of Qt. PROXY names a file made with another seed.
+test "proxies are those of the original" {
+    provide { std.sys.Host } {
+        let n: u64 = 0
+        for line in std.sys.Fs.read_text(std.sys.Env.var("PROXY") ?? "pkg/mac/fixtures/proxy.txt")?.lines() {
+            let w = line.split(" ")
+            let q = ProxyQuery { host: hex_text(w[1])?, port: port_of(w[2]), used: match w[0] { "tcp" => .Tcp, "http" => .Http, _ => .Https }, path: "/api" }
+            let s = ProxySettings {}
+            let i: u64 = 3
+            while w[i] != "=" {
+                match w[i] {
+                    "http" => s.http = .Some(at(.Http, w[i + 1], w[i + 2])?)
+                    "https" => s.https = .Some(at(.Http, w[i + 1], w[i + 2])?)
+                    "socks" => s.socks = .Some(at(.Socks5, w[i + 1], w[i + 2])?)
+                    "except" => s.exceptions.push(hex_text(w[i + 1])?)
+                    _ => s.skip_simple_names = true
+                }
+                i += match w[i] { "simple" => 1, "except" => 2, _ => 3 }
+            }
+            let want: ProxyChoice = if w[i + 1] == "direct" { .Direct } else { .Through(at(if w[i + 1] == "http" { .Http } else { .Socks5 }, w[i + 2], w[i + 3])?) }
+            let got = choose_proxy(s, q)
+            if got != want { dbg("${std.text.show(q)} ${std.text.show(s)}: ${std.text.show(got)}") }
+            assert got == want
+            n += 1
+        }
+        assert n > 100
+    }
+}
+
+test "the settings as the door reads them" {
+    let rows: Vec<str> = ["http", "a", "80", "socks", "::1", "50000", "script", "http://a/b.pac", "", "simple", "", "", "except", "*.local", "", "except", "", "", "new one", "", ""]
+    assert settings_of(rows) == ProxySettings {
+        http: .Some(SystemProxy { kind: .Http, host: "a", port: 80 }), socks: .Some(SystemProxy { kind: .Socks5, host: "::1", port: 50000 })
+        script: .Some("http://a/b.pac"), exceptions: ["*.local", ""], skip_simple_names: true
+    }
+    assert settings_of([]) == ProxySettings {}
+    provide { ProxySys } { let _ = proxy_settings() }
+}
+
+priv fn asked(s: ProxySettings, q: ProxyQuery) -> str { match choose_proxy(s, q) { .Ask { target, .. } => target.clone(), _ => "nothing" } }
+
+test "a script is asked for hosts without an exception, and before all proxies" {
+    let s = ProxySettings { script: .Some("http://a/b.pac"), socks: .Some(SystemProxy { kind: .Socks5, host: "s", port: 1 }), exceptions: ["*.local"] }
+    assert asked(s, ProxyQuery { host: "1.2.3.4", port: 443 }) == "//1.2.3.4:443"
+    assert asked(s, ProxyQuery { host: "2001:b28::a", port: 80, used: .Http, path: "/api" }) == "http://[2001:b28::a]:80/api"
+    assert asked(s, ProxyQuery { host: "telegram.org", port: 0, used: .Https, path: "/a?b" }) == "https://telegram.org/a?b"
+    assert asked(s, ProxyQuery { host: "a.local", port: 443 }) == "nothing" && asked(s, ProxyQuery { host: "127.0.0.1", port: 443 }) == "nothing"
+    s.script = .Some("")
+    assert choose_proxy(s, ProxyQuery { host: "1.2.3.4", port: 443 }) == .Direct
+}
+
+/// What the original's fixture says for one setup file.
+priv fn through_script(script: str, wait_ms: i64) -> str needs { ProxySys } {
+    let out = ""
+    for used in 0..3 {
+        for host in ["149.154.167.51", "2001:b28:f23d:f001::a", "telegram.org"] {
+            let q = ProxyQuery { host: host.clone(), port: if used == 2 { 0 } else { 443 }, used: match used { 0 => .Tcp, 1 => .Http, _ => .Https }, path: "/api" }
+            let .Ask { target, .. } = choose_proxy(ProxySettings { script: .Some(script.clone()) }, q) else { return "not asked" }
+            let line = match try ask_proxy_script(script, target, wait_ms) {
+                .Ok(.None) => "direct"
+                .Ok(.Some(p)) => "${if p.kind is .Http { "http" } else { "socks" }} ${p.host} ${p.port} [${p.user}] [${p.password}]"
+                .Err(e) => std.text.show(e)
+            }
+            out.push("$used $host $line\n")
+        }
+    }
+    out
+}
+
+/// On another thread, since the main one may not wait for scripts.
+priv fn through_scripts(address: str, files: str, wait_ms: i64) -> str needs { ProxySys, std.sys.Threads } {
+    let what = (address.clone(), files.clone(), wait_ms)
+    let started = std.sys.Thread.spawn(move what, std.sys.Thread.Options {}) { move w =>
+        let all = ""
+        for file in w.1.split(" ") { all.push(through_script("${w.0}/$file", w.2)) }
+        all
+    }
+    match move started { .Ok(t) => std.sys.Thread.join(move t), .Err(_) => "no thread" }
+}
+
+/// fixtures/proxy.sh runs this with a server on this Mac and with what the original found there. Alone, no server answers.
+test "setup files lead where the original goes" {
+    provide { ProxySys, std.sys.Threads.Live, std.sys.Host } {
+        let address = std.sys.Env.var("SCRIPTS") ?? "http://127.0.0.1:1"
+        let ours = through_scripts(address, "seen tls many last name direct nothing broken gone", 10_000)
+        let .Some(theirs) = std.sys.Env.var("THEIRS") else {
+            assert ours.lines().len() == 81 && ours.lines().filter({ x => !x.ends_with(" direct") }).is_empty()
+            return
+        }
+        dbg("$ours")
+        assert ours == std.sys.Fs.read_text(theirs)?
+        let from = std.sys.Clock.now()
+        let late = through_scripts(address, "hangs", 200)
+        let took = (std.sys.Clock.now() - from) / 1_000_000
+        dbg("too late after $took ms, 9 times")
+        assert late.lines().len() == 9 && late.lines().filter({ x => !x.ends_with("TooLate") }).is_empty()
+        assert took >= 1800 && took < 4000
+    }
+}

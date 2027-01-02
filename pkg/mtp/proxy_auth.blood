@@ -1,0 +1,162 @@
+/// How to answer an HTTP proxy that asks for a password: Basic (RFC 7617) or Digest with MD5 (RFC 2617), the ways that
+/// Qt knows and a user name with a password is enough for.
+namespace mtp
+
+enum AuthMethod { Basic, Digest { realm: Vec<u8>, nonce: Vec<u8>, opaque: Vec<u8>, algorithm: Vec<u8>, uses_qop: bool } }
+
+struct ProxyAuth {
+    user: Vec<u8>
+    password: Vec<u8>
+    method: AuthMethod
+    cnonce: str
+    count: u32 = 0
+}
+
+/// The best way that the proxy offers. Nothing if it offers none that we know, or there is nothing to tell it.
+fn ProxyAuth.choose(reply: HttpReply, user: [u8], password: [u8]) -> Option<ProxyAuth> needs { std.sys.Random } {
+    if user.is_empty() && password.is_empty() { return .None }
+    let basic = false
+    for h in reply.headers {
+        if h.name != "proxy-authenticate" { continue }
+        if starts_with_word(h.value, "basic") { basic = true }
+        if !starts_with_word(h.value, "digest") { continue }
+        let fields = auth_fields(h.value[6..h.value.len()])
+        let algorithm = auth_field(fields, "algorithm")
+        if !algorithm.is_empty() && !same_word(algorithm, "md5") && !same_word(algorithm, "md5-sess") { continue }
+        let qop = auth_field(fields, "qop")
+        let uses_qop = lists_word(qop, "auth")
+        if !qop.is_empty() && !uses_qop { continue }
+        return .Some(ProxyAuth {
+            user: user.to_vec(), password: password.to_vec(), cnonce: std.enc.hex_str(random_bytes(16)),
+            method: .Digest { realm: auth_field(fields, "realm"), nonce: auth_field(fields, "nonce"), opaque: auth_field(fields, "opaque"), algorithm, uses_qop },
+        })
+    }
+    if basic { .Some(ProxyAuth { user: user.to_vec(), password: password.to_vec(), cnonce: "", method: .Basic }) } else { .None }
+}
+
+/// The proxy liked the password, but not how old its own number was.
+fn is_stale(reply: HttpReply) -> bool {
+    reply.headers.view_of().any({ h => h.name == "proxy-authenticate" && starts_with_word(h.value, "digest")
+        && same_word(auth_field(auth_fields(h.value[6..h.value.len()]), "stale"), "true") })
+}
+
+fn same_word(d: [u8], word: str) -> bool { d.len() == word.len() && std.bytes.eq_ignore_ascii_case(d, 0, d.len(), word) }
+
+/// `a, b, c`
+fn lists_word(d: [u8], word: str) -> bool {
+    let from: u64 = 0
+    for i in 0..d.len() + 1 {
+        if i < d.len() && d[i] != ',' { continue }
+        if same_word(std.bytes.trim_ascii(d[from..i]), word) { return true }
+        from = i + 1
+    }
+    false
+}
+
+fn starts_with_word(d: [u8], word: str) -> bool {
+    let n = word.len()
+    d.len() >= n && std.bytes.eq_ignore_ascii_case(d, 0, n, word) && (d.len() == n || is_space(d[n]))
+}
+
+fn auth_field(fields: [HttpHeader], name: str) -> Vec<u8> {
+    for f in fields { if f.name == name { return f.value.clone() } }
+    []
+}
+
+/// `name=value, name="a value"`
+fn auth_fields(d: [u8]) -> Vec<HttpHeader> {
+    let r = Vec.new<HttpHeader>()
+    let at: u64 = 0
+    while at < d.len() {
+        while at < d.len() && (is_space(d[at]) || d[at] == ',') { at += 1 }
+        let from = at
+        while at < d.len() && d[at] != '=' { at += 1 }
+        if at == d.len() { break }
+        let name = std.bytes.trim_ascii(d[from..at])
+        at += 1
+        while at < d.len() && is_space(d[at]) { at += 1 }
+        let value = Vec.new<u8>()
+        if at < d.len() && d[at] == '"' {
+            at += 1
+            while at < d.len() && d[at] != '"' {
+                if d[at] == '\\' && at + 1 < d.len() { at += 1 }
+                value.push(d[at])
+                at += 1
+            }
+            at += 1
+        } else {
+            while at < d.len() && d[at] != ',' { value.push(d[at]); at += 1 }
+            value = std.bytes.trim_ascii(value).to_vec()
+        }
+        let .Some(text) = (try std.text.from_utf8_slice(name)).ok() else { continue }
+        r.push(HttpHeader { name: std.text.ascii_lower_str(text), value: move value })
+    }
+    r
+}
+
+fn md5_hex(d: [u8]) -> Vec<u8> { std.bytes.of_str(std.enc.hex_str(std.crypto.md5(d))) }
+
+/// Parts with colons between them.
+fn joined(parts: [[u8]]) -> Vec<u8> {
+    let r = Vec.new<u8>()
+    for i in 0..parts.len() {
+        if i > 0 { r.push(':') }
+        r.push_bytes(parts[i])
+    }
+    r
+}
+
+fn push_quoted(mut r: std.bytes.Bytes, name: str, value: [u8]) {
+    r.push_str(name)
+    r.push_str("=\"")
+    for c in value {
+        if c is '"' | '\\' { r.push_byte('\\') }
+        r.push_byte(c)
+    }
+    r.push_byte('"')
+}
+
+/// The value of `Proxy-Authorization` for the next request.
+fn ProxyAuth.header(mut a: ProxyAuth, method: str, path: str) -> Vec<u8> {
+    match a.method {
+        .Basic => {
+            std.bytes.of_str("Basic ${std.enc.base64_str(joined([a.user, a.password]), .Standard)}")
+        },
+        .Digest { realm, nonce, opaque, algorithm, uses_qop } => {
+            a.count += 1
+            let count = std.bytes.of_str(hex_of_count(a.count))
+            let cnonce = std.bytes.of_str(a.cnonce)
+            let ha1 = md5_hex(joined([a.user, realm, a.password]))
+            if same_word(algorithm, "md5-sess") { ha1 = md5_hex(joined([ha1, nonce, cnonce])) }
+            let ha2 = md5_hex(joined([std.bytes.of_str(method), std.bytes.of_str(path)]))
+            let response = if uses_qop {
+                md5_hex(joined([ha1, nonce, count, cnonce, std.bytes.of_str("auth"), ha2]))
+            } else {
+                md5_hex(joined([ha1, nonce, ha2]))
+            }
+            let r = std.bytes.Bytes.new()
+            r.push_str("Digest ")
+            push_quoted(mut r, "username", a.user)
+            push_quoted(mut r, ", realm", realm)
+            push_quoted(mut r, ", nonce", nonce)
+            push_quoted(mut r, ", uri", std.bytes.of_str(path))
+            if !opaque.is_empty() { push_quoted(mut r, ", opaque", opaque) }
+            push_quoted(mut r, ", response", response)
+            if !algorithm.is_empty() {
+                r.push_str(", algorithm=")
+                r.push_bytes(algorithm)
+            }
+            if uses_qop {
+                r.push_str(", qop=auth, nc=")
+                r.push_bytes(count)
+                push_quoted(mut r, ", cnonce", cnonce)
+            }
+            std.bytes.Bytes.into_vec(move r)
+        },
+    }
+}
+
+/// Eight digits.
+fn hex_of_count(n: u32) -> str {
+    std.enc.hex_str([(n >> 24).to_u8(), ((n >> 16) & 0xff).to_u8(), ((n >> 8) & 0xff).to_u8(), (n & 0xff).to_u8()])
+}

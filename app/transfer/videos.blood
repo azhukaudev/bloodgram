@@ -1,0 +1,298 @@
+/// Videos in messages that play while they load: `DocumentData`, `Streaming::Document`. The player says which parts it wishes,
+/// and here they are asked for.
+namespace transfer
+
+/// The video of a message. The size is in pixels, by the word of the one who sent it, and never 0.
+@derive(Copy) pub struct Video { document: i64, pub width: u32, pub height: u32, pub duration_ms: i64, size: u64
+    /// `DocumentMedia::canBePlayed` without the file: the server can give its parts in any order (`supportsStreaming`).
+    can_play: bool
+    /// `isAnimation`: it has no sound, and begins again when it is over.
+    pub is_gif: bool = false
+    /// `isVideoMessage`: people see a circle. Only `round_in` finds these.
+    is_round: bool = false
+}
+
+/// A player and what it plays. With `is_over` nobody watches any more, but the player still has parts to keep.
+@derive(Copy) struct Stream { player: u64, task: u64, peer: data.PeerId, message: i64, dc: i32, document: i64, is_over: bool = false, is_secret: bool = false }
+/// `bigFileBaseCacheKey`
+fn Stream.name(x: Stream) -> str { "video ${x.dc} ${x.document}" }
+
+/// How large the GIF of a message is, in pixels.
+pub fn gif_shape(m: data.Message) -> Option<(u32, u32)> { match film_in(m) { .Some(f) if f.is_gif => .Some((f.width, f.height)), _ => .None } }
+pub fn is_gif(m: data.Message) -> bool { match film_in(m) { .Some(f) => f.is_gif, .None => false } }
+
+/// The document of a message or of the page of its link, if it can be shown.
+fn file_of_film(m: data.Message) -> Option<view tl.Document> from { m } {
+    match m.media() { .Some(x) => file_on(x), .None => .None }
+}
+fn file_on(x: tl.MessageMedia) -> Option<view tl.Document> from { x } {
+    match x {
+        // Also one that people may not see yet. Who draws it covers it: `veil`.
+        .MessageMediaDocument(f) => match f.document { .Some(v, _) => .Some(v), .None => .None },
+        .MessageMediaWebPage(p) => match p.webpage { .WebPage(w) => match w.document { .Some(v, _) => .Some(v), .None => .None }, _ => .None },
+        _ => .None,
+    }
+}
+/// The photo that stands for the video.
+fn cover_of(m: data.Message) -> Option<view tl.Photo> from { m } {
+    match m.media() { .Some(x) => cover_on(x), .None => .None }
+}
+fn cover_on(x: tl.MessageMedia) -> Option<view tl.Photo> from { x } {
+    match x {
+        .MessageMediaDocument(f) => match f.video_cover { .Some(v, _) => .Some(v), .None => .None },
+        .MessageMediaWebPage(p) => match p.webpage { .WebPage(w) if is_cover(w) => match w.photo { .Some(v, _) => .Some(v), .None => .None }, _ => .None },
+        _ => .None,
+    }
+}
+/// `photoIsVideoCover`: the photo of a page stands for its video if the server says so, or if the video has no picture of its own.
+fn is_cover(w: tl.d.WebPage) -> bool {
+    let .Some(.Document(f)) = w.document.get() else { return false }
+    data.sort_of(f) == .Video && (w.is_video_cover_photo() || thumb_of(f) is .None)
+}
+/// The video of a message, if it can be played now.
+pub fn video_in(m: data.Message) -> Option<Video> { match film_in(m) { .Some(v) if v.can_play => .Some(v), _ => .None } }
+/// The same with those that were saved as a whole, because they do not play while they load.
+pub fn State.playable(s: State, m: data.Message) -> Option<Video> { match film_in(m) { .Some(v) if v.can_play || s.saved(v.document) is .There { .. } => .Some(v), _ => .None } }
+/// Any video or GIF that can be shown, but none that is round: `isVideoFile`, `isAnimation`.
+fn film_in(m: data.Message) -> Option<Video> {
+    let .Some(.Document(d)) = file_of_film(m) else { return .None }
+    // Not every GIF is a video.
+    let is_gif = d.mime_type.text == "image/gif"
+    let (is_video, can_stream, w, h, duration_ms) = (false, false, 0i32, 0i32, 0i64)
+    for a in d.attributes { match a {
+        .DocumentAttributeVideo(v) => {
+            if v.is_round_message() { return .None }
+            is_video = true
+            can_stream = v.is_supports_streaming()
+            w = v.w
+            h = v.h
+            duration_ms = (std.num.max(v.duration, 0.0) * 1000.0).to_i64()
+        },
+        .DocumentAttributeImageSize(v) => if !is_video {
+            w = v.w
+            h = v.h
+        },
+        .DocumentAttributeAnimated => is_gif = true,
+        .DocumentAttributeSticker(_) | .DocumentAttributeCustomEmoji(_) => return .None,
+        _ => {},
+    } }
+    if !is_video && !is_gif { return .None }
+    let (width, height) = if w > 0 && h > 0 { (w.to_u32(), h.to_u32()) } else { match thumb_of(d) { .Some(t) => (t.w, t.h), .None => UNKNOWN } }
+    // What `parts.video.Reader` takes. The original tries it with every GIF. One that vanishes cannot be saved first, so it is tried, too.
+    let can_play = (can_stream || is_gif || m.is_fleeting()) && d.size > 0 && d.size <= 0xffffffff && !m.has_own_file()
+    .Some(Video { document: d.id, width, height, duration_ms, size: std.num.max(d.size, 0).to_u64(), can_play, is_gif })
+}
+
+/// Where it begins, in milliseconds: `ExtractVideoTimestamp`.
+pub fn begins_at(m: data.Message) -> i64 {
+    let .Some(.MessageMediaDocument(x)) = m.media() else { return 0 }
+    let at = std.num.max(x.video_timestamp ?? 0, 0).to_i64() * 1000
+    // Its sender may say anything.
+    match film_in(m) { .Some(f) if f.duration_ms == 0 || at < f.duration_ms => at, _ => 0 }
+}
+/// `autoplayUnderCursor`: its sender chose a picture for it, or where it begins, so that picture is what people see at first.
+fn needs_pointer(m: data.Message) -> bool {
+    let .Some(.MessageMediaDocument(x)) = m.media() else { return false }
+    x.video_cover().is_some() || (x.video_timestamp ?? 0) != 0
+}
+
+/// Of a video whose sender said nothing. Its file does.
+const UNKNOWN: (u32, u32) = (640, 360)
+
+/// The largest thumbnail: `FindDocumentThumbnail`.
+fn thumb_of(d: tl.d.Document) -> Option<Shape> {
+    let .Some(all) = d.thumbs() else { return .None }
+    let found: Option<Shape> = .None
+    for i in 0..all.len() { if shape_of(i, all[i]) is .Some(s) {
+        if match found { .Some(f) => s.w.to_u64() * s.h.to_u64() > f.w.to_u64() * f.h.to_u64(), .None => true } { found = .Some(s) }
+    } }
+    found
+}
+/// What stands for the video of a message: the number of a photo if the sender chose one, else that of the document.
+fn still_in(m: data.Message) -> Option<(i64, bool)> {
+    let .Some(f) = moving_in(m) else { return .None }
+    if cover_of(m) is .Some(.Photo(p)) { return .Some((p.id, true)) }
+    .Some((f.document, false))
+}
+/// `Gif::dataMediaCreated`: it loads whatever the rules of automatic download say. They are for whole files, and the original
+/// loads no whole video by itself.
+fn State.still_sources(s: State, d: data.Store, peer: data.PeerId, message: i64) -> Vec<Source> {
+    let .Some(m) = d.message(peer, message) else { return [] }
+    let all = Vec.new<Source>()
+    if round_file(m) is .Some(f) {
+        // Of one that can be watched once people see only a blur before.
+        if is_once(m) { if f.thumbs() is .Some(sizes) && stripped(sizes.view_of()) is .Some(bytes) { all.push(Source { stage: .Tiny, from: .Bytes(bytes) }) } } else { s.add_thumb(f, false, mut all) }
+        return all
+    }
+    let .Some(.Document(f)) = file_of_film(m) else { return [] }
+    if cover_of(m) is .Some(.Photo(p)) {
+        if stripped(p.sizes) is .Some(bytes) { all.push(Source { stage: .Tiny, from: .Bytes(bytes) }) }
+        if large(p) is .Some(whole) { all.push(Source { stage: .Whole, from: file_of(p, whole, s.fresh.get_cloned(p.id) ?? p.file_reference.clone()) }) }
+        return all
+    }
+    s.add_thumb(f, false, mut all)
+    all
+}
+/// The tiny picture and the thumbnail of a document, or only the tiny one if it has that.
+fn State.add_thumb(s: State, f: tl.d.Document, only_tiny: bool, mut all: Vec<Source>) {
+    let .Some(sizes) = f.thumbs() else { return }
+    if stripped(sizes.view_of()) is .Some(bytes) {
+        all.push(Source { stage: .Tiny, from: .Bytes(bytes) })
+        if only_tiny { return }
+    }
+    if s.thumb_source(f) is .Some(x) { all.push(move x) }
+}
+fn State.thumb_source(s: State, f: tl.d.Document) -> Option<Source> {
+    let .Some(sizes) = f.thumbs() else { return .None }
+    let t = thumb_of(f)?
+    if sizes[t.at] is .PhotoCachedSize(x) { .Some(Source { stage: .Whole, from: .Bytes(x.bytes.clone()) }) } else {
+        let letter = letter_of(sizes[t.at])
+        let place = Place.File(.InputDocumentFileLocation(tl.d.InputDocumentFileLocation { id: f.id, access_hash: f.access_hash, file_reference: s.fresh_files.get_cloned(f.id) ?? f.file_reference.clone(), thumb_size: tl.Str.of(letter) }))
+        .Some(Source { stage: .Whole, from: .File { dc: f.dc_id, place: move place, size: t.size, name: "thumb ${f.dc_id} ${f.id} $letter" } })
+    }
+}
+
+/// The video of a message. Where it does not play: its still, the sign to play, and how long and how large it is. Where it does:
+/// how much of it is left. A GIF only says that it is one, until it moves. A video message says at the bottom how long it is, with
+/// a dot if nobody has watched it. `behind`: the colour around that.
+pub fn film(a: app.State, at: app.At, peer: data.PeerId, m: data.Message, f: Video, key: str, size: ui.Size, corners: ui.CornerRadii, is_wide: bool, is_pointed: bool, mut v: ui.View<app.Msg>, mut seen: app.Seen, is_veiled: bool = false, behind: ui.Color = ui.Color.srgb(0, 0, 0, 0.0)) {
+    v.stack(key, ui.Box.fixed(size.w, size.h)) { mut v =>
+        let s = a.accounts[at.account].transfer
+        let plays = !is_veiled && ((is_wide && s.may_play(a.data(at).about(peer), m, f, a.out.values.get(f.auto(), at.account), is_pointed)) || s.is_started(peer, m.id, f) || (peer == data.FILMS && s.can_loop(f)))
+        // A box of its own: a mark stays as long as its box.
+        if plays { v.stack("plays", ui.Box.fixed(size.w, size.h)) { mut v =>
+            seen.mark(v, .Film(Clip { account: at.account, peer, message: m.id, document: f.document, is_pointed: is_pointed && needs_pointer(m) }))
+            v.decorative()
+        } }
+        let clip: Option<Playing> = if plays { s.clip_in(at.win(), f.document) } else { .None }
+        let picture: Option<ui.ImageId> = if clip is .Some(x) && !x.is_broken { seen.film(x.player) } else { .None }
+        let saved: Saved = if f.can_play { .None } else { s.saved(f.document) }
+        let gone = going(a, at, peer, m.id)
+        let mark: parts.pictures.Mark = if gone is .Some(done) { .Busy { done } } else if m.has_own_file() || is_veiled { .None } else if clip is .Some(x) { if x.is_broken { .Play } else if x.is_slow { .Wait } else { .None } } else if plays { .None } else { f.mark(saved) }
+        if is_veiled { if still_of(at, peer, m) is .Some(x) { veil(a, at, peer, m, x, "still", size, corners, mark, mut v, mut seen) } } else if picture is .Some(image) { parts.pictures.photo(mut v, "film", size, corners, .Some(parts.pictures.Shown.of(image, f.width, f.height)), mark) } else { still(a, at, peer, m, "still", size, corners, mark, mut v, mut seen) }
+        if f.is_round { cut_round(size.w, behind, mut v) }
+        let both = if f.is_gif { "GIF" } else if f.is_round { lng.duration(f.duration_ms / 1000) } else { a.pack.duration_and_size(f.duration_ms / 1000, f.size.to_i64()) }
+        // In the panel all of them are GIFs.
+        if peer != data.FILMS && (!f.is_gif || picture.is_none()) {
+            v.row("top", ui.Box { h: .Fill, align: if f.is_round { .End } else { .Start }, pad: ui.Insets.all(if f.is_round { 0.0 } else { 6.0 }) }) { mut v =>
+                v.decorative()
+                v.row("pill", ui.Box { w: .Hug, gap: 4.0, align: .Center, pad: ui.Insets.xy(8.0, 2.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(parts.pictures.PLATE) }) }) { mut v =>
+                    let white = ui.Color.srgb(255, 255, 255, 1.0)
+                    let text = if f.is_gif { both.clone() } else if clip is .Some(x) && picture.is_some() { lng.duration(x.left()) } else if size.w >= ROOM { both.clone() } else { lng.duration(f.duration_ms / 1000) }
+                    v.text("length", text, v.style(ui.Style { color: .Some(white), font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO) }))
+                    if picture.is_some() { v.icon("mute", "speaker.slash.fill", ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { weight: 1, pt_size: 10.0, tint: .Color { color: white } }) }
+                    if f.is_round && a.data(at).is_unheard(peer, m, a.out.date) { v.row("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: v.style(ui.Style { bg: .Some(white), corners: .Circle }) }) { mut v => v.decorative() } }
+                }
+            }
+        }
+        v.describe_label("${if f.is_gif { "" } else { "${(if f.is_round { lng.in_dlg_video_message } else { lng.media_video }).now(a.pack)}, " }}$both${if is_veiled { ", ${cover_name(a, at, peer, m)}" } else { "" }}${match mark { _ if gone.is_some() => ", ${lng.context_cancel_upload.now(a.pack)}", .Busy { .. } => ", ${lng.sr_message_downloading.now(a.pack)}", .Load => ", ${lng.media_download.now(a.pack)}", _ => "" }}")
+    }
+}
+/// What lies on a video that does not play here.
+fn Video.mark(f: Video, saved: Saved) -> parts.pictures.Mark {
+    if f.can_play { return .Play }
+    match saved { .There { .. } => .Play, .Loading { ready, total } => .Busy { done: part_of(ready, total) }, .None => .Load }
+}
+/// A click on it: `_savel`, and then `_openl`.
+fn State.press_film(mut s: State, d: data.Store, at: app.At, peer: data.PeerId, message: i64, what: What, from_ms: Option<i64>, mut out: app.Out) {
+    let .Some(m) = d.message(peer, message) else { return }
+    let .Some(f) = film_in(m) else { return }
+    if f.can_play { return if f.is_gif && s.can_loop(f) && !out.kept(f.auto()).takes(d.about(peer), f.size) { s.start_or_stop(peer, message) } else { out.effects.push(.View { at, what, from_ms }) } }
+    match s.saved(f.document) {
+        .None => s.save(d, peer, message, mut out),
+        // A time in its words does not stop it.
+        .Loading { .. } => if from_ms.is_none() { s.cancel(f.document, mut out) },
+        .There { .. } => s.look_then(f.document, .View { at, what, from_ms }, mut out),
+    }
+}
+/// A narrower one says only how long it is.
+const ROOM: f32 = 150.0
+
+/// What stands for the video of a message. The viewer shows it too, until the first picture of the video is there.
+pub fn still(a: app.State, at: app.At, peer: data.PeerId, m: data.Message, key: str, size: ui.Size, corners: ui.CornerRadii, mark: parts.pictures.Mark, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let .Some(x) = still_of(at, peer, m) else { return }
+    v.stack(key, ui.Box.fixed(size.w, size.h)) { mut v =>
+        let shown = seen.picture(v, x)
+        parts.pictures.photo(mut v, "photo", size, corners, shown, mark)
+    }
+}
+
+fn still_of(at: app.At, peer: data.PeerId, m: data.Message) -> Option<Picture> {
+    let (f, (file, is_cover)) = (moving_in(m)?, still_in(m)?)
+    .Some(Picture { account: at.account, what: .Still { peer, message: m.id, file, is_cover }, side: parts.pictures.side_for(f.width, f.height, laid(f.width, f.height, WIDEST), 1.0) })
+}
+
+/// A player for the video of a message, or none if there is nothing to play. Its number goes with `Effect.Media` and
+/// `Input.Media`. Whoever has it calls `stop_video` in the end.
+pub fn play_video(mut a: app.Account, peer: data.PeerId, message: i64, options: media.Options, mut out: app.Out) -> Option<u64> {
+    // Else two players would load the same file.
+    if a.data.message(peer, message) is .Some(m) { if video_in(m) is .Some(v) { for x in a.transfer.clips.clone() { if x.clip.document == v.document { a.transfer.end_clip(x.player, mut out) } } } }
+    a.transfer.play_video(a.data, peer, message, options, IN_VIEWER, mut out)
+}
+/// `Instance::_priority`, `kOverlayLoaderPriority`
+const IN_CHAT: i32 = 1
+const IN_VIEWER: i32 = 2
+fn State.play_video(mut s: State, d: data.Store, peer: data.PeerId, message: i64, options: media.Options, priority: i32, mut out: app.Out) -> Option<u64> {
+    let .Some(m) = d.message(peer, message) else { return .None }
+    let found = s.playable(m)
+    if found.is_none() { found = loop_in(m) }
+    let .Some(v) = found else { return .None }
+    if !v.can_play {
+        let .There { path } = s.saved(v.document) else { return .None }
+        let player = out.ticket()
+        out.effects.push(.Media { id: player, call: .OpenFile { path } })
+        out.effects.push(.Media { id: player, call: .Play(options) })
+        return .Some(player)
+    }
+    if round_file(m) is .Some(x) { return .Some(s.stream(x, peer, message, options, priority, mut out)) }
+    let .Some(.Document(x)) = file_of_film(m) else { return .None }
+    .Some(s.stream(x, peer, message, options, priority, mut out, m.lasts() != 0))
+}
+/// A player that gets the file while it plays. With `is_secret` nothing of it stays on the disk.
+fn State.stream(mut s: State, x: tl.d.Document, peer: data.PeerId, message: i64, options: media.Options, priority: i32, mut out: app.Out, is_secret: bool = false) -> u64 {
+    let reference = match s.fresh_files.get_cloned(x.id) { .Some(r) => r, .None => x.file_reference.clone() }
+    let task = open(mut s, x.dc_id, .File(.InputDocumentFileLocation(tl.d.InputDocumentFileLocation { id: x.id, access_hash: x.access_hash, file_reference: move reference, thumb_size: tl.Str.of("") })))
+    set_priority(mut s, task, priority, mut out)
+    let player = out.ticket()
+    s.streams.push(Stream { player, task, peer, message, dc: x.dc_id, document: x.id, is_secret })
+    out.effects.push(.Media { id: player, call: .Open { size: x.size.to_u64() } })
+    out.effects.push(.Media { id: player, call: .Play(options) })
+    player
+}
+
+/// The player is not needed any more, and nothing is asked for it.
+pub fn State.stop_video(mut s: State, player: u64, mut out: app.Out) {
+    if s.streams.find_index({ x => x.player == player }) is .Some(i) {
+        s.streams[i].is_over = true
+        close(mut s, s.streams[i].task, mut out)
+    }
+    out.effects.push(.Media { id: player, call: .End })
+}
+
+pub fn State.has_player(s: State, player: u64) -> bool { s.streams.any({ x => x.player == player }) }
+/// `Event.Gone`
+pub fn State.player_gone(mut s: State, player: u64, mut out: app.Out) {
+    s.streams.retain({ x => x.player != player })
+    for (p, entry, sizes) in std.mem.take(mut s.held) { s.wished(p, .Read { entry, sizes }, mut out) }
+}
+
+/// What a player says it needs. One that has ended has no task any more, so only what it keeps counts.
+pub fn State.wished(mut s: State, player: u64, move wish: parts.video.Wish, mut out: app.Out) {
+    let .Some(i) = s.streams.find_index({ x => x.player == player }) else { return }
+    let x = s.streams[i]
+    let task = x.task
+    match move wish {
+        .Load { offset } => want(mut s, task, [offset], mut out),
+        .Cancel { offset } => unwant(mut s, task, offset, mut out),
+        .Reset => first(mut s, task),
+        // The last one that played this has not written everything yet.
+        .Read { entry, sizes } => if s.streams.any({ o => o.is_over && o.player != player && o.name() == x.name() }) { s.held.push((player, entry, sizes)) } else { out.effects.push(.Cache { account: out.at.account, wish: .FindSlice { player, what: x.name(), entry, sizes } }) },
+        .Write { entry, bytes } => if !x.is_secret { out.effects.push(.Cache { account: out.at.account, wish: .KeepSlice { what: x.name(), entry, bytes: move bytes } }) },
+    }
+}
+/// What the cache has for a player.
+pub fn State.found_slice(s: State, player: u64, entry: u64, move bytes: Vec<u8>, move sizes: Vec<u64>, mut out: app.Out) {
+    if s.streams.any({ x => x.player == player && !x.is_over }) { out.effects.push(.Media { id: player, call: .Kept { entry, bytes: move bytes, sizes: move sizes } }) }
+}
+
+fn State.stream_of(s: State, task: u64) -> Option<Stream> { s.streams.get_cloned(s.streams.find_index({ x => x.task == task }) ?? std.u64.MAX) }

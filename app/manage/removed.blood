@@ -1,0 +1,129 @@
+/// Who was removed from a large group or a channel, and how to undo it: `ParticipantsBoxController` with `Role::Kicked`. It stands in the
+/// box of the page. The list itself is in `data`.
+/// Still to come: a search, and to remove somebody who is not a member.
+namespace manage
+
+@derive(Copy) struct Removed { at: app.At, peer: data.PeerId, scroll: f32 = 0.0 }
+@derive(Copy) pub enum AwayMsg {
+    Open(data.PeerId)
+    Again
+    /// The keyboard goes to the row of this one.
+    Marked { id: data.PeerId, height: f32 }
+    Scrolled { by: f32, height: f32 }
+    /// Who is it?
+    Show(data.PeerId)
+    /// They may come again: `removeKicked`.
+    Lift(data.PeerId)
+    /// They come in again: `unkickParticipant`.
+    Bring(data.PeerId)
+}
+/// The next page is asked for when so many screens are left: `kPreloadPagesCount` of `PeerListBox`.
+const AHEAD: f32 = 2.0
+/// Free below the list.
+const BELOW: f32 = 8.0
+
+fn removed_row_id() -> ui.Id { body_id().child("removed").child("open") }
+fn away_id(id: data.PeerId) -> ui.Id { settings.frame_id("manage").child("rows").index(id.raw).child("open") }
+
+fn State.on_away(mut s: State, m: AwayMsg, mut d: data.Store, p: lng.Pack, mut out: app.Out) {
+    if m is .Open(peer) {
+        if !d.sees_removed(peer) { return }
+        d.open_removed(peer, mut out)
+        s.removed = .Some(Removed { at: out.at, peer })
+        return s.give_back(mut out)
+    }
+    let .Some(x) = s.removed else { return }
+    if x.at != out.at { return }
+    let all = d.removed(x.peer)
+    match m {
+        .Open(_) => {},
+        .Again => d.open_removed(x.peer, mut out),
+        .Marked { id, height } => if all.find_index({ y => y.id == id }) is .Some(i) {
+            x.scroll = std.num.max(std.num.min(x.scroll, i.to_f32() * PERSON_ROW), (i + 1).to_f32() * PERSON_ROW - height)
+            x.load_more(all.len(), height, mut d, mut out)
+            out.focus(out.at.win(), away_id(id))
+        },
+        .Scrolled { by, height } => {
+            x.scroll = std.num.max(x.scroll + by, 0.0)
+            x.load_more(all.len(), height, mut d, mut out)
+        },
+        .Show(id) => {
+            s.on_member(.Leave, mut d, p, mut out)
+            return out.effects.push(.Profile { at: out.at, room: data.Room.whole(id) })
+        },
+        .Lift(id) => {
+            if out.is_frozen(d) || !d.can_lift(x.peer, id) { return }
+            x.step(all, id, mut out)
+            d.lift(x.peer, id, mut out)
+        },
+        .Bring(id) => {
+            if out.is_frozen(d) || !x.can_bring(d, id) { return }
+            x.step(all, id, mut out)
+            d.drop_removed(x.peer, id)
+            create.add(x.peer, [id], false, d, p, mut out)
+        },
+    }
+    s.removed = .Some(x)
+}
+/// The row goes away, and the keyboard must not go with it.
+fn Removed.step(x: Removed, all: Vec<data.Removal>, id: data.PeerId, mut out: app.Out) {
+    let i = all.find_index({ y => y.id == id }) ?? return
+    out.focus(x.at.win(), if i + 1 < all.len() { away_id(all[i + 1].id) } else if i > 0 { away_id(all[i - 1].id) } else { settings.frame_back_id("manage") })
+}
+fn Removed.load_more(x: Removed, n: u64, height: f32, mut d: data.Store, mut out: app.Out) { if x.scroll + height * (AHEAD + 1.0) >= n.to_f32() * PERSON_ROW { d.more_removed(x.peer, mut out) } }
+/// Into a channel the original brings back nobody.
+fn Removed.can_bring(x: Removed, d: data.Store, id: data.PeerId) -> bool { d.about(x.peer).is_group() && id.is_user() && !d.about(id).is_deleted && d.can_lift(x.peer, id) && d.can_add_members(x.peer) }
+/// False: it was not open.
+fn State.close_away(mut s: State, mut d: data.Store, mut out: app.Out) -> bool {
+    let .Some(x) = s.removed else { return false }
+    d.close_removed(x.peer, mut out)
+    s.removed = .None
+    true
+}
+
+fn Removed.draw(x: Removed, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let d = a.data(at)
+    let p = a.pack
+    let t = a.look.colors()
+    let all = d.removed(x.peer)
+    let n = all.len()
+    if n == 0 { return v.col("none", ui.Box { w: .Fill, h: .Fixed(PERSON_ROW * 2.0), align: .Center, justify: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        if d.is_asking_removed(x.peer) { ui.kit.spinner(mut v, "slow", 16.0, t.muted) }
+        else if !d.knows_removed(x.peer) { app.draw_failed(a, .Manage(at, .Member(.Gone(.Again))), mut v) }
+        else { v.text_box("about", (if d.about(x.peer).is_group() { lng.group_removed_list_about } else { lng.channel_removed_list_about }).now(p), .Fixed(300.0), .Hug, v.style(ui.Style { color: .Some(t.muted), text_align: .Some(.Center) })) }
+    } }
+    let height = std.num.min(n.to_f32() * PERSON_ROW, settings.room(a) - BELOW)
+    let most = std.num.max(n.to_f32() * PERSON_ROW - height, 0.0)
+    let top = std.num.min(x.scroll, most)
+    let first = (top / PERSON_ROW).to_u64()
+    let end = std.num.min(first + (height / PERSON_ROW).to_u64() + 2, n)
+    v.key(.Down, ui.Mods {}, .Manage(at, .Member(.Gone(.Marked { id: all[first].id, height }))))
+    v.list("rows", ui.Box { h: .Fixed(height) }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * PERSON_ROW - top, sticky: .None, count: n }) { mut v =>
+        seen.within(v)
+        for i in first..end { x.row(all, i, height, a, at, mut v, mut seen) }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind {
+        .Wheel { dy, .. } => .Send(.Manage(at, .Member(.Gone(.Scrolled { by: std.num.clamp(top + dy, 0.0, most) - x.scroll, height })))),
+        _ => .Pass,
+    } }
+    v.stack("below", ui.Box { w: .Fill, h: .Fixed(BELOW) }) { mut _v => }
+}
+fn Removed.row(x: Removed, all: Vec<data.Removal>, i: u64, height: f32, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let d = a.data(at)
+    let p = a.pack
+    let (id, by) = (all[i].id, all[i].by)
+    // `refreshCustomStatus`
+    let says = if d.has_peer(by) { lng.ChannelBannedStatusRemovedBy { user: d.name(by).to_owned() }.now(p) } else { "" }
+    v.stack_ix(id.raw, ui.Box { w: .Fill, h: .Fixed(PERSON_ROW), pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        let own = v.scope_id().child("open")
+        v.button_box("open", "", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(a.look.colors().border), radius: 6.0, focus_for: own }), .Manage(at, .Member(.Gone(.Show(id)))))
+        if i > 0 { v.on_key(.Up, ui.Mods {}, .Manage(at, .Member(.Gone(.Marked { id: all[i - 1].id, height })))) }
+        if i + 1 < all.len() { v.on_key(.Down, ui.Mods {}, .Manage(at, .Member(.Gone(.Marked { id: all[i + 1].id, height })))) }
+        v.describe_label("${d.title(p, id)}, $says")
+        v.row("all", ui.Box { h: .Fill, gap: 4.0, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+            v.row("who", ui.Box { w: .Fill, h: .Fill }) { mut v => person(id, says, a, at, mut v, mut seen) }
+            if x.can_bring(d, id) { ui.kit.icon_button(mut v, "bring", lng.context_add_to_group.now(p), "person.badge.plus", .Md, .Ghost, a.look.kit(), .Manage(at, .Member(.Gone(.Bring(id))))) }
+            if d.can_lift(x.peer, id) { ui.kit.button(mut v, "lift", lng.context_unban_user.now(p), ui.kit.ButtonStyle { size: .Sm }, a.look.kit(), .Manage(at, .Member(.Gone(.Lift(id))))) }
+        }
+    }
+}

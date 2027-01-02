@@ -1,0 +1,120 @@
+/// One's own links to a folder (`boxes/filters/edit_filter_links.cpp`, `ChatFilters::_chatlistLinks`).
+namespace data
+
+@derive(Eq) pub struct FolderLink { pub url: str, pub title: str = "", pub chats: Vec<PeerId> = [] }
+struct FolderLinks { folder: i32, all: Vec<FolderLink> = [] }
+/// A folder that gets a link when the server has all of `waits`: `saveAnd`.
+struct Export { at: app.At, folder: i32, peers: Vec<PeerId>, waits: Vec<u64> }
+
+/// Why a chat cannot go with a link.
+@derive(Copy, Eq, Show) pub enum NoShare { Bot, Private, Group, Channel }
+/// `ErrorForSharing`
+pub fn Store.no_share(d: Store, peer: PeerId) -> Option<NoShare> {
+    let a = d.about(peer)
+    match a.kind {
+        .Bot => .Some(.Bot),
+        .Person => .Some(.Private),
+        .Group => if a.rights.invites { .None } else { .Some(.Group) },
+        .Supergroup | .Channel | .Monoforum => if a.rights.invites || (d.has_username(peer) && !a.rights.asks_to_join) { .None } else if a.kind == .Channel { .Some(.Channel) } else { .Some(.Group) },
+    }
+}
+
+pub fn Store.folder_links(d: Store, id: i32) -> Vec<FolderLink> {
+    let is_shared = match d.folder(id) { .Some(f) => f.is_shared, .None => false }
+    match d.folders.links.find_index({ l => l.folder == id }) { .Some(i) if is_shared => d.folders.links[i].all.clone(), _ => [] }
+}
+pub fn Store.folder_link(d: Store, id: i32, url: str) -> Option<FolderLink> {
+    for l in d.folder_links(id) { if l.url == url { return .Some(l.clone()) } }
+    .None
+}
+/// `reloadChatlistLinks`
+pub fn Store.load_folder_links(mut d: Store, id: i32, mut out: app.Out) {
+    // The server gives the number of a folder that is gone to the next one.
+    let ids = [f.id for f in d.folders.all if f.is_shared]
+    d.folders.links.retain({ l => ids.contains(l.folder) })
+    if !ids.contains(id) { return }
+    out.cancel(d.folders.links_ticket)
+    d.folders.links_ticket = out.ask(tl.rpc.chatlists.GetExportedInvites { chatlist: tl.InputChatlist { filter_id: id } }) { f => .Data(.Folders(.Links(f, id))) }
+}
+fn Store.got_folder_links(mut d: Store, id: i32, move x: Option<tl.chatlists.ExportedInvites>) {
+    d.folders.links_ticket = 0
+    let .Some(x) = x else { return }
+    d.add_people(x.users, x.chats)
+    d.folders.links.retain({ l => l.folder != id })
+    for l in x.invites { d.put_folder_link(id, l) }
+}
+/// `ExportFilterLink`: the folder is a shared one now, and has this link.
+pub fn Store.know_exported(mut d: Store, id: i32, x: tl.chatlists.ExportedChatlistInvite) {
+    d.set_folder(d.folder_of(x.filter))
+    d.put_folder_link(id, x.invite)
+}
+/// `ChatFilters::add`
+pub fn Store.put_folder_link(mut d: Store, id: i32, x: tl.ExportedChatlistInvite) {
+    let new = FolderLink { url: x.url.shown(), title: x.title.shown(), chats: [PeerId.of(p) for p in x.peers] }
+    let i = match d.folders.links.find_index({ l => l.folder == id }) { .Some(i) => i, .None => {
+        d.folders.links.push(FolderLinks { folder: id })
+        d.folders.links.len() - 1
+    } }
+    match d.folders.links[i].all.find_index({ l => l.url == new.url }) {
+        .Some(k) => d.folders.links[i].all[k] = move new,
+        .None => d.folders.links[i].all.push(move new),
+    }
+}
+/// `ChatFilters::edit`: it has the name at once.
+pub fn Store.name_folder_link(mut d: Store, id: i32, url: str, title: str, mut out: app.Out) {
+    let .Some(i) = d.folders.links.find_index({ l => l.folder == id }) else { return }
+    let .Some(k) = d.folders.links[i].all.find_index({ l => l.url == url }) else { return }
+    d.folders.links[i].all[k].title = title.clone()
+    let _ = out.ask(tl.rpc.chatlists.EditExportedInvite { chatlist: tl.InputChatlist { filter_id: id }, slug: tl.Str.of(url), title: .Some(tl.Str.of(title)) }) { f => .Data(.Folders(.Named(f))) }
+}
+/// `ChatFilters::destroy`
+pub fn Store.drop_folder_link(mut d: Store, id: i32, url: str, mut out: app.Out) {
+    let .Some(i) = d.folders.links.find_index({ l => l.folder == id }) else { return }
+    if !d.folders.links[i].all.any({ l => l.url == url }) { return }
+    d.folders.links[i].all.retain({ l => l.url != url })
+    // A list that is on its way still has it.
+    out.cancel(d.folders.links_ticket)
+    d.folders.links_ticket = 0
+    let ticket = out.ask(tl.rpc.chatlists.DeleteExportedInvite { chatlist: tl.InputChatlist { filter_id: id }, slug: tl.Str.of(url) }) { f => .Data(.Folders(.Heard(f))) }
+    d.owe(ticket, out)
+}
+
+/// `saveAnd`, `ExportFilterLink`: saves the folder, and when the server has it, asks for a link to it with these chats. On the page
+/// of the folders all changes there are saved with it. The number of the folder, or nothing if there is no room for it.
+pub fn Store.export_folder(mut d: Store, f: Folder, peers: Vec<PeerId>, mut out: app.Out) -> Option<i32> {
+    let (id, waits): (i32, Vec<u64>) = if d.has_folder_plan() {
+        if !d.put_folder_plan(f) { return .None }
+        let place = match d.folders.plan { .Some(x) => x.fresh.len().to_i32(), .None => 0 }
+        let sent = d.send_folder_plan(mut out)
+        d.folders.plan = .Some(FolderPlan {})
+        let local = if f.id == 0 { -place } else { f.id }
+        (match sent.ids.find_index({ x => x.0 == local }) { .Some(i) => sent.ids[i].1, .None => local }, sent.waits.clone())
+    } else if f.id == 0 {
+        let .Some((id, ticket)) = d.make_folder(f, mut out) else { return .None }
+        (id, [ticket])
+    } else { (f.id, [d.save_folder(f, mut out)]) }
+    d.folders.export = .Some(Export { at: out.at, folder: id, peers: peers.clone(), waits })
+    d.go_on_export(mut out)
+    .Some(id)
+}
+/// Nobody waits for the link any more.
+pub fn Store.stop_export(mut d: Store) { d.folders.export = .None }
+fn Store.go_on_export(mut d: Store, mut out: app.Out) {
+    if !(d.folders.export is .Some(e) && e.waits.is_empty()) { return }
+    let .Some(e) = move std.mem.replace(mut d.folders.export, .None) else { return }
+    let q = tl.rpc.chatlists.ExportChatlistInvite { chatlist: tl.InputChatlist { filter_id: e.folder }, title: tl.Str.of(""), peers: [d.input(p) for p in e.peers] }
+    let here = out.at
+    out.at = e.at
+    let _ = out.ask(q) { f => .Folders(.Exported(f, e.folder)) }
+    out.at = here
+}
+/// The server has taken one of the changes before the link, or not.
+fn Store.saved_before_export<T>(mut d: Store, ticket: u64, x: Result<T, net.Error>, mut out: app.Out) {
+    if !(d.folders.export is .Some(e) && e.waits.contains(ticket)) { return }
+    let .Some(was) = move std.mem.replace(mut d.folders.export, .None) else { return }
+    let e = move was
+    if x is .Err(why) { return out.effects.push(.Say(.Folders(e.at, .Link(.Failed(why.clone()))))) }
+    e.waits.retain({ t => t != ticket })
+    d.folders.export = .Some(move e)
+    d.go_on_export(mut out)
+}

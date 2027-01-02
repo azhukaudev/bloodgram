@@ -1,0 +1,110 @@
+/// The others see what we do in a chat: that we write, or that a file goes up. `Api::SendProgressManager`.
+/// Still to come, with their sections: recording, choosing a sticker, playing, speaking in a call.
+namespace data
+
+/// `room` is a chat as a whole, or a topic of it. The next word goes out when only `every` is left until `until`, a time of `out.now`.
+struct OurDoing { room: Room, action: Action, until: u64, ticket: u64 = 0 }
+
+/// `kSendMySpeakingInterval`, `kSendMyTypingInterval`
+fn Action.every(a: Action) -> u64 { if a == .Speaking { 3000 * MS } else { 5000 * MS } }
+/// `kCancelTypingActionTimeout`: such a word is of no use later.
+const STALE: u64 = 5000
+/// `kSendTypingsToOfflineFor`, in seconds
+const GONE_FOR: i64 = 30
+
+/// `update`. `percent` counts for a file.
+pub fn Store.we_do(mut d: Store, room: Room, action: Action, mut out: app.Out, percent: i32 = 0) {
+    let room = d.real_room(room)
+    if room.peer == d.me || room.is_new() || (d.about(room.peer).kind == .Channel && action != .Speaking) { return }
+    let i = match d.our_doings.find_index({ x => x.room == room && x.action == action }) {
+        .Some(i) => {
+            if d.our_doings[i].until > out.now + action.every() { return }
+            out.cancel(d.our_doings[i].ticket)
+            i
+        },
+        .None => {
+            d.our_doings.push(OurDoing { room, action, until: 0 })
+            d.our_doings.len() - 1
+        },
+    }
+    d.our_doings[i].until = out.now + 2 * action.every()
+    d.our_doings[i].ticket = 0
+    if !d.cares(room.peer, out.date) { return }
+    d.our_doings[i].ticket = out.ask(tl.rpc.messages.SetTyping { peer: d.input(room.peer), top_msg_id: room.part.root(), action: action.word(percent) }) { f => .Data(.Entry(.Heard(f))) }
+    if action == .Typing {
+        d.typing_in = .Some(room)
+        out.later("our typing", STALE, .Data(out.at, .Entry(.Stale)))
+    }
+}
+/// The same with less than no progress. The server is not told: the others stop seeing it by themselves.
+pub fn Store.we_stop(mut d: Store, room: Room, action: Action, mut out: app.Out) {
+    let room = d.real_room(room)
+    let .Some(i) = d.our_doings.find_index({ x => x.room == room && x.action == action }) else { return }
+    if d.our_doings[i].until <= out.now { return }
+    out.cancel(d.our_doings[i].ticket)
+    let _ = d.our_doings.try_remove(i)
+}
+/// `_stopTypingTimer`: without a connection it would come long after.
+fn Store.end_typing(mut d: Store, mut out: app.Out) {
+    let .Some(room) = std.mem.replace(mut d.typing_in, .None) else { return }
+    if d.our_doings.find_index({ x => x.room == room && x.action == .Typing }) is .Some(i) { out.cancel(d.our_doings[i].ticket) }
+}
+
+/// `skipRequest`, turned round: a bot does not care, nor does somebody who is away for long.
+fn Store.cares(d: Store, peer: PeerId, now: i32) -> bool {
+    if !peer.is_user() { return true }
+    let a = d.about(peer)
+    if a.kind == .Bot && !a.is_support { return false }
+    match a.seen { .Recently => true, .Till(t) | .TillHidden(t) => t >= now.to_i64() - GONE_FOR, _ => false }
+}
+fn Action.word(a: Action, percent: i32) -> tl.SendMessageAction {
+    match a {
+        .Typing => .SendMessageTypingAction,
+        .RecordVideo => .SendMessageRecordVideoAction,
+        .UploadVideo => .SendMessageUploadVideoAction(tl.d.SendMessageUploadVideoAction { progress: percent }),
+        .RecordVoice => .SendMessageRecordAudioAction,
+        .UploadVoice => .SendMessageUploadAudioAction(tl.d.SendMessageUploadAudioAction { progress: percent }),
+        .RecordRound => .SendMessageRecordRoundAction,
+        .UploadRound => .SendMessageUploadRoundAction(tl.d.SendMessageUploadRoundAction { progress: percent }),
+        .UploadPhoto => .SendMessageUploadPhotoAction(tl.d.SendMessageUploadPhotoAction { progress: percent }),
+        .UploadFile => .SendMessageUploadDocumentAction(tl.d.SendMessageUploadDocumentAction { progress: percent }),
+        .ChoosePlace => .SendMessageGeoLocationAction,
+        .ChooseSticker => .SendMessageChooseStickerAction,
+        .PlayGame => .SendMessageGamePlayAction,
+        .Speaking => .SpeakingInGroupCallAction,
+    }
+}
+
+// -- Files: `Uploader::sendProgressUpdate`
+
+/// The server has another part of the file that goes up under this ticket.
+pub fn Store.file_went(mut d: Store, ticket: u64, percent: i32, mut out: app.Out) {
+    let .Some(i) = d.outgoing.find_index({ x => x.upload == ticket }) else { return }
+    let action = d.outgoing[i].action()
+    // The original names no progress of a photo.
+    for room in d.rooms_of(d.outgoing[i]) { d.we_do(room, action, mut out, if action == .UploadPhoto { 0 } else { percent }) }
+}
+/// It does not go up any more, and the message is not sent.
+fn Store.file_stopped(mut d: Store, x: Outgoing, mut out: app.Out) { for room in d.rooms_of(x) { d.we_stop(room, x.action(), mut out) } }
+
+fn Outgoing.action(x: Outgoing) -> Action {
+    let .Some(.MessageMediaDocument(m)) = x.media.get() else { return .UploadPhoto }
+    let .Some(.Document(f)) = m.document.get() else { return .UploadFile }
+    if f.attributes.any({ a => a is .DocumentAttributeAudio(x) && x.is_voice() }) { .UploadVoice } else if f.attributes.any({ a => a is .DocumentAttributeVideo(x) && x.is_round_message() }) { .UploadRound } else { .UploadFile }
+}
+/// The chat itself, and in a group also the topic, or the message under which all these answers stand.
+fn Store.rooms_of(d: Store, x: Outgoing) -> Vec<Room> {
+    let all: Vec<Room> = [Room.whole(x.peer)]
+    let a = d.about(x.peer)
+    let top = match x.part {
+        .Topic(root) => root,
+        .With(_) => 0,
+        .Whole => match x.reply { .Some(r) if r.peer == x.peer => {
+            let first = match d.message(r.peer, r.id) { .Some(m) => m.answers_under(), .None => 0 }
+            if first != 0 { first } else { r.id }
+        }, _ => 0 },
+    }
+    let is_big = a.kind == .Supergroup || a.kind == .Monoforum
+    if top != 0 && is_big { all.push(Room { peer: x.peer, part: .Topic(top) }) } else if top == 0 && a.is_forum { all.push(Room { peer: x.peer, part: .Topic(GENERAL) }) }
+    all
+}

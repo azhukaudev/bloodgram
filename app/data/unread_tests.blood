@@ -1,0 +1,135 @@
+namespace data
+
+fn mutes(of: tl.NotifyPeer, till: i32) -> tl.Update { .UpdateNotifySettings(tl.d.UpdateNotifySettings { peer: of, notify_settings: tl.PeerNotifySettings { mute_until: .Some(till) } }) }
+fn topic_peer(root: i32) -> tl.NotifyPeer { .NotifyForumTopic(tl.d.NotifyForumTopic { peer: whose(TOWN), top_msg_id: root }) }
+/// The same group, with nothing muted, and a folder with all groups and persons.
+fn loud_forum(rules: u32 = 0) -> app.Drive needs { parts.text.Shaper } {
+    let d = forum()
+    tell_town(mut d, mutes(.NotifyUsers, 0))
+    tell_town(mut d, mutes(.NotifyChats, 0))
+    tell_town(mut d, changed(2, .Some(filter(2, rules | tl.d.DialogFilter.GROUPS | tl.d.DialogFilter.NON_CONTACTS | tl.d.DialogFilter.CONTACTS))))
+    d.say(.Woke)
+    d
+}
+fn town_badges(d: app.Drive) -> Badges { d.s.accounts[0].data.badges(TOWN, d.s.out.date) }
+
+test "a group with topics and a plain chat, in the row, the folder, the archive and on the Dock" { provide { parts.text.Shaper.Fixed } {
+    let d = loud_forum()
+    // Only the first of the plain chats has something new.
+    let plain = d.s.accounts[0].data.badges(PeerId.user(1), d.s.out.date)
+    assert plain.count == 2
+    for id in 2..=3i64 { assert !d.s.accounts[0].data.badges(PeerId.user(id), 0).is_unread }
+    // "Snow" has 3 and "Rain" 2: two topics, five messages, one chat.
+    assert town_badges(d) == Badges { count: 2, is_unread: true }
+    let others: i32 = d.s.accounts[0].data.badges(PeerId.user(9), 0).count
+    let chats: i32 = if others > 0 { 3 } else { 2 }
+    assert d.s.accounts[0].data.folder_waits(2) == Badges { count: chats, is_unread: true }
+    assert d.s.accounts[0].data.unread_in(2) == 7 + others && d.s.notify.badge == "${7 + others}"
+    // A muted topic is not counted beside a loud one. For the folder the group is as before.
+    tell_town(mut d, mutes(topic_peer(100), std.i32.MAX))
+    assert town_badges(d) == Badges { count: 1, is_unread: true }
+    assert !d.s.accounts[0].data.folder_waits(2).is_muted && d.s.accounts[0].data.unread_in(2) == 7 + others
+    // When all are muted they count again. The group itself still is not muted.
+    tell_town(mut d, mutes(topic_peer(200), d.s.out.date + 60))
+    assert town_badges(d) == Badges { count: 2, is_unread: true, is_muted: true } && !d.s.accounts[0].data.is_muted(TOWN, d.s.out.date)
+    tell_town(mut d, mutes(.NotifyUsers, std.i32.MAX))
+    assert d.s.accounts[0].data.folder_waits(2) == Badges { count: chats, is_unread: true, is_muted: true }
+    // In the archive it is one chat, too.
+    let i = d.s.accounts[0].data.ensure(TOWN)
+    d.s.accounts[0].data.set_place(i, .Archive)
+    d.say(.Woke)
+    assert d.s.accounts[0].data.archive_badges().count == 1 && d.s.accounts[0].data.unread_away() == 5 && d.s.notify.badge == "${7 + others}"
+} }
+
+test "a folder without muted or read chats looks at the topics" { provide { parts.text.Shaper.Fixed } {
+    let d = loud_forum(tl.d.DialogFilter.EXCLUDE_READ | tl.d.DialogFilter.EXCLUDE_MUTED)
+    let has = shown_in(d, 2).contains(TOWN.raw)
+    assert has
+    // All that is new in it is muted, but the group is not.
+    tell_town(mut d, mutes(topic_peer(100), std.i32.MAX))
+    tell_town(mut d, mutes(topic_peer(200), std.i32.MAX))
+    assert shown_in(d, 2).contains(TOWN.raw)
+    tell_town(mut d, .UpdateReadChannelDiscussionInbox(tl.d.UpdateReadChannelDiscussionInbox { channel_id: 50, top_msg_id: 200, read_max_id: 1100 }))
+    tell_town(mut d, read_rain(1200))
+    assert !town_badges(d).is_unread && !shown_in(d, 2).contains(TOWN.raw)
+} }
+
+test "a topic that nobody has read has only the mark" { provide { parts.text.Shaper.Fixed } {
+    let d = forum()
+    d.s.accounts[0].data.add_topics(TOWN, [.ForumTopic(tl.d.ForumTopic { id: 300, date: NOW_1, peer: whose(TOWN), title: tl.Str.of("Fog"), icon_color: 1, top_message: 1400, read_inbox_max_id: 0, read_outbox_max_id: 0, unread_count: 40
+        unread_mentions_count: 1, unread_reactions_count: 0, unread_poll_votes_count: 0, from_id: app.fake.peer(1), notify_settings: tl.PeerNotifySettings { mute_until: .Some(0) } })], mut d.s.out)
+    d.say(.Woke)
+    let b = d.s.accounts[0].data.topic_badges(TOWN, 300, d.s.out.date)
+    assert b == Badges { is_unread: true, mention: true }
+    assert town_badges(d).count == 2 && town_badges(d).mention
+    // Who has read the group further has seen it there.
+    let i = d.s.accounts[0].data.ensure(TOWN)
+    d.s.accounts[0].data.grow_read(i, 1400)
+    assert !d.s.accounts[0].data.topic_badges(TOWN, 300, d.s.out.date).is_unread
+} }
+
+test "a group with topics is read topic by topic" { provide { parts.text.Shaper.Fixed } {
+    let d = forum()
+    assert d.s.accounts[0].data.can_mark(TOWN, true) && !d.s.accounts[0].data.can_mark(TOWN, false)
+    act(mut d) { mut s, mut out => s.read_all(TOWN, mut out) }
+    let read = Vec.new<(i32, i32)>()
+    for _ in 0..3 { d.wait(3000); let _ = d.answer { q: tl.rpc.messages.ReadDiscussion => read.push((q.msg_id, q.read_max_id)); true } }
+    read.sort_by { a, b => a.0.cmp(b.0) }
+    assert read == [(100, 1200), (200, 1100)]
+    assert !town_badges(d).is_unread && d.asked<tl.rpc.channels.ReadHistory>() is .None
+} }
+
+test "where the admins chose tabs, whoever reads all messages has read the topics" { provide { parts.text.Shaper.Fixed } {
+    for has_tabs in [true, false] {
+        let d = forum()
+        d.s.accounts[0].data.add_people([], [app.fake.group(50, "Town", RIGHTS | tl.d.Channel.FORUM | if has_tabs { tl.d.Channel.FORUM_TABS } else { 0 })])
+        for i in 1..=3i32 { write_there(mut d, in_town(1300 + i, 100), 5 + i) }
+        write_there(mut d, in_town(1304), 9)
+        assert topic(d, 100).unread == .Some(5) && topic(d, GENERAL).unread == .Some(1)
+        // All behind it is here, so what is left can be counted.
+        act(mut d) { mut s, mut out => s.read(TOWN, 1302, mut out) }
+        d.say(.Woke)
+        assert (topic(d, 100).unread, topic(d, 200).unread, topic(d, GENERAL).unread) == (if has_tabs { (.Some(1), .Some(0), .Some(1)) } else { (.Some(5), .Some(3), .Some(1)) })
+    }
+} }
+
+/// What is unread in the group, and what of it names us.
+fn town_counts(d: app.Drive) -> (i32, i32) { match d.s.accounts[0].data.chat(TOWN) { .Some(c) => (c.unread, c.entry.mentions), .None => (-1, -1) } }
+/// The connection was away, and two messages have come. The entry of the list says so, and after it each of them comes by itself.
+test "what the server has counted is not counted again when it comes" { provide { parts.text.Shaper.Fixed } {
+    let d = plain_town()
+    d.s.accounts[0].data.refresh(TOWN)
+    d.say(.Woke)
+    assert d.answer { _q: tl.rpc.messages.GetPeerDialogs => tl.messages.PeerDialogs {
+        dialogs: [.Dialog(tl.d.Dialog { peer: whose(TOWN), top_message: 1402, read_inbox_max_id: 1300, read_outbox_max_id: 1300, unread_count: 2, unread_mentions_count: 1, unread_reactions_count: 0, unread_poll_votes_count: 0, notify_settings: tl.PeerNotifySettings {} })]
+        messages: [in_town(1402)], chats: [], users: [], state: app.fake.state()
+    } }
+    assert town_counts(d) == (2, 1)
+    write_there(mut d, naming_us(1401), 6)
+    write_there(mut d, in_town(1402), 7)
+    assert town_counts(d) == (2, 1)
+    write_there(mut d, naming_us(1403), 8)
+    assert town_counts(d) == (3, 2)
+    // One of those that the server has counted goes.
+    tell_town(mut d, .UpdateDeleteChannelMessages(tl.d.UpdateDeleteChannelMessages { channel_id: 50, messages: [1401], pts: 9, pts_count: 1 }))
+    assert town_counts(d) == (2, 1)
+    // Read on another device, and then somebody writes.
+    tell_town(mut d, .UpdateReadChannelInbox(tl.d.UpdateReadChannelInbox { channel_id: 50, max_id: 1402, still_unread_count: 1, pts: 9 }))
+    write_there(mut d, in_town(1404), 10)
+    assert town_counts(d).0 == 2
+} }
+
+test "a topic does not count twice either" { provide { parts.text.Shaper.Fixed } {
+    let d = forum()
+    d.s.accounts[0].data.add_topics(TOWN, [.ForumTopic(tl.d.ForumTopic { id: 100, date: NOW_1, peer: whose(TOWN), title: tl.Str.of("Rain"), icon_color: 1, top_message: 1402, read_inbox_max_id: 1300, read_outbox_max_id: 0, unread_count: 2
+        unread_mentions_count: 1, unread_reactions_count: 0, unread_poll_votes_count: 0, from_id: app.fake.peer(1), notify_settings: tl.PeerNotifySettings {} })], mut d.s.out)
+    write_there(mut d, naming_us(1401, 100), 6)
+    write_there(mut d, in_town(1402, 100), 7)
+    assert topic(d, 100).unread == .Some(2) && topic(d, 100).mentions == 1
+    // The group was told of neither.
+    assert nudged(d, .Mention).0 == 1
+    write_there(mut d, naming_us(1403, 100), 8)
+    assert topic(d, 100).unread == .Some(3) && topic(d, 100).mentions == 2
+    tell_town(mut d, .UpdateDeleteChannelMessages(tl.d.UpdateDeleteChannelMessages { channel_id: 50, messages: [1402], pts: 9, pts_count: 1 }))
+    assert topic(d, 100).unread == .Some(2)
+} }

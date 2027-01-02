@@ -1,0 +1,370 @@
+/// No way to send may take Stars before the person has seen the price and said yes.
+namespace pay
+
+const EVA: data.PeerId = data.PeerId { raw: 1 }
+const TOM: data.PeerId = data.PeerId { raw: 2 }
+const HOME: app.At = app.At {}
+
+fn store(d: app.Drive) -> view data.Store from { d } { d.s.accounts[0].data }
+fn notes(d: app.Drive) -> str { std.text.join([x.note.text.clone() for x in d.s.notes.all], "|") }
+fn has(mut d: app.Drive, stars: i64) { d.s.accounts[0].data.set_purse(.StarsAmount(tl.d.StarsAmount { amount: stars, nanos: 0 }), d.s.out) }
+/// The list of chats says that it costs.
+fn charges(mut d: app.Drive, peer: data.PeerId, stars: i64 = 10) {
+    let x = tl.d.User { id: peer.bare(), access_hash: .Some(7), first_name: .Some(tl.Str.of("Person ${peer.bare()}")), send_paid_messages_stars: .Some(stars) }
+    d.s.accounts[0].data.add_people([.User(move x)], [])
+}
+/// The full info says how much.
+fn costs(mut d: app.Drive, peer: data.PeerId, stars: i64) {
+    d.s.out.at = HOME
+    charges(mut d, peer, stars)
+    d.s.accounts[0].data.set_toll(peer, stars, mut d.s.out)
+}
+/// Both of them take 10 Stars, and the person has 1000. The chat with the first one is open.
+fn some(stars: i64 = 1000) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(3)
+    d.say(.Chatlist(HOME, .Chosen(EVA)))
+    costs(mut d, EVA, 10)
+    costs(mut d, TOM, 10)
+    has(mut d, stars)
+    d.say(.Woke)
+    d
+}
+fn types(mut d: app.Drive, text: str) needs { parts.text.Shaper } { d.say(.Compose(HOME, .Field(.Text { text: text.clone() }))) }
+fn field(d: app.Drive) -> str { d.s.open[0].field.field.text.text.clone() }
+/// Title and text of the question, or nothing.
+fn question(d: app.Drive) -> str {
+    let .Some(q) = d.s.pay.ask else { return "" }
+    let (title, text) = q.words(store(d), d.s.pack)
+    "$title: $text"
+}
+/// What was sent, and for how many Stars: `SendMessage 10`. Of two in a row the second waits for the first.
+fn sent(d: app.Drive) -> str {
+    let all = Vec.new<str>()
+    for call in d.calls() {
+        let x: Option<(str, Option<i64>)> = if app.call_of<tl.rpc.messages.SendMessage>(call) is .Some(q) { .Some(("SendMessage", q.allow_paid_stars)) }
+            else if app.call_of<tl.rpc.messages.SendMedia>(call) is .Some(q) { .Some(("SendMedia", q.allow_paid_stars)) }
+            else if app.call_of<tl.rpc.messages.SendMultiMedia>(call) is .Some(q) { .Some(("SendMultiMedia", q.allow_paid_stars)) }
+            else if app.call_of<tl.rpc.messages.ForwardMessages>(call) is .Some(q) { .Some(("ForwardMessages", q.allow_paid_stars)) }
+            else if app.call_of<tl.rpc.messages.SendInlineBotResult>(call) is .Some(q) { .Some(("SendInlineBotResult", q.allow_paid_stars)) } else { .None }
+        if x is .Some((name, stars)) { all.push("$name ${stars ?? 0}") }
+    }
+    std.text.join(all, "|")
+}
+fn asks(messages: i64, stars: i64, who: i64 = 1) -> str { "Confirm payment: Person $who charges 10 Stars per message. Would you like to pay $stars Stars to send $messages message${if messages == 1 { "" } else { "s" }}?" }
+fn sure(mut d: app.Drive) needs { parts.text.Shaper } { d.say(.Pay(HOME, .Sure)) }
+fn a_sticker() -> tl.d.Document needs { std.test.Asserts } { match data.sticker_doc(5, 9) { .Document(x) => x, _ => { assert false } } }
+
+test "a text waits until the price is known and the person has said yes" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    d.say(.Chatlist(HOME, .Chosen(EVA)))
+    let _ = d.refuse<tl.rpc.users.GetFullUser>(500, "TIMEOUT")
+    charges(mut d, EVA)
+    types(mut d, "Hello")
+    d.say(.Compose(HOME, .Send))
+    assert sent(d) == "" && field(d) == "Hello" && question(d) == "" && d.asked<tl.rpc.payments.GetStarsStatus>() is .Some((_, q)) && q.peer is .InputPeerSelf
+    assert d.answer { _q: tl.rpc.payments.GetStarsStatus => tl.payments.StarsStatus { balance: .StarsAmount(tl.d.StarsAmount { amount: 100, nanos: 0 }), chats: [], users: [] } }
+    assert sent(d) == "" && question(d) == ""
+    assert d.answer { _q: tl.rpc.users.GetFullUser =>
+        let x = app.fake.full(1)
+        x.full_user.send_paid_messages_stars = .Some(10)
+        x
+    }
+    assert sent(d) == "" && field(d) == "Hello" && question(d) == asks(1, 10)
+    // No is no, and the words stay.
+    d.say(.Pay(HOME, .Away))
+    assert sent(d) == "" && field(d) == "Hello" && question(d) == ""
+    d.say(.Compose(HOME, .Send))
+    sure(mut d)
+    assert sent(d) == "SendMessage 10" && field(d) == "" && question(d) == ""
+    // The next one is another question.
+    types(mut d, "Are you there?")
+    d.say(.Compose(HOME, .Send))
+    assert sent(d) == "SendMessage 10" && question(d) == asks(1, 10)
+    d.say(.Pay(HOME, .Always))
+    sure(mut d)
+    types(mut d, "Please")
+    d.say(.Compose(HOME, .Send))
+    assert sent(d) == "SendMessage 10|SendMessage 10|SendMessage 10" && question(d) == ""
+} }
+
+test "the answer is good for one message, for this price, and for few" { provide { parts.text.Shaper.Fixed } {
+    let d = some()
+    types(mut d, "One")
+    d.say(.Compose(HOME, .Send))
+    d.say(.Pay(HOME, .Always))
+    sure(mut d)
+    assert sent(d) == "SendMessage 10" && store(d).purse.accepted is .None
+    // Dearer than what was accepted for always.
+    costs(mut d, EVA, 11)
+    types(mut d, "Two")
+    d.say(.Compose(HOME, .Send))
+    assert sent(d) == "SendMessage 10" && question(d).contains("charges 11 Stars") && question(d).contains("pay 11 Stars")
+    d.say(.Pay(HOME, .Away))
+    // Three at once are asked about, also at the old price.
+    costs(mut d, EVA, 10)
+    d.say(.Compose(HOME, .Send))
+    assert sent(d) == "SendMessage 10|SendMessage 10"
+    let limit = store(d).text_limit()
+    types(mut d, "a".repeat(limit * 2 + 1))
+    d.say(.Compose(HOME, .Send))
+    assert sent(d) == "SendMessage 10|SendMessage 10" && question(d) == asks(3, 30)
+    sure(mut d)
+    assert sent(d) == "SendMessage 10|SendMessage 10|SendMessage 10|SendMessage 10|SendMessage 10"
+    // For nothing, and then for the old price: that is new again.
+    costs(mut d, EVA, 0)
+    types(mut d, "Free")
+    d.say(.Compose(HOME, .Send))
+    assert sent(d).ends_with("|SendMessage 0") && question(d) == ""
+    costs(mut d, EVA, 10)
+    types(mut d, "Not free")
+    d.say(.Compose(HOME, .Send))
+    assert question(d) == asks(1, 10)
+} }
+
+test "too few Stars" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = some(4)
+    defer d.close()
+    types(mut d, "Hello")
+    d.say(.Compose(HOME, .Send))
+    assert question(d) == "6 Stars Needed: Person 1 charges 10 Stars per message. Buy Stars in Telegram on your phone." && sent(d) == "" && field(d) == "Hello"
+    d.key(.Main, 13)
+    assert question(d) == "" && sent(d) == ""
+    // They were bought meanwhile: the server says so, or it is asked after a minute.
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { date: 1, update: .UpdateStarsBalance(tl.d.UpdateStarsBalance { balance: .StarsAmount(tl.d.StarsAmount { amount: 9, nanos: 0 }) }) }) })
+    d.wait(61_000)
+    d.say(.Compose(HOME, .Send))
+    assert question(d) == "" && sent(d) == ""
+    assert d.answer { _q: tl.rpc.payments.GetStarsStatus => tl.payments.StarsStatus { balance: .StarsAmount(tl.d.StarsAmount { amount: 50, nanos: 0 }), chats: [], users: [] } }
+    assert question(d) == asks(1, 10)
+} }
+
+test "nobody pays because of an error" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    d.say(.Chatlist(HOME, .Chosen(EVA)))
+    costs(mut d, EVA, 10)
+    types(mut d, "Hello")
+    d.say(.Compose(HOME, .Send))
+    assert d.refuse<tl.rpc.payments.GetStarsStatus>(400, "PEER_ID_INVALID")
+    assert notes(d) == UNKNOWN && d.s.pay.waits.is_empty() && field(d) == "Hello" && sent(d) == ""
+} }
+
+test "the server has another price" { provide { parts.text.Shaper.Fixed } {
+    let d = some()
+    types(mut d, "Hello")
+    d.say(.Compose(HOME, .Send))
+    sure(mut d)
+    // It may wait for the network for long. What it says does not change.
+    costs(mut d, EVA, 20)
+    assert sent(d) == "SendMessage 10"
+    assert d.refuse<tl.rpc.messages.SendMessage>(403, "ALLOW_PAYMENT_REQUIRED_25")
+    assert notes(d) == CHANGED && field(d) == "Hello" && store(d).price(EVA) == 25 && sent(d) == ""
+    d.say(.Compose(HOME, .Send))
+    assert question(d).contains("charges 25 Stars") && sent(d) == ""
+} }
+
+test "stickers, GIFs, what a bot has found, and what waits above the field" { provide { parts.text.Shaper.Fixed } {
+    for (way, name) in [(data.Way.Plain, "SendMedia"), (.FromPack, "SendMedia"), (.Found { query: 5, name: tl.Str.of("a") }, "SendInlineBotResult")] {
+        let d = some()
+        types(mut d, "Not yet")
+        d.say(.Compose(HOME, .Known { file: a_sticker(), way: way.clone() }))
+        assert sent(d) == "" && question(d) == asks(1, 10)
+        d.say(.Pay(HOME, .Away))
+        assert sent(d) == ""
+        d.say(.Compose(HOME, .Known { file: a_sticker(), way: way.clone() }))
+        sure(mut d)
+        assert sent(d) == "$name 10" && field(d) == "Not yet"
+    }
+    // A text and two messages of somebody else are three.
+    let d = some()
+    let id = match store(d).chat(data.PeerId.user(3)) { .Some(c) => c.newest(), .None => 0 }
+    d.s.accounts[0].data.set_forwarding(data.Room.whole(EVA), .Some(data.Forward { from: data.PeerId.user(3), ids: [id] }))
+    types(mut d, "Look")
+    d.say(.Compose(HOME, .Send))
+    assert sent(d) == "" && question(d) == asks(2, 20)
+    sure(mut d)
+    assert sent(d) == "SendMessage 10|ForwardMessages 10" && field(d) == ""
+} }
+
+test "the command of a bot that somebody clicked" { provide { parts.text.Shaper.Fixed } {
+    let d = some()
+    types(mut d, "Not yet")
+    d.say(.Compose(HOME, .Command { text: "/help", by: EVA }))
+    assert sent(d) == "" && question(d) == asks(1, 10)
+    sure(mut d)
+    assert sent(d) == "SendMessage 10" && field(d) == "Not yet"
+} }
+
+/// A bot that takes 10 Stars, in its open chat with this many messages.
+fn bot_chat(n: i32) -> app.Drive needs { parts.text.Shaper } {
+    let d = some()
+    let bot = data.PeerId.user(301)
+    d.s.accounts[0].data.add_people([.User(tl.d.User { flags: tl.d.User.BOT, id: 301, access_hash: .Some(1), first_name: .Some(tl.Str.of("Garden Helper")), send_paid_messages_stars: .Some(10) })], [])
+    d.s.out.at = HOME
+    d.s.accounts[0].data.set_toll(bot, 10, mut d.s.out)
+    d.say(.Chatlist(HOME, .Chosen(bot)))
+    while d.answer({ q: tl.rpc.messages.GetHistory => app.fake.page(q, 301, n) }) {}
+    d
+}
+fn asks_bot() -> str { "Confirm payment: Garden Helper charges 10 Stars per message. Would you like to pay 10 Stars to send 1 message?" }
+
+test "the start of a bot" { provide { parts.text.Shaper.Fixed } {
+    let d = bot_chat(0)
+    d.say(.Compose(HOME, .Start))
+    assert sent(d) == "" && question(d) == asks_bot()
+    sure(mut d)
+    assert sent(d) == "SendMessage 10"
+} }
+
+test "a key of the keyboard of a bot" { provide { parts.text.Shaper.Fixed } {
+    let d = bot_chat(1)
+    let key = tl.KeyboardButton { text: tl.Str.of("Roses"), r#type: .ButtonTypeDefault }
+    let rows = tl.ReplyMarkup.ReplyKeyboardMarkup(tl.d.ReplyKeyboardMarkup { rows: [tl.KeyboardButtonRow { buttons: [key.clone()] }] })
+    let m = tl.Message.Message(tl.d.Message { id: 2, from_id: .Some(app.fake.peer(301)), peer_id: app.fake.peer(301), date: 1_700_002_000, message: tl.Str.of("Which plant is it?"), reply_markup: tl.Opt.of(rows) })
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: tl.Update.UpdateNewMessage(tl.d.UpdateNewMessage { message: move m, pts: 2, pts_count: 1 }), date: 0 }) })
+    d.say(.Woke)
+    d.say(.Compose(HOME, .Key { id: 2, button: move key }))
+    assert sent(d) == "" && question(d) == asks_bot()
+    sure(mut d)
+    assert sent(d) == "SendMessage 10"
+} }
+
+test "what goes out later" { provide { parts.text.Shaper.Fixed } {
+    let d = some()
+    types(mut d, "Tomorrow")
+    d.say(.Compose(HOME, .Later(data.Manner { at: d.s.out.date + 90_000 })))
+    assert sent(d) == "" && question(d) == asks(1, 10)
+    sure(mut d)
+    assert d.asked<tl.rpc.messages.SendMessage>() is .Some((_, q)) && q.schedule_date == .Some(d.s.out.date + 90_000) && q.allow_paid_stars == .Some(10)
+    assert !schedule.can_wait(store(d), EVA)
+} }
+
+test "forwards to many chats, and the comment before them" { provide { parts.text.Shaper.Fixed } {
+    let d = some()
+    d.s.out.at = HOME
+    d.s.out.forward(data.PeerId.user(3), [match store(d).chat(data.PeerId.user(3)) { .Some(c) => c.newest(), .None => 0 }])
+    d.say(.Woke)
+    d.say(.Choose(HOME, .Marked(.Chat(EVA))))
+    d.say(.Choose(HOME, .Pressed(.Chat(TOM))))
+    d.say(.Choose(HOME, .Pressed(.Chat(data.PeerId.user(3)))))
+    d.say(.Choose(HOME, .Comment(.Text { text: "Look" })))
+    d.say(.Choose(HOME, .Done))
+    // The third one takes nothing.
+    assert sent(d) == "" && question(d) == "Confirm payment: You selected 2 users who charge Stars for messages. Would you like to pay 40 Stars to send 4 messages?"
+    d.say(.Pay(HOME, .Away))
+    assert sent(d) == "" && d.s.choose.boxes.len() == 1
+    d.say(.Choose(HOME, .Done))
+    sure(mut d)
+    assert sent(d) == "SendMessage 10|ForwardMessages 10|SendMessage 10|ForwardMessages 10|SendMessage 0|ForwardMessages 0" && d.s.choose.boxes.is_empty()
+} }
+
+test "messages that go to a chat at once" { provide { parts.text.Shaper.Fixed } {
+    let d = some()
+    let from = data.PeerId.user(3)
+    let id = match store(d).chat(from) { .Some(c) => c.newest(), .None => 0 }
+    d.s.out.at = HOME
+    assert choose.send_at_once(TOM, from, [id], .Named, mut d.s.accounts[0].data, d.s.pack, mut d.s.out)
+    d.say(.Woke)
+    assert sent(d) == "" && question(d) == asks(1, 10, 2) && notes(d) == ""
+    sure(mut d)
+    assert sent(d) == "ForwardMessages 10" && notes(d).contains("Person 2")
+} }
+
+test "the link of a group goes to those who could not be added" { provide { parts.text.Shaper.Fixed } {
+    let d = some()
+    d.s.accounts[0].data.add_people([], [app.fake.group(77, "Club", tl.d.Channel.MEGAGROUP | tl.d.Channel.CREATOR)])
+    let club = data.PeerId { raw: 2 << 48 | 77 }
+    d.say(.Create(HOME, .Send { peer: club, to: [EVA] }))
+    assert question(d) == asks(1, 10) && d.s.create.sending.is_empty()
+    sure(mut d)
+    assert d.s.create.sending.len() == 1 && d.s.create.sending[0].paid.manner(EVA, data.Manner {}) != data.Manner {}
+} }
+
+test "nothing in the store sends for Stars by itself" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = some()
+    defer d.close()
+    let (room, from) = (data.Room.whole(EVA), data.PeerId.user(3))
+    let id = match store(d).chat(from) { .Some(c) => c.newest(), .None => 0 }
+    d.s.out.at = HOME
+    assert !d.s.accounts[0].data.send_text(room, parts.text.plain("x"), data.Link {}, mut d.s.out)
+    assert !d.s.accounts[0].data.forward(from, [id], room, .Named, mut d.s.out)
+    d.s.accounts[0].data.send_sticker(room, a_sticker(), .None, .Plain, mut d.s.out)
+    assert !data.send_files(mut d.s.accounts[0].data, room, [[data.attached("/x/0.jpg")]], .None, mut d.s.out)
+    d.say(.Woke)
+    assert sent(d) == "" && store(d).outgoing.is_empty()
+    // Also while nobody knows the price.
+    let e = app.Drive.with_chats(3)
+    charges(mut e, EVA)
+    e.s.out.at = HOME
+    assert !e.s.accounts[0].data.send_text(room, parts.text.plain("x"), data.Link {}, mut e.s.out)
+    e.say(.Woke)
+    assert sent(e) == ""
+} }
+
+test "who runs a group writes for nothing" { provide { parts.text.Shaper.Fixed } {
+    let d = some()
+    let club = data.PeerId { raw: 2 << 48 | 77 }
+    for (flags, price) in [(tl.d.Channel.MEGAGROUP, 10i64), (tl.d.Channel.MEGAGROUP | tl.d.Channel.CREATOR, 0)] {
+        let .Channel(c) = app.fake.group(77, "Club", flags) else { assert false }
+        d.s.accounts[0].data.add_people([], [.Channel(tl.d.Channel { send_paid_messages_stars: .Some(10), ..c })])
+        d.s.accounts[0].data.set_toll(club, 10, mut d.s.out)
+        assert store(d).price(club) == price
+    }
+} }
+
+test "photos, an album and a voice message" { provide { ui.WindowHost, parts.text.Shaper.Live, native.image.Sys, native.media.Sys, std.sys.SystemEnv, std.sys.SystemFs } {
+    // One photo.
+    let d = files.with_voices()?
+    defer d.close()
+    costs(mut d, TOM, 10)
+    has(mut d, 1000)
+    let _ = files.chosen(mut d, ["/a.jpg", "/b.jpg"])
+    d.say(.Files(HOME, .Send))
+    assert question(d) == asks(2, 20, 2) && files.box_of(d) is .Some(_) && files.waiting(d).is_empty()
+    files.shot(mut d, "pay-files-dark")
+    d.say(.Pay(HOME, .Away))
+    assert files.box_of(d) is .Some(_)
+    d.say(.Files(HOME, .Send))
+    sure(mut d)
+    assert files.box_of(d) is .None
+    d.make()
+    files.upload_all(mut d)
+    // It costs more by the time that all is there: no more than was accepted.
+    costs(mut d, TOM, 30)
+    for n in 0..2i64 { assert d.answer { _q: tl.rpc.messages.UploadMedia => app.fake.picture(80 + n, 800, 600) } }
+    assert sent(d) == "SendMultiMedia 20"
+
+    let e = files.with_voices()?
+    defer e.close()
+    costs(mut e, TOM, 10)
+    has(mut e, 1000)
+    let _ = files.chosen(mut e, ["/voice.ogg"])
+    e.say(.Files(HOME, .Send))
+    assert question(e) == asks(1, 10, 2) && files.waiting(e).is_empty()
+    sure(mut e)
+    e.make()
+    files.upload_all(mut e)
+    assert sent(e) == "SendMedia 10"
+} }
+
+test "how it looks" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = some()
+    defer d.close()
+    d.say(.Shell(.Sized { win: .Main, w: 900.0, h: 640.0 }))
+    d.save(.Main, "pay-field-dark")
+    types(mut d, "Hello! I saw your flat in the Lindenstraße.")
+    d.save(.Main, "pay-typed-dark")
+    d.say(.Compose(HOME, .Send))
+    d.save(.Main, "pay-dark")
+    d.light()
+    d.save(.Main, "pay-light")
+    assert d.clean(.Main) == ""
+    let e = some()
+    defer e.close()
+    e.say(.Shell(.Sized { win: .Main, w: 380.0, h: 560.0 }))
+    costs(mut e, EVA, 10_000)
+    e.save(.Main, "pay-small-field")
+    types(mut e, "Hello")
+    e.say(.Compose(HOME, .Send))
+    e.save(.Main, "pay-small-poor")
+    assert question(d) == asks(1, 10) && question(e).starts_with("9000 Stars Needed")
+} }

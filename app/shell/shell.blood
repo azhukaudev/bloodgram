@@ -1,0 +1,378 @@
+/// Windows and columns.
+namespace shell
+
+pub struct State {
+    /// The main window is closed and the program runs on. `ui` hides it: without a window it would wake every 4 ms.
+    pub is_hidden: bool = false
+    /// The main window as it stands now, while `PLACE` does not know it. That of full screen never gets there.
+    now: Option<Place> = .None
+    /// The windows in full screen, or on their way there.
+    full: Vec<app.Win> = []
+    /// It closes as soon as it has left full screen.
+    is_closing: bool = false
+    last_window: u64 = 0
+    /// Of all windows but the main one.
+    sizes: Vec<(app.Win, ui.Size)> = []
+    /// The account that is shown has folders to choose from.
+    has_folders: bool = false
+    /// A page stands beside the chat in the main window. From `settle`, as the one above.
+    has_page: bool = false
+    /// The one that the pointer is at, and the one that it pulls.
+    edge: Option<Edge> = .None
+    pulled: Option<Edge> = .None
+    /// How high the bar of what plays is, over everything right of the list, or 0.
+    bar: f32 = 0.0
+}
+/// What can be pulled to make a column wider: the right edge of the list of chats, and the left one of a page beside a chat.
+@derive(Copy, Eq, Show) pub enum Edge { List, Page(app.Win) }
+fn Edge.win(e: Edge) -> app.Win { match e { .List => .Main, .Page(w) => w } }
+/// Where the main window stands: the size of what is in it, and the lower left corner of its frame on the screen.
+@derive(Copy, std.Json) pub struct Place { w: f32 = 900.0, h: f32 = 600.0, at: Option<Corner> = .None }
+@derive(Copy, Eq, std.Json) struct Corner { x: f32, y: f32 }
+pub fn Place.is_at(p: Place, x: f32, y: f32) -> bool { p.at == .Some(Corner { x, y }) }
+pub const PLACE: disk.Kept<Place> = disk.Kept { name: "window", of: .Program, first: Place {} }
+/// `thirdColumnWidth`: how wide the person wants a page beside a chat. 0: nobody has said.
+const PAGE_WIDTH: disk.Kept<f32> = disk.Kept { name: "page_width", of: .Program, first: 0.0 }
+/// The same of the list of chats. The original keeps a share of the window, one with a chat and one without: `updateDialogsWidthRatio`.
+const LIST_WIDTH: disk.Kept<f32> = disk.Kept { name: "list_width", of: .Program, first: 0.0 }
+
+pub enum Msg {
+    Closed(app.Win)
+    Sized { win: app.Win, w: f32, h: f32 }
+    /// The main window has this corner now.
+    Moved { x: f32, y: f32 }
+    /// The pointer comes to an edge, or goes away from it.
+    Edge(Option<Edge>)
+    /// How wide the column is then.
+    Pulled { edge: Edge, width: f32, is_done: bool }
+    /// Brings the main window back.
+    Front
+    /// Cmd+Q
+    Quit
+}
+
+/// `windowMinWidth`, `windowMinHeight`
+const LEAST: ui.Size = ui.Size { w: 380.0, h: 480.0 }
+/// No screen of a Mac is lower than that and the bar above it, so the window fits at every scale.
+const LOW: f32 = 720.0
+/// The smallest window at this scale, in points of the screen.
+pub fn least(scale: u64) -> ui.Size {
+    let f = scale.to_f32() / 100.0
+    ui.Size { w: LEAST.w * f, h: std.num.min(LEAST.h * f, LOW) }
+}
+/// A new window counts in points of the screen until it has its scale, and `State.size` in those of what is in it.
+fn first(z: ui.Size, a: app.State) -> ui.Size {
+    let f = look.scale(a.out).to_f32() / 100.0
+    ui.Size { w: z.w * f, h: z.h * f }
+}
+const CHAT: ui.Size = ui.Size { w: 480.0, h: 600.0 }
+/// Of the folders: `windowFiltersWidth`
+const COLUMN: f32 = 72.0
+/// Of the list of chats, until the person pulls its edge.
+const SIDE: f32 = 280.0
+/// Between a chat and the page beside it.
+const LINE: f32 = 1.0
+/// `historyResizeWidth`: where it can be pulled. The buttons of the page begin behind it.
+const GRIP: f32 = 6.0
+/// The field of the search.
+const FIELD: f32 = 44.0
+/// Red, yellow and green lie over the upper left corner of what is in a window, at every scale in the same place of the screen.
+const LIGHTS: ui.Size = ui.Size { w: 78.0, h: 32.0 }
+/// Where the first row of a chat or a page begins that takes the whole window, from the left: behind those buttons, and at `own` if
+/// that is farther. What stands in a column at the side begins below them: `top`.
+pub fn lead(a: app.State, at: app.At, own: f32) -> f32 { if bar(a, at) > 0.0 { own } else { beside_lights(a, at, own) } }
+fn beside_lights(a: app.State, at: app.At, own: f32) -> f32 {
+    // Under the buttons there are only the folders.
+    let before = if has_column(a, at) { COLUMN } else { 0.0f32 }
+    std.num.max(own, corner(a.out).w - before)
+}
+/// The corner with those buttons, in points of what is in the window.
+pub fn corner(out: app.Out) -> ui.Size {
+    let f = 100.0 / look.scale(out).to_f32()
+    ui.Size { w: LIGHTS.w * f, h: LIGHTS.h * f }
+}
+/// Where a column in that corner begins, from above.
+pub fn top(out: app.Out) -> f32 { corner(out).h }
+/// How high the head of such a column is, with the buttons above it.
+pub fn head(out: app.Out) -> f32 { top(out) + FIELD }
+/// The bar of what plays, as far as a place has it: how much lower a chat or a page begins there.
+pub fn bar(a: app.State, at: app.At) -> f32 { if at.window == 0 && a.accounts[at.account].stage == .In && !a.is_locked(at) { a.shell.bar } else { 0.0 } }
+/// The same for the list of chats, which has the bar over it only in a window of one column, and then beside those buttons.
+fn list_top(a: app.State) -> f32 { if a.shell.bar > 0.0 && a.shell.is_narrow(a.out) { std.num.max(a.shell.bar, top(a.out)) } else { top(a.out) } }
+pub fn list_head(a: app.State) -> f32 { list_top(a) + FIELD }
+pub fn draw_bar(a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    if bar(a, at) <= 0.0 { return }
+    let x = a.shell.size(.Main, a.out).w - a.shell.chat_size(0, a.out).w
+    player.draw_bar(a, at, x, if a.shell.is_narrow(a.out) { beside_lights(a, at, 8.0) } else { 8.0 }, mut v)
+}
+
+pub fn on(mut s: State, move msg: Msg, is_signed_in: bool, mut out: app.Out) {
+    match move msg {
+        // `MainWindow::closeEvent`
+        .Closed(.Main) => if !is_signed_in { out.is_over = true } else if s.is_full(.Main) {
+            // `hideAndDeactivate`: an empty screen would stay behind.
+            s.is_closing = true
+            out.effects.push(.Full { win: .Main, on: false })
+        } else { s.is_hidden = true },
+        .Closed(w) => s.sizes.retain({ x => x.0 != w }),
+        .Sized { win: .Main, w, h } => s.now = .Some(Place { w, h, ..s.place(out) }),
+        .Moved { x, y } => s.now = .Some(Place { at: .Some(Corner { x, y }), ..s.place(out) }),
+        .Sized { win, w, h } => {
+            s.sizes.retain({ x => x.0 != win })
+            s.sizes.push((win, ui.Size { w, h }))
+        },
+        .Edge(w) => s.edge = w,
+        .Pulled { edge, width, is_done } => {
+            s.pulled = if is_done { .None } else { .Some(edge) }
+            let w = width.to_i32().to_f32()
+            match edge { .List => out.keep(LIST_WIDTH, w), .Page(_) => out.keep(PAGE_WIDTH, std.num.clamp(w, LEAST_PAGE, MOST_PAGE)) }
+        },
+        .Front => {
+            s.is_hidden = false
+            s.is_closing = false
+            out.effects.push(.Front { win: .Main, activate: false })
+        },
+        .Quit => out.is_over = true,
+    }
+}
+
+pub fn State.place(s: State, out: app.Out) -> Place { s.now ?? out.kept(PLACE) }
+pub fn State.is_full(s: State, w: app.Win) -> bool { s.full.contains(w) }
+/// Behind each turn, when macOS has said which windows are in full screen: `MainWindow::savePosition`.
+/// True if that is news.
+pub fn State.keep(mut s: State, move full: Vec<app.Win>, mut out: app.Out) -> bool {
+    let is_new = s.full != full
+    s.full = move full
+    if s.is_full(.Main) { return is_new }
+    if s.is_closing {
+        s.is_closing = false
+        s.is_hidden = true
+    }
+    if s.now is .Some(p) {
+        s.now = .None
+        out.keep(PLACE, p)
+    }
+    is_new
+}
+
+pub fn State.new_window(mut s: State) -> u64 {
+    s.last_window += 1
+    s.last_window
+}
+
+pub fn State.size(s: State, w: app.Win, out: app.Out) -> ui.Size {
+    if w == .Main {
+        let p = s.place(out)
+        let scale = look.scale(out)
+        let z = least(scale)
+        let f = scale.to_f32() / 100.0
+        return ui.Size { w: std.num.max(p.w, z.w / f), h: std.num.max(p.h, z.h / f) }
+    }
+    for x in s.sizes { if x.0 == w { return x.1 } }
+    CHAT
+}
+/// The main window has room for one column: the list, or the chat with a way back.
+pub fn State.is_narrow(s: State, out: app.Out) -> bool { s.main_size(out).w < LEAST_SIDE + LEAST_CHAT }
+/// The room for the chat in a window.
+pub fn State.chat_size(s: State, window: u64, out: app.Out) -> ui.Size {
+    if window != 0 { return s.size(.Chat(window), out) }
+    let z = s.main_size(out)
+    ui.Size { w: if s.is_narrow(out) { z.w } else { z.w - s.side_size(out).w }, h: z.h - s.bar }
+}
+
+/// Where the page of a person or a chat stands: `Info::Wrap`. The original puts it over the window where this is `Instead`.
+@derive(Copy, Eq, Show) pub enum Page {
+    /// In a column of its own, right of the chat.
+    Beside
+    /// Where the chat is.
+    Instead
+    /// Also where the list of chats is.
+    Whole
+}
+/// `columnMinimalWidthLeft`, `columnMinimalWidthMain`, `columnMinimalWidthThird`, `columnMaximalWidthThird`
+const LEAST_SIDE: f32 = 260.0
+const LEAST_CHAT: f32 = 380.0
+const LEAST_PAGE: f32 = 292.0
+const MOST_PAGE: f32 = 392.0
+
+/// How many columns there is room for in a window: the list, a chat and a page beside it, from 640 and from 932 points,
+/// and from 72 more beside a column of folders. How wide the person has made them does not count. A window of one chat has no
+/// list, so it has one column or two.
+pub fn State.columns(s: State, window: u64, out: app.Out) -> u64 {
+    if window != 0 { return if s.chat_size(window, out).w < LEAST_CHAT + LEAST_PAGE { 1 } else { 2 } }
+    if s.is_narrow(out) { 1 } else if s.main_size(out).w < LEAST_SIDE + LEAST_CHAT + LEAST_PAGE { 2 } else { 3 }
+}
+/// Without a chat there is nothing to stand beside.
+pub fn State.page(s: State, window: u64, has_chat: bool, out: app.Out) -> Page {
+    match (s.columns(window, out), window == 0) {
+        (3, true) | (2, false) if has_chat => .Beside,
+        (1, true) => .Whole,
+        _ => .Instead,
+    }
+}
+/// Of a page beside a chat, when there is so much room for both. Until the person pulls its edge it grows with the window, and the
+/// chat gets most of it. The chat always has what it needs.
+pub fn page_width(room: f32, out: app.Out) -> f32 {
+    let wanted = out.kept(PAGE_WIDTH)
+    std.num.clamp(if wanted > 0.0 { wanted } else { (room / 3.0).to_i32().to_f32() }, LEAST_PAGE, std.num.max(std.num.min(MOST_PAGE, room - LEAST_CHAT), LEAST_PAGE))
+}
+pub fn State.cursor(s: State, w: app.Win) -> Option<ui.PointerCursor> {
+    let e = s.pulled ?? s.edge ?? return .None
+    if e.win() == w { .Some(.ResizeEW) } else { .None }
+}
+/// Whoever goes away with its column tells nobody.
+pub fn settle(mut s: State, a: |Edge| -> bool) {
+    if s.edge is .Some(e) { if !a(e) { s.edge = .None } }
+    if s.pulled is .Some(e) { if !a(e) { s.pulled = .None } }
+}
+pub fn State.page_size(s: State, x: Page, window: u64, out: app.Out) -> ui.Size {
+    let z = s.chat_size(window, out)
+    match x { .Beside => ui.Size { w: page_width(z.w, out) - LINE, ..z }, .Instead => z, .Whole => ui.Size { w: s.main_size(out).w, h: z.h } }
+}
+
+/// `enoughSpaceForFilters`: it asks for the window alone.
+pub fn State.has_column_room(s: State, out: app.Out) -> bool { s.size(.Main, out).w >= LEAST.w + COLUMN }
+/// How wide the column of the folders is, left of the list. 0: there is none.
+pub fn State.column(s: State, out: app.Out) -> f32 { if s.has_folders && s.has_column_room(out) && out.kept(folders.AT_SIDE) { COLUMN } else { 0.0 } }
+/// Whether it is there now: nothing else takes the whole window.
+pub fn has_column(a: app.State, at: app.At) -> bool { at.window == 0 && a.shell.column(a.out) > 0.0 && a.accounts[at.account].stage == .In && !a.is_locked(at) }
+/// What that column leaves for the list, a chat and a page.
+pub fn State.main_size(s: State, out: app.Out) -> ui.Size {
+    let z = s.size(.Main, out)
+    ui.Size { w: z.w - s.column(out), h: z.h }
+}
+
+/// What the list can have at most. When there is not enough for all three, first the page gives way, down to its least width, and then
+/// the list. The original takes from both, by how wide they are: `shrinkDialogsAndThirdColumns`.
+fn State.most_side(s: State, out: app.Out) -> f32 {
+    std.num.max(s.main_size(out).w - LEAST_CHAT - if s.has_page { LEAST_PAGE } else { 0.0 }, LEAST_SIDE)
+}
+/// The room for the list of chats, and a little more in height.
+pub fn State.side_size(s: State, out: app.Out) -> ui.Size {
+    let z = s.main_size(out)
+    if s.is_narrow(out) { return z }
+    let wanted = out.kept(LIST_WIDTH)
+    ui.Size { w: std.num.clamp(if wanted > 0.0 { wanted } else { SIDE }, LEAST_SIDE, s.most_side(out)), h: z.h }
+}
+
+/// The windows that are there.
+pub fn windows(a: app.State, mut sh: ui.app.Shell<app.Win, app.Msg>) {
+    let theme = a.look.kit()
+    let origin: Option<ui.app.Point> = match a.out.kept(PLACE).at { .Some(c) => .Some(ui.app.Point { x: c.x, y: c.y }), .None => .None }
+    sh.window_with(.Main, app.NAME, ui.app.WindowSpec { theme, kind: .Standard { initial_size: first(a.shell.size(.Main, a.out), a), initial_origin: origin, min: .Some(LEAST), visible: !a.shell.is_hidden && !a.out.is_over } })
+    sh.on_close(.Shell(.Closed(.Main)))
+    sh.on_change { i => .Shell(.Sized { win: .Main, w: i.w, h: i.h }) }
+    // Nobody sees how the program says goodbye to the server.
+    for x in a.open { if x.at.window != 0 && !a.out.is_over {
+        let win = app.Win.Chat(x.at.window)
+        sh.window_with(win, title(a.data(x.at), a.pack, x.s.room()), ui.app.WindowSpec { theme, kind: .Standard { initial_size: first(CHAT, a), min: .Some(LEAST) } })
+        sh.on_close(.Shell(.Closed(win)))
+        sh.on_change { i => .Shell(.Sized { win, w: i.w, h: i.h }) }
+    } }
+    sh.on_quit(.Shell(.Quit))
+}
+
+fn title(d: data.Store, pack: lng.Pack, room: data.Room) -> str {
+    let name = d.name(room.peer)
+    if room.part is .With(who) { return "${d.saved_title(pack, who)} (${d.title(pack, room.peer)})" }
+    let .Topic(root) = room.part else { return name.to_owned() }
+    match d.topic(room.peer, root) { .Some(t) => "${t.title} ($name)", .None => name.to_owned() }
+}
+
+/// The main window.
+pub fn draw(a: app.State, at: app.At, root: ui.StyleId, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        if !a.trouble.is_empty() { return trouble(a, mut v) }
+        if a.accounts.is_empty() { return }
+        if a.accounts[at.account].stage == .New { return intro.draw(a.intro, a, at, mut v) }
+        if a.is_locked(at) { return a.draw_lock(at, mut v) }
+        let has_column = has_column(a, at)
+        if has_column { chatlist.draw_column(a.chatlist, a, at, mut v, mut seen) }
+        // Before the list too: it has a last step back of its own.
+        page_keys(a, at, mut v)
+        if a.page_at(at) == .Some(.Whole) { return profile.draw(a.profile, a, at, false, mut v, mut seen) }
+        if a.hides_list(at) {
+            chatlist.shortcuts(a.chatlist, a, at, mut v)
+            return draw_chat(a, at, mut v, mut seen)
+        }
+        v.col("side", ui.Box { w: .Fixed(a.shell.side_size(a.out).w), h: .Fill }) { mut v =>
+            let link = proxies.link_height(a, at)
+            let question = sessions.bar_height(a, at)
+            let height = v.height() - list_head(a) - link - question
+            v.row("head", ui.Box { h: .Fixed(list_head(a)), align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: 6.0, top: list_top(a), right: 0.0, bottom: 0.0 } }) }) { mut v =>
+                if !has_column { settings.button(a, at, mut v) }
+                search.field(a.search, a, at, height, mut v)
+            }
+            if !a.search.is_shown() {
+                if question > 0.0 { sessions.bar(a, at, mut v) }
+                if a.topics.of is .Some(_) { topics.draw(a.topics, a, at, height, mut v, mut seen) } else { chatlist.draw(a.chatlist, a, at, height, mut v, mut seen) }
+            } else { search.draw(a.search, a, at, height, mut v, mut seen) }
+            if link > 0.0 { proxies.link(a, at, mut v) }
+        }
+        if !a.shell.is_narrow(a.out) { draw_chat(a, at, mut v, mut seen) }
+    }
+}
+/// A click in the bar does not take the keyboard from whoever writes. This is where it was before.
+pub fn keys_back(mut a: app.State, id: ui.Id, field: Option<ui.Rect>, is_clicked: bool) -> Option<ui.Id> {
+    let is_over = match field { .Some(r) => r.y < a.shell.bar && r.x >= a.shell.size(.Main, a.out).w - a.shell.chat_size(0, a.out).w, .None => false }
+    a.player.keys_back(id, is_clicked, is_over)
+}
+/// For the box of a chat or a page.
+pub fn under(a: app.State, at: app.At) -> ui.Insets { ui.Insets { left: 0.0, top: bar(a, at), right: 0.0, bottom: 0.0 } }
+fn page_keys(a: app.State, at: app.At, mut v: ui.View<app.Msg>) { if a.page_at(at) is .Some(x) { profile.keys(a.profile, at, x == .Beside, mut v) } }
+/// The open chat of a place, and the page beside it or in its place.
+pub fn draw_chat(a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let page = a.page_at(at)
+    if at.window != 0 { page_keys(a, at, mut v) }
+    if page is .Some(x) && x != .Beside { return profile.draw(a.profile, a, at, false, mut v, mut seen) }
+    if a.placed(at) is .Some(i) { chat.draw(a.open[i], a, mut v, mut seen) } else { v.space() }
+    if page is .Some(x) {
+        v.rect("edge", ui.Box { w: .Fixed(LINE), h: .Fill, style: v.style(ui.Style { bg: .Some(a.look.colors().border) }) })
+        v.stack("beside", ui.Box { w: .Fixed(a.shell.page_size(x, at.window, a.out).w), h: .Fill, pad: under(a, at) }) { mut v =>
+            profile.draw(a.profile, a, at, true, mut v, mut seen)
+            grip(a, at, mut v)
+        }
+    }
+}
+/// The list of chats stands beside something, so its edge can be pulled. The pointer does not reach it below a box with pages.
+pub fn has_list_edge(a: app.State, at: app.At) -> bool { at.window == 0 && a.accounts[at.account].stage == .In && !a.is_locked(at) && !a.has_frame() && !a.shell.is_narrow(a.out) }
+/// Over the columns of the main window. As in the original the chat gives the place, for the list has its scroll bar there.
+pub fn draw_over(a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    if !has_list_edge(a, at) { return }
+    let left = chatlist.left(a)
+    let (width, most) = (a.shell.side_size(a.out).w, a.shell.most_side(a.out))
+    let pad = ui.Insets { left: left + width, top: 0.0, right: 0.0, bottom: 0.0, specified: true }
+    v.stack("list-edge", ui.Box { w: .Fill, h: .Fill, pad, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v => pulls(.List, a, mut v) { x => std.num.clamp(x - left, LEAST_SIDE, most) } }
+}
+fn grip(a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let all = a.shell.size(at.win(), a.out).w
+    pulls(.Page(at.win()), a, mut v) { x => all - (x - LINE) }
+}
+pub fn is_grip<M>(w: ui.Scene<M>, id: ui.Id) -> bool {
+    let d: view ui.engine.Decl = w.slab.v.decl
+    let k = d.find(id) ?? ui.NO_NODE
+    if k == ui.NO_NODE { return false }
+    let above = d.parent[k.to_u64()]
+    above != ui.NO_NODE && d.id[above.to_u64()].child("grip") == id
+}
+/// `width`: of the column, when the edge is there.
+fn pulls(edge: Edge, a: app.State, mut v: ui.View<app.Msg>, width: |f32| -> f32) {
+    let is_near = a.shell.edge == .Some(edge)
+    v.rect("grip", ui.Box { w: .Fixed(GRIP), h: .Fill })
+    v.on_drag { e => .Some(.Shell(.Pulled { edge, width: width(e.rect.x + e.dx), is_done: e.kind is .End | .Cancel })) }
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move e => match e.kind {
+        .Move { .. } if !is_near => .Send(.Shell(.Edge(.Some(edge)))),
+        .Leave if is_near => .Send(.Shell(.Edge(.None))),
+        _ => .Pass,
+    } }
+    v.decorative()
+}
+
+fn trouble(a: app.State, mut v: ui.View<app.Msg>) {
+    let theme = a.look.kit()
+    ui.kit.dialog(mut v, "trouble", true, "", theme, .Shell(.Quit)) { mut v =>
+        v.key(.Enter, ui.Mods {}, .Shell(.Quit))
+        v.text_box("text", a.trouble, .Fill, .Hug, ui.StyleId.none())
+        v.row("buttons", ui.Box { justify: .End }) { mut v => ui.kit.button(mut v, "ok", lng.box_ok.now(a.pack), ui.kit.ButtonStyle { kind: .Primary }, theme, .Shell(.Quit)) }
+    }
+}

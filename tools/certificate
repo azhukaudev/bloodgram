@@ -1,0 +1,113 @@
+#!/usr/bin/python3 -I
+"""The certificate that Bloodgram.app is signed with. It stays the same from version to version, so macOS sees one program in all of
+them and asks a person only once.
+
+    tools/certificate              makes it. It never replaces one that is there
+    tools/certificate --sign APP   signs with it, or only for this Mac if there is none, and prints which and from what folder
+
+It is in ~/.config/bloodgram/signing, or in the folder that BLOODGRAM_SIGNING names: `certificate.pem` with its private key, and a
+keychain of its own with the `password` for it. Keep a copy of the folder: a program signed with another certificate is another
+program for macOS. No other keychain is touched, neither is the list of them nor what this Mac trusts.
+"""
+import argparse, hashlib, os, pathlib, re, secrets, shutil, ssl, stat, subprocess, sys, tempfile
+
+# With the hardened runtime macOS lets no other program put code into ours. What it may still do is in the file: the microphone.
+SIGN = ["/usr/bin/codesign", "--force", "--options", "runtime", "--entitlements", pathlib.Path(__file__).resolve().parent / "Bloodgram.entitlements"]
+# The one of macOS: `security` cannot read what a newer OpenSSL packs.
+OPENSSL = "/usr/bin/openssl"
+REQUEST = """
+[req]
+distinguished_name = name
+x509_extensions = use
+prompt = no
+[name]
+CN = Bloodgram
+[use]
+basicConstraints = critical, CA:false
+keyUsage = critical, digitalSignature
+extendedKeyUsage = critical, codeSigning
+"""
+
+
+def security(*words):
+    """Runs one command of `security`. It goes through its input, since everybody on this Mac can see arguments."""
+    if any(c in w for w in words for c in '"\\\n'):
+        sys.exit("certificate: the folder may not have a quote, a backslash or a new line in its name")
+    r = subprocess.run(["/usr/bin/security", "-i"], input=" ".join(f'"{w}"' for w in words) + "\n", capture_output=True, text=True)
+    if r.returncode != 0:
+        # Its own words could repeat the command.
+        sys.exit(f"certificate: security {words[0]} failed")
+
+
+def fingerprint(folder):
+    text = (folder / "certificate.pem").read_text()
+    one = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----\n", text, re.S)
+    return hashlib.sha1(ssl.PEM_cert_to_DER_cert(one[0])).hexdigest()
+
+
+def make(folder):
+    if folder.exists() or folder.is_symlink():
+        sys.exit(f"certificate: {folder} is there already. Whoever has the program from before needs the same one again.")
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    # Beside its place, so that a failure leaves nothing half done.
+    with tempfile.TemporaryDirectory(prefix=".signing-", dir=folder.parent) as t:
+        t = pathlib.Path(t)
+        new = t / "signing"
+        new.mkdir()
+        password = secrets.token_hex(32)
+        (new / "password").write_text(password)
+        (t / "request").write_text(REQUEST)
+        key, certificate, both, keychain = t / "key", t / "certificate", t / "both.p12", new / "signing.keychain-db"
+        subprocess.run([OPENSSL, "req", "-x509", "-newkey", "rsa:3072", "-nodes", "-sha256", "-days", "7305", "-config", t / "request", "-keyout", key, "-out", certificate], check=True, capture_output=True)
+        subprocess.run([OPENSSL, "pkcs12", "-export", "-inkey", key, "-in", certificate, "-name", "Bloodgram", "-passout", "stdin", "-out", both], input=password.encode(), check=True, capture_output=True)
+        (new / "certificate.pem").write_text(certificate.read_text() + key.read_text())
+        security("create-keychain", "-p", password, str(keychain))
+        try:
+            security("import", str(both), "-k", str(keychain), "-f", "pkcs12", "-P", password, "-T", "/usr/bin/codesign")
+            # Without it `codesign` asks in a window for the password.
+            security("set-key-partition-list", "-S", "apple-tool:,apple:", "-s", "-k", password, str(keychain))
+        finally:
+            security("lock-keychain", str(keychain))
+        new.rename(folder)
+    print(f"ok: {folder}, SHA-1 {fingerprint(folder)}")
+
+
+def sign(app, folder):
+    if not folder.exists():
+        if "BLOODGRAM_SIGNING" in os.environ:
+            sys.exit(f"certificate: {folder} is missing")
+        subprocess.run([*SIGN, "--sign", "-", app], check=True)
+        print("signed only for this Mac, tools/certificate was not run")
+        return
+    if folder.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+        sys.exit(f"certificate: others can open {folder}. Run: chmod 700 '{folder}'")
+    keychain, leaf = folder / "signing.keychain-db", fingerprint(folder)
+    security("unlock-keychain", "-p", (folder / "password").read_text(), str(keychain))
+    try:
+        subprocess.run([*SIGN, "--keychain", keychain, "--sign", leaf, app], check=True)
+    finally:
+        security("lock-keychain", str(keychain))
+    # What macOS compares a new version with.
+    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", f'-R=certificate leaf = H"{leaf}"', app], check=True)
+    said = subprocess.run(["/usr/bin/codesign", "--display", "--requirements", "-", app], check=True, capture_output=True, text=True).stdout
+    if f'certificate leaf = H"{leaf}"' not in said:
+        sys.exit("certificate: the signature does not name our certificate")
+    print(f"signed with the certificate in {folder}, SHA-1 {leaf}")
+
+
+def main():
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    a.add_argument("--sign", metavar="APP", type=pathlib.Path)
+    a = a.parse_args()
+    os.umask(0o077)
+    folder = pathlib.Path(os.environ.get("BLOODGRAM_SIGNING") or "~/.config/bloodgram/signing").expanduser().absolute()
+    if a.sign:
+        sign(a.sign, folder)
+    else:
+        make(folder)
+
+
+try:
+    main()
+except subprocess.CalledProcessError as e:
+    sys.exit(f"certificate: {pathlib.Path(e.cmd[0]).name} failed")

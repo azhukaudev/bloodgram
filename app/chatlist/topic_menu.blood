@@ -1,0 +1,119 @@
+/// The menu of a topic, in the list of topics and in the head of the open one, and the two questions that may follow.
+/// Still to come: the emoji of one.
+namespace chatlist
+
+/// `Filler::fillContextMenuActions` and `fillRepliesActions` for a topic. `is_open`: under the button of its own chat.
+fn topic_deeds(d: data.Store, peer: data.PeerId, root: i64, now: i32, is_open: bool) -> Vec<Deed> {
+    let .Some(t) = d.topic(peer, root) else { return [] }
+    let room = data.Room { peer, part: .Topic(root) }
+    if room.is_new() { return [.Rename] }
+    let out: Vec<Deed> = if is_open { [] } else { [.Window, .Line] }
+    if d.can_pin_topic(peer) { out.push(if t.pin != 0 { .Unpin } else { .Pin }) }
+    out.push(mute_deed(d, room, now))
+    if d.topic_badges(peer, root, now).is_unread { out.push(.Read) }
+    out.push(.Line)
+    if d.can_edit_topic(peer, root) {
+        out.push(.Rename)
+        out.push(if t.is_closed { .Reopen } else { .Close })
+    }
+    if peer.is_channel() { out.push(.Link) }
+    if d.can_delete_topic(peer, root) { out.append_copy([Deed.Line, .DeleteTopic]) }
+    if out[out.len() - 1] == .Line { let _ = out.try_pop() }
+    out
+}
+
+fn State.act_topic(mut s: State, mut d: data.Store, peer: data.PeerId, root: i64, x: Deed, pack: lng.Pack, mut out: app.Out) {
+    match x {
+        .Window => out.effects.push(.Open { account: out.at.account, peer, spot: app.Spot { part: .Topic(root) } }),
+        .Pin | .Unpin => if !d.pin_topic(peer, root, x == .Pin, mut out) { s.full = .TopicPins },
+        .Read => if d.topic(peer, root) is .Some(t) { d.read_topic(peer, root, t.top ?? 0, mut out) },
+        .Rename => if d.topic(peer, root) is .Some(t) {
+            let name = ui.TextField {}
+            name.set(t.title)
+            name.select_all()
+            s.topic = .Some(TopicAsk { peer, root, name: .Some(move name), color: t.color })
+            out.focus(out.at.win(), topic_name_id())
+        },
+        .Close | .Reopen => d.close_topic(peer, root, x == .Close, mut out),
+        .Link => {
+            let (text, is_public) = d.topic_link(peer, root)
+            out.effects.push(.Copy { at: out.at, what: mac.Copied { text: move text } })
+            out.note(words(pack, if is_public { lng.channel_public_link_copied } else { lng.context_about_private_link }))
+        },
+        .DeleteTopic => s.topic = .Some(TopicAsk { peer, root }),
+        _ => s.act_mute(mut d, data.Room { peer, part: .Topic(root) }, x, mut out),
+    }
+}
+
+/// `EditForumTopicBox`, or without a name `PeerMenuDeleteTopicWithConfirmation`. `root` is 0 for a topic that is to be made. `unused`:
+/// the colours that the person has not seen yet, or none before the first one.
+pub struct TopicAsk { peer: data.PeerId, root: i64 = 0, name: Option<ui.TextField> = .None, color: i32 = 0, unused: Vec<i32> = [] }
+/// `NewForumTopicBox`
+fn State.ask_topic(mut s: State, peer: data.PeerId, mut out: app.Out) {
+    let q = TopicAsk { peer, name: .Some(ui.TextField {}) }
+    q.recolor(mut out)
+    s.window = out.at.window
+    s.keys = .List
+    s.topic = .Some(move q)
+    out.focus(out.at.win(), topic_name_id())
+}
+/// `ChooseNextColorId`: each once, then all again.
+fn TopicAsk.recolor(mut q: TopicAsk, mut out: app.Out) {
+    let now = q.color
+    if q.unused.is_empty() || q.unused == [now] { q.unused = data.TOPIC_COLORS.to_vec() }
+    q.unused.retain({ x => x != now })
+    q.color = q.unused[out.random().cast_unsigned() % q.unused.len()]
+}
+/// The server takes a colour only together with the topic.
+fn TopicAsk.has_color(q: TopicAsk) -> bool { q.root <= 0 }
+fn TopicAsk.typed(mut q: TopicAsk, x: ui.FieldChange) {
+    if move std.mem.replace(mut q.name, .None) is .Some(was) {
+        let f = move was
+        let _ = f.apply_change(x)
+        q.name = .Some(move f)
+    }
+}
+/// The person said yes.
+fn State.answer_topic(mut s: State, mut d: data.Store, pack: lng.Pack, mut out: app.Out) {
+    let .Some(q) = move std.mem.replace(mut s.topic, .None) else { return }
+    if q.name is .Some(f) {
+        let title = f.value.trim()
+        // `showError`: a topic has a name.
+        if title.is_empty() { return s.topic = .Some(move q) }
+        if q.root == 0 {
+            // The right to it may be gone by now.
+            if d.can_make_topic(q.peer) { out.effects.push(.Show { at: out.at, peer: q.peer, spot: app.Spot { part: .Topic(d.make_topic(q.peer, title, q.color, out)) } }) }
+            return
+        }
+        d.color_topic(q.peer, q.root, q.color)
+        d.name_topic(q.peer, q.root, title, mut out)
+    } else { d.hold(.Topic { peer: q.peer, root: q.root }, lng.undo_topic_deleted.now(pack), pack, mut out) }
+}
+
+const TOPIC_ICON: f32 = 32.0
+fn topic_name_id() -> ui.Id { ui.Id.root().child("window").child("topic").child("center").child("middle").child("panel").child("line").child("name") }
+
+fn draw_topic(q: TopicAsk, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let kit = a.look.kit()
+    let d = a.data(at)
+    let title = if q.name.is_some() { words(a.pack, if q.root == 0 { lng.forum_topic_new } else { lng.forum_topic_edit }) } else { match d.topic(q.peer, q.root) { .Some(t) => t.title.clone(), .None => return } }
+    ui.kit.dialog(mut v, "topic", true, title, kit, .Chatlist(at, .Away)) { mut v =>
+        if q.name is .Some(f) {
+            v.row("line", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                if q.has_color() {
+                    v.stack("icon", ui.Box.fixed(TOPIC_ICON, TOPIC_ICON)) { mut v =>
+                        parts.pictures.avatar(mut v, "photo", TOPIC_ICON, f.value, topics.color_of(q.color), .None)
+                        v.on_click(.Chatlist(at, .Colored))
+                    }
+                }
+                ui.kit.field(mut v, "name", words(a.pack, lng.forum_topic_title), f, kit) { move x => .Chatlist(at, .Named { change: move x }) }
+            }
+            v.on_key(.Enter, ui.Mods {}, .Chatlist(at, .NameDone))
+        } else { v.text("text", words(a.pack, lng.forum_topic_delete_sure), v.style(ui.Style { color: .Some(a.look.colors().text) })) }
+        v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "cancel", words(a.pack, lng.cancel), ui.kit.ButtonStyle {}, kit, .Chatlist(at, .Away))
+            if q.name.is_some() { ui.kit.button(mut v, "ok", words(a.pack, if q.root == 0 { lng.create_group_create } else { lng.settings_save }), ui.kit.ButtonStyle { kind: .Primary }, kit, .Chatlist(at, .NameDone)) } else { ui.kit.button(mut v, "ok", words(a.pack, lng.box_delete), ui.kit.ButtonStyle { kind: .Danger }, kit, .Chatlist(at, .TopicGone)) }
+        }
+        v.key(.Enter, ui.Mods {}, .Chatlist(at, .NameDone))
+    }
+}

@@ -1,0 +1,236 @@
+namespace parts.month
+
+@derive(Copy, Eq, Hash)
+enum Win { Page }
+@derive(Copy, Eq)
+enum Msg { Month(Act) }
+
+struct Page {
+    month: Month
+    spec: Spec
+    theme: ui.tokens.Theme = .Dark
+    /// Where the keyboard goes, and what was chosen.
+    at: Option<std.time.Date> = .None
+    /// It was asked to say `.Held`.
+    waits: bool = false
+    picked: Vec<std.time.Date> = []
+}
+
+fn date(text: str) -> std.time.Date { 
+    let d = std.time.parse_date(text) ?? std.time.Date { year: 1, month: 1, day: 1 }
+    assert std.time.format_date(d) == text
+    d
+}
+
+fn page(seen: str, from: str, to: str, week_start: std.time.Weekday) -> Page {
+    let month = Month.of(date(seen))
+    Page { month, spec: Spec {
+        from: date(from), to: date(to), today: date("2026-12-31"), week_start
+        weekdays: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], months: ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"], title: "", before: "Previous month", after: "Next month"
+    } }
+}
+
+/// The page in a window that nobody sees.
+fn in_window(mut s: Page, body: |mut ui.app.Runner<Win, Msg>, mut Page| -> ()) needs { ui.WindowHost } {
+    let r = ui.app.Runner.open_headless<Win, Msg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    r.set_idle_wait_ms(0)
+    turn(mut r, mut s)
+    body(mut r, mut s)
+}
+fn turn(mut r: ui.app.Runner<Win, Msg>, mut s: Page) needs { ui.WindowHost } {
+    for _ in 0..3 {
+        r.invalidate(.Page)
+        let _ = r.next(mut s, { s, mut sh => { sh.window_with(.Page, "Page", ui.app.WindowSpec { theme: s.theme, kind: .Standard { initial_size: ui.Size { w: 284.0, h: 304.0 } } }) } }, { _w, s, mut v => {
+            let spec = Spec { title: "${std.time.month_long(s.month.first.month)} ${s.month.first.year}", ..s.spec.clone() }
+            v.col("page", ui.Box { h: .Fill, pad: ui.Insets.all(16.0), style: v.style(ui.Style { bg: .Some(if s.theme is .Light { ui.Theme.light().bg } else { ui.Theme.dark().bg }) }) }) { mut v => month(mut v, "month", s.month, spec, s.theme, { d => std.time.format_date(d) }, { act => .Month(act) }, { _d, mut _v => {} }) }
+        } }, { mut s, move m, mut c => match m {
+            .Month(act) => match s.month.act(act, s.spec.from, s.spec.to) {
+                .Seen => {}
+                .Focus(day) => {
+                    s.at = .Some(day)
+                    c.focus(s.month.id_of(month_id(), day))
+                }
+                .Picked(day) => s.picked.push(day),
+                .Holds => s.waits = true,
+            },
+        } })
+    }
+}
+fn month_id() -> ui.Id { ui.Id.root().child("page").child("month") }
+fn key(mut r: ui.app.Runner<Win, Msg>, mut s: Page, code: i32) needs { ui.WindowHost } {
+    let _ = r.with_window(.Page) { mut w => let _ = w.post_event(ui.engine.EV_KEY, 0, code, 0) }
+    turn(mut r, mut s)
+}
+/// Where a box is, if it is there.
+fn place_of(mut r: ui.app.Runner<Win, Msg>, id: ui.Id) -> Option<ui.Rect> needs { ui.WindowHost } {
+    let i = r.find_slot(.Page)?
+    let slot = r.take_slot(i)?
+    let out = slot.session.scene.rect_of(id)
+    r.restore_slot(i, move slot)
+    out
+}
+fn click(mut r: ui.app.Runner<Win, Msg>, mut s: Page, id: ui.Id) needs { ui.WindowHost } {
+    let at = place_of(mut r, id)
+    assert at is .Some(_)
+    let b = at ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let (x, y) = (((b.x + b.w / 2.0) * 16.0).to_i32(), ((b.y + b.h / 2.0) * 16.0).to_i32())
+    let _ = r.with_window(.Page) { mut w => for e in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP] { let _ = w.post_event(e, 0, x, y) } }
+    turn(mut r, mut s)
+}
+fn save(mut r: ui.app.Runner<Win, Msg>, name: str) needs { ui.WindowHost, std.sys.Env } {
+    if std.sys.Env.var("REDGRAM_PICTURES") is .Some(dir) { let _ = r.with_window(.Page) { mut w => assert w.screenshot("$dir/$name.png") } }
+}
+
+test "a click chooses a day, and only a day that is allowed" { provide { ui.WindowHost } {
+    let s = page("2027-01-01", "2026-12-31", "2027-01-20", .Mon)
+    in_window(mut s) { mut r, mut s =>
+        click(mut r, mut s, day_id(month_id(), date("2027-01-20")))
+        click(mut r, mut s, day_id(month_id(), date("2027-01-21")))
+        std.test.assert_eq("picked", s.picked.clone(), [date("2027-01-20")])
+        // One month back is the last one.
+        click(mut r, mut s, month_id().child("head").child("before").child("action"))
+        assert s.month.first == date("2026-12-01")
+        assert place_of(mut r, month_id().child("head").child("before").child("action")) is .None
+        assert place_of(mut r, month_id().child("head").child("after").child("action")) is .Some(_)
+    }
+} }
+
+test "the keyboard goes from day to day and over the end of the month" { provide { ui.WindowHost } {
+    let s = page("2026-12-31", "2026-12-31", "2027-12-31", .Mon)
+    in_window(mut s) { mut r, mut s =>
+        let _ = r.send(mut s, .Page, .Month(.Go { to: date("2026-12-31") })) { mut s, move _m, mut c =>
+            s.at = .Some(date("2026-12-31"))
+            c.focus(day_id(month_id(), date("2026-12-31")))
+        }
+        turn(mut r, mut s)
+        for (code, to) in [
+            (ui.engine.HOST_KEY_RIGHT, "2027-01-01"), (ui.engine.HOST_KEY_DOWN, "2027-01-08"), (ui.engine.HOST_KEY_LEFT, "2027-01-07"),
+            (ui.engine.HOST_KEY_UP, "2026-12-31"), (ui.engine.HOST_KEY_LEFT, "2026-12-31"), (ui.engine.HOST_KEY_PAGE_DOWN, "2027-01-31"),
+            (ui.engine.HOST_KEY_PAGE_DOWN, "2027-02-28"), (ui.engine.HOST_KEY_END, "2027-12-31"), (ui.engine.HOST_KEY_HOME, "2026-12-31"),
+        ] {
+            key(mut r, mut s, code)
+            assert s.at == .Some(date(to))
+            assert s.month.first == first_of(date(to))
+        }
+        key(mut r, mut s, 13)
+        std.test.assert_eq("picked", s.picked.clone(), [date("2026-12-31")])
+    }
+} }
+
+test "the wheel turns one month at a time" {
+    let m = Month.of(date("2026-12-31"))
+    let (from, to) = (date("2026-11-15"), date("2027-02-01"))
+    for _ in 0..3 { let _ = m.act(.Rolled { dy: 40.0 }, from, to) }
+    assert m.first == date("2027-01-01")
+    // The other way begins anew.
+    let _ = m.act(.Rolled { dy: 90.0 }, from, to)
+    let _ = m.act(.Rolled { dy: -90.0 }, from, to)
+    assert m.first == date("2027-01-01")
+    for _ in 0..9 { let _ = m.act(.Rolled { dy: -100.0 }, from, to) }
+    assert m.first == date("2026-11-01")
+    for _ in 0..9 { let _ = m.act(.Rolled { dy: 100.0 }, from, to) }
+    assert m.first == date("2027-02-01")
+}
+
+/// Any steps: the month that is seen has days that can be chosen, and what is chosen is one of them.
+test "it never leaves the allowed days" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let from = std.time.add_days(date("2013-08-01"), r.below(5000).to_i64())
+    let to = std.time.add_days(from, r.below(900).to_i64())
+    let m = Month.of(from)
+    for _ in 0..300 {
+        let day = std.time.add_days(from, r.below(1400).to_i64() - 250)
+        let act: Act = match r.below(8) { 0 => .Turn { by: r.below(9).to_i64() - 4 }, 1 => .Rolled { dy: r.below(400).to_f32() - 200.0 }, 2 => .Go { to: day }, 3 => .Pick { day }, 4 => .Title, 5 => .Choose { first: first_of(day) }, 6 => .Held, _ => if r.below(2) == 0 { .Press { by: if day < from { -1 } else { 1 } } } else { .Release { is_inside: r.below(2) == 0 } } }
+        match m.act(act, from, to) {
+            .Seen | .Holds => {}
+            .Focus(x) => assert x >= from && x <= to && m.first == first_of(x),
+            .Picked(x) => assert x == day && x >= from && x <= to,
+        }
+        assert m.first.day == 1 && m.first <= to && std.time.add_months(m.first, 1) > from
+        // Under its name stands each day.
+        for start in [std.time.Weekday.Mon, .Sat, .Sun] {
+            let skip = empty_before(m.first, start)
+            assert skip < 7 && skip + std.time.days_in_month(m.first.year, m.first.month).to_u64() <= 42
+            assert (place(start) + skip) % 7 == place(std.time.weekday(m.first))
+        }
+    }
+}
+
+test "pictures" { provide { ui.WindowHost, std.sys.SystemEnv } {
+    for (name, theme) in [("month-dark", ui.tokens.Theme.Dark), ("month-light", .Light)] {
+        let s = page("2026-12-31", "2026-12-04", "2027-12-31", .Mon)
+        s.theme = theme
+        s.spec.chosen = [(date("2026-12-09"), date("2026-12-22")), (date("2026-12-28"), date("2026-12-28"))]
+        in_window(mut s) { mut r, mut s =>
+            assert place_of(mut r, month_id()) is .Some(_)
+            save(mut r, name)
+            // Six weeks, from Sunday.
+            s.month = Month.of(date("2027-05-01"))
+            s.spec.week_start = .Sun
+            s.spec.chosen = [(date("2027-05-20"), date("2027-05-20"))]
+            turn(mut r, mut s)
+            save(mut r, "$name-six")
+        }
+    }
+} }
+
+fn mouse(mut r: ui.app.Runner<Win, Msg>, mut s: Page, kind: u32, at: ui.Rect) needs { ui.WindowHost } {
+    let _ = r.with_window(.Page) { mut w => let _ = w.post_event(kind, 0, ((at.x + at.w / 2.0) * 16.0).to_i32(), ((at.y + at.h / 2.0) * 16.0).to_i32()) }
+    turn(mut r, mut s)
+}
+test "an arrow that is held goes to the end, and a short press to the next month" { provide { ui.WindowHost } {
+    let s = page("2026-12-01", "2013-08-01", "2026-12-31", .Mon)
+    in_window(mut s) { mut r, mut s =>
+        let arrow = place_of(mut r, month_id().child("head").child("before")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        mouse(mut r, mut s, ui.engine.EV_MOVE, arrow)
+        mouse(mut r, mut s, ui.engine.EV_DOWN, arrow)
+        assert s.waits && s.month.first == date("2026-12-01")
+        mouse(mut r, mut s, ui.engine.EV_UP, arrow)
+        assert s.month.first == date("2026-11-01")
+        // It was let go before the time was over.
+        assert s.month.act(.Held, s.spec.from, s.spec.to) == .Seen && s.month.first == date("2026-11-01")
+        // Let go beside the arrow it does nothing.
+        mouse(mut r, mut s, ui.engine.EV_DOWN, arrow)
+        mouse(mut r, mut s, ui.engine.EV_UP, ui.Rect { y: arrow.y + 100.0, ..arrow })
+        assert s.month.first == date("2026-11-01")
+        mouse(mut r, mut s, ui.engine.EV_DOWN, arrow)
+        assert s.month.act(.Held, s.spec.from, s.spec.to) == .Seen && s.month.first == date("2013-08-01")
+        turn(mut r, mut s)
+        mouse(mut r, mut s, ui.engine.EV_UP, arrow)
+        assert s.month.first == date("2013-08-01")
+        // The other arrow works after that.
+        click(mut r, mut s, month_id().child("head").child("after").child("action"))
+        assert s.month.first == date("2013-09-01")
+    }
+} }
+
+test "the title shows the months of a year" { provide { ui.WindowHost, std.sys.SystemEnv } {
+    let s = page("2026-12-31", "2013-08-05", "2026-12-31", .Mon)
+    s.spec.chosen = [(date("2026-11-14"), date("2026-11-14"))]
+    in_window(mut s) { mut r, mut s =>
+        click(mut r, mut s, month_id().child("head").child("title"))
+        assert s.at == .Some(date("2026-12-01"))
+        save(mut r, "year")
+        // The arrows go from year to year now, and the keyboard from month to month.
+        click(mut r, mut s, month_id().child("head").child("before").child("action"))
+        assert s.month.first == date("2025-12-01")
+        click(mut r, mut s, month_id().child("months").index(3).child("month"))
+        assert s.month.first == date("2025-03-01") && s.at == .Some(date("2025-03-01")) && place_of(mut r, day_id(month_id(), date("2025-03-01"))) is .Some(_)
+        click(mut r, mut s, month_id().child("head").child("title"))
+        for (code, to) in [(ui.engine.HOST_KEY_UP, "2024-12-01"), (ui.engine.HOST_KEY_RIGHT, "2025-01-01"), (ui.engine.HOST_KEY_HOME, "2013-08-05")] {
+            key(mut r, mut s, code)
+            assert s.at == .Some(date(to))
+        }
+        // The first month begins with a day that cannot be chosen.
+        key(mut r, mut s, 13)
+        assert s.at == .Some(date("2013-08-05")) && place_of(mut r, month_id().child("days")) is .Some(_)
+        // Escape goes back to the days.
+        click(mut r, mut s, month_id().child("head").child("title"))
+        assert place_of(mut r, month_id().child("months")) is .Some(_)
+        save(mut r, "year_first")
+        key(mut r, mut s, 27)
+        assert place_of(mut r, month_id().child("months")) is .None && s.picked.is_empty()
+    }
+} }

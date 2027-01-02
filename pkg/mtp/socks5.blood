@@ -1,0 +1,112 @@
+/// Asks a SOCKS5 proxy (RFC 1928, RFC 1929) to connect to an address: bytes in, bytes out. The original leaves this to
+/// Qt, and the bytes here are those of `QSocks5SocketEngine`.
+namespace mtp
+
+@derive(Copy, Eq)
+enum SocksState { Greeting, Password, Request, Open, Failed }
+
+pub struct Socks5 {
+    priv user: Vec<u8>
+    priv password: Vec<u8>
+    priv to: std.sys.SocketAddr
+    priv state: SocksState = .Greeting
+    priv incoming: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Socks5.new(p: ProxyData, to: std.sys.SocketAddr) -> Socks5 { Socks5 { user: to_latin1(p.user), password: to_latin1(p.password), to } }
+
+/// `QString::toLatin1`: other letters become a question mark, one for each unit of UTF-16.
+fn to_latin1(utf8: [u8]) -> Vec<u8> {
+    let r = Vec.new<u8>()
+    for i in 0..utf8.len() {
+        let c = utf8[i]
+        if c & 0xc0 == 0x80 { continue }
+        if c < 0x80 {
+            r.push(c)
+        } else if c is 0xc2 | 0xc3 && i + 1 < utf8.len() {
+            r.push((c << 6) | (utf8[i + 1] & 0x3f))
+        } else {
+            r.push('?')
+            if c >= 0xf0 { r.push('?') }
+        }
+    }
+    r
+}
+
+/// What goes out first.
+pub fn Socks5.hello(s: Socks5) -> Vec<u8> { [5, 1, s.method()] }
+
+fn Socks5.method(s: Socks5) -> u8 { if s.user.is_empty() && s.password.is_empty() { 0 } else { 2 } }
+
+pub fn Socks5.is_open(s: Socks5) -> bool { s.state == .Open }
+pub fn Socks5.is_failed(s: Socks5) -> bool { s.state == .Failed }
+
+/// Bytes from the proxy. What it returns goes to the proxy.
+pub fn Socks5.feed(mut s: Socks5, d: [u8]) -> Vec<u8> {
+    s.incoming.push_bytes(d)
+    let out = Vec.new<u8>()
+    while s.step(mut out) {}
+    out
+}
+
+/// The bytes that came after the answer of the proxy: they are from the server.
+pub fn Socks5.take_rest(mut s: Socks5) -> Vec<u8> requires s.is_open() { std.bytes.Bytes.into_vec(std.mem.replace(mut s.incoming, std.bytes.Bytes.new())) }
+
+/// Reads one answer. False if there is none yet, or no more to come.
+fn Socks5.step(mut s: Socks5, mut out: Vec<u8>) -> bool {
+    let d = s.incoming.view_of()
+    match s.state {
+        .Greeting => {
+            if d.len() < 2 { return false }
+            if d[0] != 5 || !(d[1] == 0 || (d[1] == 2 && s.method() == 2 && s.user.len() < 256 && s.password.len() < 256)) { return s.fail() }
+            let asks_password = d[1] == 2
+            s.incoming.consume(2)
+            if asks_password {
+                out.push(1)
+                out.push(s.user.len().to_u8())
+                out.push_bytes(s.user)
+                out.push(s.password.len().to_u8())
+                out.push_bytes(s.password)
+                s.state = .Password
+            } else {
+                s.ask(mut out)
+            }
+            true
+        },
+        .Password => {
+            if d.len() < 2 { return false }
+            if d[0] != 1 || d[1] != 0 { return s.fail() }
+            s.incoming.consume(2)
+            s.ask(mut out)
+            true
+        },
+        .Request => {
+            if d.len() < 2 { return false }
+            if d[0] != 5 || d[1] != 0 { return s.fail() }
+            if d.len() < 5 { return false }
+            // Where the proxy sends from. Nobody needs it.
+            let address: u64 = match d[3] { 1 => 4, 3 => 1 + d[4].to_u64(), 4 => 16, _ => 0 }
+            if address == 0 { return s.fail() }
+            if d.len() < 4 + address + 2 { return false }
+            s.incoming.consume(4 + address + 2)
+            s.state = .Open
+            false
+        },
+        .Open | .Failed => false,
+    }
+}
+
+fn Socks5.fail(mut s: Socks5) -> bool {
+    s.state = .Failed
+    false
+}
+
+fn Socks5.ask(mut s: Socks5, mut out: Vec<u8>) {
+    out.push_bytes([5u8, 1, 0])
+    match s.to.ip() {
+        .V4(ip) => { out.push(1); out.push_bytes(ip.octets()) },
+        .V6(ip) => { out.push(4); out.push_bytes(ip.octets()) },
+    }
+    out.push_u16_be(s.to.port())
+    s.state = .Request
+}

@@ -1,0 +1,164 @@
+/// What a person can do with one file of the box: replace it, give it another name and own words, and with a photo or a video: hide it under a spoiler, and have it destroy itself once it was opened.
+namespace files
+
+/// `kTimeToLiveSingleView`
+const ONCE: i32 = 2_147_483_647
+const TIMES: [i32; 4] = [ONCE, 3, 10, 30]
+/// `chooseCustom`
+const LONGEST: f32 = 60.0
+const FIRST: i32 = 10
+
+struct Menu { item: i64, x: f32, y: f32, state: ui.kit.MenuState = ui.kit.MenuState { open: true } }
+@derive(Copy, Eq) enum Deed { Swap, Voice, Hide, Head, Lasts(i32), Other, Rename, Write, Pick, Pack }
+
+fn Tray.item(t: Tray, id: i64) -> Option<u64> { t.items.find_index({ x => x.id == id }) }
+/// `canToggleSpoiler`
+fn Tray.can_hide(t: Tray, x: Item) -> bool { t.way.photos && x.kind.is_seen() }
+/// `canSetTtl`: only for one person, and only now.
+fn Tray.can_fade(t: Tray, d: data.Store, x: Item) -> bool { t.can_hide(x) && !t.is_edit() && t.to.desk == .Chat && t.to.room.peer != d.me && d.about(t.to.room.peer).kind == .Person }
+/// `canToggleVoice`
+fn Tray.can_speak(t: Tray, d: data.Store, i: u64) -> bool {
+    if !t.items[i].can_be_voice || t.is_edit() { return false }
+    if t.items[i].kind == .Voice { return true }
+    let all = t.items.clone()
+    all[i].kind = .Voice
+    ban(d, t.to.room, all, .Some(t.way.photos)) is .None
+}
+/// Something in it destroys itself.
+fn Tray.is_fleeting(t: Tray, d: data.Store) -> bool { t.items.any({ x => x.ttl != 0 && t.can_fade(d, x) }) }
+
+fn Tray.deeds(t: Tray, d: data.Store) -> Vec<Deed> {
+    let all = Vec.new<Deed>()
+    let .Some(m) = t.menu else { return all }
+    let .Some(i) = t.item(m.item) else { return all }
+    all.push(.Swap)
+    if t.can_speak(d, i) { all.push(.Voice) }
+    if t.can_hide(t.items[i]) { all.push(.Hide) }
+    if t.can_fade(d, t.items[i]) {
+        all.push(.Head)
+        for n in TIMES { all.push(.Lasts(n)) }
+        all.push(.Other)
+        all.push(.Lasts(0))
+    }
+    if t.can_name(t.items[i]) {
+        all.push(.Rename)
+        if !t.is_edit() { all.push(.Write) }
+    }
+    if t.can_pick(t.items[i]) {
+        all.push(.Pick)
+        if t.has_picked() { all.push(.Pack) }
+    }
+    all
+}
+fn is_custom(ttl: i32) -> bool { ttl != 0 && ![n for n in TIMES].contains(ttl) }
+fn Tray.entries(t: Tray, d: data.Store, p: lng.Pack) -> Vec<ui.kit.MenuEntry> {
+    let x = match t.menu { .Some(m) => match t.item(m.item) { .Some(i) => t.items[i].clone(), .None => return [] }, .None => return [] }
+    [match deed {
+        .Head => ui.kit.MenuEntry.SectionHeader { label: lng.ttl_period_menu.now(p).to_owned() },
+        .Swap => entry(lng.attach_replace.now(p).to_owned(), false),
+        .Rename => entry(lng.rename_file.now(p).to_owned(), false),
+        .Write => entry(lng.context_upload_edit_caption.now(p).to_owned(), false),
+        .Pick => entry((if x.is_picked { lng.folder_archive_deselect } else { lng.folder_archive_select }).now(p).to_owned(), false),
+        .Pack => entry(lng.folder_archive_pack_selected.now(p).to_owned(), false),
+        .Voice => entry(lng.send_as_voice_message.now(p).to_owned(), x.kind == .Voice),
+        .Hide => entry(lng.context_spoiler_effect.now(p).to_owned(), x.is_hidden),
+        .Lasts(n) => entry(if n == 0 { lng.ttl_period_keep.now(p).to_owned() } else if n == ONCE { lng.ttl_period_once.now(p).to_owned() } else { seconds(p, n) }, x.ttl == n),
+        .Other => entry(if is_custom(x.ttl) { lng.TtlPeriodCustomValue { time: tiny(p, x.ttl) }.now(p) } else { lng.ttl_period_custom.now(p).to_owned() }, is_custom(x.ttl)),
+    } for deed in t.deeds(d)]
+}
+fn entry(move label: str, is_on: bool) -> ui.kit.MenuEntry { .Action { id: "", label, shortcut: if is_on { "✓" } else { "" } } }
+fn seconds(p: lng.Pack, n: i32) -> str { lng.Seconds { count: lng.Count.of(n.to_i64()) }.now(p) }
+fn tiny(p: lng.Pack, n: i32) -> str { lng.SecondsTiny { count: lng.Count.of(n.to_i64()) }.now(p) }
+
+fn Tray.offer(mut t: Tray, d: data.Store, item: i64, x: f32, y: f32, mut out: app.Out) {
+    t.pull = .None
+    t.menu = .Some(Menu { item, x, y })
+    if t.deeds(d).is_empty() { return t.menu = .None }
+    out.focus(out.at.win(), app.menu_id())
+}
+fn Tray.reach(mut t: Tray, d: data.Store, p: lng.Pack, is_down: bool) {
+    let list = t.entries(d, p)
+    if move t.menu.take() is .Some(was) {
+        let m = move was
+        let _ = if is_down { m.state.move_next(list) } else { m.state.move_prev(list) }
+        t.menu = .Some(move m)
+    }
+}
+/// The file that has to be replaced, if that is what the person wants.
+fn Tray.act(mut t: Tray, mut a: app.Account, p: lng.Pack, n: u64, mut out: app.Out) -> Option<i64> {
+    let all = t.deeds(a.data)
+    let .Some(m) = move t.menu.take() else { return .None }
+    t.focus(mut out)
+    let .Some(i) = t.item(m.item) else { return .None }
+    if n >= all.len() { return .None }
+    match all[n] {
+        .Swap => return .Some(m.item),
+        .Rename => t.ask_name(m.item, mut out),
+        .Write => t.write(a.data, p, m.item, mut out),
+        .Voice => t.items[i].kind = if t.items[i].kind == .Voice { .Song } else { .Voice },
+        .Hide => t.items[i].is_hidden = !t.items[i].is_hidden,
+        .Lasts(ttl) => {
+            if t.timing == m.item { t.timing = 0 }
+            t.lasts(m.item, ttl)
+        },
+        .Other => {
+            if !is_custom(t.items[i].ttl) { t.items[i].ttl = FIRST }
+            t.timing = m.item
+        },
+        .Pick => t.pick(m.item),
+        .Pack => t.pack_up(mut a, p, true, mut out),
+        .Head => {},
+    }
+    .None
+}
+fn Tray.lasts(mut t: Tray, item: i64, ttl: i32) {
+    if t.item(item) is .Some(i) { t.items[i].ttl = ttl }
+}
+/// The photo whose seconds are chosen.
+fn Tray.timed(t: Tray, d: data.Store) -> Option<u64> {
+    let i = t.item(t.timing)?
+    if t.can_fade(d, t.items[i]) { .Some(i) } else { .None }
+}
+
+/// `TimePickerBox`, from 1 to 60 seconds
+fn Tray.draw_seconds(t: Tray, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let .Some(i) = t.timed(a.data(at)) else { return }
+    let x = t.items[i]
+    v.row("seconds", ui.Box { h: .Fixed(SECONDS), gap: GAP, align: .Center }) { mut v =>
+        ui.kit.slider(mut v, "slider", lng.ttl_period_menu.now(a.pack), x.ttl.to_f32(), ui.kit.SliderSpec { min: 1.0, max: LONGEST, step: 1.0, width: t.width - 100.0 }, a.look.kit()) { n => .Files(at, .Lasts { item: x.id, seconds: std.f32.round(n).to_i32() }) }
+        v.text_box("says", seconds(a.pack, x.ttl), .Fill, .Hug, v.style(ui.Style { color: .Some(a.look.colors().text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) }))
+    }
+}
+/// `PaintMediaTtlBadge`, and the sign of a spoiler.
+fn Tray.draw_signs(t: Tray, x: Item, a: app.State, at: app.At, size: ui.Size, mut v: ui.View<app.Msg>) {
+    let (cover, ink) = (parts.pictures.PLATE, ui.Color.srgb(255, 255, 255, 1.0))
+    if x.is_hidden { v.row("hidden", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), align: .Center, justify: .Center }) { mut v =>
+        v.row("disc", ui.Box { w: .Fixed(ROW), h: .Fixed(ROW), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(cover) }) }) { mut v =>
+            v.icon("sign", "eye.slash.fill", ui.Size { w: 20.0, h: 20.0 }, ui.IconSpec { pt_size: 17.0, tint: .Color { color: ink } })
+            v.describe_label(lng.context_spoiler_effect.now(a.pack))
+        }
+    } }
+    if x.ttl == 0 || !t.can_fade(a.data(at), x) { return }
+    v.col("lasts", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), pad: ui.Insets.xy(6.0, 6.0) }) { mut v =>
+        v.row("badge", ui.Box { w: .Hug, h: .Fixed(CROSS), gap: 4.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { bg: .Some(cover), radius: CROSS / 2.0 }) }) { mut v =>
+            v.icon("sign", "timer", ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { pt_size: 12.0, tint: .Color { color: ink } })
+            v.text("says", if x.ttl == ONCE { lng.ttl_period_once.now(a.pack).to_owned() } else { tiny(a.pack, x.ttl) }, v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) }))
+        }
+    }
+}
+/// How long a film is, and how large where there is room. One that goes as a GIF says so.
+fn Tray.draw_length(t: Tray, x: Item, has_others: bool, a: app.State, size: ui.Size, mut v: ui.View<app.Msg>) {
+    let is_gif = x.is_gif && (!has_others || !t.way.groups)
+    let seconds = x.ms / 1000
+    let words = if size.w < WIDE { if is_gif { "GIF" } else { lng.duration(seconds) } } else if is_gif { a.pack.gif_and_size(x.size.to_i64()) } else { a.pack.duration_and_size(seconds, x.size.to_i64()) }
+    v.col("length", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), pad: ui.Insets.xy(6.0, 6.0), justify: .End }) { mut v =>
+        v.row("badge", ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { bg: .Some(parts.pictures.PLATE), radius: 10.0 }) }) { mut v =>
+            v.text("says", words, v.style(ui.Style { color: .Some(ui.Color.srgb(255, 255, 255, 1.0)), font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO) }))
+        }
+    }
+}
+const WIDE: f32 = 150.0
+fn Tray.draw_menu(t: Tray, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let .Some(m) = t.menu else { return }
+    app.draw_menu(mut v, m.x, m.y, m.state, a.out.slide, t.entries(a.data(at), a.pack), a.look.kit(), .Files(at, .Away), { is_down => .Files(at, .Reached { is_down }) }, { i => .Files(at, .Picked(i)) })
+}

@@ -1,0 +1,194 @@
+/// Who has read a message, and when it was read, edited or first sent (`Api::WhoReacted`, `WhenReadContextAction`).
+/// Who has reacted is in `votes.blood`.
+namespace actions
+
+pub enum Then {
+    When(net.For<tl.OutboxReadDate>)
+    Who(net.For<Vec<tl.ReadParticipantDate>>)
+    /// For the row of the menu, and for the list. `is_one`: only one reaction was asked for.
+    Votes(net.For<tl.messages.MessageReactionsList>)
+    More(net.For<tl.messages.MessageReactionsList>, bool)
+    Owner(net.For<tl.contacts.ResolvedPeer>)
+    Bank(net.For<tl.payments.BankCardData>)
+    /// What a bot says to its button under this message.
+    Pressed(net.For<tl.messages.BotCallbackAnswer>, data.PeerId, i64)
+    /// With what was chosen, or nothing at first.
+    Reported(net.For<tl.channels.SponsoredMessageReportResult>, Vec<u8>)
+}
+
+/// What the server says of the readers. `Hidden`: it does not say when, for whatever reason.
+enum Readers { Asked(u64), Hidden, MineHidden, By(Vec<Reader>) }
+@derive(Copy, Eq, Show) struct Reader { peer: data.PeerId, date: i32 }
+@derive(Copy, Eq, Show) pub enum When { Edited(i32), Sent(i32), Original(i32) }
+
+const PEOPLE: f32 = 340.0
+const PERSON: f32 = 44.0
+const FACE: f32 = 32.0
+/// The reaction at the end of a row.
+const SIGN: f32 = 32.0
+/// What the dialog and the window around it take.
+const AROUND: f32 = 180.0
+/// In seconds.
+const ONE_DAY: i64 = 86400
+
+/// `AddWhoReactedAction`, `AddWhenEditedForwardedAuthorActionHelper`. An album has the readers of its first message.
+fn told_of(d: data.Store, q: Ask, now: i32) -> Vec<Deed> {
+    let out: Vec<Deed> = []
+    let album = d.album(q.peer, q.id)
+    let .Some(m) = d.message(q.peer, if album.is_empty() { q.id } else { album[0] }) else { return out }
+    let is_read = message.sent(d, q.peer, m) == .Read
+    if d.tells_readers(q.peer, m, is_read, now) { out.push(if q.peer.is_user() { .WhenRead } else { .WhoRead(m.play()) }) }
+    // `WhoReactedExists`
+    else if !q.peer.is_user() && can_view(d, q.peer, m) { out.push(.WhoReacted) }
+    if m.fwd() is .Some(f) { if f.psa_type.is_none() { out.push(.When(.Original(f.date))) } }
+    else if m.more.get() is .Some(x) { if x.edit_date is .Some(at) { if m.flags.to_u64() & tl.d.Message.EDIT_HIDE == 0 {
+        out.push(.When(if d.config.flag("message_primary_edited_date", false) { .Sent(m.date) } else { .Edited(at) }))
+    } } }
+    if d.has_author(q.peer, m) && d.wrote(q.peer, m.id) != .Nobody { out.push(.Author(m.id)) }
+    out
+}
+
+/// `WhoReadIds`. Each menu asks anew: others may have read it since.
+fn ask_readers(d: data.Store, q: Ask, all: Vec<Deed>, mut out: app.Out) -> Readers {
+    let album = d.album(q.peer, q.id)
+    let (peer, msg_id) = (d.input(q.peer), (if album.is_empty() { q.id } else { album[0] }).to_i32())
+    for x in all { match x {
+        .WhenRead => return .Asked(out.ask(tl.rpc.messages.GetOutboxReadDate { peer: move peer, msg_id }) { f => .Actions(.When(f)) }),
+        .WhoRead(_) => return .Asked(out.ask(tl.rpc.messages.GetMessageReadParticipants { peer: move peer, msg_id }) { f => .Actions(.Who(f)) }),
+        _ => {},
+    } }
+    .Hidden
+}
+
+pub fn got(mut s: State, mut d: data.Store, pack: lng.Pack, move then: Then, a: net.Answer, mut out: app.Out) {
+    let then = match move then {
+        .Votes(f) => return s.got_votes(mut d, f, a, out.now),
+        .More(f, is_one) => return s.got_more(mut d, pack, f, is_one, a, mut out),
+        .Pressed(f, peer, id) => return s.hear(d, f, peer, id, a, mut out),
+        .Reported(f, option) => return s.reported_advert(mut d, pack, f, option, a, mut out),
+        .Owner(f) => return s.got_owner(mut d, f, a),
+        .Bank(f) => return s.got_bank(f, a),
+        .When(f) => Then.When(f),
+        .Who(f) => Then.Who(f),
+    }
+    let (ticket, readers): (u64, Option<Readers>) = match then {
+        .When(f) => (f.id, match move try a.read(f) {
+            .Ok(x) => .Some(.By([Reader { peer: data.PeerId { raw: 0 }, date: x.date }])),
+            .Err(e) => .Some(if e.what == "YOUR_PRIVACY_RESTRICTED" { .MineHidden } else { .Hidden }),
+        }),
+        // Somebody we do not know is left out (`peerLoaded`).
+        .Who(f) => (f.id, match move try a.read(f) {
+            .Ok(list) => .Some(.By([Reader { peer: data.PeerId.user(x.user_id), date: x.date } for x in list if d.knows(data.PeerId.user(x.user_id))])),
+            .Err(_) => .None,
+        }),
+        .Votes(_) | .More(_, _) | .Pressed(_, _, _) | .Owner(_) | .Bank(_) | .Reported(_, _) => return,
+    }
+    let .Some(m) = move std.mem.replace(mut s.menu, .None) else { return }
+    if m.readers is .Asked(id) && id == ticket {
+        if move readers is .Some(r) { m.readers = move r } else {
+            // The original says "Nobody Viewed" here, which nobody knows.
+            m.readers = .Hidden
+            m.lose_people()
+        }
+    }
+    s.menu = .Some(move m)
+}
+
+/// `FormatReadDate`
+fn read_date(pack: lng.Pack, date: i32, now: i32) -> str { pack.format_date_time_saved_from(date.to_i64(), now.to_i64()) }
+
+/// The rows as `ui.kit` takes them.
+fn Menu.list(m: Menu, d: data.Store, pack: lng.Pack) -> Vec<ui.kit.MenuEntry> { [m.entry(x, d, pack) for x in m.all] }
+fn Menu.entry(m: Menu, x: Deed, d: data.Store, pack: lng.Pack) -> ui.kit.MenuEntry {
+    let (label, can_do) = match x {
+        .WhenRead => match m.readers {
+            .Asked(_) => (lng.context_seen_loading.now(pack).to_owned(), false),
+            .Hidden => (lng.context_read_hidden.now(pack).to_owned(), false),
+            .MineHidden => ("${lng.context_read_hidden.now(pack)}: ${lng.context_read_show.now(pack)}", true),
+            .By(all) => ("${lng.context_read_hidden.now(pack)} ${read_date(pack, all[0].date, m.now)}", false),
+        },
+        .WhoRead(play) => m.crowd(.Some(play), d, pack),
+        .WhoReacted => m.crowd(.None, d, pack),
+        .When(w) => (match w {
+            .Edited(at) => lng.EditedDate { date: read_date(pack, at, m.now) }.now(pack),
+            .Original(at) => lng.ForwardedDate { date: read_date(pack, at, m.now) }.now(pack),
+            .Sent(at) => lng.SentOn { date: pack.day_of_month_short(at.to_i64(), m.now.to_i64()), time: pack.locale.short_time(at.to_i64()) }.now(pack),
+        }, false),
+        .Ends(at) => (lng.ContextAutoDeleteIn { duration: left(at - m.now.to_i64(), pack) }.now(pack), false),
+        .Author(id) => match d.wrote(m.ask.peer, id) {
+            .Known(who) => (lng.ContextSentBy { user: d.name(who).to_owned() }.now(pack), true),
+            _ => (lng.contacts_loading.now(pack).to_owned(), false),
+        },
+        .CopyThing | .Owner | .Bank | .Pay(_) | .ToCalendar | .Remind | .FindTag | .NameTag | .TakeTag => m.thing_says(x, d, pack),
+        .Page | .Chat => (sender_label(d, m.ask.who ?? m.ask.peer, x).now(pack).to_owned(), true),
+        .Press(i) => (match m.ask.buttons.get_view(i.to_u64()) { .Some(b) => button_says(b), .None => "" }, true),
+        .Why(kind) => return .SectionHeader { label: why(m.ask.peer, kind, d, pack) },
+        _ => return x.entry(pack),
+    }
+    // A row that is off is too pale for something to be read. The one of a group can be used in a moment, and keeps its height.
+    let is_note = match x { .WhoRead(_) | .WhoReacted | .Author(_) => false, .Owner => m.known is .Nobody || m.known is .Failed, _ => !can_do }
+    if is_note { .SectionHeader { label: move label } } else { .Action { id: "", label: move label, disabled: !can_do, destructive: x == .TakeTag } }
+}
+/// `ActionWithTimer::refreshAutoDeleteText`
+fn left(s: i64, pack: lng.Pack) -> str { if s >= ONE_DAY { lng.Days { count: lng.Count.of((s + ONE_DAY / 2) / ONE_DAY) }.now(pack) } else { lng.duration(std.num.max(s, 0)) } }
+/// Nobody can say who wrote it.
+fn State.drop_author(mut s: State) {
+    let .Some(m) = move std.mem.replace(mut s.menu, .None) else { return }
+    m.all.retain({ x => match x { .Author(_) => false, _ => true } })
+    if m.all.len() > 0 && m.all[m.all.len() - 1] == .Line { let _ = m.all.try_pop() }
+    s.menu = .Some(move m)
+}
+/// The menu counts down as long as it says when the message goes, and goes with it.
+pub fn tick(mut s: State, d: data.Store, mut out: app.Out) {
+    let .Some(m) = s.menu else { return }
+    // The original goes on loading here for ever.
+    let (peer, id) = (m.ask.peer, m.ask.id)
+    let is_nobody = m.all.any({ x => match x { .Author(id) => d.wrote(peer, id) == .Nobody, _ => false } })
+    if is_nobody { s.drop_author() }
+    let ends: i64 = 0
+    if s.menu is .Some(m) { for x in m.all { if x is .Ends(at) { ends = at } } }
+    if ends == 0 { return }
+    if !d.shows(peer, id) {
+        s.menu = .None
+        return s.back(mut out)
+    }
+    let now = out.date.to_i64()
+    if move std.mem.replace(mut s.menu, .None) is .Some(was) { s.menu = .Some(Menu { now: out.date, ..was }) }
+    out.ages(if ends - now >= ONE_DAY { now + (ends - now) % (ONE_DAY / 2) + 1 } else { now + 1 })
+}
+/// `AddSelectRestrictionAction`: who has switched off copying.
+fn why(peer: data.PeerId, kind: data.PeerKind, d: data.Store, pack: lng.Pack) -> str {
+    match kind {
+        .Person => if d.about(peer).is_off_by_us { lng.context_noforwards_info_mine.now(pack).to_owned() }
+            else { lng.ContextNoforwardsInfoHis { user: d.short_name(peer).to_owned() }.now(pack).replace("**", "") },
+        .Bot => lng.context_noforwards_info_bot.now(pack).to_owned(),
+        .Channel => lng.context_noforwards_info_channel.now(pack).to_owned(),
+        _ => lng.context_noforwards_info_group.now(pack).to_owned(),
+    }
+}
+fn counted(play: data.Play, n: u64, pack: lng.Pack) -> str {
+    let count = lng.Count.of(n.to_i64())
+    match play {
+        .Seen => if n == 0 { lng.context_seen_text_none.now(pack).to_owned() } else { lng.ContextSeenText { count }.now(pack) },
+        .Listened => if n == 0 { lng.context_seen_listened_none.now(pack).to_owned() } else { lng.ContextSeenListened { count }.now(pack) },
+        .Watched => if n == 0 { lng.context_seen_watched_none.now(pack).to_owned() } else { lng.ContextSeenWatched { count }.now(pack) },
+    }
+}
+
+/// Where that list is open.
+pub fn State.place(s: State) -> Option<app.At> { match s.people { .Some(p) => .Some(p.at), .None => .None } }
+/// Names that are too long get shorter here.
+pub fn settle(mut s: State, d: data.Store, host: u64, window: ui.Size) needs { parts.text.Shaper } {
+    let .Some(p) = move std.mem.replace(mut s.people, .None) else { return }
+    p.room = std.num.max(window.h - AROUND - ((p.tabs.len() + TABS_IN_ROW - 1) / TABS_IN_ROW).to_f32() * TAB_HIGH, PERSON * 2.0)
+    let width = std.num.min(PEOPLE, window.w - 80.0) - FACE - 24.0 - if p.tabs.is_empty() { 0.0 } else { SIGN }
+    for i in 0..p.all.len() {
+        let words = d.name(p.all[i].peer).to_owned()
+        if p.all[i].words == words && p.all[i].host == host && p.all[i].width == width { continue }
+        p.all[i].name = parts.text.short(host, parts.text.plain(words), 13.0, width)
+        p.all[i].words = move words
+        p.all[i].host = host
+        p.all[i].width = width
+    }
+    s.people = .Some(move p)
+}

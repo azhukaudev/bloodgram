@@ -1,0 +1,617 @@
+/// The packs of stickers that an account has added, its recent and its favourite stickers: `Data::Stickers`, and what `ApiWrap` asks for them.
+/// All of it stands in the cache, as the server said it, so it is there without a connection. The hash in a request is counted over what is
+/// here, as in the original: what was lost is asked for again, without a word to the person.
+/// The saved GIFs are here, too: they are asked for, kept and sent in the same way; `gifs.blood` has the rest of them.
+/// Still to come: custom emoji, masks, trending and archived packs.
+namespace data
+
+/// `Data::StickersSet`
+pub struct Pack {
+    pub about: tl.StickerSet
+    pub all: Vec<tl.d.Document> = []
+    /// Which emoji each stands for.
+    words: Vec<tl.StickerPack> = []
+    /// `StickersSetFlag::NotLoaded`: the server has something else than `all`.
+    is_due: bool = true
+    /// Its file in the cache or the request for it is on its way.
+    is_asked: bool = false
+}
+/// What the server has a hash for.
+@derive(Copy, Eq, Show) pub enum StickerList { Packs, Recent, Favourite, Gifs }
+/// In the order of `TabbedSelector::showStarted`: `updateStickers`, `updateSavedGifs`.
+const SHELVES: [StickerList; 4] = [.Packs, .Recent, .Favourite, .Gifs]
+fn StickerList.place(s: StickerList) -> u64 { match s { .Packs => 0, .Recent => 1, .Favourite => 2, .Gifs => 3 } }
+fn StickerList.file(s: StickerList) -> str { match s { .Packs => "packs", .Recent => "recent stickers", .Favourite => "favourite stickers", .Gifs => "saved gifs" } }
+
+pub struct Stickers {
+    packs: Map<i64, Pack> = Map.new<i64, Pack>()
+    /// `setsOrder`
+    pub order: Vec<i64> = []
+    pub recent: Vec<tl.d.Document> = []
+    /// When each of them was used. It is empty if the server did not say it for all.
+    dates: Vec<i32> = []
+    recent_words: Vec<tl.StickerPack> = []
+    pub favourite: Vec<tl.d.Document> = []
+    /// `savedGifs`
+    pub gifs: Vec<tl.d.Document> = []
+    /// Of `gifs.blood`: one for each GIF that was here since the start.
+    films: Vec<Message> = []
+    held: Vec<Reading> = [Reading {}, Reading {}, Reading {}, Reading {}]
+    /// The panel was open, or the server said that something is new: the server is asked once the cache has answered.
+    is_wanted: bool = false
+    /// What the cache was asked for.
+    files: Vec<(u64, InCache)> = []
+    /// What was done with a sticker, until the server has taken it.
+    errands: Vec<Errand> = []
+}
+/// `at`: of the last answer, 0 if the next look asks in any case. `is_read`: the cache has said what it has.
+@derive(Copy) struct Reading { is_read: bool = false, ticket: u64 = 0, at: u64 = 0 }
+@derive(Copy) enum InCache { Shelf(StickerList), Pack(i64) }
+
+pub enum StickersThen {
+    Packs(net.For<tl.messages.AllStickers>)
+    Recent(net.For<tl.messages.RecentStickers>)
+    Favourite(net.For<tl.messages.FavedStickers>)
+    Gifs(net.For<tl.messages.SavedGifs>)
+    /// A message was asked for again, for the sake of its file.
+    Message(net.For<tl.messages.Messages>, i64)
+    /// Of `gif_search.blood`, with the words.
+    GifBot(net.For<tl.contacts.ResolvedPeer>)
+    Found(net.For<tl.messages.BotResults>, str)
+    Pack(net.For<tl.messages.StickerSet>, i64)
+    Favoured(net.For<bool>, i64)
+    Added(net.For<tl.messages.StickerSetInstallResult>, i64)
+    /// With the place where it stood.
+    Removed(net.For<bool>, i64, u64)
+}
+
+/// `kUpdateTimeout`, in nanoseconds
+const LOOK_AGAIN: u64 = 3_600_000_000_000
+/// The tasks of `transfer` have small numbers.
+pub const OWN_FILES: u64 = 1 << 62
+
+// -- What the cache has
+
+/// When the account starts. Nobody asks the server before the panel is open.
+fn Store.read_stickers(mut d: Store, mut out: app.Out) { for s in SHELVES { d.look_up(.Shelf(s), s.file(), mut out) } }
+fn Store.look_up(mut d: Store, what: InCache, name: str, mut out: app.Out) {
+    let task = OWN_FILES | out.ticket()
+    d.stickers.files.push((task, what))
+    out.effects.push(.Cache { account: out.at.account, wish: .Find { task, what: name.clone() } })
+}
+/// The answer of the cache.
+pub fn Store.found_file(mut d: Store, task: u64, move file: Option<transfer.Found>, mut out: app.Out) {
+    let .Some(i) = d.stickers.files.find_index({ x => x.0 == task }) else { return }
+    let what = d.stickers.files[i].1
+    let _ = d.stickers.files.try_remove(i)
+    let bytes: Vec<u8> = match move file { .Some(f) => f.whole(), .None => [] }
+    match what {
+        .Shelf(s) => {
+            d.stickers.held[s.place()].is_read = true
+            match s {
+                .Packs => if move parsed<tl.messages.AllStickers>(move bytes) is .Some(.AllStickers(x)) { d.take_packs(x.sets) },
+                .Recent => if move parsed<tl.messages.RecentStickers>(move bytes) is .Some(.RecentStickers(x)) { d.take_recent(x) },
+                .Favourite => if move parsed<tl.messages.FavedStickers>(move bytes) is .Some(.FavedStickers(x)) { d.stickers.favourite = stickers_in(x.stickers) },
+                .Gifs => if move parsed<tl.messages.SavedGifs>(move bytes) is .Some(.SavedGifs(x)) { d.set_gifs(gifs_in(x.gifs)) },
+            }
+            if d.stickers.is_wanted {
+                d.ask_shelf(s, false, mut out)
+                if s == .Packs { d.load_packs(mut out) }
+            }
+        },
+        .Pack(id) => {
+            if move parsed<tl.messages.StickerSet>(move bytes) is .Some(.StickerSet(x)) { d.fill_pack(id, x) }
+            // What is still not there, only the server has.
+            if match d.stickers.packs.get_view(id) { .Some(p) => p.is_due, .None => false } { d.ask_pack(id, mut out) } else { d.set_asked(id, false) }
+        },
+    }
+}
+fn parsed<T: tl.Object>(move bytes: Vec<u8>) -> Option<T> {
+    if bytes.is_empty() { return .None }
+    let r = tl.In.new(move bytes)
+    (try T.read(mut r)).ok()
+}
+fn on_paper<T: tl.Object>(x: T) -> Vec<u8> {
+    let w = tl.Out.new()
+    T.write(x, mut w)
+    w.b.view_of().to_vec()
+}
+fn keep_file(name: str, move bytes: Vec<u8>, mut out: app.Out) { out.effects.push(.Cache { account: out.at.account, wish: .Keep { what: name.clone(), bytes: move bytes, is_whole: true } }) }
+/// `writeInstalledStickers`, `writeRecentStickers`, `writeFavedStickers`
+fn Store.keep_shelf(d: Store, s: StickerList, mut out: app.Out) {
+    let bytes = match s {
+        .Packs => {
+            let sets = Vec.new<tl.StickerSet>()
+            for id in d.stickers.order { if d.stickers.packs.get_view(id) is .Some(p) { sets.push(p.about.clone()) } }
+            on_paper(tl.messages.AllStickers.AllStickers(tl.d.messages.AllStickers { hash: d.stickers.hash(.Packs), sets: move sets }))
+        },
+        .Recent => on_paper(tl.messages.RecentStickers.RecentStickers(tl.d.messages.RecentStickers { hash: d.stickers.hash(.Recent), packs: d.stickers.recent_words.clone(), stickers: [.Document(x.clone()) for x in d.stickers.recent], dates: d.stickers.dates.clone() })),
+        .Favourite => on_paper(tl.messages.FavedStickers.FavedStickers(tl.d.messages.FavedStickers { hash: d.stickers.hash(.Favourite), packs: [], stickers: [.Document(x.clone()) for x in d.stickers.favourite] })),
+        .Gifs => on_paper(tl.messages.SavedGifs.SavedGifs(tl.d.messages.SavedGifs { hash: d.stickers.hash(.Gifs), gifs: [.Document(x.clone()) for x in d.stickers.gifs] })),
+    }
+    keep_file(s.file(), move bytes, mut out)
+}
+fn pack_file(id: i64) -> str { "pack $id" }
+
+// -- What the server says
+
+/// `CountStickersHash`, `CountRecentStickersHash`, `CountFavedStickersHash`, `CountSavedGifsHash`
+fn Stickers.hash(s: Stickers, what: StickerList) -> i64 {
+    let h: u64 = 0
+    match what {
+        .Packs => for id in s.order { if s.packs.get_view(id) is .Some(p) { if !p.about.is_archived() { h = hashed(h, p.about.hash.to_i64().cast_unsigned()) } } },
+        .Recent => for x in s.recent { h = hashed(h, x.id.cast_unsigned()) },
+        .Favourite => for x in s.favourite { h = hashed(h, x.id.cast_unsigned()) },
+        .Gifs => for x in s.gifs { h = hashed(h, x.id.cast_unsigned()) },
+    }
+    h.cast_signed()
+}
+/// `ApiWrap::updateStickers`: when the panel opens, and when the server says that something is new. Not more than once an hour otherwise.
+pub fn Store.look_at_stickers(mut d: Store, mut out: app.Out) {
+    d.stickers.is_wanted = true
+    for s in SHELVES { d.ask_shelf(s, false, mut out) }
+    d.load_packs(mut out)
+}
+fn Store.awaits(d: Store, s: StickerList) -> bool { !d.stickers.held[s.place()].is_read || d.stickers.held[s.place()].ticket != 0 }
+/// The cache or the server has not answered yet, so there may be some.
+pub fn Store.awaits_stickers(d: Store) -> bool { SHELVES.any({ s => s != .Gifs && d.awaits(s) }) || d.stickers.order.any({ id => match d.pack(id) { .Some(p) => p.is_asked, .None => false } }) }
+/// `is_forced`: what is here may be wrong, so the hash is left out.
+fn Store.ask_shelf(mut d: Store, s: StickerList, is_forced: bool, mut out: app.Out) {
+    let h = d.stickers.held[s.place()]
+    if !h.is_read || h.ticket != 0 || (!is_forced && h.at != 0 && out.now < h.at + LOOK_AGAIN) { return }
+    let hash = if is_forced { 0 } else { d.stickers.hash(s) }
+    d.stickers.held[s.place()].ticket = match s {
+        .Packs => out.ask(tl.rpc.messages.GetAllStickers { hash }) { f => .Data(.Stickers(.Packs(f))) },
+        .Recent => out.ask(tl.rpc.messages.GetRecentStickers { hash }) { f => .Data(.Stickers(.Recent(f))) },
+        .Favourite => out.ask(tl.rpc.messages.GetFavedStickers { hash }) { f => .Data(.Stickers(.Favourite(f))) },
+        .Gifs => out.ask(tl.rpc.messages.GetSavedGifs { hash }) { f => .Data(.Stickers(.Gifs(f))) },
+    }
+}
+/// An error counts as "nothing new", so that the next look comes in an hour.
+fn Store.answered(mut d: Store, s: StickerList, out: app.Out) {
+    let i = s.place()
+    d.stickers.held[i].ticket = 0
+    d.stickers.held[i].at = std.num.max(out.now, 1)
+}
+fn Store.got_stickers(mut d: Store, t: StickersThen, a: net.Answer, mut out: app.Out) {
+    match t {
+        .Packs(f) => {
+            d.answered(.Packs, out)
+            if move (try a.read(f)).ok() is .Some(.AllStickers(x)) {
+                d.take_packs(x.sets)
+                d.keep_shelf(.Packs, mut out)
+                d.load_packs(mut out)
+            }
+        },
+        .Recent(f) => {
+            d.answered(.Recent, out)
+            if move (try a.read(f)).ok() is .Some(.RecentStickers(x)) {
+                d.take_recent(x)
+                d.keep_shelf(.Recent, mut out)
+                d.freshen(x.stickers)
+            }
+        },
+        .Favourite(f) => {
+            d.answered(.Favourite, out)
+            if move (try a.read(f)).ok() is .Some(.FavedStickers(x)) {
+                d.stickers.favourite = stickers_in(x.stickers)
+                d.keep_shelf(.Favourite, mut out)
+                d.freshen(x.stickers)
+            }
+            d.send_again(.Favourite, mut out)
+        },
+        .Gifs(f) => {
+            d.answered(.Gifs, out)
+            if move (try a.read(f)).ok() is .Some(.SavedGifs(x)) {
+                d.set_gifs(gifs_in(x.gifs))
+                d.keep_shelf(.Gifs, mut out)
+                d.freshen(x.gifs)
+            }
+            d.send_again(.Gifs, mut out)
+        },
+        .Message(f, key) => {
+            if move (try a.read(f)).ok() is .Some(x) { d.freshen(files_of(x)) }
+            d.send_again(.Message(key), mut out)
+        },
+        .GifBot(f) => d.got_gif_bot((try a.read(f)).ok(), mut out),
+        .Found(f, query) => d.got_gifs(query, (try a.read(f)).ok()),
+        .Pack(f, id) => {
+            d.set_asked(id, false)
+            if move (try a.read(f)).ok() is .Some(.StickerSet(x)) {
+                d.fill_pack(id, x)
+                d.freshen(x.documents)
+                keep_file(pack_file(id), on_paper(tl.messages.StickerSet.StickerSet(move x)), mut out)
+            }
+            d.send_again(.Pack(id), mut out)
+        },
+        .Favoured(f, key) => match try a.read(f) {
+            .Ok(_) => d.favoured(key, mut out),
+            .Err(e) => { let _ = d.known_sent(key, e.what, mut out) },
+        },
+        .Added(f, id) => match move try a.read(f) {
+            .Ok(x) => d.pack_added(id, x, mut out),
+            .Err(_) => d.news.push(.NoPack),
+        },
+        .Removed(f, id, place) => if (try a.read(f)).ok() == .Some(true) { d.keep_shelf(.Packs, mut out) } else { d.pack_back(id, place) },
+    }
+}
+/// `owner().processDocument`, and only what is a sticker.
+fn stickers_in(xs: Vec<tl.Document>) -> Vec<tl.d.Document> {
+    let all = Vec.new<tl.d.Document>()
+    for x in xs { if x is .Document(f) { if sort_of(f) == .Sticker { all.push(f.clone()) } } }
+    all
+}
+/// `specialSetReceived`
+fn Store.take_recent(mut d: Store, x: tl.d.messages.RecentStickers) {
+    let has_dates = x.dates.len() == x.stickers.len()
+    d.stickers.recent = []
+    d.stickers.dates = []
+    d.stickers.recent_words = x.packs.clone()
+    for i in 0..x.stickers.len() { if x.stickers[i] is .Document(f) { if sort_of(f) == .Sticker {
+        d.stickers.recent.push(f.clone())
+        if has_dates { d.stickers.dates.push(x.dates[i]) }
+    } } }
+}
+/// `somethingReceived`: these and no others are added. What is known of the others stays, for whoever looks at them.
+fn Store.take_packs(mut d: Store, sets: Vec<tl.StickerSet>) {
+    d.stickers.order = []
+    for x in sets {
+        d.feed_pack(x)
+        if !x.is_archived() || x.is_official() { d.stickers.order.push(x.id) }
+    }
+    // The person has just removed this one, and the server does not know it yet.
+    if d.undo is .Some(u) { if u.held is .Pack { id, .. } { d.stickers.order.retain({ x => x != id }) } }
+}
+/// `feedSet`
+fn Store.feed_pack(mut d: Store, x: tl.StickerSet) {
+    let .Some(p) = d.stickers.packs.get_cloned(x.id) else {
+        let _ = d.stickers.packs.insert(x.id, Pack { about: x.clone() })
+        return
+    }
+    let is_due = p.is_due || p.about.count != x.count || p.about.hash != x.hash || p.words.is_empty()
+    let _ = d.stickers.packs.insert(x.id, Pack { about: x.clone(), is_due, ..p })
+}
+/// `feedSetStickers`
+fn Store.fill_pack(mut d: Store, id: i64, x: tl.d.messages.StickerSet) {
+    let .Some(p) = d.stickers.packs.get_view(id) else { return }
+    // A file of the cache may be older than the list.
+    let is_due = p.about.hash != x.set.hash || p.about.count != x.set.count
+    let (about, is_asked) = (if x.set.installed_date.is_some() { x.set.clone() } else { p.about.clone() }, p.is_asked)
+    let _ = d.stickers.packs.insert(id, Pack { about: if is_due { p.about.clone() } else { move about }, all: stickers_in(x.documents), words: x.packs.clone(), is_due, is_asked })
+}
+fn Store.set_asked(mut d: Store, id: i64, is_asked: bool) { if move d.stickers.packs.remove(id) is .Some(p) { let _ = d.stickers.packs.insert(id, Pack { is_asked, ..move p }) } }
+/// `scheduleStickerSetRequest`, `requestStickerSets`. The cache may have it since the last time.
+fn Store.load_packs(mut d: Store, mut out: app.Out) {
+    for id in d.stickers.order.clone() {
+        let .Some(p) = d.stickers.packs.get_view(id) else { continue }
+        if p.is_asked || !p.is_due { continue }
+        let is_new = p.all.is_empty()
+        d.set_asked(id, true)
+        if is_new { d.look_up(.Pack(id), pack_file(id), mut out) } else { d.ask_pack(id, mut out) }
+    }
+}
+fn Store.ask_pack(mut d: Store, id: i64, mut out: app.Out) {
+    let .Some(p) = d.stickers.packs.get_view(id) else { return }
+    let access = p.about.access_hash
+    d.set_asked(id, true)
+    let _ = out.ask(tl.rpc.messages.GetStickerSet { stickerset: .InputStickerSetID(tl.d.InputStickerSetID { id, access_hash: access }), hash: 0 }) { f => .Data(.Stickers(.Pack(f, id))) }
+}
+pub fn Store.pack(d: Store, id: i64) -> Option<view Pack> { d.stickers.packs.get_view(id) }
+/// Somebody has asked for a pack to look at it. It need not be one of the person's own.
+pub fn Store.know_pack(mut d: Store, x: tl.d.messages.StickerSet, mut out: app.Out) {
+    let id = x.set.id
+    d.feed_pack(x.set)
+    d.fill_pack(id, x)
+    d.freshen(x.documents)
+    if d.has_pack(id) { keep_file(pack_file(id), on_paper(tl.messages.StickerSet.StickerSet(x.clone())), mut out) }
+}
+/// `notInstalled`: it stands in the panel.
+pub fn Store.has_pack(d: Store, id: i64) -> bool { d.stickers.order.contains(id) }
+/// One that stands in the panel or in a pack that the person looks at.
+pub fn Store.sticker(d: Store, id: i64) -> Option<tl.d.Document> {
+    if d.stickers.recent.find_index({ x => x.id == id }) is .Some(i) { return .Some(d.stickers.recent[i].clone()) }
+    if d.stickers.favourite.find_index({ x => x.id == id }) is .Some(i) { return .Some(d.stickers.favourite[i].clone()) }
+    if d.stickers.gifs.find_index({ x => x.id == id }) is .Some(i) { return .Some(d.stickers.gifs[i].clone()) }
+    for k in d.stickers.packs.keys_view() { if d.stickers.packs.get_view(k) is .Some(p) { if p.all.find_index({ x => x.id == id }) is .Some(i) { return .Some(p.all[i].clone()) } } }
+    match d.found_gif(id) { .Some(x) => .Some(x.file.clone()), .None => .None }
+}
+
+/// `feedUpdate`: something was changed on another device.
+fn Store.change_stickers(mut d: Store, u: tl.Update, mut out: app.Out) {
+    match u {
+        .UpdateNewStickerSet(x) => if x.stickerset is .StickerSet(y) {
+            // `newSetReceived`
+            if y.set.installed_date.is_none() || y.set.is_archived() || y.set.is_emojis() || y.set.is_masks() { return }
+            let id = y.set.id
+            d.stickers.to_top(id)
+            d.feed_pack(y.set)
+            d.fill_pack(id, y)
+            d.keep_shelf(.Packs, mut out)
+            keep_file(pack_file(id), on_paper(tl.messages.StickerSet.StickerSet(y.clone())), mut out)
+        },
+        .UpdateStickerSetsOrder(x) => if !x.is_emojis() && !x.is_masks() {
+            if x.order.len() == d.stickers.order.len() && x.order.all({ id => d.stickers.packs.contains(id) }) {
+                d.stickers.order = x.order.clone()
+                d.keep_shelf(.Packs, mut out)
+            } else { d.is_old(.Packs, mut out) }
+        },
+        .UpdateMoveStickerSetToTop(x) => if !x.is_emojis() && !x.is_masks() {
+            if d.stickers.order.contains(x.stickerset) {
+                d.stickers.to_top(x.stickerset)
+                d.keep_shelf(.Packs, mut out)
+            } else { d.is_old(.Packs, mut out) }
+        },
+        .UpdateStickerSets(x) => if !x.is_emojis() && !x.is_masks() { d.is_old(.Packs, mut out) },
+        .UpdateRecentStickers => d.is_old(.Recent, mut out),
+        .UpdateFavedStickers => d.is_old(.Favourite, mut out),
+        .UpdateSavedGifs => d.is_old(.Gifs, mut out),
+        _ => {},
+    }
+}
+/// `setLastUpdate(0)`, and then `updateStickers`
+fn Store.is_old(mut d: Store, s: StickerList, mut out: app.Out) {
+    d.stickers.held[s.place()].at = 0
+    d.look_at_stickers(mut out)
+}
+fn Stickers.to_top(mut s: Stickers, id: i64) {
+    s.order.retain({ x => x != id })
+    let _ = try s.order.insert(0, id)
+}
+
+// -- What the person does
+
+/// `incrementSticker`: it is the first of the recent ones now, if it is from a pack.
+fn Store.used_sticker(mut d: Store, f: tl.d.Document, mut out: app.Out) {
+    if pack_of(f).is_none() { return }
+    let was = d.stickers.recent.find_index({ x => x.id == f.id })
+    if was == .Some(0) { return }
+    let has_dates = d.stickers.dates.len() == d.stickers.recent.len()
+    if was is .Some(i) {
+        let _ = d.stickers.recent.try_remove(i)
+        if has_dates { let _ = d.stickers.dates.try_remove(i) }
+    }
+    let _ = try d.stickers.recent.insert(0, f.clone())
+    if has_dates { let _ = try d.stickers.dates.insert(0, out.date) }
+    // The emoji that it stands for: of its pack, or of the old place among the recent ones.
+    let mine = d.words_of(f)
+    let is_known = !mine.is_empty() || d.stickers.recent_words.any({ x => x.documents.contains(f.id) })
+    for e in mine { match d.stickers.recent_words.find_index({ x => x.emoticon.text == e.text }) {
+        .Some(i) => if !d.stickers.recent_words[i].documents.contains(f.id) { d.stickers.recent_words[i].documents.push(f.id) },
+        .None => d.stickers.recent_words.push(tl.StickerPack { emoticon: e.clone(), documents: [f.id] }),
+    } }
+    d.keep_shelf(.Recent, mut out)
+    // `requestSpecialStickersForce`
+    if !is_known || (was.is_some() && !has_dates) { d.ask_shelf(.Recent, true, mut out) }
+}
+/// `getEmojiListFromSet`
+fn Store.words_of(d: Store, f: tl.d.Document) -> Vec<tl.Str> {
+    let .Some(x) = pack_of(f) else { return [] }
+    match d.stickers.packs.get_view(x.id) { .Some(p) => [w.emoticon.clone() for w in p.words if w.documents.contains(f.id)], .None => [] }
+}
+/// The pack that a sticker says it is from.
+pub fn pack_of(f: tl.d.Document) -> Option<tl.d.InputStickerSetID> {
+    for a in f.attributes { match a {
+        .DocumentAttributeCustomEmoji(x) => if x.stickerset is .InputStickerSetID(y) { return .Some(y) },
+        .DocumentAttributeSticker(x) => if x.stickerset is .InputStickerSetID(y) { return .Some(y) },
+        _ => {},
+    } }
+    .None
+}
+
+/// `isFaved`
+pub fn Store.is_favourite(d: Store, id: i64) -> bool { d.stickers.favourite.any({ x => x.id == id }) }
+/// `ToggleFavedSticker`. It is so here once the server has taken it.
+pub fn Store.favour_sticker(mut d: Store, f: tl.d.Document, is_on: bool, mut out: app.Out) {
+    if is_on && sort_of(f) != .Sticker { return }
+    let key = out.random()
+    d.stickers.errands.push(Errand { key, what: .Favour(is_on), file: f.clone() })
+    d.run_errand(key, mut out)
+}
+fn Store.favoured(mut d: Store, key: i64, mut out: app.Out) {
+    let .Some(i) = d.stickers.errands.find_index({ x => x.key == key }) else { return }
+    let .Some(e) = move d.stickers.errands.try_remove(i) else { return }
+    if e.what is .Forget { return d.forgotten(e.file.id, mut out) }
+    if e.what is .Save(is_on) { return if is_on { d.add_gif(e.file, mut out) } }
+    let .Favour(is_on) = e.what else { return }
+    // `setIsFaved`: at the front, wherever it was.
+    d.stickers.favourite.retain({ x => x.id != e.file.id })
+    if is_on {
+        let _ = try d.stickers.favourite.insert(0, e.file.clone())
+        // `checkFavedLimit`
+        if d.stickers.favourite.len() > d.favourite_limit(d.about(d.me).is_premium) {
+            let _ = d.stickers.favourite.pop() catch { NotFound => return }
+            if !d.about(d.me).is_premium { d.news.push(.FavouriteReplaced { was: d.favourite_limit(false), most: d.favourite_limit(true) }) }
+        }
+    }
+    d.keep_shelf(.Favourite, mut out)
+    // `refreshFavedStickers`: one that had no room before may stand there now.
+    if !is_on { d.ask_shelf(.Favourite, true, mut out) }
+}
+/// `ToggleRecentSticker`: away from the recent ones.
+pub fn Store.forget_recent(mut d: Store, f: tl.d.Document, mut out: app.Out) {
+    let key = out.random()
+    d.stickers.errands.push(Errand { key, what: .Forget, file: f.clone() })
+    d.run_errand(key, mut out)
+}
+/// `removeFromRecentSet`
+fn Store.forgotten(mut d: Store, id: i64, mut out: app.Out) {
+    let .Some(i) = d.stickers.recent.find_index({ x => x.id == id }) else { return }
+    if d.stickers.dates.len() == d.stickers.recent.len() { let _ = d.stickers.dates.try_remove(i) }
+    let _ = d.stickers.recent.try_remove(i)
+    d.keep_shelf(.Recent, mut out)
+}
+/// `stickersFavedCurrent`
+fn Store.favourite_limit(d: Store, is_premium: bool) -> u64 {
+    std.num.max(if is_premium { d.config.int("stickers_faved_limit_premium", 10) } else { d.config.int("stickers_faved_limit_default", 5) }, 1).to_u64()
+}
+
+/// `StickerSetBox::Inner::install`. Who has just removed it takes that back.
+pub fn Store.add_pack(mut d: Store, id: i64, mut out: app.Out) {
+    if d.undo is .Some(u) { if u.held is .Pack { id: gone, .. } { if gone == id {
+        d.give_back(mut out)
+        return out.unnote("undo")
+    } } }
+    let .Some(p) = d.stickers.packs.get_view(id) else { return }
+    let access = p.about.access_hash
+    let ticket = out.ask(tl.rpc.messages.InstallStickerSet { stickerset: .InputStickerSetID(tl.d.InputStickerSetID { id, access_hash: access }), archived: false }) { f => .Data(.Stickers(.Added(f, id))) }
+    d.owe(ticket, out)
+}
+/// `installDone`
+fn Store.pack_added(mut d: Store, id: i64, x: tl.messages.StickerSetInstallResult, mut out: app.Out) {
+    d.stickers.to_top(id)
+    // `applyArchivedResult`: there was no room for these any more.
+    if x is .StickerSetInstallResultArchive(y) {
+        for c in y.sets {
+            let old = covered(c)
+            d.feed_pack(old)
+            d.stickers.order.retain({ i => i != old.id })
+        }
+        d.news.push(.PacksArchived)
+    }
+    d.keep_shelf(.Packs, mut out)
+}
+fn covered(c: tl.StickerSetCovered) -> tl.StickerSet {
+    match c { .StickerSetCovered(x) => x.set.clone(), .StickerSetMultiCovered(x) => x.set.clone(), .StickerSetFullCovered(x) => x.set.clone(), .StickerSetNoCovered(x) => x.set.clone() }
+}
+/// `RemoveStickerPacksWithUndo`: it is gone at once, and the server hears it when the time to take it back is over.
+pub fn Store.drop_pack(mut d: Store, id: i64, pack: lng.Pack, mut out: app.Out) {
+    let .Some(p) = d.stickers.packs.get_view(id) else { return }
+    let text = lng.UndoPackRemoved { name: p.about.title.shown() }.now(pack).replace("**", "")
+    let .Some(place) = d.stickers.order.find_index({ x => x == id }) else { return }
+    d.hold(.Pack { id, place }, text, pack, mut out)
+}
+/// `RestorePacks`
+fn Store.pack_back(mut d: Store, id: i64, place: u64) {
+    if d.stickers.order.contains(id) { return }
+    let _ = try d.stickers.order.insert(std.num.min(place, d.stickers.order.len()), id)
+}
+/// `CommitRemoval`
+fn Store.send_pack_gone(mut d: Store, id: i64, place: u64, mut out: app.Out) {
+    let .Some(p) = d.stickers.packs.get_view(id) else { return }
+    let access = p.about.access_hash
+    let ticket = out.ask(tl.rpc.messages.UninstallStickerSet { stickerset: .InputStickerSetID(tl.d.InputStickerSetID { id, access_hash: access }) }) { f => .Data(.Stickers(.Removed(f, id, place))) }
+    d.owe(ticket, out)
+}
+
+// -- What needs the reference of a file, which can be too old
+
+/// Where a newer file reference comes from: `DocumentData::stickerSetOrigin`.
+@derive(Copy, Eq) enum Origin { Pack(i64), Favourite, Gifs, Message(i64) }
+/// `from`: the message that the file was taken from. `waits`: the reference was too old, and a newer one was asked for there. `is_new`: it has come.
+struct Errand { key: i64, what: Deed, file: tl.d.Document, from: Option<(PeerId, i64)> = .None, waits: Option<Origin> = .None, is_new: bool = false }
+/// The key of a message is its random id.
+enum Deed { Send { room: Room, q: tl.rpc.messages.SendMedia }, Favour(bool), Forget, Save(bool) }
+
+/// `SendExistingDocument`. Whether stickers may be sent there is for the caller to ask: `Store.refusal_in`. The draft stays.
+/// How a file came to the person who sends it.
+pub enum Way {
+    Plain
+    /// It was clicked in its pack, which goes to the top then. The switch for that, `DynamicPackOrder`, is on at first.
+    FromPack
+    /// A bot has found it: the number of its answer, and the name there.
+    Found { query: i64, name: tl.Str }
+}
+pub fn Store.send_sticker(mut d: Store, room: Room, f: tl.d.Document, reply: Option<ReplyTo>, way: Way, mut out: app.Out, manner: Manner = Manner {}) {
+    let room = d.real_room(room)
+    if d.is_unpaid(room.peer, manner) { return }
+    d.end_hold(room.peer, mut out)
+    if manner.at == 0 { d.read_first(room, mut out) }
+    let shown = tl.MessageMedia.MessageMediaDocument(tl.d.MessageMediaDocument { document: tl.Opt.of(tl.Document.Document(f.clone())) })
+    let more = More { media: tl.Opt.of(move shown), reply_to: d.header(room, reply), every: manner.repeats(), effect: manner.shows() }
+    let id = d.stand(room.peer, parts.text.Rich {}, tl.Opt.of(move more), manner, 0, out)
+    let random = out.random()
+    d.sendings.push(Sending { random, peer: room.peer, id, part: room.part })
+    let reply_to = d.reply_out(d.reply_in(room, reply))
+    let silent = d.is_quiet(room.peer, manner, out)
+    if way is .Found { query, name } {
+        // `ApiWrap::sendInlineResult`. The original loses what was typed. Here it stays, so the server keeps its draft then.
+        let has_words = match d.draft(room.field()) { .Some(x) => !x.text.text.is_empty(), .None => false }
+        let q = tl.rpc.messages.SendInlineBotResult {
+            flags: tl.rpc.messages.SendInlineBotResult.HIDE_VIA | (if has_words { 0 } else { tl.rpc.messages.SendInlineBotResult.CLEAR_DRAFT }) | if silent { tl.rpc.messages.SendInlineBotResult.SILENT } else { 0 }
+            peer: d.input(room.peer), reply_to: move reply_to, random_id: random, query_id: query, id: name.clone(), schedule_date: manner.date(), send_as: d.input_send_as(manner), allow_paid_stars: d.pays(room.peer, manner, 1)
+        }
+        return d.post(room, .Found(move q, random), mut out)
+    }
+    let q = tl.rpc.messages.SendMedia {
+        flags: (if way is .FromPack { tl.rpc.messages.SendMedia.UPDATE_STICKERSETS_ORDER } else { 0 }) | if silent { tl.rpc.messages.SendMedia.SILENT } else { 0 }
+        peer: d.input(room.peer), reply_to: move reply_to, media: media_of_known(f), message: tl.Str.of(""), random_id: random
+        schedule_date: manner.date(), schedule_repeat_period: manner.repeats(), effect: manner.shows(), send_as: d.input_send_as(manner), allow_paid_stars: d.pays(room.peer, manner, 1)
+    }
+    d.stickers.errands.push(Errand { key: random, what: .Send { room, q: move q }, file: f.clone() })
+    d.run_errand(random, mut out)
+    if sort_of(f) == .Sticker { d.used_sticker(f, mut out) }
+}
+fn Store.run_errand(mut d: Store, key: i64, mut out: app.Out) {
+    let .Some(i) = d.stickers.errands.find_index({ x => x.key == key }) else { return }
+    let file = d.stickers.errands[i].file.clone()
+    match d.stickers.errands[i].what.clone() {
+        .Send { room, q } => d.post(room, .File(tl.rpc.messages.SendMedia { media: media_of_known(file), ..q }, key), mut out),
+        .Forget => { let _ = out.ask(tl.rpc.messages.SaveRecentSticker { id: known_of(file), unsave: true }) { f => .Data(.Stickers(.Favoured(f, key))) } },
+        .Save(is_on) => { let _ = out.ask(tl.rpc.messages.SaveGif { id: known_of(file), unsave: !is_on }) { f => .Data(.Stickers(.Favoured(f, key))) } },
+        .Favour(is_on) => { let _ = out.ask(tl.rpc.messages.FaveSticker { id: known_of(file), unfave: !is_on }) { f => .Data(.Stickers(.Favoured(f, key))) } },
+    }
+}
+fn known_of(f: tl.d.Document) -> tl.InputDocument { .InputDocument(tl.d.InputDocument { id: f.id, access_hash: f.access_hash, file_reference: f.file_reference.clone() }) }
+fn media_of_known(f: tl.d.Document) -> tl.InputMedia { .InputMediaDocument(tl.d.InputMediaDocument { id: known_of(f) }) }
+
+/// The server has answered. True: its reference was too old, so it goes out once more when there is another one.
+fn Store.known_sent(mut d: Store, key: i64, why: str, mut out: app.Out) -> bool {
+    let .Some(i) = d.stickers.errands.find_index({ x => x.key == key }) else { return false }
+    if why.starts_with("FILE_REFERENCE_") {
+        let file = d.stickers.errands[i].file.clone()
+        if d.renew(file, d.stickers.errands[i].from, key, mut out) is .Some(from) {
+            d.stickers.errands[i].waits = .Some(from)
+            return true
+        }
+    }
+    let _ = d.stickers.errands.try_remove(i)
+    false
+}
+/// `refreshFileReference`. None: nobody has a newer one.
+fn Store.renew(mut d: Store, f: tl.d.Document, from: Option<(PeerId, i64)>, key: i64, mut out: app.Out) -> Option<Origin> {
+    if from is .Some((peer, message)) {
+        let id: Vec<tl.InputMessage> = [.InputMessageID(tl.d.InputMessageID { id: message.to_i32() })]
+        let _ = if peer.is_channel() { out.ask(tl.rpc.channels.GetMessages { channel: d.input_channel(peer), id: move id }) { f => .Data(.Stickers(.Message(f, key))) } }
+        else { out.ask(tl.rpc.messages.GetMessages { id: move id }) { f => .Data(.Stickers(.Message(f, key))) } }
+        return .Some(.Message(key))
+    }
+    if d.stickers.gifs.any({ x => x.id == f.id }) {
+        d.ask_shelf(.Gifs, true, mut out)
+        return if d.stickers.held[StickerList.Gifs.place()].ticket == 0 { .None } else { .Some(.Gifs) }
+    }
+    if pack_of(f) is .Some(x) {
+        let id = x.id
+        let _ = out.ask(tl.rpc.messages.GetStickerSet { stickerset: .InputStickerSetID(x), hash: 0 }) { f => .Data(.Stickers(.Pack(f, id))) }
+        return .Some(.Pack(id))
+    }
+    if !d.stickers.favourite.any({ x => x.id == f.id }) { return .None }
+    d.ask_shelf(.Favourite, true, mut out)
+    if d.stickers.held[StickerList.Favourite.place()].ticket == 0 { .None } else { .Some(.Favourite) }
+}
+/// The server has said these again: their references are the newest, wherever they stand.
+fn Store.freshen(mut d: Store, xs: Vec<tl.Document>) {
+    for x in xs { if x is .Document(f) {
+        for i in 0..d.stickers.recent.len() { if d.stickers.recent[i].id == f.id { d.stickers.recent[i].file_reference = f.file_reference.clone() } }
+        for i in 0..d.stickers.favourite.len() { if d.stickers.favourite[i].id == f.id { d.stickers.favourite[i].file_reference = f.file_reference.clone() } }
+        for i in 0..d.stickers.gifs.len() { if d.stickers.gifs[i].id == f.id { d.stickers.gifs[i].file_reference = f.file_reference.clone() } }
+        // `media->fileReference() != usedFileReference`
+        for i in 0..d.stickers.errands.len() { if d.stickers.errands[i].file.id == f.id && d.stickers.errands[i].waits.is_some() && d.stickers.errands[i].file.file_reference != f.file_reference {
+            d.stickers.errands[i].file.file_reference = f.file_reference.clone()
+            d.stickers.errands[i].waits = .None
+            d.stickers.errands[i].is_new = true
+        } }
+    } }
+}
+/// What waited for this answer goes out, or it has failed.
+fn Store.send_again(mut d: Store, from: Origin, mut out: app.Out) {
+    let ready = [x.key for x in d.stickers.errands if x.is_new]
+    for i in 0..d.stickers.errands.len() { d.stickers.errands[i].is_new = false }
+    for key in ready { d.run_errand(key, mut out) }
+    let lost = Vec.new<(PeerId, i64)>()
+    for x in d.stickers.errands { if x.waits == .Some(from) { if x.what is .Send { room, .. } { lost.push((room.peer, x.key)) } } }
+    d.stickers.errands.retain({ x => x.waits != .Some(from) })
+    for (peer, random) in lost {
+        d.news.push(.NotSent { peer, why: "FILE_REFERENCE_EXPIRED" })
+        d.fail(peer, random, "FILE_REFERENCE_EXPIRED")
+    }
+}

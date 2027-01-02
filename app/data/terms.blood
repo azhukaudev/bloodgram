@@ -1,0 +1,84 @@
+/// New terms of service for an account that is signed in: `ApiWrap::requestTermsUpdate`, `Session::lockByTerms`.
+/// `app/intro` shows them.
+namespace data
+
+pub struct NewTerms {
+    /// Until the person agrees, there is nothing else to do with the account.
+    pub now: Option<tl.help.TermsOfService> = .None
+    /// Another number for other terms.
+    pub version: u64 = 0
+    asked: u64 = 0
+    /// The request that deletes the account. It stays when the account is gone.
+    pub leaving: u64 = 0
+    /// Why it was not deleted.
+    pub refused: Option<net.Error> = .None
+}
+pub enum TermsThen {
+    Asked(net.For<tl.help.TermsOfServiceUpdate>)
+    Accepted(net.For<bool>)
+    Deleted(net.For<bool>)
+}
+
+/// `kTermsUpdateTimeoutMin`, `kTermsUpdateTimeoutMax`, in seconds
+const TERMS_MIN: i64 = 10
+const TERMS_MAX: i64 = 86400
+
+/// `ApiWrap::requestTermsUpdate`
+fn Store.ask_terms(mut d: Store, mut out: app.Out) {
+    if d.terms.asked != 0 { return }
+    d.terms.asked = out.ask(tl.rpc.help.GetTermsOfServiceUpdate {}) { f => .Data(.Terms(.Asked(f))) }
+}
+
+fn Store.got_terms(mut d: Store, then: TermsThen, a: net.Answer, mut out: app.Out) {
+    match then {
+        .Asked(f) => {
+            d.terms.asked = 0
+            let wait = TERMS_MIN
+            match move try a.read(f) {
+                .Ok(.TermsOfServiceUpdateEmpty(x)) => wait = x.expires.to_i64() - out.date.to_i64(),
+                .Ok(.TermsOfServiceUpdate(x)) => {
+                    wait = x.expires.to_i64() - out.date.to_i64()
+                    d.lock_by_terms(x.terms_of_service)
+                },
+                .Err(_) => {},
+            }
+            out.later("terms", std.num.clamp(wait, TERMS_MIN, TERMS_MAX).to_u64() * 1000, .Data(out.at, .Terms))
+        },
+        // `ApiWrap::acceptTerms` calls `requestTermsUpdate`, which waits for the time that is set already.
+        .Accepted(_) => {},
+        .Deleted(f) => if move (try a.read(f)).err() is .Some(e) {
+            d.terms.leaving = 0
+            d.terms.refused = .Some(move e)
+        },
+    }
+}
+
+/// `Session::lockByTerms`: the same terms again change nothing.
+fn Store.lock_by_terms(mut d: Store, x: tl.help.TermsOfService) {
+    if d.terms.now is .Some(y) && bytes_of(x) == bytes_of(y) { return }
+    d.terms.now = .Some(x.clone())
+    d.terms.version += 1
+    d.terms.refused = .None
+}
+fn bytes_of(x: tl.help.TermsOfService) -> Vec<u8> {
+    let w = tl.Out.new()
+    x.write(mut w)
+    std.bytes.Bytes.into_vec(move w.b)
+}
+
+/// `ApiWrap::acceptTerms`, `Session::unlockTerms`
+pub fn Store.agree_to_terms(mut d: Store, mut out: app.Out) {
+    let .Some(x) = d.terms.now.clone() else { return }
+    // Too late to agree.
+    if d.terms.leaving != 0 { return }
+    let _ = out.ask(tl.rpc.help.AcceptTermsOfService { id: x.id.clone() }) { f => .Data(.Terms(.Accepted(f))) }
+    d.terms.now = .None
+    d.terms.refused = .None
+}
+
+/// `Session::termsDeleteNow`. Deletes the account.
+pub fn Store.delete_for_terms(mut d: Store, mut out: app.Out) {
+    if d.terms.now.is_none() || d.terms.leaving != 0 { return }
+    d.terms.refused = .None
+    d.terms.leaving = out.ask(tl.rpc.account.DeleteAccount { reason: tl.Str.of("Decline ToS update") }) { f => .Data(.Terms(.Deleted(f))) }
+}

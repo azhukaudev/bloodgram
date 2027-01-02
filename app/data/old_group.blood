@@ -1,0 +1,103 @@
+/// A supergroup and the basic group that it was before: two chats for the server, and one for whoever reads them. The messages of the
+/// old one stand above the first one of the new one (`_migrated` of `HistoryWidget`).
+/// In the room of the supergroup a message of the old group has the number `OLD + id`. It is below 0, -1 stands for the end of the
+/// old group and 0 for the start of the new one, so a range can go over both. The original has `-id` there, which turns the order round.
+namespace data
+
+pub const OLD: i64 = 0 - 0x8000_0000
+
+/// In the room of a supergroup: it was written in the group before. `source` tells where that is.
+pub fn is_old(id: i64) -> bool { id < 0 }
+
+/// `PeerData::migrateFrom`: only while we are in the new one.
+pub fn Store.old_group(d: Store, peer: PeerId) -> Option<PeerId> { if peer.is_channel() && d.is_in(peer) { d.old_groups.lookup(peer) } else { .None } }
+/// The chat of a message in the room of `peer`, and its number there.
+pub fn Store.source(d: Store, peer: PeerId, id: i64) -> (PeerId, i64) {
+    if !is_old(id) { return (peer, id) }
+    match d.old_group(peer) { .Some(old) => (old, id - OLD), .None => (peer, id) }
+}
+/// The number in the room of `room` of a message that is in `peer`, if it is to be seen there.
+pub fn Store.row_in(d: Store, room: PeerId, peer: PeerId, id: i64) -> Option<i64> {
+    if room == peer { return .Some(id) }
+    if !peer.is_user() && !peer.is_channel() && d.old_group(room) == .Some(peer) && id >= 0 && id <= END { .Some(OLD + id) } else { .None }
+}
+/// Where a person reads a message, or a chat with 0 or `END`: an old group is never opened alone (`MainWidget::showHistory`).
+pub fn Store.reading_place(d: Store, peer: PeerId, id: i64) -> (PeerId, i64) {
+    let .Some(to) = d.about(peer).moved_to else { return (peer, id) }
+    if !d.is_in(to) { (peer, id) } else if id > 0 && id < END { (to, OLD + id) } else { (to, id) }
+}
+
+/// `ApplyMigration`
+fn Store.join_groups(mut d: Store, old: PeerId, new: PeerId) {
+    let _ = d.old_groups.insert(new, old)
+    if d.about(old).moved_to.is_some() { return }
+    if d.peers.find(old) is .Some(i) { d.peers.items[i].about.moved_to = .Some(new) }
+    if d.chats.find(old) is .Some(i) { d.sort_chat(i) }
+}
+/// `readDraftsWithCursors`, `takeLocalDraft`: what was begun in the old group stands in the field of the new one as soon as that opens.
+/// It answers nothing any more, and words that are there already stay.
+pub fn Store.take_old_draft(mut d: Store, peer: PeerId, mut out: app.Out) {
+    let .Some(old) = d.old_group(peer) else { return }
+    let (from, to) = (Room.whole(old), Room.whole(peer))
+    d.end_edit(from.field(), mut out)
+    let .Some(x) = move d.drafts.remove(from.field()) else { return }
+    if !x.text.text.is_empty() && d.draft(to.field()) is .None { d.drafts.insert(to.field(), Draft { reply: .None, ..move x }) }
+    d.changed_draft(to, mut out)
+    d.save_draft(from, mut out)
+}
+
+// -- The messages of both
+
+/// `Chat.range_at` over both. Without a gap between them it goes from the one into the other.
+fn Store.range_over(d: Store, peer: PeerId, id: i64) -> Option<Range> {
+    let (home, n) = d.source(peer, id)
+    let r = d.known_at(home, n)?
+    let .Some(old) = d.old_group(peer) else { return .Some(r) }
+    if home == old {
+        if r.till != END { return .Some(Range { from: OLD + r.from, till: OLD + r.till }) }
+        let next = d.known_at(peer, 0)
+        return .Some(Range { from: OLD + r.from, till: match next { .Some(x) => x.till, .None => -1 } })
+    }
+    if r.from != 0 { return .Some(r) }
+    let before = d.known_at(old, END)
+    .Some(Range { from: match before { .Some(x) => OLD + x.from, .None => 0 }, till: r.till })
+}
+/// Those of a range that a person may see.
+fn Store.ids_over(d: Store, peer: PeerId, from: i64, till: i64) -> Vec<i64> {
+    let ids = Vec.new<i64>()
+    if is_old(from) { if d.old_group(peer) is .Some(old) { d.add_shown(old, from - OLD, std.num.min(till, -1) - OLD, OLD, mut ids) } }
+    if !is_old(till) { d.add_shown(peer, std.num.max(from, 0), till, 0, mut ids) }
+    ids
+}
+fn Store.add_shown(d: Store, peer: PeerId, from: i64, till: i64, by: i64, mut ids: Vec<i64>) {
+    let .Some(c) = d.chats.get(peer) else { return }
+    // `END` alone would bring what the server does not have, and nothing of that is in the old group.
+    for m in d.between(peer, from, if by != 0 { std.num.min(till, LAST) } else { till }) { if !c.hides(m.id) { ids.push(m.id + by) } }
+}
+/// `loadAroundId`, first in the old group.
+fn Store.unread_over(d: Store, peer: PeerId) -> i64 {
+    if d.old_group(peer) is .Some(old) { if d.chats.get(old) is .Some(c) { if c.unread_at() != END { return OLD + c.unread_at() } } }
+    match d.chats.get(peer) { .Some(c) => c.unread_at(), .None => END }
+}
+fn Store.first_unread_over(d: Store, peer: PeerId, r: Range) -> Option<i64> {
+    if is_old(r.from) { if d.old_group(peer) is .Some(old) { if d.chats.get(old) is .Some(c) {
+        if c.first_unread(Range { from: r.from - OLD, till: std.num.min(r.till, -1) - OLD }) is .Some(id) { return .Some(OLD + id) }
+    } } }
+    if is_old(r.till) { return .None }
+    d.chats.get(peer)?.first_unread(Range { from: std.num.max(r.from, 0), till: r.till })
+}
+
+// -- Asking
+
+/// `loadMessages`: nothing is before the first message of the new group, so the end of the old one is next.
+fn Store.load_before(mut d: Store, peer: PeerId, mut out: app.Out) {
+    let .Some(old) = d.old_group(peer) else { return }
+    if d.known_at(old, END).is_none() { d.load_at(old, END, mut out) } else { d.load_older(old, mut out) }
+}
+/// `loadMessagesDown`: the same at the end of the old one.
+fn Store.load_behind(mut d: Store, peer: PeerId, mut out: app.Out) {
+    if d.known_at(peer, 0).is_some() { return d.load_newer(peer, mut out, 0) }
+    let i = d.ensure(peer)
+    if !d.chats.items[i].is_loading({ x => x == .Newer(0) }) { d.ask_page(i, .Newer(0), mut out) }
+}
+fn Store.known_at(d: Store, peer: PeerId, id: i64) -> Option<Range> { match d.chats.get(peer) { .Some(c) => c.range_at(id), .None => .None } }

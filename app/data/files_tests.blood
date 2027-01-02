@@ -1,0 +1,337 @@
+namespace data
+
+const THERE: PeerId = PeerId { raw: 2 }
+
+fn attached(path: str, text: str = "", is_photo: bool = true) -> Attached { Attached { order: files.Order { id: std.hash.crc32(std.bytes.of_str(path)).to_i64(), path: path.clone(), is_photo, date: 1 }, text: parts.text.plain(text) } }
+fn attach(mut d: app.Drive, groups: Vec<Vec<Attached>>, reply: Option<ReplyTo> = .None, quiet: bool = false, room: Room = Room { peer: THERE }) needs { parts.text.Shaper, native.image.Sys } {
+    d.s.out.at = app.At {}
+    let _ = send_files(mut d.s.accounts[0].data, room, groups, reply, mut d.s.out, Manner { quiet: if quiet { .Some(true) } else { .None } })
+    d.say(.Woke)
+    d.make()
+}
+/// Takes the parts of all files, until nothing more comes.
+fn upload(mut d: app.Drive) needs { parts.text.Shaper, ui.WindowHost } {
+    for _ in 0..200 {
+        let _ = d.turn()
+        if !d.answer({ _q: tl.rpc.upload.SaveFilePart => true }) { return }
+    }
+}
+/// What the server makes of an uploaded file.
+fn stored(m: tl.InputMedia, id: i64) -> tl.MessageMedia {
+    if m is .InputMediaUploadedPhoto(_) { return app.fake.picture(id, 800, 600) }
+    .MessageMediaDocument(tl.d.MessageMediaDocument { document: tl.Opt.of(tl.Document.Document(tl.d.Document { id, access_hash: id * 3, file_reference: [7u8], date: 1, mime_type: tl.Str.of("text/plain"), size: 5, dc_id: 2, attributes: [] })) })
+}
+fn noted(d: app.Drive) -> str { std.text.join([x.note.text.clone() for x in d.s.notes.all], "|") }
+fn waiting(d: app.Drive) -> Vec<Message> { match d.s.accounts[0].data.chat(THERE) { .Some(c) => [m.clone() for m in c.messages if m.is_local()], .None => [] } }
+fn sent_as(id: i32, media: tl.MessageMedia, text: str, group: i64 = 0) -> tl.Update {
+    .UpdateNewMessage(tl.d.UpdateNewMessage { pts: id - 1498, pts_count: 1, message: .Message(tl.d.Message { flags: OUT.to_u64(), id, from_id: .Some(app.fake.peer(9)), peer_id: app.fake.peer(2), date: 1_700_003_000, message: tl.Str.of(text), media: tl.Opt.of(media.clone()), grouped_id: if group == 0 { .None } else { .Some(group) } }) })
+}
+
+test "a photo stands in the chat while it is uploaded, and then the server has it" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    d.files.insert("/x/a.jpg", files.jpeg(900, 600)?)
+    attach(mut d, [[attached("/x/a.jpg", "Look")]], .Some(ReplyTo { peer: THERE, id: 1002 }))
+    let all = waiting(d)
+    assert all.len() == 1 && all[0].text.text == "Look" && all[0].is_out() && !all[0].has_failed() && transfer.shape_in(all[0]) == .Some((900u32, 600u32))
+    assert all[0].more.get() is .Some(x) && x.group == 0 && x.reply_to.get().is_some()
+    assert d.asked<tl.rpc.messages.SendMedia>() is .None
+    upload(mut d)
+    assert d.answer { q: tl.rpc.messages.SendMedia =>
+        assert q.flags == 1 && q.message.text == "Look" && q.random_id != 0 && q.entities is .None && q.peer is .InputPeerUser(p) && p.user_id == 2
+        assert q.reply_to.get() is .Some(.InputReplyToMessage(r)) && r.reply_to_msg_id == 1002
+        assert q.media is .InputMediaUploadedPhoto(x) && x.flags == 0 && x.file is .InputFile(f) && f.name.text == "a.jpg" && f.md5_checksum.text.len() == 32 && x.ttl_seconds is .None
+        packet([named(q.random_id, 1500), sent_as(1500, app.fake.picture(70, 900, 600), "Look")])
+    }
+    let s = d.s.accounts[0].data
+    assert waiting(d).is_empty() && s.sendings.is_empty() && s.outgoing.is_empty() && s.message(THERE, 1500) is .Some(m) && transfer.shape_in(m) == .Some((900u32, 600u32))
+} }
+
+test "a file says what it is" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    d.files.insert("/x/clip.mp4", [1u8, 2, 3])
+    attach(mut d, [[attached("/x/clip.mp4")]], .None, true)
+    assert waiting(d).len() == 1 && waiting(d)[0].part() == .File
+    upload(mut d)
+    assert d.answer { q: tl.rpc.messages.SendMedia =>
+        assert q.flags == tl.rpc.messages.SendMedia.SILENT && q.message.text == "" && q.reply_to.get() is .None
+        assert q.media is .InputMediaUploadedDocument(x) && x.flags == 0 && x.mime_type.text == "video/mp4" && x.attributes.len() == 1 && x.thumb.get() is .None
+        packet([named(q.random_id, 1500)])
+    }
+    assert waiting(d).is_empty() && d.s.accounts[0].data.message(THERE, 1500).is_some()
+} }
+
+test "an album goes in one request when all of it is uploaded" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    for n in ["/a.jpg", "/b.jpg", "/c.txt"] { d.files.insert(n.clone(), if n == "/c.txt" { std.bytes.of_str("hello") } else { files.jpeg(300, 200)? }) }
+    attach(mut d, [[attached("/a.jpg", "First"), attached("/b.jpg")], [attached("/c.txt", "Alone")]])
+    let all = waiting(d)
+    assert all.len() == 3 && all[0].group() != 0 && all[0].group() == all[1].group() && all[2].group() == 0 && all[2].text.text == "Alone"
+    upload(mut d)
+    // The file does not wait for the album.
+    assert d.answer { q: tl.rpc.messages.SendMedia => packet([named(q.random_id, 1501)]) }
+    let id: i64 = 70
+    assert d.answer { q: tl.rpc.messages.UploadMedia =>
+        assert q.flags == 0 && q.peer is .InputPeerUser(p) && p.user_id == 2
+        stored(q.media, 70)
+    }
+    assert d.asked<tl.rpc.messages.SendMultiMedia>() is .None
+    assert d.answer { q: tl.rpc.messages.UploadMedia => stored(q.media, 71) }
+    let randoms = Vec.new<i64>()
+    assert d.answer { q: tl.rpc.messages.SendMultiMedia =>
+        assert q.multi_media.len() == 2 && q.multi_media[0].message.text == "First" && q.multi_media[1].message.text == "" && q.flags == 0
+        for m in q.multi_media {
+            assert m.media is .InputMediaPhoto(x) && x.flags == 0 && x.id is .InputPhoto(p) && p.id == id
+            randoms.push(m.random_id)
+            id += 1
+        }
+        packet([named(q.multi_media[0].random_id, 1502), named(q.multi_media[1].random_id, 1503)])
+    }
+    assert randoms.len() == 2 && randoms[0] != randoms[1] && waiting(d).is_empty() && d.s.accounts[0].data.album(THERE, 1502) == [1502, 1503]
+} }
+
+test "files that go to a topic say so, alone and in an album" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    for n in ["/a.jpg", "/b.jpg", "/c.txt"] { d.files.insert(n.clone(), if n == "/c.txt" { std.bytes.of_str("hello") } else { files.jpeg(300, 200)? }) }
+    let there = Room { peer: THERE, part: .Topic(7) }
+    attach(mut d, [[attached("/a.jpg"), attached("/b.jpg")], [attached("/c.txt")]], .None, false, there)
+    for m in waiting(d) { assert m.topic() == 7 }
+    upload(mut d)
+    assert d.answer { q: tl.rpc.messages.SendMedia =>
+        assert q.reply_to.get() is .Some(.InputReplyToMessage(r)) && r.reply_to_msg_id == 7 && r.top_msg_id == .Some(7)
+        packet([named(q.random_id, 1501)])
+    }
+    for id in [70i64, 71] { assert d.answer { q: tl.rpc.messages.UploadMedia => stored(q.media, id) } }
+    assert d.asked<tl.rpc.messages.SendMultiMedia>() is .Some(x) && x.1.reply_to.get() is .Some(.InputReplyToMessage(r)) && r.reply_to_msg_id == 7 && r.top_msg_id == .Some(7)
+} }
+
+test "a file and an album go out at a time" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    let when: i32 = 1_700_090_000
+    let who = Room.whole(THERE)
+    for n in ["/a.txt", "/b.txt", "/c.txt"] { d.files.insert(n.clone(), std.bytes.of_str(n)) }
+    d.s.out.at = app.At {}
+    assert send_files(mut d.s.accounts[0].data, who, [[plain_file("/a.txt")]], .None, mut d.s.out, Manner { at: when, every: 604800, effect: 77 })
+    assert send_files(mut d.s.accounts[0].data, who, [[plain_file("/b.txt"), plain_file("/c.txt")]], .None, mut d.s.out, Manner { at: when + 60, every: 604800, effect: 78 })
+    d.say(.Woke)
+    d.make()
+    // They stand among the plans and not in the chat, and nobody has read it.
+    let all = [m.clone() for m in d.s.accounts[0].data.plans_of(THERE)]
+    assert waiting(d).is_empty() && all.len() == 3 && all[0].date == when && all[0].every() == .Some(604800) && all[1].date == when + 60 && all[1].every() is .None && all[1].group() != 0 && all[1].group() == all[2].group()
+    assert d.asked<tl.rpc.messages.ReadHistory>() is .None && d.s.accounts[0].data.is_uploading(THERE, all[0].id)
+    upload(mut d)
+    assert d.answer { q: tl.rpc.messages.SendMedia =>
+        assert q.schedule_date == .Some(when) && q.schedule_repeat_period == .Some(604800) && q.effect == .Some(77)
+        packet([named(q.random_id, 1500)])
+    }
+    for id in [80i64, 81] { assert d.answer { q: tl.rpc.messages.UploadMedia => stored(q.media, id) } }
+    assert d.answer { q: tl.rpc.messages.SendMultiMedia =>
+        assert q.schedule_date == .Some(when + 60) && q.effect == .Some(78) && q.multi_media.len() == 2
+        packet([named(q.multi_media[0].random_id, 1501), named(q.multi_media[1].random_id, 1502)])
+    }
+    let s = d.s.accounts[0].data
+    assert waiting(d).is_empty() && s.outgoing.is_empty() && s.sendings.is_empty() && [server_id(m.id) ?? 0 for m in s.plans_of(THERE)] == [1500, 1501, 1502]
+} }
+
+fn veiled(name: str, is_hidden: bool, ttl: i32) -> Attached { Attached { order: files.Order { is_hidden, ttl, ..attached(name).order } } }
+test "the server hears of the spoiler and of the seconds" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    for n in ["/a.jpg", "/b.jpg", "/c.jpg"] { d.files.insert(n.clone(), files.jpeg(300, 200)?) }
+    attach(mut d, [[veiled("/a.jpg", true, 17)], [veiled("/b.jpg", true, 0), veiled("/c.jpg", false, 0)]])
+    upload(mut d)
+    assert d.answer { q: tl.rpc.messages.SendMedia =>
+        assert q.media is .InputMediaUploadedPhoto(x) && x.is_spoiler() && x.ttl_seconds == .Some(17)
+        packet([named(q.random_id, 1500)])
+    }
+    for (id, is_hidden) in [(80i64, true), (81, false)] { assert d.answer { q: tl.rpc.messages.UploadMedia =>
+        assert q.media is .InputMediaUploadedPhoto(x) && x.is_spoiler() == is_hidden && x.ttl_seconds is .None
+        stored(q.media, id)
+    } }
+    // The answers to the uploads did not say it.
+    assert d.answer { q: tl.rpc.messages.SendMultiMedia =>
+        assert [match x.media { .InputMediaPhoto(p) => p.is_spoiler(), _ => false } for x in q.multi_media] == [true, false]
+        packet([named(q.multi_media[0].random_id, 1501), named(q.multi_media[1].random_id, 1502)])
+    }
+} }
+
+test "what does not go leaves the rest of its album" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    for n in ["/a.jpg", "/b.jpg"] { d.files.insert(n.clone(), files.jpeg(300, 200)?) }
+    // It is gone before it was read.
+    attach(mut d, [[attached("/a.jpg"), attached("/gone.jpg"), attached("/b.jpg")]])
+    assert waiting(d).len() == 2 && noted(d) == "File: gone.jpg is empty and can't be sent."
+    upload(mut d)
+    assert d.refuse<tl.rpc.messages.UploadMedia>(400, "PHOTO_INVALID")
+    assert waiting(d)[0].has_failed() && !waiting(d)[1].has_failed() && noted(d).contains("PHOTO_INVALID")
+    assert d.answer { q: tl.rpc.messages.UploadMedia => stored(q.media, 71) }
+    // One that is left is no album.
+    assert d.asked<tl.rpc.messages.SendMultiMedia>() is .None
+    assert d.refuse<tl.rpc.messages.SendMedia>(400, "CHAT_SEND_PHOTOS_FORBIDDEN")
+    assert waiting(d)[1].has_failed() && d.s.accounts[0].data.outgoing.is_empty() && d.s.accounts[0].data.sendings.is_empty()
+} }
+
+test "a file that cannot be uploaded has a sign" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    d.files.insert("/a.jpg", files.jpeg(300, 200)?)
+    attach(mut d, [[attached("/a.jpg")]])
+    assert d.refuse<tl.rpc.upload.SaveFilePart>(400, "FILE_PART_INVALID")
+    assert waiting(d).len() == 1 && waiting(d)[0].has_failed() && d.asked<tl.rpc.messages.SendMedia>() is .None && d.s.accounts[0].data.outgoing.is_empty()
+} }
+
+fn erase(mut d: app.Drive, ids: Vec<i64>) needs { parts.text.Shaper } {
+    d.s.out.at = app.At {}
+    let pack = d.s.pack.clone()
+    d.s.accounts[0].data.delete_messages(THERE, ids, false, pack, mut d.s.out)
+    d.say(.Woke)
+}
+fn plain_file(name: str) -> Attached { attached(name, name, false) }
+fn parts_asked(d: app.Drive) -> bool { d.asked<tl.rpc.upload.SaveFilePart>().is_some() }
+test "a deleted message does not go out, and its album goes without it" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    for n in ["/a.txt", "/b.txt", "/c.txt", "/d.txt"] { d.files.insert(n.clone(), std.bytes.of_str(n)) }
+    // It is uploaded.
+    attach(mut d, [[plain_file("/a.txt")]])
+    let _ = d.turn()
+    assert parts_asked(d) && d.s.accounts[0].data.is_uploading(THERE, waiting(d)[0].id) && d.s.accounts[0].data.can_delete(THERE, waiting(d)[0])
+    erase(mut d, [waiting(d)[0].id])
+    let _ = d.turn()
+    assert waiting(d).is_empty() && !parts_asked(d) && !d.s.accounts[0].data.owes(d.s.out) && d.s.notes.all.is_empty()
+    // The others of the album are still being made.
+    d.s.out.at = app.At {}
+    let _ = send_files(mut d.s.accounts[0].data, Room.whole(THERE), [[plain_file("/a.txt"), plain_file("/b.txt"), plain_file("/c.txt")]], .None, mut d.s.out)
+    let jobs = app.makes(mut d.s.out)
+    assert jobs.len() == 3
+    if move jobs[0].from_memory({ path => d.files.lookup(path) ?? [] }, { _path => .Nothing }) is .Some(x) { d.take(.Files(move x)) }
+    erase(mut d, [waiting(d)[0].id])
+    assert waiting(d).is_empty() && d.s.accounts[0].data.outgoing.len() == 2
+    for k in 1..3u64 { if move jobs[k].from_memory({ path => d.files.lookup(path) ?? [] }, { _path => .Nothing }) is .Some(x) { d.take(.Files(move x)) } }
+    upload(mut d)
+    // The server has one, and makes something of the other.
+    assert d.answer { q: tl.rpc.messages.UploadMedia => stored(q.media, 70) }
+    assert d.asked<tl.rpc.messages.UploadMedia>().is_some() && d.asked<tl.rpc.messages.SendMedia>().is_none()
+    erase(mut d, [waiting(d)[1].id])
+    assert d.asked<tl.rpc.messages.SendMedia>() is .Some((_, q)) && q.message.text == "/b.txt"
+    // Its answer comes for nobody.
+    assert d.answer { q: tl.rpc.messages.UploadMedia => stored(q.media, 71) }
+    assert waiting(d).len() == 1
+    // The request is out: the server sends it all the same, and then it is here again.
+    erase(mut d, [waiting(d)[0].id])
+    assert waiting(d).is_empty() && !d.s.accounts[0].data.owes(d.s.out)
+    assert d.answer { q: tl.rpc.messages.SendMedia => packet([named(q.random_id, 1500), sent_as(1500, stored(q.media, 70), "/b.txt")]) }
+    assert d.s.accounts[0].data.message(THERE, 1500).is_some() && waiting(d).is_empty()
+    // One that was refused goes, too.
+    attach(mut d, [[plain_file("/d.txt")]])
+    let _ = d.turn()
+    assert d.refuse<tl.rpc.upload.SaveFilePart>(400, "FILE_PART_INVALID") && waiting(d)[0].has_failed()
+    assert !d.s.accounts[0].data.is_uploading(THERE, waiting(d)[0].id)
+    erase(mut d, [waiting(d)[0].id])
+    assert waiting(d).is_empty() && d.asked<tl.rpc.messages.DeleteMessages>().is_none()
+} }
+
+/// In the chat or among the plans, also what has failed.
+fn unsent(d: app.Drive) -> Vec<Message> {
+    let all = waiting(d)
+    for m in d.s.accounts[0].data.plans_of(THERE) { if m.is_local() { all.push(m.clone()) } }
+    all
+}
+test "each file goes once or has a sign, whatever the server says" (seed: u64) { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let r = std.rand.seeded(seed)
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    let groups = Vec.new<Vec<Attached>>()
+    let (count, gone): (u64, u64) = (0, 0)
+    for _ in 0..1 + r.below(4) {
+        let g = Vec.new<Attached>()
+        for _ in 0..1 + r.below(4) {
+            let path = "/$count.txt"
+            if r.below(6) == 0 { gone += 1 } else { d.files.insert(path.clone(), std.bytes.of_str("words of $count")) }
+            g.push(attached(path, "$count", false))
+            count += 1
+        }
+        groups.push(move g)
+    }
+    // Now, or all of them later.
+    let at: i32 = if r.below(2) == 0 { 0 } else { 1_700_090_000 }
+    d.s.out.at = app.At {}
+    let _ = send_files(mut d.s.accounts[0].data, Room.whole(THERE), groups, .None, mut d.s.out, Manner { at })
+    d.say(.Woke)
+    d.make()
+    assert unsent(d).len() == count - gone && (at == 0 || waiting(d).is_empty())
+    let sent = Vec.new<u64>()
+    let lost: u64 = 0
+    let id: i32 = 1500
+    // What the person deleted, and of that what was not asked for yet.
+    let (dropped, stopped) = (std.Set.new<u64>(), std.Set.new<u64>())
+    for _ in 0..400 {
+        let _ = d.turn()
+        let fails = r.below(8) == 0
+        if r.below(12) == 0 {
+            let all = unsent(d)
+            if !all.is_empty() {
+                let m = all[r.below(all.len())].clone()
+                let n = std.num.parse_u64(m.text.text)?
+                if d.s.accounts[0].data.is_uploading(THERE, m.id) { let _ = stopped.insert(n) }
+                let _ = dropped.insert(n)
+                if at == 0 { erase(mut d, [m.id]) } else { d.say(.Data(app.At {}, .Plans(.Drop { peer: THERE, ids: [m.id] }))) }
+            }
+        }
+        match r.below(4) {
+            0 => {
+                if fails { let _ = d.refuse<tl.rpc.upload.SaveFilePart>(400, "FILE_PART_INVALID") } else { let _ = d.answer({ _q: tl.rpc.upload.SaveFilePart => true }) }
+            },
+            1 => {
+                if fails { let _ = d.refuse<tl.rpc.messages.UploadMedia>(400, "MEDIA_INVALID") } else { let _ = d.answer({ q: tl.rpc.messages.UploadMedia => stored(q.media, 70) }) }
+            },
+            2 => {
+                if d.asked<tl.rpc.messages.SendMedia>() is .Some((_, q)) {
+                    assert (q.schedule_date ?? 0) == at
+                    if fails { let _ = d.refuse<tl.rpc.messages.SendMedia>(400, "CHAT_WRITE_FORBIDDEN") } else {
+                    sent.push(std.num.parse_u64(q.message.text)?)
+                    id += 1
+                    let _ = d.answer({ q: tl.rpc.messages.SendMedia => packet([named(q.random_id, id)]) })
+                } }
+            },
+            _ => {
+                if d.asked<tl.rpc.messages.SendMultiMedia>() is .Some((_, q)) {
+                    assert (q.schedule_date ?? 0) == at
+                    if fails { let _ = d.refuse<tl.rpc.messages.SendMultiMedia>(400, "CHAT_WRITE_FORBIDDEN") } else {
+                    assert q.multi_media.len() > 1
+                    let first = std.num.parse_u64(q.multi_media[0].message.text)?
+                    let last: u64 = 0
+                    for m in q.multi_media {
+                        let n = std.num.parse_u64(m.message.text)?
+                        assert n == first || n > last
+                        last = n
+                        sent.push(n)
+                    }
+                    let all = Vec.new<tl.Update>()
+                    for m in q.multi_media {
+                        id += 1
+                        all.push(named(m.random_id, id))
+                    }
+                    let _ = d.answer({ _q: tl.rpc.messages.SendMultiMedia => packet(all) })
+                } }
+            },
+        }
+    }
+    for m in unsent(d) {
+        assert m.has_failed()
+        lost += 1
+    }
+    let once = std.Set.new<u64>()
+    for n in sent {
+        assert once.insert(n) && !stopped.contains(n)
+        let _ = dropped.remove(n)
+    }
+    assert sent.len() + dropped.len() + lost + gone == count
+    let s = d.s.accounts[0].data
+    assert s.outgoing.is_empty() && s.sendings.is_empty() && !s.owes(d.s.out)
+} }

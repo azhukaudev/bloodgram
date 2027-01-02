@@ -1,0 +1,142 @@
+/// Hashtags that one has looked for before, over the results, while the caret stands in one: `InnerWidget::onHashtagFilterUpdate`.
+namespace search
+
+struct Tag { tag: str, name: parts.text.Short, host: u64, width: f32 }
+struct Tags {
+    all: Vec<Tag> = []
+    /// What of them is typed already, with the sign.
+    typed: str = ""
+    /// The one that the keys have reached.
+    lit: Option<u64> = .None
+}
+/// `kHashtagResultsLimit`
+const MOST_TAGS: u64 = 5
+const TAG: f32 = 32.0
+/// The cross at the end of a row, with the space around it.
+const TAG_CROSS: f32 = 40.0
+
+/// `Widget::searchCursorMoved`: where the hashtag begins that ends at the caret.
+fn hash_before(text: str, caret: u64) -> Option<u64> {
+    let from: Option<u64> = .None
+    let at: u64 = 0
+    while at < caret {
+        let x = std.text.decode_char(text, at)
+        if x.c == '#' { from = .Some(at) } else if !std.text.is_alphanumeric(x.c) && x.c != '_' { from = .None }
+        at += x.len
+    }
+    from
+}
+fn State.tags_height(s: State) -> f32 { s.tags.all.len().to_f32() * TAG }
+
+fn State.settle_tags(mut s: State, host: u64, size: ui.Size, out: app.Out) needs { parts.text.Shaper } {
+    let old = std.mem.replace(mut s.tags, Tags {})
+    let text = s.field.value
+    let caret = s.field.selection.caret
+    if !s.is_on() || caret > text.len() { return }
+    let .Some(from) = hash_before(text, caret) else { return }
+    let typed = text[from..caret].clone()
+    let begins = std.text.lower(typed[1..])
+    let width = std.num.max(size.w - chatlist.PAD - TAG_CROSS, 0.0)
+    for tag in data.tags(out, out.at.account, .Sought) {
+        // One that is there in full is not offered.
+        if s.tags.all.len() == MOST_TAGS || !std.text.lower(tag).starts_with(begins) || letters(tag) + 1 == letters(typed) { continue }
+        let known: Option<u64> = if old.typed == typed { old.all.find_index({ x => x.tag == tag && x.host == host && x.width == width }) } else { .None }
+        if known is .Some(k) { s.tags.all.push(old.all[k].clone()) } else {
+            let name = parts.text.plain("#$tag")
+            if letters(typed) > 1 { name.mark(0, 1 + end_of(tag, letters(typed) - 1), .Link) }
+            s.tags.all.push(Tag { tag: tag.clone(), name: parts.text.short(host, name, 13.0, width), host, width })
+        }
+    }
+    if old.typed == typed && old.lit is .Some(i) && i < s.tags.all.len() { s.tags.lit = .Some(i) }
+    s.tags.typed = typed
+}
+fn letters(t: str) -> u64 {
+    let n: u64 = 0
+    for _ in t.chars() { n += 1 }
+    n
+}
+/// Where the first `n` letters end.
+fn end_of(t: str, n: u64) -> u64 {
+    let at: u64 = 0
+    for _ in 0..n { if at < t.len() { at += std.text.decode_char(t, at).len } }
+    at
+}
+
+/// `InnerWidget::selectSkip`. True if the step was one of the hashtags.
+fn State.step_tags(mut s: State, step: chatlist.Step, height: f32) -> bool {
+    let n = s.tags.all.len()
+    if n == 0 { return false }
+    match (s.tags.lit, step) {
+        (.Some(i), .Down) => if i + 1 < n { s.light_tag(i + 1, height) } else if s.count() != 0 {
+            s.tags.lit = .None
+            return false
+        },
+        (.Some(i), .Up) => if i > 0 { s.light_tag(i - 1, height) },
+        (.None, .Down) => {
+            if s.marked is .Some(_) { return false }
+            s.light_tag(0, height)
+        },
+        (.None, .Up) => {
+            if s.marked is .Some(x) && s.place(x) != .Some(0) { return false }
+            s.light_tag(n - 1, height)
+        },
+        _ => {
+            s.tags.lit = .None
+            return false
+        },
+    }
+    true
+}
+fn State.light_tag(mut s: State, i: u64, height: f32) {
+    s.marked = .None
+    s.tags.lit = .Some(i)
+    let top = i.to_f32() * TAG
+    s.scroll = std.num.max(std.num.min(s.scroll, top), top + TAG - height)
+}
+
+/// `Widget::completeHashtag`: in place of what is typed, with a space behind it.
+fn State.take_tag(mut s: State, d: data.Store, tag: str, mut out: app.Out) {
+    out.effects.push(.Say(.Data(out.at, .Tags(.Used { of: .Sought, text: "#$tag" }))))
+    let text = s.field.value.clone()
+    let caret = s.field.selection.caret
+    let (from, to) = (caret, caret)
+    if hash_before(text, caret) is .Some(at) && std.text.lower(tag).starts_with(std.text.lower(text[at + 1..caret])) {
+        from = at
+        // The rest of it can stand behind the caret already.
+        let k = end_of(tag, letters(text[at + 1..caret]))
+        while k < tag.len() && to < text.len() {
+            let (x, y) = (std.text.decode_char(tag, k), std.text.decode_char(text, to))
+            if std.text.lower(tag[k..k + x.len]) != std.text.lower(text[to..to + y.len]) { break }
+            k += x.len
+            to += y.len
+        }
+        if to < text.len() && text.byte(to) == ' ' { to += 1 }
+    }
+    let end = from + tag.len() + 2
+    s.field.set("${text[..from]}#$tag ${text[to..]}")
+    s.field.select(end, end)
+    let now = s.field.value.clone()
+    s.typed(d, move now, mut out)
+    out.focus(.Main, field_id())
+}
+
+fn State.draw_tags(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let t = a.look.colors()
+    let pad = ui.Insets { left: chatlist.PAD, top: 0.0, right: 0.0, bottom: 0.0 }
+    let plain = v.style(ui.Style { pad, hover_bg: if s.tags.lit is .None && s.marked is .None { .Some(t.surface) } else { .None } })
+    let lit = v.style(ui.Style { pad, bg: .Some(t.surface) })
+    for i in 0..s.tags.all.len() {
+        let x = s.tags.all[i]
+        v.row("#${x.tag}", ui.Box { h: .Fixed(TAG), align: .Center, style: if s.tags.lit == .Some(i) { lit } else { plain } }) { mut v =>
+            v.row("to", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                v.on_click(.Search(at, .Tagged(x.tag.clone())))
+                v.describe_label("#${x.tag}")
+                x.name.draw(mut v, "name", a.look.ink())
+            }
+            v.row("side", ui.Box { w: .Fixed(TAG_CROSS), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                ui.kit.icon_button(mut v, "drop", lng.box_remove.now(a.pack), "xmark", .Sm, .Ghost, a.look.kit(), .Search(at, .Untagged(x.tag.clone())))
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Move)) { move _e => if s.tags.lit is .None && s.marked is .None { .Pass } else { .Send(.Search(at, .Pointed)) } }
+    }
+}

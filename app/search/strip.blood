@@ -1,0 +1,108 @@
+/// The people one writes to most, over the recent chats. `Dialogs::TopPeersStrip`; its row does not scroll sideways, it opens.
+namespace search
+
+struct Friend { peer: data.PeerId, name: str, short: parts.text.Short, host: u64 }
+
+const IN_ROW: u64 = 4
+/// The column without what is left free beside it, in four.
+const CELL_W: f32 = 64.0
+const CELL_H: f32 = 72.0
+
+/// How many can be seen.
+fn State.friends_shown(s: State) -> u64 { if s.is_wide { s.friends.len() } else { std.num.min(s.friends.len(), IN_ROW) } }
+fn State.strip_height(s: State) -> f32 { if s.friends.is_empty() { 0.0 } else { HEADER + ((s.friends_shown() + IN_ROW - 1) / IN_ROW).to_f32() * CELL_H } }
+
+fn State.settle_strip(mut s: State, d: data.Store, pack: lng.Pack, host: u64) needs { parts.text.Shaper } {
+    let old = std.mem.replace(mut s.friends, [])
+    if !s.is_recent() { return }
+    for peer in d.top_people() {
+        let name = if peer == d.me { lng.saved_messages.now(pack).to_owned() } else { d.short_name(peer).to_owned() }
+        if old.find_index({ x => x.peer == peer && x.host == host && x.name == name }) is .Some(k) {
+            if move old.try_remove(k) is .Some(x) { s.friends.push(move x) }
+        } else {
+            let short = parts.text.short(host, parts.text.plain(name), 11.0, CELL_W - 4.0)
+            s.friends.push(Friend { peer, name: move name, short: move short, host })
+        }
+    }
+}
+
+/// `Suggestions::selectJumpChats`. True if the step was one of the strip.
+fn State.step_strip(mut s: State, step: chatlist.Step, height: f32) -> bool {
+    let n = s.friends_shown()
+    if n == 0 { return false }
+    match (s.marked, step) {
+        (.None, .Down) => s.mark_friend(0, height),
+        (.None, .Up) => {},
+        (.Some(.Friend(p)), .Down) => {
+            let i = s.friends.find_index({ x => x.peer == p }) ?? 0
+            if i / IN_ROW < (n - 1) / IN_ROW { s.mark_friend(std.num.min(i + IN_ROW, n - 1), height) } else if s.count() == 0 { } else {
+                s.marked = .None
+                return false
+            }
+        },
+        (.Some(.Friend(p)), .Up) => {
+            let i = s.friends.find_index({ x => x.peer == p }) ?? 0
+            if i >= IN_ROW { s.mark_friend(i - IN_ROW, height) }
+        },
+        (.Some(x), .Up) => {
+            if s.place(x) != .Some(0) { return false }
+            s.mark_friend((n - 1) / IN_ROW * IN_ROW, height)
+        },
+        (.Some(.Friend(_)), _) => {
+            s.marked = .None
+            return false
+        },
+        _ => return false,
+    }
+    true
+}
+/// Left and right move only here.
+fn State.step_aside(mut s: State, is_right: bool, height: f32) {
+    let here: Option<u64> = match s.marked {
+        .None => .None,
+        .Some(.Friend(p)) => s.friends.find_index({ x => x.peer == p }),
+        .Some(_) => return,
+    }
+    let to = match here { .None => if is_right { 0u64 } else { return }, .Some(i) => if is_right { i + 1 } else if i > 0 { i - 1 } else { return } }
+    if to >= s.friends.len() { return }
+    if to >= s.friends_shown() { s.is_wide = true }
+    s.mark_friend(to, height)
+}
+fn State.mark_friend(mut s: State, i: u64, height: f32) {
+    s.marked = .Some(.Friend(s.friends[i].peer))
+    let y = HEADER + (i / IN_ROW).to_f32() * CELL_H
+    // The title belongs to the first row.
+    s.scroll = std.num.max(std.num.min(s.scroll, if i < IN_ROW { 0.0 } else { y }), y + CELL_H - height)
+}
+
+fn State.draw_strip(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let t = a.look.colors()
+    let d = a.data(at)
+    let n = s.friends_shown()
+    v.row("frequent", ui.Box { h: .Fixed(HEADER), align: .Center, pad: LINKED }) { mut v =>
+        v.text("text", lng.recent_frequent.now(a.pack), v.style(ui.Style { color: .Some(t.muted), font: ui.Font { size_pt: 11.5, face: ui.FACE_MEDIUM } }))
+        v.space()
+        if s.friends.len() > IN_ROW { ui.kit.button(mut v, "wide", (if s.is_wide { lng.recent_frequent_collapse } else { lng.recent_frequent_all }).now(a.pack), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, a.look.kit(), .Search(at, .Widened)) }
+    }
+    let plain = v.style(ui.Style { radius: 8.0, hover_bg: if s.marked is .None { .Some(t.surface) } else { .None } })
+    let marked = v.style(ui.Style { radius: 8.0, bg: .Some(t.surface) })
+    for r in 0..(n + IN_ROW - 1) / IN_ROW { v.row_ix(r, ui.Box { h: .Fixed(CELL_H), pad: ui.Insets.xy(chatlist.PAD, 0.0) }) { mut v =>
+        for i in r * IN_ROW..std.num.min((r + 1) * IN_ROW, n) {
+            let x = s.friends[i]
+            let waits = d.badges(x.peer, a.out.date)
+            let is_online = d.is_online(x.peer, a.out.date)
+            v.col_ix(x.peer.raw, ui.Box { w: .Fixed(CELL_W), h: .Fill, align: .Center, justify: .Center, gap: 4.0, style: if s.marked == .Some(.Friend(x.peer)) { marked } else { plain } }) { mut v =>
+                v.on_click(.Search(at, .Chosen(.Friend(x.peer))))
+                v.describe_label(if waits.count > 0 { "${x.name}, ${waits.count}" } else { x.name.clone() })
+                chatlist.draw_face(a, at, x.peer, x.name, is_online, waits, mut v, mut seen)
+                x.short.draw(mut v, "name", parts.text.Ink { text: t.text, link: t.text, code: t.bg, quote: t.bg, selected: t.bg, cover: t.muted })
+            }
+            let item = Item.Friend(x.peer)
+            v.on_input_masked(ui.InputMask.of(.Down).with(.Move)) { move e => match e.kind {
+                .Move => if s.marked is .None { .Pass } else { .Send(.Search(at, .Pointed)) },
+                .Down { button, .. } => pressed(at, item, true, button, e),
+                _ => .Pass,
+            } }
+        }
+    } }
+}

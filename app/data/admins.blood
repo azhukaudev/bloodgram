@@ -1,0 +1,193 @@
+/// What each admin of a group or a channel may do there, who has made them one, and since when: `MegagroupInfo::lastAdmins`,
+/// `ParticipantsAdditionalData`. In a small group all admins have the same rights. And who of us may add and remove people.
+namespace data
+
+/// `by`: none, if nobody has said.
+@derive(Copy, Eq, Show) pub struct Job { pub rights: u32 = 0, can_edit: bool = false, pub by: Option<PeerId> = .None, pub since: i32 = 0 }
+
+/// `ChatData::defaultAdminRights`, of everybody but the owner.
+pub const SMALL_JOB: u32 = tl.ChatAdminRights.OTHER | tl.ChatAdminRights.CHANGE_INFO | tl.ChatAdminRights.DELETE_MESSAGES | tl.ChatAdminRights.BAN_USERS | tl.ChatAdminRights.INVITE_USERS | tl.ChatAdminRights.PIN_MESSAGES | tl.ChatAdminRights.MANAGE_CALL | tl.ChatAdminRights.MANAGE_WELCOME_MESSAGES
+/// `KickedRestrictedRights`
+const SENT_AWAY: u32 = tl.ChatBannedRights.VIEW_MESSAGES | tl.ChatBannedRights.SEND_STICKERS | tl.ChatBannedRights.SEND_GIFS | tl.ChatBannedRights.SEND_GAMES | tl.ChatBannedRights.SEND_INLINE | tl.ChatBannedRights.SEND_PHOTOS | tl.ChatBannedRights.SEND_VIDEOS | tl.ChatBannedRights.SEND_ROUNDVIDEOS | tl.ChatBannedRights.SEND_AUDIOS | tl.ChatBannedRights.SEND_VOICES | tl.ChatBannedRights.SEND_DOCS | tl.ChatBannedRights.SEND_PLAIN | tl.ChatBannedRights.EMBED_LINKS
+
+/// `canAddMembers`. In a group everybody may, as long as it is not forbidden.
+pub fn Store.can_add_members(d: Store, peer: PeerId) -> bool {
+    let a = d.about(peer)
+    let r = a.rights
+    if peer.is_user() || !a.is_in() || a.kind == .Monoforum { return false }
+    if a.is_creator || r.invites { return true }
+    let bit = tl.ChatBannedRights.INVITE_USERS
+    a.is_group() && (r.all & bit == 0 || d.is_lifted(peer)) && r.own & bit == 0
+}
+/// By hand not more than this come into a channel: `PeerMenuAddChannelMembers`.
+pub fn Store.is_full_by_hand(d: Store, peer: PeerId) -> bool { d.about(peer).kind == .Channel && d.about(peer).members >= d.config.most_in_group }
+/// `canAddAdmins`. In a small group only the owner.
+pub fn Store.can_add_admins(d: Store, peer: PeerId) -> bool {
+    let a = d.about(peer)
+    !peer.is_user() && a.is_in() && a.kind != .Monoforum && (a.is_creator || (a.kind != .Group && a.rights.gives & tl.ChatAdminRights.ADD_ADMINS != 0))
+}
+/// `canBanMembers`
+pub fn Store.can_ban(d: Store, peer: PeerId) -> bool {
+    let a = d.about(peer)
+    !peer.is_user() && a.is_in() && a.kind != .Monoforum && (a.is_creator || a.rights.gives & tl.ChatAdminRights.BAN_USERS != 0)
+}
+/// `ParticipantsAdditionalData::adminRights`. None: no admin, as far as anybody has told us.
+pub fn Store.job(d: Store, peer: PeerId, id: PeerId) -> Option<Job> {
+    let w = d.who.get(peer)?
+    if peer.is_channel() { return w.jobs.lookup(id) }
+    if role_in(d, peer, id) != .Admin { return .None }
+    .Some(Job { rights: SMALL_JOB, can_edit: d.about(peer).is_creator, by: w.owner })
+}
+/// `canEditAdmin`: nobody else has made them an admin. The owner of a large group can hide behind its name.
+fn Store.has_say(d: Store, peer: PeerId, id: PeerId) -> bool {
+    if id == d.me { return d.about(peer).is_creator && d.about(peer).kind == .Supergroup }
+    if role_in(d, peer, id) == .Owner { return false }
+    d.about(peer).is_creator || match d.job(peer, id) { .Some(x) => peer.is_channel() && x.can_edit, .None => true }
+}
+/// `canAddOrEditAdmin`
+pub fn Store.can_make_admin(d: Store, peer: PeerId, id: PeerId) -> bool { id.is_user() && !d.about(id).is_deleted && d.can_add_admins(peer) && d.has_say(peer, id) }
+/// `canRemoveParticipant`. Whoever brought somebody into a small group may take them out again.
+pub fn Store.can_remove(d: Store, peer: PeerId, id: PeerId) -> bool {
+    if !id.is_user() || id == d.me { return false }
+    if d.can_ban(peer) && d.has_say(peer, id) { return true }
+    d.about(peer).kind == .Group && role_in(d, peer, id) == .Member && match d.who.get(peer) { .Some(w) => w.brought.contains(id), .None => false }
+}
+/// With the owner, and who they are. None: nobody has told us.
+pub fn Store.admins(d: Store, peer: PeerId) -> Option<Vec<PeerId>> {
+    let w = d.who.get(peer)?
+    let some: Vec<PeerId> = w.admins?
+    // Of a small group the owner is not among them.
+    let all: Vec<PeerId> = if w.owner is .Some(x) { [x] } else { [] }
+    for x in some { if !all.contains(x) { all.push(x) } }
+    .Some(all)
+}
+pub fn Store.is_asking_admins(d: Store, peer: PeerId) -> bool { match d.who.get(peer) { .Some(w) => w.asks_admins != 0, .None => false } }
+/// Somebody opens their list: `ParticipantsBoxController::loadMoreRows` with `Role::Admins`. Those that are here stay until the new ones come.
+pub fn Store.open_admins(mut d: Store, peer: PeerId, mut out: app.Out) {
+    if !peer.is_channel() { return d.look_members(peer, mut out) }
+    let i = d.who_at(peer)
+    if d.who.items[i].asks_admins != 0 { return }
+    d.who.items[i].asks_admins = out.ask(tl.rpc.channels.GetParticipants { channel: d.input_channel(peer), filter: .ChannelParticipantsAdmins, offset: 0, limit: d.config.most_in_group, hash: 0 }) { f => .Data(.Who(.Admins(f, peer))) }
+}
+/// What somebody is there, whom no list has named: `AddSpecialBoxController::checkInfoLoaded`.
+pub fn Store.ask_member(mut d: Store, peer: PeerId, id: PeerId, mut out: app.Out) {
+    let i = d.who_at(peer)
+    if !peer.is_channel() || d.who.items[i].asks_one != 0 { return }
+    d.who.items[i].asks_one = out.ask(tl.rpc.channels.GetParticipant { channel: d.input_channel(peer), participant: d.input(id) }) { f => .Data(.Who(.One(f, peer, id))) }
+}
+pub fn Store.is_asking_member(d: Store, peer: PeerId) -> bool { match d.who.get(peer) { .Some(w) => w.asks_one != 0, .None => false } }
+/// How somebody stands to a group or a channel. None: nobody has said.
+@derive(Copy, Eq, Show) pub enum Standing { In, Out, Held, Banned }
+pub fn Store.standing(d: Store, peer: PeerId, id: PeerId) -> Option<Standing> {
+    let w = d.who.get(peer)?
+    if !peer.is_channel() { return if w.people.is_empty() { .None } else if w.people.contains(id) { .Some(.In) } else { .Some(.Out) } }
+    if w.jobs.contains(id) || w.owner == .Some(id) { return .Some(.In) }
+    w.stands.lookup(id)
+}
+fn Store.got_member(mut d: Store, f: net.For<tl.channels.ChannelParticipant>, peer: PeerId, id: PeerId, a: net.Answer) {
+    let i = d.who_at(peer)
+    if d.who.items[i].asks_one != f.id { return }
+    d.who.items[i].asks_one = 0
+    match move try a.read(f) {
+        .Ok(x) => {
+            d.add_people(x.users, x.chats)
+            d.who.items[i].take_rank(x.participant)
+            d.who.items[i].take_standing(x.participant)
+        },
+        // `setExternal`
+        .Err(_) => {
+            let _ = d.who.items[i].jobs.remove(id)
+            d.who.items[i].stands.insert(id, .Out)
+        },
+    }
+}
+fn Who.take_job(mut w: Who, id: PeerId, p: tl.ChannelParticipant) {
+    match p {
+        .ChannelParticipantAdmin(x) => w.jobs.insert(id, Job { rights: x.admin_rights.flags, can_edit: x.is_can_edit(), by: .Some(PeerId.user(x.promoted_by)), since: x.date }),
+        .ChannelParticipantCreator(x) => w.jobs.insert(id, Job { rights: x.admin_rights.flags }),
+        _ => { let _ = w.jobs.remove(id) },
+    }
+}
+fn Who.take_standing(mut w: Who, p: tl.ChannelParticipant) {
+    let (id, stands) = match p {
+        .ChannelParticipantBanned(x) => (PeerId.of(x.peer), if x.banned_rights.is_view_messages() { Standing.Banned } else { Standing.Held }),
+        .ChannelParticipantLeft(x) => (PeerId.of(x.peer), Standing.Out),
+        _ => match user_of(p) { .Some(id) => (id, Standing.In), .None => return },
+    }
+    w.stands.insert(id, stands)
+}
+
+/// `applyEditAdmin`. 0: an admin no longer.
+pub fn Store.has_job(mut d: Store, peer: PeerId, id: PeerId, rights: u32, now: i32, mut out: app.Out) {
+    let i = d.who_at(peer)
+    let was = d.who.items[i].jobs.lookup(id)
+    if peer.is_channel() {
+        if rights == 0 { let _ = d.who.items[i].jobs.remove(id) } else {
+            let old = was ?? Job { by: .Some(d.me), since: now }
+            d.who.items[i].jobs.insert(id, Job { rights, can_edit: true, by: old.by, since: old.since })
+            d.who.items[i].stands.insert(id, .In)
+        }
+    }
+    d.set_admin_of(peer, id, rights != 0)
+    // `updateFullForced`: who was not in it is now.
+    if peer.is_channel() && was is .None && rights != 0 { d.ask_full(peer, mut out) }
+}
+/// `ChatParticipants::kick`. The row goes at once, and nobody hears of an error.
+pub fn Store.remove_member(mut d: Store, peer: PeerId, id: PeerId, mut out: app.Out) {
+    if !d.can_remove(peer, id) { return }
+    if peer.is_channel() {
+        let _ = out.ask(tl.rpc.channels.EditBanned { channel: d.input_channel(peer), participant: d.input(id), banned_rights: tl.ChatBannedRights { flags: SENT_AWAY, until_date: std.i32.MAX } }) { f => .Data(.Who(.Removed(f, peer, id))) }
+    } else {
+        let _ = out.ask(tl.rpc.messages.DeleteChatUser { chat_id: peer.bare(), user_id: d.input_user(id) }) { f => .Data(.Who(.Removed(f, peer, id))) }
+    }
+    let i = d.who_at(peer)
+    d.who.items[i].people.retain({ x => x != id })
+    d.who.items[i].lists += 1
+    d.who.items[i].all.people.retain({ x => x != id })
+}
+fn Store.got_removed(mut d: Store, f: net.For<tl.Updates>, peer: PeerId, id: PeerId, a: net.Answer, mut out: app.Out) {
+    let .Ok(u) = move try a.read(f) else { return }
+    d.apply(move u, mut out)
+    if !peer.is_channel() { return }
+    // `applyEditBanned`
+    let i = d.who_at(peer)
+    let _ = d.who.items[i].jobs.remove(id)
+    d.who.items[i].stands.insert(id, .Banned)
+    let n = d.full_of(peer)
+    d.full.items[n].removed += 1
+    d.set_admin_of(peer, id, false)
+    if d.peers.find(peer) is .Some(k) { if d.peers.items[k].about.members > 1 { d.peers.items[k].about.members -= 1 } }
+}
+/// The newest of them, before others are added: `ChatParticipants::requestForAdd`.
+pub fn Store.know_members(mut d: Store, peer: PeerId, all: tl.channels.ChannelParticipants) {
+    let .ChannelParticipants(x) = all else { return }
+    d.add_people(x.users, x.chats)
+    d.forget_stands(peer)
+    let i = d.who_at(peer)
+    for p in x.participants {
+        d.who.items[i].take_rank(p)
+        d.who.items[i].take_standing(p)
+    }
+}
+/// Somebody may have come or gone since. The lists and `ask_member` say it anew.
+pub fn Store.forget_stands(mut d: Store, peer: PeerId) { if d.who.find(peer) is .Some(i) { d.who.items[i].stands = Map.new<PeerId, Standing>() } }
+/// What we may do there as an admin, and so pass on. Everything as the owner.
+pub fn Store.my_job(d: Store, peer: PeerId) -> u32 { d.about(peer).rights.gives }
+/// `DisabledByDefaultRestrictions`: what all members may do there, so that no admin can be without it.
+pub fn Store.job_of_all(d: Store, peer: PeerId) -> u32 {
+    let (a, all) = (d.about(peer), d.about(peer).rights.all)
+    if !a.is_group() { return 0 }
+    (if all & tl.ChatBannedRights.PIN_MESSAGES == 0 { tl.ChatAdminRights.PIN_MESSAGES } else { 0 }) | (if all & tl.ChatBannedRights.CHANGE_INFO == 0 { tl.ChatAdminRights.CHANGE_INFO } else { 0 })
+}
+/// `anyoneCanAddMembers`
+pub fn Store.lets_all_add(d: Store, peer: PeerId) -> bool { d.about(peer).rights.all & tl.ChatBannedRights.INVITE_USERS == 0 }
+/// `canViewAdmins`
+pub fn Store.sees_admins(d: Store, peer: PeerId) -> bool {
+    let a = d.about(peer)
+    !peer.is_user() && a.is_in() && a.kind != .Monoforum && (a.is_group() || a.rights.is_admin)
+}
+/// `adminsCount`. 0: nobody has said.
+pub fn Store.admin_count(d: Store, peer: PeerId) -> i32 {
+    if d.admins(peer) is .Some(all) && !all.is_empty() { return all.len().to_i32() }
+    match d.full.get(peer) { .Some(f) => f.admins, .None => 0 }
+}

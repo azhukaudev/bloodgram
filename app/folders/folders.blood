@@ -1,0 +1,303 @@
+/// Making and editing a folder: `EditFilterBox`. Who wants that sends `.Folders(at, .New { .. })` or `.Edit(id)`.
+/// Still to come: the colour of its tag.
+namespace folders
+
+pub struct State { edit: Option<Edit> = .None, removal: Option<Removal> = .None, offer: Option<Offer> = .None, link: Option<LinkBox> = .None, link_ask: Option<LinkAsk> = .None }
+/// The place is gone.
+pub fn State.leave(mut s: State, at: app.At) { if s.offer is .Some(o) && o.at == at { s.offer = .None } }
+
+/// Nobody else sees it before it is saved.
+struct Edit {
+    at: app.At
+    /// `id` 0: a new one. Its title follows `name`, and keeps the custom emoji that are still there.
+    folder: data.Folder
+    name: ui.TextField = ui.TextField {}
+    /// The person has given it a name. Before that it follows the kinds of chats.
+    is_named: bool = false
+    is_wrong: bool = false
+    /// A link to it is on its way. `is_new`: with the folder itself.
+    is_sharing: bool = false
+    is_new: bool = false
+    /// The icons stand in place of the chats.
+    has_icons: bool = false
+    scroll: f32 = 0.0
+    // From `settle`
+    lines: Vec<Line> = []
+    shown: Vec<Shown> = []
+    links: Vec<data.FolderLink> = []
+    size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+}
+/// Of the list below the name. `is_in`: of the chats that are in the folder, not of those that stay out.
+@derive(Copy, Eq, Show) enum Line {
+    Head { is_in: bool }
+    /// A place in `SORTS`.
+    Kind { is_in: bool, sort: u64 }
+    Chat { is_in: bool, peer: data.PeerId }
+    /// Above the links to it, and one of them.
+    Share
+    Link(u64)
+}
+pub enum Msg {
+    /// With these chats in it.
+    New { peers: Vec<data.PeerId> }
+    Edit(i32)
+    Typed(ui.FieldChange)
+    /// The custom emoji in the name move, or stand still.
+    Still
+    /// Shows the icons, or the chats again.
+    Icons
+    /// One of `ICONS`.
+    Icon(u64)
+    /// Opens the list of all chats.
+    Choose { is_in: bool }
+    /// What `choose` says: this is all that is chosen now.
+    Chosen { is_in: bool, items: Vec<choose.Item> }
+    /// The list is closed, and nothing has changed.
+    Back
+    /// Another chat would be one too many.
+    TooMany { is_in: bool }
+    Removed(Line)
+    Scrolled { by: f32 }
+    Save
+    /// First the icons go, then all of it.
+    Escaped
+    Closed
+    /// A press beside it. Work would be lost: `setCloseByOutsideClick(false)`.
+    Beside
+    /// Asks before a folder goes. `Sure`: yes. `Kept`: no.
+    Remove(i32)
+    Sure
+    Kept
+    /// The page of the settings is chosen.
+    Opened
+    Labelled(Labels)
+    /// The tabs stand in the column at the side, or above the list.
+    Moved { is_at_side: bool }
+    /// The keyboard goes to the row of this folder. 0: to the one for a new one.
+    Marked(i32)
+    /// On the page a removed one comes back.
+    Restore(i32)
+    /// One that Telegram recommends.
+    Add(data.Folder)
+    /// What `choose` says: these chats go with it.
+    Leave { folder: i32, peers: Vec<data.PeerId> }
+    /// A shared one, by its link.
+    Offer(OfferMsg)
+    /// One's own links to the folder in the box.
+    Link(LinkMsg)
+}
+
+/// `kMaxFilterTitleLength`
+const LETTERS: u64 = 12
+/// `AddLengthLimitLabel`: so many can be typed.
+const MOST: u64 = LETTERS + 9
+
+pub fn on(mut s: State, mut d: data.Store, p: lng.Pack, move msg: Msg, mut out: app.Out) {
+    match msg {
+        .New { peers } => return if d.has_folder_plan_room() { s.open(data.Folder { id: 0, always: peers.clone() }, mut out) } else { out.note(no_room(d, p)) },
+        .Opened => return d.begin_folder_plan(mut out),
+        .Marked(id) => return out.focus(.Main, row_id(id)),
+        .Labelled(x) => return out.keep(LABELS, x),
+        .Moved { is_at_side } => return out.keep(AT_SIDE, is_at_side),
+        .Add(f) => {
+            if !d.put_folder_plan(f) { out.note(no_room(d, p)) }
+            // Its button is gone.
+            return out.focus(.Main, row_id(0))
+        },
+        .Remove(id) => return s.remove(mut d, id, mut out),
+        .Restore(id) => {
+            if !d.restore_folder_plan(id) { out.note(no_room(d, p)) }
+            return out.focus(.Main, row_id(id))
+        },
+        .Offer(m) => return s.on_offer(mut d, m, mut out),
+        .Link(m) => return s.on_link(mut d, p, m, mut out),
+        .Sure => return s.sure(mut d, p, mut out),
+        .Kept => {
+            let id = match s.removal { .Some(r) => r.folder, .None => 0 }
+            s.removal = .None
+            return give_keys_back(d, id, mut out)
+        },
+        .Leave { folder, peers } => {
+            if d.has_folder_plan() { d.drop_folder_plan(folder, peers) } else { d.remove_folder(folder, peers, p, mut out) }
+            return give_keys_back(d, folder, mut out)
+        },
+        .Edit(id) => return if id != 0 { if d.planned_folder(id) is .Some(f) {
+            d.load_folder_links(id, mut out)
+            s.open(f, mut out)
+        } },
+        _ => {},
+    }
+    let .Some(was) = move std.mem.replace(mut s.edit, .None) else { return }
+    let e = move was
+    match move msg {
+        .New { .. } | .Edit(_) | .Opened | .Labelled(_) | .Moved { .. } | .Marked(_) | .Restore(_) | .Add(_) | .Beside | .Remove(_) | .Sure | .Kept | .Leave { .. } | .Offer(_) | .Link(_) => {},
+        .Typed(x) => e.typed(x),
+        .Still => e.folder.is_still = !e.folder.is_still,
+        .Icons => e.has_icons = !e.has_icons,
+        .Icon(i) => {
+            e.has_icons = false
+            // `chosen.icon != icon->fallback`: the one that fits by itself goes on doing so.
+            if i < ICONS.len() && i != icon_of(e.folder) { e.folder.icon = ICONS[i].emoji.clone() }
+            out.focus(.Main, name_id())
+        },
+        .Choose { is_in } => e.choose(d, p, is_in, mut out),
+        .Chosen { is_in, items } => {
+            e.put(is_in, items)
+            e.name_it(p)
+            out.focus(.Main, name_id())
+        },
+        .Back => out.focus(.Main, name_id()),
+        .TooMany { is_in } => out.note(chatlist.Full.Named { is_on: is_in }.text(d, p)),
+        .Removed(x) => {
+            match x {
+                .Head { .. } | .Share | .Link(_) => {},
+                .Kind { sort, .. } => e.folder.rules &= ~SORTS[sort].bit,
+                .Chat { peer, .. } => {
+                    e.folder.always.retain({ q => q != peer })
+                    e.folder.pinned.retain({ q => q != peer })
+                    e.folder.never.retain({ q => q != peer })
+                },
+            }
+            e.name_it(p)
+        },
+        .Scrolled { by } => e.scroll = std.num.max(e.scroll + by, 0.0),
+        .Save => if e.save(mut d, p, mut out) { return give_keys_back(d, e.folder.id, mut out) },
+        .Escaped => {
+            if !e.has_icons {
+                d.stop_export()
+                return give_keys_back(d, e.folder.id, mut out)
+            }
+            e.has_icons = false
+            out.focus(.Main, name_id())
+        },
+        .Closed => {
+            d.stop_export()
+            return give_keys_back(d, e.folder.id, mut out)
+        },
+    }
+    s.edit = .Some(move e)
+}
+
+fn State.open(mut s: State, move f: data.Folder, mut out: app.Out) {
+    let e = Edit { at: out.at, is_named: f.id != 0, folder: move f }
+    e.name.set(e.folder.title.text)
+    s.edit = .Some(move e)
+    out.focus(.Main, name_id())
+}
+
+/// To the row of the folder on the page, or to the field of the open chat. Without one the list takes them by itself.
+fn give_keys_back(d: data.Store, id: i32, mut out: app.Out) { if d.has_folder_plan() { out.focus(.Main, row_id(id)) } else { out.effects.push(.Say(.Compose(out.at, .Focus))) } }
+
+/// `ComputeRealUnicodeCharactersCount`
+fn letters(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() { if text.is_char_boundary(i) { n += 1 } }
+    n
+}
+fn Edit.typed(mut e: Edit, x: ui.FieldChange) {
+    let was = e.name.clone()
+    if !(e.name.apply_change(x) is .Changed) { return }
+    // Taking letters away always works.
+    if letters(e.name.value) > MOST && letters(e.name.value) > letters(was.value) { return e.name = move was }
+    e.is_named = true
+    e.is_wrong = false
+    e.retitle()
+}
+/// Puts what the field says into the title. Only the part that has changed loses its custom emoji.
+fn Edit.retitle(mut e: Edit) {
+    let (was, now) = (e.folder.title.text.clone(), e.name.value.clone())
+    let least = std.num.min(was.len(), now.len())
+    let from: u64 = 0
+    while from < least && was.byte(from) == now.byte(from) { from += 1 }
+    from = now.floor_char_boundary(was.floor_char_boundary(from))
+    let tail: u64 = 0
+    while tail < least - from && was.byte(was.len() - 1 - tail) == now.byte(now.len() - 1 - tail) { tail += 1 }
+    while !now.is_char_boundary(now.len() - tail) || !was.is_char_boundary(was.len() - tail) { tail -= 1 }
+    let typed = parts.text.plain(now[from..now.len() - tail].clone())
+    e.folder.title.splice(from, was.len() - tail, typed)
+}
+/// `updateDefaultTitle`
+fn Edit.name_it(mut e: Edit, p: lng.Pack) {
+    if e.is_named { return }
+    e.name.set(title_of(e.folder, p))
+    e.folder.title = parts.text.plain(e.name.value)
+}
+
+/// `EditExceptions`
+fn Edit.choose(e: Edit, d: data.Store, p: lng.Pack, is_in: bool, mut out: app.Out) {
+    // A folder with links names its chats and has no kinds.
+    let kinds: Vec<choose.Kind> = []
+    let chosen: Vec<choose.Item> = []
+    for x in SORTS { if x.bit & mask(is_in) != 0 && !e.folder.is_shared {
+        kinds.push(choose.Kind { key: x.key.clone(), name: x.name.now(p).to_owned(), symbol: x.symbol.clone() })
+        if e.folder.rules & x.bit != 0 { chosen.push(.Kind(x.key.clone())) }
+    } }
+    for peer in if is_in { e.folder.always } else { e.folder.never } { chosen.push(.Chat(peer)) }
+    out.choose(choose.Ask {
+        title: (if is_in { lng.filters_include_title } else { lng.filters_exclude_title }).now(p).to_owned()
+        goal: .Folder { is_in }, many: true, kinds: move kinds
+        chosen: move chosen, most: .Some(d.folder_chats_limit())
+    })
+}
+fn Edit.put(mut e: Edit, is_in: bool, items: Vec<choose.Item>) {
+    let rules: u32 = 0
+    let chats: Vec<data.PeerId> = []
+    for x in items { match x {
+        .Kind(key) => for k in SORTS { if k.key == key { rules |= k.bit } },
+        .Chat(peer) => chats.push(peer),
+    } }
+    e.folder.rules = (e.folder.rules & ~mask(is_in)) | rules
+    e.folder.pinned.retain({ q => chats.contains(q) == is_in })
+    if is_in {
+        e.folder.never.retain({ q => !chats.contains(q) })
+        e.folder.always = move chats
+    } else {
+        e.folder.always.retain({ q => !chats.contains(q) })
+        e.folder.never = move chats
+    }
+}
+
+/// `collect`. False: something is missing, and the person hears what.
+fn Edit.is_good(mut e: Edit, p: lng.Pack, mut out: app.Out) -> bool {
+    let f = e.folder.clone()
+    if letters(e.name.value) > LETTERS || e.name.value.trim().is_empty() {
+        e.is_wrong = true
+        out.focus(.Main, name_id())
+        return false
+    }
+    if f.rules & data.FOLDER_KINDS == 0 && f.always.is_empty() {
+        out.note(lng.filters_empty.now(p))
+        return false
+    }
+    if f.rules == data.FOLDER_KINDS | tl.d.DialogFilter.EXCLUDE_ARCHIVED && f.always.is_empty() && f.never.is_empty() {
+        out.note(lng.filters_default.now(p))
+        return false
+    }
+    e.folder.is_still = f.is_still && !f.title.marks.is_empty()
+    true
+}
+/// False: it stays open.
+fn Edit.save(mut e: Edit, mut d: data.Store, p: lng.Pack, mut out: app.Out) -> bool {
+    if !e.is_good(p, mut out) { return false }
+    d.stop_export()
+    let f = e.folder.clone()
+    if d.has_folder_plan() {
+        if d.put_folder_plan(e.folder) { return true }
+        out.note(no_room(d, p))
+        return false
+    }
+    if f.id != 0 {
+        let _ = d.save_folder(e.folder, mut out)
+        return true
+    }
+    if d.add_folder(e.folder, mut out) { return true }
+    out.note(no_room(d, p))
+    false
+}
+
+/// `FiltersLimitBox`
+fn no_room(d: data.Store, p: lng.Pack) -> str {
+    let text = lng.FiltersLimit1 { count: lng.Count.of(d.folder_limit().to_i64()) }.now(p)
+    if !d.about(d.me).is_premium { text = "$text ${lng.FiltersLimit2 { count: lng.Count.of(d.folder_limit_for(true).to_i64()) }.now(p)}" }
+    text.replace("**", "")
+}

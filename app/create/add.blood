@@ -1,0 +1,63 @@
+/// People are added to a group or a channel: `ChatParticipants::add`, `ShowAddParticipantsError`.
+namespace create
+
+/// `kMaxUsersPerInvite`
+const IN_REQUEST: u64 = 100
+/// `kSmallDelayMs`
+const SOON: u64 = 5
+/// `kForwardMessagesOnAdd`
+const WITH_THEM: i32 = 100
+
+/// `has_past`: of a basic group, the last messages go along.
+pub fn add(peer: data.PeerId, users: Vec<data.PeerId>, has_past: bool, d: data.Store, p: lng.Pack, mut out: app.Out) {
+    if users.is_empty() { return }
+    if !peer.is_channel() {
+        for x in users { let _ = out.ask(tl.rpc.messages.AddChatUser { chat_id: peer.bare(), user_id: d.input_user(x), fwd_limit: if has_past { WITH_THEM } else { 0 } }, { f => .Create(.Added(f, peer, [x])) }, SOON) }
+        return
+    }
+    if d.about(peer).kind == .Channel && users.any({ x => d.about(x).kind == .Bot }) {
+        // It can be there as an admin.
+        if users.len() == 1 && d.can_add_admins(peer) { return out.effects.push(.Say(.Manage(out.at, .Member(.Offer { peer, id: users[0] })))) }
+        return out.note(lng.cant_invite_bot_to_channel.now(p))
+    }
+    loop (from: u64 = 0) {
+        if from >= users.len() { break }
+        let some = users.slice(from, std.num.min(from + IN_REQUEST, users.len()))
+        let _ = out.ask(tl.rpc.channels.InviteToChannel { channel: d.input_channel(peer), users: [d.input_user(x) for x in some] }, { f => .Create(.Added(f, peer, some.clone())) }, SOON)
+        continue(from + IN_REQUEST)
+    }
+}
+fn got_added(f: net.For<tl.messages.InvitedUsers>, peer: data.PeerId, users: Vec<data.PeerId>, mut d: data.Store, p: lng.Pack, a: net.Answer, mut out: app.Out) {
+    // Somebody who was removed may be in it now, or not.
+    d.recheck_removed(peer, mut out)
+    match move try a.read(f) {
+        .Ok(r) => {
+            d.apply(r.updates, mut out)
+            offer_link(peer, r.missing_invitees, d, p, mut out)
+        },
+        .Err(e) => failed(e, peer, users, d, p, mut out),
+    }
+}
+/// `ShowAddParticipantsError`, also of somebody who was to become an admin.
+pub fn failed(e: net.Error, peer: data.PeerId, users: Vec<data.PeerId>, d: data.Store, p: lng.Pack, mut out: app.Out) {
+    if e.what == "USER_PRIVACY_RESTRICTED" { offer_link(peer, [tl.MissingInvitee { user_id: x.bare() } for x in users], d, p, mut out) } else { out.note(refused(e, peer, users, d, p)) }
+}
+fn refused(e: net.Error, peer: data.PeerId, users: Vec<data.PeerId>, d: data.Store, p: lng.Pack) -> str {
+    let is_channel = d.about(peer).kind == .Channel
+    let has_bot = users.any({ x => d.about(x).kind == .Bot })
+    if intro.is_flood(e) { return lng.flood_error.now(p).to_owned() }
+    (match e.what {
+        "PEER_FLOOD" => return (if is_channel { lng.CantSendToNotContact { more_info: "" }.now(p) } else { lng.CantInviteNotContact { more_info: "" }.now(p) }).trim().clone(),
+        "USER_BOT" => lng.cant_invite_bot_to_channel,
+        "USER_KICKED" => lng.cant_invite_banned,
+        "USER_NOT_MUTUAL_CONTACT" => lng.failed_add_not_mutual,
+        "USER_ALREADY_PARTICIPANT" => if has_bot { lng.bot_already_in_group } else { lng.failed_add_participant },
+        "BOT_GROUPS_BLOCKED" => lng.error_cant_add_bot,
+        "YOU_BLOCKED_USER" => lng.error_you_blocked_user,
+        "CHAT_ADMIN_INVITE_REQUIRED" => lng.error_add_admin_not_member,
+        "USER_ADMIN_INVALID" => lng.error_user_admin_invalid,
+        "BOTS_TOO_MUCH" => if peer.is_channel() { lng.error_channel_bots_too_much } else { lng.error_group_bots_too_much },
+        "ADMINS_TOO_MUCH" => if is_channel { lng.error_admin_limit_channel } else { lng.error_admin_limit },
+        _ => lng.failed_add_participant,
+    }).now(p).to_owned()
+}

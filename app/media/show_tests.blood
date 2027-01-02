@@ -1,0 +1,402 @@
+/// `steps.mp4` is 6 seconds with 25 pictures in a second. Each is a little brighter than the one before, and the tone
+/// goes up by 300 Hz every second. So a test sees where the pictures are and hears where the sound is.
+namespace media
+
+const STEPS: str = "app/media/fixtures/steps.mp4"
+const QUIET: str = "app/media/fixtures/quiet.mp4"
+/// Ten pictures in one second.
+const GIF: str = "app/media/fixtures/steps.gif"
+const MS: u64 = 1_000_000
+
+/// A showing without threads, in a time of its own. Nobody hears it.
+struct Room {
+    s: Showing
+    now: u64 = 1_000_000_000
+    /// What the reading thread said and nobody told yet.
+    said: std.VecDeque<Said>
+    /// Milliseconds of the picture, its brightness, and when it came.
+    shots: Vec<(i64, u32, u64)> = []
+    told: Vec<str> = []
+    /// Where the first packet ends up.
+    first_ms: i64 = -1
+    /// The left ear.
+    heard: Vec<i16> = []
+}
+
+/// Reads the whole file at once.
+fn Room.open(path: str, from_ms: i64, speed: f64 = 1.0, is_loop: bool = false, is_before: bool = false) -> Room needs { std.sys.Fs, native.media.Sys, std.test.Asserts } fails { std.sys.IoError } {
+    let source = native.media.Source.bytes(std.sys.Fs.read(path)?)
+    let said = std.sync.Channel.unbounded<Said>()
+    let seen = std.sync.Channel.unbounded<i64>()
+    let sink = said.sink()
+    // As if somebody had seen all but the last turn of a loop.
+    let _ = seen.try_send(if is_loop { 2_000_000 } else { 60_000_000 })
+    seen.close()
+    seen.with_receiver { r => read(Order { source, from_ms: if is_before { from_ms - 1 } else { from_ms }, is_loop, has_sound: true, is_remote: false }, sink, r, { _x => {} }) }
+    std.sync.Sink.release(move sink)
+    source.free()
+    std.sync.Channel.release(move seen)
+    let all = std.VecDeque.new<Said>()
+    let first: i64 = -1
+    while move said.try_recv() is .Ok(x) {
+        if x is .Packet { till_us, .. } && first < 0 { first = till_us / 1000 }
+        all.push_back(move x)
+    }
+    std.sync.Channel.release(move said)
+    Room { s: Showing { is_before, ..Showing.new(from_ms, speed, 1.0, false) }, said: move all, first_ms: first }
+}
+
+fn Room.close(mut r: Room) needs { native.media.Sys, native.audio.Sys } {
+    while move r.said.pop_front() is .Some(x) { (move x).free() }
+    r.s.free()
+}
+
+/// Tells the next `n` things from the file.
+fn Room.load(mut r: Room, n: u64) needs { native.media.Sys, native.audio.Sys } {
+    for _ in 0..n { if move r.said.pop_front() is .Some(x) { r.s.hear(move x, r.now) } }
+}
+fn Room.say(mut r: Room, move x: Said) needs { native.media.Sys, native.audio.Sys } { r.s.hear(move x, r.now) }
+
+/// So many milliseconds go by.
+fn Room.run(mut r: Room, ms: u64) needs { native.media.Sys, native.audio.Sys } {
+    let out = Vec.filled(960, 0i16)
+    for _ in 0..ms / 10 {
+        while r.s.turn(r.now) is .Some(0) {}
+        r.take()
+        let _ = native.audio.render(mut out)
+        for i in 0..480 { r.heard.push(out[i * 2]) }
+        r.now += 10 * MS
+    }
+}
+fn Room.take(mut r: Room) needs { native.media.Sys } {
+    for x in move std.mem.take(mut r.s.out) { match x {
+        .Shown(shot) => {
+            let p = shot.surface.pixels()
+            r.shots.push((shot.at_ms, p[p.len() / 2] & 0xff, r.now / MS))
+            shot.surface.free()
+        },
+        .Opened(a) => r.told.push("${a.width}x${a.height}, ${a.duration_ms} ms, sound ${a.has_sound}"),
+        .Waits(on) => r.told.push(if on { "waits" } else { "goes" }),
+        .Over => r.told.push("over"),
+        .Broken => r.told.push("broken"),
+        .At { .. } => {},
+    } }
+}
+
+/// The height of the tone in the last `ms`, by how often it crosses zero.
+fn Room.tone(r: Room, ms: u64) -> u64 {
+    let part = r.heard[r.heard.len() - ms * 48..r.heard.len()]
+    let n: u64 = 0
+    for i in 1..part.len() { if (part[i - 1] < 0) != (part[i] < 0) { n += 1 } }
+    n * 1000 / ms / 2
+}
+
+/// Nobody could hear the last `ms`. OpenAL adds a very soft noise.
+fn Room.is_silent(r: Room, ms: u64) -> bool { r.heard[r.heard.len() - ms * 48..r.heard.len()].all({ x => x > -8 && x < 8 }) }
+
+test "pictures come at their time, together with the sound" {
+    provide { std.sys.SystemFs, native.media.Sys, native.audio.Sys } {
+        let _ = native.audio.open_loopback(48000, 2)?
+        defer native.audio.close()
+        let r = Room.open(STEPS, 0)?
+        defer r.close()
+        r.load(100000)
+        r.run(2500)
+        assert r.told == ["64x36, 6000 ms, sound true", "goes"]
+        let begun = r.shots[0].2
+        assert r.shots.len() == 63
+        for i in 0..r.shots.len() {
+            let x = r.shots[i]
+            assert x.0 == i.to_i64() * 40
+            let late = x.2.to_i64() - begun.to_i64() - x.0
+            assert late >= -10 && late <= 20
+        }
+        // Brighter by one with each picture.
+        assert r.shots[50].1 > r.shots[0].1 + 40
+        // The third second.
+        let tone = r.tone(300)
+        assert tone >= 890 && tone <= 910
+        r.run(4000)
+        assert r.told.len() == 3 && r.told[2] == "over"
+        assert r.shots.len() == 150
+    }
+}
+
+test "a seek ends at the very picture and the very sound" {
+    provide { std.sys.SystemFs, native.media.Sys, native.audio.Sys } {
+        let _ = native.audio.open_loopback(48000, 2)?
+        defer native.audio.close()
+        let all = Room.open(STEPS, 0)?
+        defer all.close()
+        all.load(100000)
+        all.run(5900)
+        // The key pictures are at 0, 1200, 3200 and 4600.
+        for (from, key) in [(30i64, 0i64), (1990, 1200), (2000, 1200), (3210, 3200), (5950, 4600)] {
+            let r = Room.open(STEPS, from)?
+            defer r.close()
+            r.load(100000)
+            r.run(20)
+            // Nothing before the key picture is read.
+            assert r.first_ms >= key - 100
+            let n = (from + 39) / 40
+            assert r.shots[0].0 == n * 40
+            if n < 147 { assert r.shots[0].1 == all.shots[n.to_u64()].1 }
+            r.run(400)
+            if from < 5000 {
+                let second = (from.to_u64() + 210) / 1000
+                let tone = r.tone(100)
+                assert tone >= 285 + second * 300 && tone <= 315 + second * 300
+            } else { assert r.told[r.told.len() - 1] == "over" }
+        }
+        // Past the end it shows the last picture.
+        let r = Room.open(STEPS, 7000)?
+        defer r.close()
+        r.load(100000)
+        r.run(100)
+        assert r.shots.len() == 1 && r.shots[0].0 == 5960
+    }
+}
+
+test "one picture back, also from a key picture, and then it goes on without a gap" {
+    provide { std.sys.SystemFs, native.media.Sys, native.audio.Sys } {
+        let _ = native.audio.open_loopback(48000, 2)?
+        defer native.audio.close()
+        // The key pictures are at 0, 1200, 3200 and 4600. Before the first one there is none.
+        for (from, want) in [(2000i64, 1960i64), (3200, 3160), (1240, 1200), (40, 0), (0, 0), (5960, 5920)] {
+            let r = Room.open(STEPS, from, 1.0, false, true)?
+            defer r.close()
+            r.load(100000)
+            r.run(200)
+            std.test.assert_eq("from $from", r.shots[0].0, want)
+            for i in 1..r.shots.len() { assert r.shots[i].0 == want + i.to_i64() * 40 }
+        }
+    }
+}
+
+test "nothing goes on while it is paused" {
+    provide { std.sys.SystemFs, native.media.Sys, native.audio.Sys } {
+        let _ = native.audio.open_loopback(48000, 2)?
+        defer native.audio.close()
+        let r = Room.open(STEPS, 0)?
+        defer r.close()
+        r.say(.Pause)
+        r.load(100000)
+        r.run(300)
+        // The first picture is there all the same.
+        assert r.shots.len() == 1 && r.is_silent(200)
+        r.say(.Play)
+        r.run(1000)
+        let n = r.shots.len()
+        assert n >= 24 && n <= 26
+        r.say(.Pause)
+        r.run(2000)
+        assert r.shots.len() == n && r.is_silent(1500)
+        r.say(.Play)
+        r.run(1000)
+        assert r.shots.len() >= n + 24 && r.shots.len() <= n + 26
+        let tone = r.tone(100)
+        assert tone >= 585 && tone <= 615
+    }
+}
+
+test "it waits for three seconds of the file when nothing is left" {
+    provide { std.sys.SystemFs, native.media.Sys, native.audio.Sys } {
+        let _ = native.audio.open_loopback(48000, 2)?
+        defer native.audio.close()
+        let r = Room.open(STEPS, 0)?
+        defer r.close()
+        // About a second.
+        r.load(70)
+        r.run(1500)
+        assert r.told.len() == 3 && r.told[2] == "waits"
+        let (n, at) = (r.shots.len(), r.shots[r.shots.len() - 1].0)
+        assert at >= 700 && at <= 1100
+        // Packet by packet.
+        for _ in 0..300 {
+            if r.told.len() == 4 { break }
+            r.load(1)
+            r.run(10)
+        }
+        assert r.told.len() == 4 && r.told[3] == "goes"
+        let ahead = std.num.min(r.s.till[0], r.s.till[1]) / 1000 - at
+        assert ahead >= 2900 && ahead <= 3200
+        r.run(100)
+        // It goes on where it was.
+        assert r.shots[n].0 > at && r.shots[n].0 <= at + 160
+        r.load(100000)
+        r.run(6000)
+        assert r.told.len() == 5 && r.told[4] == "over" && r.shots[r.shots.len() - 1].0 == 5960
+    }
+}
+
+test "at another speed the pictures stay with the sound" {
+    provide { std.sys.SystemFs, native.media.Sys, native.audio.Sys } {
+        let _ = native.audio.open_loopback(48000, 2)?
+        defer native.audio.close()
+        for speed in [0.5f64, 2.0] {
+            let r = Room.open(STEPS, 0)?
+            defer r.close()
+            r.load(100000)
+            r.run(1000)
+            r.say(.Speed(speed))
+            r.run(1000)
+            let at = r.shots[r.shots.len() - 1].0
+            let due = 1000 + (1000.0 * speed).to_i64()
+            assert at >= due - 90 && at <= due + 50
+            r.run(200)
+            // The tone is as high as before, only shorter.
+            let second = r.s.clock(r.now) / 1000000
+            let tone = r.tone(100).to_i64()
+            assert tone >= 270 + second * 300 && tone <= 330 + second * 300
+            r.say(.Speed(1.0))
+            r.run(500)
+            let more = r.shots[r.shots.len() - 1].0 - at
+            assert more >= 500 + (200.0 * speed).to_i64() - 90 && more <= 500 + (200.0 * speed).to_i64() + 90
+        }
+        // Near the end, when all of the sound is decoded.
+        let r = Room.open(STEPS, 4500)?
+        defer r.close()
+        r.load(100000)
+        r.run(300)
+        r.say(.Speed(0.5))
+        r.run(1000)
+        let tone = r.tone(300)
+        assert tone >= 1450 && tone <= 1850
+        r.run(1600)
+        assert r.told[r.told.len() - 1] == "over"
+    }
+}
+
+test "a GIF begins again and again" {
+    provide { std.sys.SystemFs, native.media.Sys, native.audio.Sys } {
+        let r = Room.open(QUIET, 0, 1.0, true)?
+        defer r.close()
+        r.load(100000)
+        r.run(2900)
+        assert r.told == ["64x36, 1000 ms, sound false", "goes"]
+        assert r.shots.len() == 73
+        for i in 0..73 { assert r.shots[i].0 == i.to_i64() * 40 && r.shots[i].1 == r.shots[i % 25].1 }
+    }
+}
+
+test "a GIF that is not a video plays too" {
+    provide { std.sys.SystemFs, native.media.Sys, native.audio.Sys } {
+        let r = Room.open(GIF, 0, 1.0, true)?
+        defer r.close()
+        r.load(100000)
+        r.run(2450)
+        assert r.told == ["64x36, 1000 ms, sound false", "goes"]
+        assert r.shots.len() == 25
+        for i in 0..25 { assert r.shots[i].0 == i.to_i64() * 100 && r.shots[i].1 == r.shots[i % 10].1 }
+        assert r.shots[9].1 > r.shots[0].1 + 100
+    }
+}
+
+/// A stranger may send such a GIF, and it plays by itself. `quiet.mp4` in fragments, whose first one says that it is 292 million years late.
+test "a video whose times nobody can mean ends nothing" {
+    provide { std.sys.SystemFs, native.media.Sys, native.audio.Sys } {
+        for is_loop in [false, true] {
+            let r = Room.open("app/media/fixtures/late.mp4", 0, 1.0, is_loop)?
+            defer r.close()
+            r.load(100000)
+            r.run(1000)
+            assert r.told[0..2] == ["64x36, 0 ms, sound false", "goes"]
+            assert r.shots.len() > 0 && !r.told.contains("broken")
+        }
+    }
+}
+
+test "the picture has the size of its place" {
+    provide { std.sys.SystemFs, native.media.Sys, native.audio.Sys } {
+        let r = Room.open(QUIET, 0)?
+        defer r.close()
+        let sizes = Vec.new<(i32, i32)>()
+        r.say(.Pause)
+        r.say(.Fit { width: 32, height: 18 })
+        r.load(100000)
+        for (w, h) in [(0i32, 0i32), (16, 9), (640, 360)] {
+            if w > 0 { r.say(.Fit { width: w, height: h }) }
+            let _ = r.s.turn(r.now)
+            for _ in 0..2 { let _ = r.s.turn(r.now) }
+            for x in move std.mem.take(mut r.s.out) { if x is .Shown(shot) {
+                sizes.push((shot.surface.width, shot.surface.height))
+                shot.surface.free()
+            } }
+        }
+        // Never larger than the video.
+        assert sizes == [(32, 18), (16, 9), (64, 36)]
+    }
+}
+
+test "after a break the newest picture comes, and not all that were missed" {
+    provide { std.sys.SystemFs, native.media.Sys, native.audio.Sys } {
+        let _ = native.audio.open_loopback(48000, 2)?
+        defer native.audio.close()
+        let r = Room.open(STEPS, 0)?
+        defer r.close()
+        r.load(100000)
+        r.run(500)
+        let n = r.shots.len()
+        let out = Vec.filled(38400, 0i16)
+        let _ = native.audio.render(mut out)
+        r.now += 400 * MS
+        r.run(20)
+        // Three were ready, and the last of them comes first.
+        assert r.shots.len() <= n + 4 && r.shots[n].0 >= r.shots[n - 1].0 + 120
+        r.run(200)
+        assert r.shots[r.shots.len() - 1].0 >= 1040
+    }
+}
+
+/// How well the last 10 ms are the tone of the first second at the place where the sound says it is. 1 is very well.
+fn Room.fits(r: Room) -> f64 needs { native.audio.Sys } {
+    let v = r.s.tone[0].voice[0]
+    let o = v.source.offset(48000)
+    // OpenAL itself is a millisecond late.
+    let end = v.from.to_i64() + o.offset - o.latency
+    let (sum, own, due) = (0.0f64, 0.0f64, 0.0f64)
+    for i in 0..480 {
+        let x = r.heard[r.heard.len() - 480 + i].to_f64()
+        let y = std.f64.sin(2.0 * std.f64.PI * 300.0 * (end - 480 + i.to_i64()).to_f64() / 48000.0)
+        sum += x * y
+        own += x * x
+        due += y * y
+    }
+    sum / std.f64.sqrt(own * due)
+}
+
+test "a change of the speed neither repeats nor leaves out sound" {
+    provide { std.sys.SystemFs, native.media.Sys, native.audio.Sys } {
+        let _ = native.audio.open_loopback(48000, 2)?
+        defer native.audio.close()
+        let r = Room.open(STEPS, 0)?
+        defer r.close()
+        r.load(100000)
+        r.run(200)
+        assert r.fits() > 0.95
+        for _ in 0..4 {
+            r.say(.Speed(1.5))
+            r.run(30)
+            r.say(.Speed(1.0))
+            r.run(50)
+            assert r.fits() > 0.95
+        }
+    }
+}
+
+test "what nobody plays is given back" {
+    provide { std.sys.SystemFs, native.media.Sys, native.audio.Sys } {
+        let source = native.media.Source.bytes(std.sys.Fs.read(STEPS)?)
+        defer source.free()
+        let input = native.media.Input.open(source, native.media.OpenOptions { plain: false, ignore_edit_list: false, seekable: true })?
+        defer input.free()
+        let s = Showing.new(0, 1.0, 1.0, false)
+        for is_sound in [false, true] {
+            let p = input.read()?
+            assert p.bytes().any({ b => b != 0 })
+            s.hear(.Packet { is_sound, packet: p, till_us: 0 }, 0)
+            assert p.bytes().all({ b => b == 0 })
+        }
+        s.free()
+    }
+}

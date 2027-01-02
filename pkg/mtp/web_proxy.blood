@@ -1,0 +1,856 @@
+/// mtproto/web_proxy/web_proxy_transport.cpp: a proxy of type "Web" carries all connections of the program through one
+/// hidden page, as streams. This is one value for all accounts, on the main thread, and it opens nothing itself:
+///
+/// - `Event.Stream` of any `Sessions` goes to `ask`, and `WebProxyOp.Stream` back to `Sessions.stream_news` of that account.
+/// - `Open`, `Run` and `Close` go to the page, and what that says to `said`, `failed` and `not_opened`.
+/// - `Local` goes to a `LocalServer`, and its news to `local`. `Browse` opens the person's browser, after `open_browser`.
+///
+/// After any call take the `ops`, and ask `next_timer` when to call `run_timers`.
+namespace mtp
+
+// The original counts pieces too, but here the bytes always reach their limit first.
+const MAX_STREAM_PENDING_BYTES: u64 = 8_388_608
+const MAX_PROXY_PENDING_BYTES: u64 = 67_108_864
+/// What the page may have not taken yet. Small frames find room when data does not.
+const MAX_CARRIER_BYTES: u64 = 4_194_304
+const CARRIER_BYTES_RESERVE: u64 = 65536
+const MAX_CARRIER_ITEMS: u64 = 512
+const CARRIER_ITEMS_RESERVE: u64 = 64
+const MAX_CONTROL_BYTES: u64 = 65536
+const MAX_CONTROL_FRAMES: u64 = 1024
+const MAX_FLUSH_FRAMES: u64 = 256
+const DATA_FRAME_SIZE: u64 = 65536
+const MAX_CLOSED_STREAMS: u64 = 4096
+const WINDOW_FLUSH_BYTES: u32 = 262_144
+const WINDOW_FLUSH_DELAY: i64 = 20
+const PAGE_RETRY_MIN: i64 = 2000
+const PAGE_RETRY_MAX: i64 = 30000
+const MAX_PAGE_FAILURES: u64 = 3
+/// The pages of checks count from here.
+const CHECK_PAGES: u64 = 4_294_967_296
+
+/// `account` is the number from `Sessions.new`, or a name of your own if several have the same one: `Sessions.stream_news`
+/// does not look at it. `place` is one of the threads.
+@derive(Copy, Eq)
+pub struct StreamName { pub account: u64, pub place: u64, pub wire: u64 }
+
+/// What a connection wants from its stream.
+pub enum StreamAsk {
+    Open
+    /// `ForCheck`: only to see whether this proxy works. It has a page of its own, unless the proxy is in use and connected.
+    Check { proxy: ProxyData }
+    Send { data: Vec<u8> }
+    /// It has read so many bytes.
+    Grant { amount: u32 }
+    Close
+}
+
+pub enum StreamNews {
+    Connected
+    Data { data: Vec<u8> }
+    Disconnected
+    Failed
+    /// There can be no page for a check.
+    NoPage
+}
+
+/// `NeedsBrowser`: three pages in a row did not work, or the browser left. New pages still come. It is time to ask the
+/// person whether to use their browser.
+@derive(Copy, Eq)
+pub enum WebProxyState { Idle, NeedsBrowser, Connecting, Connected, Failed }
+
+pub enum WebProxyOp {
+    /// A page without window, locked to the host of `url`. `script` runs before its own ones.
+    Open { page: u64, url: str, script: str }
+    Run { page: u64, script: str }
+    Close { page: u64 }
+    Stream { name: StreamName, news: StreamNews }
+    Local { what: LocalAsk }
+    /// Opens the address in the person's browser.
+    Browse { url: str }
+    /// `carrier` is "WebView" once the page works, or the name of the browser.
+    State { proxy: ProxyData, state: WebProxyState, carrier: str }
+}
+
+/// Calls to the other objects of the original, which `InvokeQueued` puts behind what already waits.
+enum WebCall {
+    // For the program.
+    Publish { proxy: ProxyData, state: WebProxyState, carrier: str }
+    PageFailed { page: u64 }
+    Finish { page: u64 }
+    ToPage { page: u64, frame: Vec<u8> }
+    Tell { name: StreamName, news: StreamNews }
+    // For the transport.
+    Register { stream: u32, name: StreamName }
+    Send { stream: u32, data: Vec<u8> }
+    Grant { stream: u32, amount: u32 }
+    Starting { page: u64 }
+    Ready { page: u64 }
+    Payload { page: u64, data: Vec<u8> }
+    Written { page: u64, bytes: u64 }
+    Failed { page: u64 }
+    Unavailable
+    /// `client` is 0 if it is about any carrier.
+    WriteFailed { client: u64 }
+}
+
+enum Due {
+    Page(PageTimer)
+    Gone { page: u64 }
+    Retry { proxy: ProxyData }
+    WindowFlush
+    Handshake { client: u64 }
+    Welcome { client: u64 }
+    Link { until: i64 }
+    Progress { page: u64, client: u64 }
+}
+
+struct Alarm { at: i64, number: u64, due: Due }
+
+/// They run in the order of their time, then of their start. As in the original, only those of the page can be stopped:
+/// an old one does what a new one would.
+struct Alarms { list: Vec<Alarm> = [], last: u64 = 0 }
+
+fn Alarms.set(mut a: Alarms, move due: Due, delay: i64) needs { std.sys.Clock } {
+    if due is .Page(t) { a.stop(t) }
+    a.last += 1
+    a.list.push(Alarm { at: now() + delay, number: a.last, due: move due })
+}
+
+fn Alarms.stop(mut a: Alarms, t: PageTimer) {
+    if a.list.find_index({ x => x.due is .Page(y) && y == t }) is .Some(i) { let _ = a.list.try_remove(i) }
+}
+
+fn Alarms.stop_page(mut a: Alarms) { for t in [PageTimer.Handshake, .Health, .Probe, .Write] { a.stop(t) } }
+
+fn Alarms.first(a: Alarms) -> Option<u64> {
+    let r: Option<u64> = .None
+    for i in 0..a.list.len() {
+        let is_first = match r { .Some(j) => a.list[i].at < a.list[j].at || (a.list[i].at == a.list[j].at && a.list[i].number < a.list[j].number), .None => true }
+        if is_first { r = .Some(i) }
+    }
+    r
+}
+
+struct StreamPart { data: Vec<u8>, offset: u64 }
+
+struct WebStream {
+    name: StreamName
+    pending: std.VecDeque<StreamPart>
+    pending_bytes: u64 = 0
+    send_window: u64 = 4_194_304
+    receive_window: u32 = INITIAL_STREAM_WINDOW
+    /// Granted, and not told to the other side yet.
+    pending_window: u32 = 0
+    is_open: bool = false
+}
+
+pub struct WebProxy {
+    pub ops: Vec<WebProxyOp> = []
+    priv calls: std.VecDeque<WebCall>
+    alarms: Alarms = Alarms {}
+    page: WebPage
+    // What `Globals` holds.
+    active: ProxyData = ProxyData {}
+    active_state: WebProxyState = .Idle
+    last_page: u64 = 0
+    retry_delay: i64 = PAGE_RETRY_MIN
+    failures: u64 = 0
+    is_retry_set: bool = false
+    /// The person wants no hidden page.
+    are_pages_off: bool = false
+    last_stream: u32 = 0
+    // What `Transport` holds.
+    pending_bytes: u64 = 0
+    proxy: ProxyData = ProxyData {}
+    streams: Flat<WebStream>
+    ready: std.VecDeque<u32>
+    ready_set: Set<u32>
+    closed: Set<u32>
+    closed_order: std.VecDeque<u32>
+    control: std.VecDeque<Vec<u8>>
+    control_bytes: u64 = 0
+    /// The page that may carry the streams, and the one that does.
+    candidate: u64 = 0
+    carrier: u64 = 0
+    carrier_bytes: u64 = 0
+    carrier_items: u64 = 0
+    is_welcomed: bool = false
+    is_write_failed: bool = false
+    is_flush_set: bool = false
+    is_progress_set: bool = false
+    last_progress: i64 = 0
+    clients: Vec<LocalClient> = []
+    /// The client that carries the streams, if no page does.
+    browser: u64 = 0
+    door: LocalDoor = .Shut
+    last_server: u64 = 0
+    local_port: u16 = 0
+    link_secret: str = ""
+    link_until: i64 = 0
+    state: WebProxyState = .Idle
+    carrier_name: str = ""
+    /// Each checks a proxy for one stream, and has a page and a transport of its own.
+    checks: Vec<WebProxy> = []
+    last_check: u64 = 0
+    /// For one of `checks`: its stream.
+    checks_for: Option<StreamName> = .None
+}
+
+pub fn WebProxy.new() -> WebProxy {
+    WebProxy {
+        calls: std.VecDeque.new<WebCall>(), page: WebPage.none(), streams: Flat.new<WebStream>(), ready: std.VecDeque.new<u32>(), ready_set: Set.new<u32>(),
+        closed: Set.new<u32>(), closed_order: std.VecDeque.new<u32>(), control: std.VecDeque.new<Vec<u8>>(),
+    }
+}
+
+/// `refreshGlobalProxy`: the proxy that the settings use now, of any type or none.
+pub fn WebProxy.use_proxy(mut w: WebProxy, proxy: ProxyData) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    if proxy.kind != .Web || !proxy.valid() { return w.stop() }
+    if w.active.same(proxy) { return }
+    w.active = proxy.clone()
+    w.retire_page()
+    w.last_page += 1
+    w.is_retry_set = false
+    w.failures = 0
+    w.retry_delay = PAGE_RETRY_MIN
+    w.active_state = .Connecting
+    w.reset_transport()
+    w.proxy = proxy.clone()
+    w.set_state(.Connecting, "")
+    w.ops.push(.State { proxy: proxy.clone(), state: .Connecting, carrier: "" })
+    w.start_page(proxy)
+    w.settle()
+}
+
+/// `Deactivate`
+fn WebProxy.stop(mut w: WebProxy) needs { std.sys.Clock } {
+    w.retire_page()
+    w.last_page += 1
+    w.is_retry_set = false
+    if w.active.valid() { w.reset_transport() }
+    let old = std.mem.replace(mut w.active, ProxyData {})
+    w.active_state = .Idle
+    if old.kind == .Web { w.ops.push(.State { proxy: move old, state: .Idle, carrier: "" }) }
+    w.settle()
+}
+
+/// `Shutdown`: before the program ends. The pages close at once.
+pub fn WebProxy.close(mut w: WebProxy) needs { std.sys.Clock } {
+    w.stop()
+    while !w.checks.is_empty() { w.end_check(0) }
+    for a in w.alarms.list { if a.due is .Gone { page } { w.ops.push(.Close { page }) } }
+    w.alarms.list.clear()
+}
+
+/// `CurrentState`
+pub fn WebProxy.state_of(w: WebProxy, proxy: ProxyData) -> WebProxyState { if w.active.same(proxy) { w.active_state } else { .Idle } }
+
+/// When `run_timers` has something to do, in milliseconds of `now`, or 0.
+pub fn WebProxy.next_timer(w: WebProxy) -> i64 { match w.first_alarm() { .Some((at, _, _)) => at, .None => 0 } }
+
+/// The time and the number of the next alarm, and the place of its check, or that behind the last one.
+fn WebProxy.first_alarm(w: WebProxy) -> Option<(i64, u64, u64)> {
+    let r: Option<(i64, u64, u64)> = .None
+    for k in 0..w.checks.len() + 1 {
+        let list = if k < w.checks.len() { w.checks[k].alarms } else { w.alarms }
+        let .Some(i) = list.first() else { continue }
+        let (at, number) = (list.list[i].at, list.list[i].number)
+        let is_first = match r { .Some((a, n, _)) => at < a || (at == a && number < n), .None => true }
+        if is_first { r = .Some((at, number, k)) }
+    }
+    r
+}
+
+pub fn WebProxy.run_timers(mut w: WebProxy) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    while w.first_alarm() is .Some((at, _, k)) {
+        if at > now() { return }
+        if k < w.checks.len() { w.with_check(k, { mut c => c.run_alarm() }) } else { w.run_alarm() }
+    }
+}
+
+fn WebProxy.run_alarm(mut w: WebProxy) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    let .Some(i) = w.alarms.first() else { return }
+    let .Some(a) = w.alarms.list.try_remove(i) else { return }
+    match move a.due {
+        .Page(t) => w.page_timer(t),
+        .Gone { page } => w.ops.push(.Close { page }),
+        .Retry { proxy } => if w.active.same(proxy) {
+            w.is_retry_set = false
+            w.start_page(proxy)
+        },
+        .WindowFlush => {
+            w.is_flush_set = false
+            w.flush_windows()
+        },
+        .Handshake { client } => if w.client(client) is .Some(j) { if !w.clients[j].is_known { w.drop_client(client) } },
+        .Welcome { client } => if w.browser == client && !w.is_welcomed { w.protocol_error() },
+        .Link { until } => if w.link_until == until { w.shut_door() },
+        .Progress { page, client } => w.check_progress(page, client),
+    }
+    w.settle()
+}
+
+/// The page said `text` with `window.external.invoke`, and `from` is its address.
+pub fn WebProxy.said(mut w: WebProxy, page: u64, text: str, from: str) needs { std.sys.Clock } {
+    if w.check_of(page) is .Some(i) {
+        let (own_text, own_from) = (text.clone(), from.clone())
+        return w.with_check(i, { mut c => c.said(page, own_text, own_from) })
+    }
+    if page != w.page.number || page == 0 { return }
+    w.page_said(text, from)
+    w.settle()
+}
+
+/// The page could not load, or its process died.
+pub fn WebProxy.failed(mut w: WebProxy, page: u64) needs { std.sys.Clock } {
+    if w.check_of(page) is .Some(i) { return w.with_check(i, { mut c => c.failed(page) }) }
+    if page != w.page.number { return }
+    w.fail_page()
+    w.settle()
+}
+
+/// There is no page: the system could not make one.
+pub fn WebProxy.not_opened(mut w: WebProxy, page: u64) needs { std.sys.Clock } {
+    if w.check_of(page) is .Some(i) {
+        if w.checks.try_remove(i) is .Some(c) { if c.checks_for is .Some(name) { w.ops.push(.Stream { name, news: .NoPage }) } }
+        return
+    }
+    if page != w.page.number || page == 0 { return }
+    w.page = WebPage.none()
+    w.alarms.stop_page()
+    w.failures = MAX_PAGE_FAILURES
+    w.retry_delay = PAGE_RETRY_MAX
+    w.tell_failed(page)
+    w.settle()
+}
+
+/// What `Event.Stream` says. Data for a stream that is gone goes nowhere.
+pub fn WebProxy.ask(mut w: WebProxy, name: StreamName, move what: StreamAsk) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    if what is .Check { proxy } { return if w.state_of(proxy) == .Connected { w.ask_stream(name, .Open) } else { w.start_check(name, proxy) } }
+    let .Some(i) = w.checks.find_index({ c => c.checks_for == .Some(name) }) else { return w.ask_stream(name, move what) }
+    if what is .Close { return w.end_check(i) }
+    let kept: Option<StreamAsk> = .Some(move what)
+    w.with_check(i, { mut c => if std.mem.take(mut kept) is .Some(x) { c.ask_stream(name, move x) } })
+}
+
+fn WebProxy.ask_stream(mut w: WebProxy, name: StreamName, move what: StreamAsk) needs { std.sys.Clock } {
+    let id: Option<u32> = match w.streams.values.find_index({ s => s.name == name }) { .Some(i) => .Some(w.streams.keys[i].to_u32()), .None => .None }
+    match move what {
+        .Open => {
+            w.last_stream = w.last_stream % 0xffffff + 1
+            w.calls.push_back(.Register { stream: w.last_stream, name })
+        },
+        .Send { data } => if id is .Some(stream) { if w.reserve(data.len()) { w.calls.push_back(.Send { stream, data: move data }) } else { w.fail_stream(stream) } },
+        .Grant { amount } => if id is .Some(stream) { w.calls.push_back(.Grant { stream, amount }) },
+        .Close => if id is .Some(stream) { let _ = w.end_stream(stream) },
+        .Check { .. } => {},
+    }
+    w.settle()
+}
+
+/// The sessions of an account are gone, and nobody closes their streams.
+pub fn WebProxy.forget_account(mut w: WebProxy, account: u64) needs { std.sys.Clock } {
+    let gone = Vec.new<u32>()
+    for i in 0..w.streams.len() { if w.streams.values[i].name.account == account { gone.push(w.streams.keys[i].to_u32()) } }
+    for stream in gone { let _ = w.end_stream(stream) }
+    w.settle()
+    while w.checks.find_index({ c => c.checks_for is .Some(n) && n.account == account }) is .Some(i) { w.end_check(i) }
+}
+
+// Checks.
+
+fn WebProxy.start_check(mut w: WebProxy, name: StreamName, proxy: ProxyData) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    if w.are_pages_off || proxy.kind != .Web || !proxy.valid() { return w.ops.push(.Stream { name, news: .NoPage }) }
+    w.last_check += 1
+    let page = CHECK_PAGES + w.last_check
+    let c = WebProxy.new()
+    c.checks_for = .Some(name)
+    c.proxy = proxy.clone()
+    c.candidate = page
+    w.checks.push(move c)
+    w.with_check(w.checks.len() - 1, { mut c =>
+        c.open_page(proxy, page)
+        c.ask_stream(name, .Open)
+    })
+}
+
+/// The page still says goodbye.
+fn WebProxy.end_check(mut w: WebProxy, i: u64) needs { std.sys.Clock } {
+    let page = w.checks[i].page.number
+    w.with_check(i, { mut c =>
+        if c.checks_for is .Some(name) { c.ask_stream(name, .Close) }
+        c.retire_page()
+    })
+    let _ = w.checks.try_remove(i)
+    w.alarms.set(.Gone { page }, PAGE_CLOSE_GRACE)
+}
+
+fn WebProxy.check_of(w: WebProxy, page: u64) -> Option<u64> { w.checks.find_index({ c => c.page.number == page }) }
+
+/// Streams and alarms count on through all checks.
+fn WebProxy.with_check(mut w: WebProxy, i: u64, f: (mut WebProxy) -> ()) {
+    w.checks[i].last_stream = w.last_stream
+    w.checks[i].alarms.last = w.alarms.last
+    f(mut w.checks[i])
+    w.last_stream = w.checks[i].last_stream
+    w.alarms.last = w.checks[i].alarms.last
+    for op in std.mem.replace(mut w.checks[i].ops, Vec.new<WebProxyOp>()) { w.ops.push(op.clone()) }
+}
+
+fn WebProxy.settle(mut w: WebProxy) needs { std.sys.Clock } { while w.calls.pop_front() is .Some(c) { w.run_call(move c) } }
+
+fn WebProxy.run_call(mut w: WebProxy, move c: WebCall) needs { std.sys.Clock } {
+    match move c {
+        .Publish { proxy, state, carrier } => if w.active.same(proxy) {
+            w.active_state = state
+            w.ops.push(.State { proxy: move proxy, state, carrier: move carrier })
+        },
+        .PageFailed { page } => w.tell_failed(page),
+        .Finish { page } => w.finish_page(page),
+        .ToPage { page, frame } => if w.last_page == page && w.page.number != 0 { w.send_to_page(PageWrite { frame: move frame, tells: true }) } else { w.tell_failed(page) },
+        .Tell { name, news } => w.ops.push(.Stream { name, news: move news }),
+        .Register { stream, name } => w.register(stream, name),
+        .Send { stream, data } => w.send_data(stream, move data),
+        .Grant { stream, amount } => w.grant(stream, amount),
+        .Starting { page } => if w.proxy.valid() {
+            w.candidate = page
+            if !w.has_carrier() && w.state != .NeedsBrowser { w.set_state(.Connecting, "") }
+        },
+        .Ready { page } => if w.candidate == page && w.carrier == 0 {
+            w.candidate = 0
+            w.replace_browser()
+            w.last_progress = now()
+            w.carrier = page
+            w.carrier_bytes = 0
+            w.carrier_items = 0
+            w.carrier_name = "WebView"
+            w.shut_door()
+            w.welcome()
+        },
+        .Payload { page, data } => {
+            if w.carrier == page { w.relay_payload(data) }
+            w.pending_bytes -= data.len()
+        },
+        .Written { page, bytes } => w.written(page, bytes),
+        .Failed { page } => w.carrier_failed(page),
+        .Unavailable => if w.proxy.valid() && !w.has_carrier() { w.set_state(.NeedsBrowser, "") },
+        .WriteFailed { client } => if if client == 0 { w.has_carrier() } else { w.browser == client } { w.protocol_error() },
+    }
+}
+
+// The program.
+
+/// `StartWebview`
+fn WebProxy.start_page(mut w: WebProxy, proxy: ProxyData) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    if !w.active.same(proxy) || w.page.number != 0 || proxy.kind != .Web { return }
+    w.last_page += 1
+    w.calls.push_back(.Starting { page: w.last_page })
+    if w.are_pages_off { w.tell_failed(w.last_page) } else { w.open_page(proxy, w.last_page) }
+}
+
+/// `ToggleWebviewDisabled`: the code "externalweb" of the settings, to use only the browser. True if there are no pages now.
+pub fn WebProxy.toggle_pages(mut w: WebProxy) -> bool needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    w.are_pages_off = !w.are_pages_off
+    w.is_retry_set = false
+    if w.are_pages_off {
+        let page = w.last_page
+        w.retire_page()
+        w.last_page += 1
+        if w.active.valid() {
+            w.tell_failed(page)
+            w.calls.push_back(.Unavailable)
+        }
+    } else if w.active.valid() {
+        w.failures = 0
+        w.retry_delay = PAGE_RETRY_MIN
+        w.start_page(w.active.clone())
+    }
+    w.settle()
+    w.are_pages_off
+}
+
+fn WebProxy.page_ready(mut w: WebProxy) {
+    if w.last_page == w.page.number {
+        w.failures = 0
+        w.retry_delay = PAGE_RETRY_MIN
+    }
+    w.calls.push_back(.Ready { page: w.page.number })
+}
+
+fn WebProxy.payload(mut w: WebProxy, move data: Vec<u8>) {
+    let page = w.page.number
+    if w.reserve(data.len()) { w.calls.push_back(.Payload { page, data: move data }) } else { w.tell_failed(page) }
+}
+
+/// `Transport::webviewFailed`
+fn WebProxy.tell_failed(mut w: WebProxy, page: u64) {
+    w.calls.push_back(.Finish { page })
+    w.calls.push_back(.Failed { page })
+}
+
+/// `finishWebview`: closes the page and sets the time for the next one.
+fn WebProxy.finish_page(mut w: WebProxy, page: u64) needs { std.sys.Clock } {
+    if w.last_page != page { return }
+    w.retire_page()
+    if !w.active.valid() || w.is_retry_set { return }
+    if w.failures < MAX_PAGE_FAILURES { w.failures += 1 }
+    if w.failures >= MAX_PAGE_FAILURES || w.are_pages_off { w.calls.push_back(.Unavailable) }
+    if w.are_pages_off { return }
+    w.is_retry_set = true
+    let delay = w.retry_delay
+    w.retry_delay = std.num.min(delay * 2, PAGE_RETRY_MAX)
+    w.alarms.set(.Retry { proxy: w.active.clone() }, delay)
+}
+
+/// Room for what waits, of all streams and both ways.
+fn WebProxy.reserve(mut w: WebProxy, bytes: u64) -> bool {
+    if w.pending_bytes + bytes > MAX_PROXY_PENDING_BYTES { return false }
+    w.pending_bytes += bytes
+    true
+}
+
+// The transport.
+
+/// `Private::deactivate`
+fn WebProxy.reset_transport(mut w: WebProxy) {
+    w.close_all(false)
+    w.drop_clients()
+    w.shut_door()
+    w.local_port = 0
+    w.last_progress = 0
+    w.forget_closed()
+    w.clear_control()
+    w.candidate = 0
+    w.carrier = 0
+    w.carrier_bytes = 0
+    w.carrier_items = 0
+    w.is_welcomed = false
+    w.proxy = ProxyData {}
+    w.carrier_name = ""
+    w.state = .Idle
+}
+
+fn WebProxy.clear_control(mut w: WebProxy) {
+    w.control.clear()
+    w.control_bytes = 0
+    w.is_write_failed = false
+    w.is_progress_set = false
+}
+
+fn WebProxy.forget_closed(mut w: WebProxy) {
+    w.closed = Set.new<u32>()
+    w.closed_order.clear()
+}
+
+fn WebProxy.set_state(mut w: WebProxy, state: WebProxyState, carrier: str) {
+    if w.state == state && w.carrier_name == carrier { return }
+    w.state = state
+    w.carrier_name = carrier.clone()
+    w.calls.push_back(.Publish { proxy: w.proxy.clone(), state, carrier: carrier.clone() })
+}
+
+fn WebProxy.tell(mut w: WebProxy, name: StreamName, move news: StreamNews) { w.calls.push_back(.Tell { name, news: move news }) }
+
+fn WebProxy.carrier_failed(mut w: WebProxy, page: u64) {
+    if w.candidate != page && w.carrier != page { return }
+    if w.checks_for.is_some() { return w.reset_transport() }
+    if w.candidate == page { w.candidate = 0 }
+    if w.carrier == page {
+        w.carrier = 0
+        w.carrier_bytes = 0
+        w.carrier_items = 0
+        w.is_welcomed = false
+        w.close_all(false)
+        w.clear_control()
+        w.forget_closed()
+    }
+    if w.browser == 0 && w.state != .NeedsBrowser { w.set_state(.Connecting, "") }
+}
+
+/// The page takes over from the browser.
+fn WebProxy.replace_browser(mut w: WebProxy) {
+    let old = std.mem.replace(mut w.browser, 0)
+    if old != 0 && w.is_welcomed { w.close_all(false) }
+    w.clear_control()
+    w.is_welcomed = false
+    if w.client(old) is .Some(i) { w.clients[i].is_known = false }
+    w.close_socket(old, 1000)
+}
+
+fn WebProxy.protocol_error(mut w: WebProxy) {
+    w.close_all(true)
+    let page = w.carrier
+    if page != 0 {
+        w.carrier_failed(page)
+        w.calls.push_back(.Finish { page })
+        return
+    }
+    // It is the browser, or the page said goodbye a moment ago.
+    w.control.clear()
+    w.control_bytes = 0
+    w.forget_closed()
+    w.is_welcomed = false
+    let name = w.carrier_name.clone()
+    w.set_state(.Failed, name)
+    if w.browser != 0 { w.close_socket(w.browser, 1002) }
+}
+
+fn WebProxy.close_all(mut w: WebProxy, has_failed: bool) {
+    let old = std.mem.replace(mut w.streams, Flat.new<WebStream>())
+    w.ready.clear()
+    w.ready_set = Set.new<u32>()
+    for s in old.values {
+        w.pending_bytes -= s.pending_bytes
+        w.tell(s.name, if has_failed { .Failed } else { .Disconnected })
+    }
+}
+
+fn WebProxy.welcome(mut w: WebProxy) needs { std.sys.Clock } {
+    w.is_welcomed = true
+    let name = w.carrier_name.clone()
+    w.set_state(.Connected, name)
+    for i in 0..w.streams.len() {
+        w.streams.values[i].is_open = true
+        let stream = w.streams.keys[i].to_u32()
+        w.send_frame(FRAME_OPEN, stream, [])
+        w.tell(w.streams.values[i].name, .Connected)
+        w.mark_ready(stream)
+    }
+    w.flush_streams()
+}
+
+fn WebProxy.relay_payload(mut w: WebProxy, d: [u8]) needs { std.sys.Clock } {
+    let .Some(frames) = parse_frames(d) else { return w.protocol_error() }
+    if frames.is_empty() { return w.protocol_error() }
+    for f in move frames { if !w.relay_frame(move f) { return w.protocol_error() } }
+}
+
+/// False if the server may not send this now.
+fn WebProxy.relay_frame(mut w: WebProxy, move f: Frame) -> bool needs { std.sys.Clock } {
+    if f.stream == 0 && f.kind == FRAME_WELCOME && !w.is_welcomed && f.payload.is_empty() {
+        w.welcome()
+        return true
+    }
+    if !w.is_welcomed { return false }
+    if f.stream == 0 {
+        if f.kind == FRAME_PING && f.payload.len() <= 64 {
+            w.send_frame(FRAME_PONG, 0, f.payload)
+            return true
+        }
+        if f.kind != FRAME_BYE { return false }
+        let page = w.carrier
+        if page != 0 {
+            w.carrier_failed(page)
+            w.calls.push_back(.Finish { page })
+        } else {
+            w.lose_browser(true)
+            if w.browser != 0 { w.close_socket(w.browser, 1000) }
+        }
+        return true
+    }
+    let is_good = match f.kind {
+        FRAME_DATA => !f.payload.is_empty(),
+        FRAME_WINDOW => f.payload.len() == 4 && read_u32_be(f.payload[0..4]) != 0,
+        FRAME_CLOSE => f.payload.is_empty(),
+        _ => false,
+    }
+    // It may not know yet that we closed the stream.
+    let .Some(i) = w.streams.find(f.stream.to_u64()) else { return is_good && w.closed.contains(f.stream) }
+    if !is_good || !w.streams.values[i].is_open { return false }
+    if f.kind == FRAME_DATA {
+        if f.payload.len() > w.streams.values[i].receive_window.to_u64() { return false }
+        w.streams.values[i].receive_window -= f.payload.len().to_u32()
+        w.tell(w.streams.values[i].name, .Data { data: move f.payload })
+    } else if f.kind == FRAME_WINDOW {
+        let more = read_u32_be(f.payload[0..4]).to_u64()
+        w.streams.values[i].send_window = std.num.min(w.streams.values[i].send_window + more, std.u32.MAX.to_u64())
+        w.mark_ready(f.stream)
+        w.flush_streams()
+    } else {
+        w.remember_closed(f.stream)
+        if w.take_stream(f.stream) is .Some(name) { w.tell(name, .Disconnected) }
+    }
+    true
+}
+
+fn WebProxy.register(mut w: WebProxy, stream: u32, name: StreamName) needs { std.sys.Clock } {
+    if !w.proxy.valid() || w.streams.contains(stream.to_u64()) || w.closed.contains(stream) { return w.tell(name, .Failed) }
+    let _ = w.streams.insert(stream.to_u64(), WebStream { name, pending: std.VecDeque.new<StreamPart>(), is_open: w.is_welcomed })
+    if w.is_welcomed {
+        w.send_frame(FRAME_OPEN, stream, [])
+        w.tell(name, .Connected)
+    }
+}
+
+/// Drops a stream with what waits in it.
+fn WebProxy.take_stream(mut w: WebProxy, stream: u32) -> Option<StreamName> {
+    let .Some(s) = w.streams.take(stream.to_u64()) else { return .None }
+    let _ = w.ready_set.remove(stream)
+    w.pending_bytes -= s.pending_bytes
+    .Some(s.name)
+}
+
+/// The same, and tells the server.
+fn WebProxy.end_stream(mut w: WebProxy, stream: u32) -> Option<StreamName> needs { std.sys.Clock } {
+    let .Some(i) = w.streams.find(stream.to_u64()) else { return .None }
+    if w.streams.values[i].is_open {
+        w.send_frame(FRAME_CLOSE, stream, [])
+        w.remember_closed(stream)
+    }
+    w.take_stream(stream)
+}
+
+fn WebProxy.fail_stream(mut w: WebProxy, stream: u32) needs { std.sys.Clock } { if w.end_stream(stream) is .Some(name) { w.tell(name, .Failed) } }
+
+fn WebProxy.remember_closed(mut w: WebProxy, stream: u32) {
+    if !w.closed.insert(stream) { return }
+    w.closed_order.push_back(stream)
+    if w.closed_order.len() > MAX_CLOSED_STREAMS { if w.closed_order.pop_front() is .Some(old) { let _ = w.closed.remove(old) } }
+}
+
+fn WebProxy.send_data(mut w: WebProxy, stream: u32, move data: Vec<u8>) needs { std.sys.Clock } {
+    let size = data.len()
+    let .Some(i) = w.streams.find(stream.to_u64()) else {
+        w.pending_bytes -= size
+        return
+    }
+    let joins = match w.streams.values[i].pending.back() { .Some(p) => p.offset == 0 && p.data.len() + size <= DATA_FRAME_SIZE, .None => false }
+    if w.streams.values[i].pending_bytes + size > MAX_STREAM_PENDING_BYTES {
+        w.pending_bytes -= size
+        return w.fail_stream(stream)
+    }
+    w.streams.values[i].pending_bytes += size
+    if joins {
+        if w.streams.values[i].pending.pop_back() is .Some(p) {
+            let part = p
+            part.data.push_bytes(data)
+            w.streams.values[i].pending.push_back(move part)
+        }
+    } else {
+        w.streams.values[i].pending.push_back(StreamPart { data: move data, offset: 0 })
+    }
+    w.mark_ready(stream)
+    w.flush_streams()
+}
+
+/// The other side may send so much more. Small amounts wait a moment for others.
+fn WebProxy.grant(mut w: WebProxy, stream: u32, amount: u32) needs { std.sys.Clock } {
+    let .Some(i) = w.streams.find(stream.to_u64()) else { return }
+    if !w.streams.values[i].is_open || amount == 0 { return }
+    if amount > INITIAL_STREAM_WINDOW - w.streams.values[i].receive_window { return w.protocol_error() }
+    w.streams.values[i].receive_window += amount
+    w.streams.values[i].pending_window += amount
+    if w.streams.values[i].pending_window >= WINDOW_FLUSH_BYTES { return w.flush_window(i) }
+    if w.is_flush_set { return }
+    w.is_flush_set = true
+    w.alarms.set(.WindowFlush, WINDOW_FLUSH_DELAY)
+}
+
+fn WebProxy.flush_window(mut w: WebProxy, i: u64) needs { std.sys.Clock } {
+    let amount = std.mem.replace(mut w.streams.values[i].pending_window, 0)
+    w.send_frame(FRAME_WINDOW, w.streams.keys[i].to_u32(), window_payload(amount))
+}
+
+fn WebProxy.flush_windows(mut w: WebProxy) needs { std.sys.Clock } {
+    for i in 0..w.streams.len() { if w.streams.values[i].is_open && w.streams.values[i].pending_window != 0 { w.flush_window(i) } }
+}
+
+/// For all frames but `Data`: they go first, and in their order.
+fn WebProxy.send_frame(mut w: WebProxy, kind: u8, stream: u32, payload: [u8]) needs { std.sys.Clock } {
+    if !w.has_carrier() || w.is_write_failed { return }
+    let frame = to_frame(kind, stream, payload)
+    if w.control.is_empty() && w.accepts(frame.len(), true) {
+        w.write_frame(move frame)
+        return w.watch_progress()
+    }
+    if w.control.len() >= MAX_CONTROL_FRAMES || w.control_bytes + frame.len() > MAX_CONTROL_BYTES {
+        w.is_write_failed = true
+        w.calls.push_back(.WriteFailed { client: 0 })
+        return
+    }
+    w.control_bytes += frame.len()
+    w.control.push_back(move frame)
+    w.watch_progress()
+}
+
+fn WebProxy.flush_control(mut w: WebProxy) needs { std.sys.Clock } {
+    if !w.has_carrier() { return }
+    while w.control.pop_front() is .Some(frame) {
+        if !w.accepts(frame.len(), true) {
+            w.control.push_front(move frame)
+            break
+        }
+        w.control_bytes -= frame.len()
+        w.write_frame(move frame)
+    }
+    if w.unsent() > 0 || !w.control.is_empty() { w.watch_progress() }
+}
+
+fn WebProxy.has_carrier(w: WebProxy) -> bool { w.carrier != 0 || w.browser != 0 }
+
+/// What the carrier has not taken yet.
+fn WebProxy.unsent(w: WebProxy) -> u64 { if w.carrier != 0 { w.carrier_bytes } else if w.client(w.browser) is .Some(i) { w.clients[i].unsent } else { 0 } }
+
+fn WebProxy.accepts(w: WebProxy, size: u64, is_control: bool) -> bool {
+    let (bytes, items) = if is_control { (MAX_CARRIER_BYTES, MAX_CARRIER_ITEMS) } else { (MAX_CARRIER_BYTES - CARRIER_BYTES_RESERVE, MAX_CARRIER_ITEMS - CARRIER_ITEMS_RESERVE) }
+    let whole = if w.carrier != 0 { size } else { size + web_socket_header(size) }
+    w.unsent() + whole <= bytes && w.carrier_items < items
+}
+
+fn WebProxy.write_frame(mut w: WebProxy, move frame: Vec<u8>) needs { std.sys.Clock } {
+    if w.carrier == 0 { return w.write_client(w.browser, web_socket_frame(SOCKET_BINARY, frame)) }
+    w.carrier_bytes += frame.len()
+    w.carrier_items += 1
+    if w.checks_for.is_some() { return w.send_to_page(PageWrite { frame: move frame, tells: true }) }
+    w.calls.push_back(.ToPage { page: w.carrier, frame: move frame })
+}
+
+fn WebProxy.written(mut w: WebProxy, page: u64, bytes: u64) needs { std.sys.Clock } {
+    if w.carrier != page { return }
+    if bytes > w.carrier_bytes || w.carrier_items == 0 { return w.protocol_error() }
+    w.carrier_bytes -= bytes
+    w.carrier_items -= 1
+    w.last_progress = now()
+    w.flush_control()
+    w.flush_streams()
+}
+
+/// Puts a stream that has something to send, and may, at the end of the line.
+fn WebProxy.mark_ready(mut w: WebProxy, stream: u32) {
+    let .Some(i) = w.streams.find(stream.to_u64()) else { return }
+    if !w.streams.values[i].is_open || w.streams.values[i].send_window == 0 || w.streams.values[i].pending.is_empty() { return }
+    if w.ready_set.insert(stream) { w.ready.push_back(stream) }
+}
+
+/// One frame of each stream in turn.
+fn WebProxy.flush_streams(mut w: WebProxy) needs { std.sys.Clock } {
+    if !w.has_carrier() || w.is_write_failed { return }
+    w.flush_control()
+    if !w.control.is_empty() { return }
+    let count: u64 = 0
+    while count < MAX_FLUSH_FRAMES && w.accepts(FRAME_HEADER_SIZE + 1, false) {
+        let .Some(stream) = w.ready.pop_front() else { break }
+        if !w.ready_set.remove(stream) { continue }
+        w.flush_stream(stream)
+        w.mark_ready(stream)
+        count += 1
+    }
+    if w.unsent() > 0 { w.watch_progress() }
+}
+
+fn WebProxy.flush_stream(mut w: WebProxy, stream: u32) needs { std.sys.Clock } {
+    let .Some(i) = w.streams.find(stream.to_u64()) else { return }
+    // 10 is the longest header of a WebSocket.
+    let room = (MAX_CARRIER_BYTES - CARRIER_BYTES_RESERVE).saturating_sub(w.unsent() + FRAME_HEADER_SIZE + 10)
+    if room == 0 { return }
+    let .Some(p) = w.streams.values[i].pending.pop_front() else { return }
+    let part = p
+    let take = std.num.min(std.num.min(w.streams.values[i].send_window, part.data.len() - part.offset), std.num.min(DATA_FRAME_SIZE, room))
+    w.write_frame(to_frame(FRAME_DATA, stream, part.data[part.offset..part.offset + take]))
+    part.offset += take
+    w.streams.values[i].pending_bytes -= take
+    w.streams.values[i].send_window -= take
+    w.pending_bytes -= take
+    if part.offset < part.data.len() { w.streams.values[i].pending.push_front(move part) }
+}

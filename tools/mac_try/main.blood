@@ -1,0 +1,546 @@
+/// Scripts of steps. A step does something and then waits for a line in the log, which has everything that `on` heard.
+namespace mac_try
+
+extern service Hands {
+    fn quiet() = "rg_hand_quiet"
+    fn key(host: u64, key: [u8], code: i32, mods: u64) = "rg_hand_key"
+    fn press(host: u64, x: f64, y: f64, up: i32, ms: i32) = "rg_hand_press"
+    fn pinch(host: u64, phase: i32, amount: f64, x: f64, y: f64) = "rg_hand_pinch"
+    fn drag(host: u64, phase: i32, what: [u8], file: i32, x: f64, y: f64) -> i32 = "rg_hand_drag"
+    fn drag_board(path: [u8]) -> i32 = "rg_hand_drag_board"
+    fn pick(title: [u8]) -> i32 = "rg_hand_pick"
+    fn read(what: i32, mut out: [u8]) -> i64 = "rg_hand_read"
+    fn tray_pick(row: i32) -> i32 = "rg_hand_tray_pick"
+    fn tray_click() = "rg_hand_tray_click"
+    fn note(id: [u8], what: i32, more: [u8]) = "rg_hand_note"
+    fn notes() = "rg_hand_notes"
+    fn open(what: [u8], file: i32) = "rg_hand_open"
+    fn sleep(on: i32) = "rg_hand_sleep"
+    fn network() = "rg_hand_network"
+    fn end(by_event: i32) = "rg_hand_end"
+    fn sight() = "rg_hand_sight"
+    fn sight_news() = "rg_hand_sight_news"
+    fn look(dark: i32) = "rg_hand_look"
+    fn resize(host: u64, w: f64, h: f64) = "rg_hand_resize"
+    fn pretend_key(host: u64) = "rg_hand_pretend_key"
+    fn web(web: u64, what: i32) -> f64 = "rg_hand_web"
+    fn colour(host: u64, x: f64, y: f64) -> i32 = "rg_hand_colour"
+    fn through(web: u64, port: i32) = "rg_hand_through"
+    fn trust(on: i32) = "rg_hand_trust"
+    fn kill(web: u64) = "rg_hand_kill"
+    fn media(key: i32, to: f64) = "rg_hand_media"
+    fn pull(host: u64, kind: i32) = "rg_hand_pull"
+    fn two() -> i32 = "rg_hand_two"
+    fn leftovers() -> i32 = "rg_hand_leftovers"
+    fn panel(host: u64, what: i32, path: [u8]) -> i32 = "rg_hand_panel"
+    fn below(host: u64) = "rg_hand_below"
+}
+
+/// Flags of NSEvent
+const CMD: u64 = 0x100000
+const SHIFT: u64 = 0x20000
+
+const NEW_GROUP: u64 = 7
+const MUTE: u64 = 8
+const BOLD: u64 = 9
+const LOG_OUT: u64 = 11
+const SHOW: u64 = 30
+
+@derive(Copy, Eq)
+enum Win { Main }
+enum Msg { News, Tick, Draft(str), Pressed, Hide, Quit }
+
+/// What a step waits for: a line that starts with `wants` and has `holds` in it. Without a name it waits 300 ms.
+struct Step { name: str = "", wants: str = "", holds: str = "" }
+
+struct State {
+    script: str
+    fd: i32 = -1
+    shown: bool = true
+    draft: str = ""
+    pressed: u64 = 0
+    muted: bool = false
+    unread: u64 = 3
+    web: u64 = 0
+    /// The page has a place in the window.
+    paged: bool = true
+    /// A menu lies over it.
+    over: bool = false
+    ask: Option<mac.Question> = .None
+    log: Vec<str> = []
+    /// How often the panel asked which rows are grey.
+    asked: u64 = 0
+    seen: u64 = 0
+    step: u64 = 0
+    now: Step = Step {}
+    since: u64 = 0
+    bad: u64 = 0
+    done: bool = false
+    /// macOS has asked the program to end, so many times.
+    ends: u64 = 0
+}
+
+fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, mac.Sys, mac.ProxySys, Hands } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("mac_try SCRIPT, see run.sh")
+            return 2
+        }
+        let s = State { script: args[0].clone() }
+        Hands.quiet()
+        s.fd = mac.open() catch { mac.NoPipe { code } => { std.sys.Stdio.eprintln("no pipe: $code"); return 1 } }
+        let icon = icon()
+        let r = ui.app.Runner.open<Win, Msg>()
+        defer r.close()
+        while turn(mut r, mut s) {
+            if s.script == "pull" { let done = read(13); if done != "none" { s.log.push(move done) } }
+            mac.set_menus(menus(s)) catch { mac.NoMenuBar { .. } => s.log.push("no menu bar") }
+            if s.script == "tray" {
+                let rows: Vec<mac.Row> = [.Item { id: SHOW, title: "Open Bloodgram", picture: icon.clone() }, .Command { what: .Quit, title: "Quit" }]
+                mac.set_tray(icon, "${s.unread}", false, rows) catch { mac.BadIcon { .. } => s.log.push("bad icon") }
+            }
+            place(s, mut r)
+            run(mut s, r.window_handle(.Main), std.sys.Clock.now())
+            if s.done { break }
+        }
+        mac.hide_tray()
+        // Only this line says that `main` has come back. `exit` of AppKit would leave it out, and then our files stay open.
+        if s.script.starts_with("quit") && s.ends > 0 { std.sys.Stdio.eprintln("ok   main comes back\n${s.step} steps, ${s.bad} bad") }
+        // Nothing of a test stays in Notification Centre, however it went. The other scripts run beside it, with the same bundle.
+        if s.script == "note" { mac.take_back_under("") catch { mac.NoBundle { .. } => s.log.push("no bundle") } }
+        if s.bad == 0 { 0 } else { 1 }
+    }
+}
+
+/// As in `app`: after a picture `next` must not sleep, and macOS goes on when the program has drawn.
+fn turn(mut r: ui.app.Runner<Win, Msg>, mut s: State) -> bool needs { ui.WindowHost, mac.Sys } {
+    let has_work = false
+    if move r.take_slot(0) is .Some(slot) {
+        has_work = slot.session.has_work()
+        r.restore_slot(0, move slot)
+    }
+    if has_work { r.wake_now() }
+    mac.go_on(has_work)
+    r.next(mut s, shell, draw, { mut s, move m, mut c => on(mut s, move m, mut c) })
+}
+
+fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(.Main, "mac_try", ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size.new(480.0, 400.0), visible: s.shown } })
+    sh.on_close(.Hide)
+    sh.on_quit(.Quit)
+    sh.fd(s.fd, .News)
+    sh.every("tick", std.time.millis(20), .Tick)
+}
+
+fn draw(win: Win, s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.text), pad: ui.Insets.all(24.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
+        v.field("draft", "Draft", s.draft, ui.FieldSpec {}) { move x => .Draft(move x) }
+        v.button("press", "Pressed ${s.pressed}", .Pressed)
+        if s.script == "page" && s.paged {
+            v.stack("page", ui.Box { h: .Fill }) { mut v =>
+                v.surface("page", 1, .Fill, .Fill)
+                if s.over {
+                    let over = v.style(ui.Style { bg: .Some(t.surface), overlay: true, radius: 8.0, pad: ui.Insets.all(12.0) })
+                    v.col("over", ui.Box { w: .Fixed { pt: 240.0 }, h: .Fixed { pt: 100.0 }, style: over }) { mut v => v.button("row", "Over the page", .Pressed) }
+                }
+            }
+        }
+    }
+}
+
+fn menus(s: State) -> Vec<mac.Menu> {
+    [
+        mac.Menu { title: "Bloodgram", role: .Program, rows: [
+            .Command { what: .About, title: "About Bloodgram" }, .Line, .Item { id: 2, title: "Settings…", key: "," }, .Line, .Services { title: "Services" }, .Line
+            .Command { what: .Hide, title: "Hide Bloodgram" }, .Command { what: .HideOthers, title: "Hide Others" }
+            .Command { what: .ShowAll, title: "Show All" }, .Line, .Command { what: .Quit, title: "Quit Bloodgram" }
+        ] }
+        mac.Menu { title: "File", rows: [.Item { id: NEW_GROUP, title: "New Group", key: "n" }, .Line, .Item { id: LOG_OUT, title: "Log Out", on: !s.draft.is_empty() }] }
+        mac.Menu { title: "Edit", role: .Edit, rows: [
+            .Command { what: .Undo, title: "Undo" }, .Command { what: .Redo, title: "Redo" }, .Line, .Command { what: .Cut, title: "Cut" }
+            .Command { what: .Copy, title: "Copy" }, .Command { what: .Paste, title: "Paste" }, .Command { what: .SelectAll, title: "Select All" }, .Line
+            .Item { id: BOLD, title: "Bold", key: "b" }
+        ] }
+        mac.Menu { title: "View", rows: [.Item { id: MUTE, title: "Mute", checked: s.muted }, .Command { what: .FullScreen, title: "Full Screen" }] }
+        mac.Menu { title: "Window", role: .Window, rows: [
+            .Command { what: .Minimize, title: "Minimize" }, .Command { what: .Zoom, title: "Zoom" }, .Command { what: .Close, title: "Close" }
+        ] }
+        mac.Menu { title: "Help", role: .Help, rows: [.Item { id: 20, title: "Bloodgram Help" }] }
+    ]
+}
+
+fn on(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) needs { mac.Sys } {
+    match move m {
+        .News => while move mac.next() is .Some(e) {
+            if e is .Menu(MUTE) { s.muted = !s.muted }
+            if e is .Menu(SHOW) { s.shown = true }
+            answer(mut s, e)
+            s.log.push(std.text.show(e))
+        }
+        .Tick => {}
+        .Draft(d) => { s.log.push("draft $d"); s.draft = move d }
+        .Pressed => { s.pressed += 1; s.log.push("pressed ${s.pressed}") }
+        .Hide => s.shown = false
+        .Quit => {
+            s.ends += 1
+            s.log.push("quit ${s.ends}")
+            // As the program does while files are on their way.
+            if s.script == "quit_held" && s.ends == 1 { return }
+            s.done = true
+            cmds.quit()
+        }
+    }
+}
+
+// ---- scripts ----
+
+fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+fn read(what: i32) -> str needs { Hands } {
+    let out = Vec.filled<u8>(4096, 0)
+    let n = Hands.read(what, mut out)
+    if n < 0 { return "none" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? "not UTF-8"
+}
+
+/// What `front` asked macOS for. `Hands` does not let it happen.
+fn fronted(host: u64, activate: bool) -> str needs { Hands, mac.Sys } {
+    let before = counts()
+    let is_there = (try mac.front(host, activate)).is_ok()
+    let after = counts()
+    "${if is_there { "" } else { "no window, " }}activated ${after.0 - before.0}, fronted ${after.1 - before.1}"
+}
+fn sight(host: u64) -> str needs { mac.Sys } {
+    "sight ${mac.is_in_sight(host) catch { mac.NoWindow { .. } => return "sight of nothing" }}"
+}
+fn counts() -> (i64, i64) needs { Hands } {
+    let n = read(7).replace("activated ", "").split(", fronted ")
+    (std.num.parse_i64(n[0]) ?? -1, std.num.parse_i64(n[1]) ?? -1)
+}
+
+fn click(host: u64, x: f64, y: f64) needs { Hands } {
+    Hands.press(host, x, y, 0, 0)
+    Hands.press(host, x, y, 1, 0)
+}
+
+const FILE: str = "/System/Library/CoreServices/SystemVersion.plist"
+
+/// The next step of the script, after doing what it says. `.None` at the end.
+fn act(mut s: State, host: u64) -> Option<Step> needs { Hands, mac.Sys, mac.ProxySys, std.sys.Env, std.sys.Stdio } {
+    let i = s.step
+    match s.script {
+        // The event of the Dock, the same without a window, as AppKit ends a program, and when the program first says no.
+        "quit" => { Hands.end(1); .Some(Step { name: "quit", wants: "never" }) }
+        "quit_appkit" => { Hands.end(0); .Some(Step { name: "quit", wants: "never" }) }
+        "quit_hidden" => match i {
+            0 => { s.shown = false; .Some(Step {}) }
+            _ => { Hands.end(1); .Some(Step { name: "quit", wants: "never" }) }
+        }
+        "quit_held" => match i {
+            0 => { Hands.end(0); .Some(Step { name: "the program goes on", wants: "quit 1" }) }
+            1 => .Some(Step {})
+            _ => { Hands.end(1); .Some(Step { name: "quit", wants: "never" }) }
+        }
+        "menu" => match i {
+            // macOS gives some rows a picture, "#", and not every version does.
+            0 => { s.log.push(read(0).replace("#", "")); .Some(Step { name: "the bar is ours", wants: "Bloodgram[About Bloodgram|-|Settings…|-|Services[" }) }
+            1 => { s.log.push("order ${std.text.join(titles(read(0)), " ")}"); .Some(Step { name: "in our order", wants: "order Bloodgram File Edit View Window Help" }) }
+            2 => { Hands.key(host, bytes("n"), 45, CMD); .Some(Step { name: "Cmd+N of File", wants: "Event.Menu { 0: 7 }" }) }
+            3 => { Hands.key(host, bytes("b"), 11, CMD); .Some(Step { name: "Cmd+B of our row in Edit", wants: "Event.Menu { 0: 9 }" }) }
+            4 => { s.log.push("pick ${Hands.pick(bytes("Log Out"))}"); .Some(Step { name: "a grey row does nothing", wants: "pick 0" }) }
+            5 => { click(host, 200.0, 40.0); .Some(Step {}) }
+            6 => { Hands.key(host, bytes("h"), 4, 0); Hands.key(host, bytes("i"), 34, 0); .Some(Step { name: "typing", wants: "draft hi" }) }
+            7 => { s.log.push("pick ${Hands.pick(bytes("Log Out"))}"); .Some(Step { name: "the row is no longer grey", wants: "pick 1" }) }
+            8 => .Some(Step { name: "and sends its message", wants: "Event.Menu { 0: 11 }" })
+            9 => { Hands.key(host, bytes("a"), 0, CMD); Hands.key(host, bytes("x"), 7, 0); .Some(Step { name: "Cmd+A of ui, then a letter", wants: "draft x" }) }
+            10 => { Hands.key(host, bytes("z"), 6, CMD); .Some(Step { name: "Cmd+Z of ui", wants: "draft hi" }) }
+            11 => { Hands.key(host, bytes("z"), 6, CMD | SHIFT); .Some(Step { name: "Cmd+Shift+Z of ui", wants: "draft x" }) }
+            12 => { s.log.push("pick ${Hands.pick(bytes("Mute"))}"); .Some(Step { name: "a row of View", wants: "Event.Menu { 0: 8 }" }) }
+            13 => .Some(Step {})
+            14 => { s.log.push("mark ${read(0).contains("Mute*")}"); .Some(Step { name: "gets its mark", wants: "mark true" }) }
+            _ => .None
+        }
+        "tray" => match i {
+            0 => .Some(Step {})
+            1 => { s.log.push(read(1)); .Some(Step { name: "icon, number and rows", wants: "3 18x18 shown Open Bloodgram#|Quit" }) }
+            2 => { s.unread = 128; .Some(Step {}) }
+            3 => { s.log.push(read(1)); .Some(Step { name: "another number", wants: "128 18x18 shown" }) }
+            4 => { s.shown = false; .Some(Step {}) }
+            5 => { s.log.push("pick ${Hands.tray_pick(0)}"); .Some(Step { name: "a row while the window is hidden", wants: "Event.Menu { 0: 30 }" }) }
+            6 => { s.log.push("shown ${s.shown}"); .Some(Step { name: "brings the window back", wants: "shown true" }) }
+            7 => { Hands.tray_click(); .Some(Step { name: "a click on the icon", wants: "Event.Tray" }) }
+            8 => { mac.hide_tray(); s.script = "gone"; s.log.push(read(1)); .Some(Step { name: "the icon goes", wants: "none" }) }
+            _ => .None
+        }
+        "system" => match i {
+            0 => { Hands.open(bytes("tg://resolve?domain=x"), 0); .Some(Step { name: "a link", wants: "Event.Link { 0: tg://resolve?domain=x }" }) }
+            1 => { Hands.open(bytes("/etc/hosts"), 1); .Some(Step { name: "open with", wants: "Event.Files { 0: [/etc/hosts] }" }) }
+            2 => { Hands.sleep(1); .Some(Step { name: "sleep", wants: "Event.Power { 0: Power.WillSleep }" }) }
+            3 => { Hands.sleep(0); .Some(Step { name: "wake", wants: "Event.Power { 0: Power.Woke }" }) }
+            4 => { Hands.look(if mac.look() is .Dark { 0 } else { 1 }); .Some(Step { name: "the other look", wants: "Event.Look { 0: " }) }
+            5 => { Hands.look(if mac.look() is .Dark { 0 } else { 1 }); .Some(Step { name: "and back", wants: "Event.Look { 0: " }) }
+            6 => { s.log.push("${other("ssh://a", ["ssh"])} ${read(6)}"); .Some(Step { name: "an address that nobody may open", wants: "false nothing" }) }
+            7 => { s.log.push("${other("redgram-nobody-has-this:1", ["redgram-nobody-has-this"])} ${read(6)}"); .Some(Step { name: "no program takes it", wants: "false nothing" }) }
+            8 => { s.log.push("${other("tel:+49 30", [])} ${read(6)}"); .Some(Step { name: "one for another program", wants: "true tel:+49%2030 in a program" }) }
+            9 => { s.log.push(proxy_script()); .Some(Step { name: "a setup file for proxies is not for this thread", wants: "ProxyScriptError.MainThread" }) }
+            10 => { s.log.push(fronted(host, false)); .Some(Step { name: "a window before the others of the program", wants: "activated 0, fronted 1" }) }
+            11 => { s.log.push(fronted(host, true)); .Some(Step { name: "the program before all others", wants: "activated 1, fronted 1" }) }
+            12 => { s.log.push(fronted(0, true)); .Some(Step { name: "no such window", wants: "no window, activated 0, fronted 0" }) }
+            // The Mac may get another network while this runs, so compare with what macOS said.
+            13 => {
+                let told: u64 = 0
+                for x in s.log { if x == "Event.Network" { told += 1 } }
+                s.log.push("network: macOS said ${told + 1}, was it ${read(8)}")
+                .Some(Step { name: "how the network is at the start is no news", wants: "network: macOS said ${told + 1}, was it ${told + 1}" })
+            }
+            14 => { Hands.network(); .Some(Step { name: "another network", wants: "Event.Network" }) }
+            15 => { mac.bounce(100); s.log.push(read(9)); .Some(Step { name: "the icon jumps", wants: "bounces 1" }) }
+            16 => .Some(Step {})
+            17 => { s.log.push(read(9)); .Some(Step { name: "and stops", wants: "bounces -1" }) }
+            18 => { s.log.push("${opens("/redgram nobody/a.redgram-nobody-has-this")}"); .Some(Step { name: "a file that no program takes", wants: "no program" }) }
+            19 => { s.log.push("${opens("/System/Library/CoreServices/SystemVersion.plist")} ${read(6)}"); .Some(Step { name: "a file for another program", wants: "opened file:///System/Library/CoreServices/SystemVersion.plist in a program" }) }
+            _ => .None
+        }
+        "sight" => match i {
+            0 => { s.log.push(sight(host)); .Some(Step { name: "a window that a person sees", wants: "sight true" }) }
+            1 => { Hands.sight(); s.shown = false; .Some(Step {}) }
+            2 => { s.log.push(sight(host)); .Some(Step { name: "macOS says that nobody sees a hidden one", wants: "sight false" }) }
+            3 => { s.log.push(sight(0)); .Some(Step { name: "no such window", wants: "sight of nothing" }) }
+            4 => { Hands.sight_news(); .Some(Step { name: "one went out of sight", wants: "Event.Sight" }) }
+            _ => .None
+        }
+        "drop" => match i {
+            0 => {
+                mac.accept_drops(host) catch { mac.NoWindow { .. } => s.log.push("no window") }
+                s.log.push("shows ${Hands.drag(host, 1, bytes(FILE), 1, 100.0, 150.0)}")
+                .Some(Step { name: "a file comes in, the pointer shows a copy", wants: "shows 1" })
+            }
+            1 => .Some(Step { name: "its place and its name", wants: "Event.DragIn { host: $host, x: 100.0, y: 150.0, what: Kinds { text: false, picture: false, files: true, forward: false }, words: Copied { text: , html: , marked: Option.None, picture: [], files: [$FILE], forward: , link:  } }" })
+            2 => { mac.answer_drag(host, false); s.log.push("shows ${Hands.drag(host, 2, [], 0, 200.0, 300.0)}"); .Some(Step { name: "refused there", wants: "shows 0" }) }
+            3 => { s.log.push("takes ${Hands.drag(host, 4, [], 0, 200.0, 300.0)}"); .Some(Step { name: "so nothing is dropped", wants: "takes 0" }) }
+            4 => { Hands.drag(host, 3, [], 0, 0.0, 0.0); .Some(Step { name: "it leaves", wants: "Event.DragOut" }) }
+            5 => { Hands.drag(host, 1, bytes(FILE), 1, 10.0, 20.0); s.log.push("takes ${Hands.drag(host, 4, [], 0, 10.0, 20.0)}"); .Some(Step { name: "a drop", wants: "Event.Drop { host: $host, x: 10.0, y: 20.0, what: Copied { text: , html: , marked: Option.None, picture: [], files: [$FILE], forward: , link:  } }" }) }
+            6 => { Hands.drag(host, 1, bytes("some words"), 0, 10.0, 20.0); Hands.drag(host, 4, [], 0, 10.0, 20.0); .Some(Step { name: "dropped text", wants: "Event.Drop { host: $host, x: 10.0, y: 20.0, what: Copied { text: some words," }) }
+            7 => { s.log.push("shows ${Hands.drag(host, 1, bytes("9"), 2, 10.0, 20.0)}"); Hands.drag(host, 4, [], 0, 10.0, 20.0); .Some(Step { name: "messages, with nothing else in the drag", wants: "Event.Drop { host: $host, x: 10.0, y: 20.0, what: Copied { text: , html: , marked: Option.None, picture: [], files: [], forward: 9, link:  } }" }) }
+            8 => { s.log.push("shows ${Hands.drag(host, 1, [], 3, 10.0, 20.0)}"); Hands.drag(host, 4, [], 0, 10.0, 20.0); .Some(Step { name: "only a JPEG, and it stays one", wants: "Event.Drop { host: $host, x: 10.0, y: 20.0, what: Copied { text: , html: , marked: Option.None, picture: [255, 216, 255," }) }
+            9 => { Hands.drag(host, 1, bytes("https://example.com/"), 4, 10.0, 20.0); .Some(Step { name: "a link with its title is known at once", wants: "Event.DragIn { host: $host, x: 10.0, y: 20.0, what: Kinds { text: true, picture: false, files: false, forward: false }, words: Copied { text: Example, html: , marked: Option.None, picture: [], files: [], forward: , link: https://example.com/ } }" }) }
+            10 => { Hands.drag(host, 4, [], 0, 10.0, 20.0); .Some(Step { name: "and dropped", wants: "Event.Drop { host: $host, x: 10.0, y: 20.0, what: Copied { text: Example, html: , marked: Option.None, picture: [], files: [], forward: , link: https://example.com/ } }" }) }
+            11 => { click(host, 60.0, 82.0); .Some(Step { name: "the button below still takes a click", wants: "pressed 1" }) }
+            12 => { s.log.push("drags ${out(host)}"); .Some(Step { name: "no held button, no drag", wants: "drags false" }) }
+            13 => { Hands.press(host, 60.0, 82.0, 0, 0); .Some(Step {}) }
+            14 => { s.log.push("drags ${out(host)}"); Hands.press(host, 300.0, 300.0, 1, 400); .Some(Step { name: "a file goes out from under a held button", wants: "drags true" }) }
+            15 => .Some(Step { name: "the end of it", wants: "Event.DragDone" })
+            16 => { s.log.push("board ${Hands.drag_board(bytes(FILE))}"); .Some(Step { name: "the file was on the board", wants: "board 1" }) }
+            17 => { s.log.push("so far ${s.pressed}"); .Some(Step { name: "the button did not count that as a click", wants: "so far 1" }) }
+            18 => { click(host, 60.0, 82.0); .Some(Step { name: "and takes the next one", wants: "pressed 2" }) }
+            _ => .None
+        }
+        "note" => match i {
+            // Only quiet ones, without sound: macOS asks nothing and shows no banner.
+            0 => { mac.ask_notes(.Quietly) catch { mac.NoBundle { .. } => s.log.push("no bundle") }; .Some(Step { name: "quiet ones, without a question", wants: "Event.Notes { 0: Allowed.Quiet }" }) }
+            1 => {
+                note(mut s, "try/5/1/", "Lunch?")
+                note(mut s, "try/5/2/", "Or dinner?")
+                note(mut s, "try/5/4/", "Replaced at once")
+                note(mut s, "try/5/4/", "Taken back at once")
+                note(mut s, "try/55/3/", "Taken back, then sent again")
+                mac.take_back(["try/5/4/", "try/55/3/"]) catch { mac.NoBundle { .. } => s.log.push("no bundle") }
+                note(mut s, "try/55/3/", "Hi")
+                .Some(Step {})
+            }
+            2 => .Some(Step {})
+            3 => { Hands.notes(); .Some(Step {}) }
+            4 => { s.log.push(read(2)); .Some(Step { name: "picture, button and field to answer in", wants: "3 there. try/5/1/ Ann: Lunch?, 1 pictures, 2 buttons, sound 0; try/5/2/ Ann: Or dinner?" }) }
+            5 => { Hands.note(bytes("try/5/1/"), 1, []); .Some(Step { name: "a click", wants: "Event.Note { id: try/5/1/, answer: Answer.Open }" }) }
+            6 => { Hands.note(bytes("try/5/1/"), 2, bytes("read")); .Some(Step { name: "the button", wants: "Event.Note { id: try/5/1/, answer: Answer.Button { 0: read } }" }) }
+            7 => { Hands.note(bytes("try/5/1/"), 3, bytes("Yes!")); .Some(Step { name: "an answer", wants: "Event.Note { id: try/5/1/, answer: Answer.Reply { 0: Yes! } }" }) }
+            8 => { mac.take_back_under("try/5/") catch { mac.NoBundle { .. } => s.log.push("no bundle") }; .Some(Step {}) }
+            9 => { Hands.notes(); .Some(Step {}) }
+            10 => { s.log.push(read(2)); .Some(Step { name: "one chat is taken back, the other stays", wants: "1 there. try/55/3/" }) }
+            11 => { mac.take_back(["try/55/3/"]) catch { mac.NoBundle { .. } => s.log.push("no bundle") }; .Some(Step {}) }
+            12 => { Hands.notes(); .Some(Step {}) }
+            13 => { s.log.push(read(2)); .Some(Step { name: "nothing is left", wants: "0 there" }) }
+            _ => .None
+        }
+        "pull" => match i {
+            0 => .Some(Step {})
+            1 => { Hands.pull(host, 0); .Some(Step { name: "a picture for each size while a person pulls", wants: "pull: moved 1, drew each 1, went on 1, over 1, asleep 0" }) }
+            2 => { Hands.pull(host, 1); .Some(Step { name: "the program goes on while the hand holds still", wants: "pull: moved 1, drew each 1, went on 1, over 1, asleep 0" }) }
+            3 => { click(host, 60.0, 82.0); .Some(Step { name: "a click counts as before", wants: "pressed 1" }) }
+            _ => .None
+        }
+        "pinch" => match i {
+            0 => { Hands.pinch(host, 1, 0.25, 100.0, 150.0); .Some(Step { name: "a pinch with its place", wants: "Event.Pinch { host: $host, x: 100.0, y: 150.0, phase: Phase.Begin, by: 0.25 }" }) }
+            1 => { Hands.pinch(host, 2, -0.5, 100.0, 150.0); .Some(Step { name: "smaller", wants: "Event.Pinch { host: $host, x: 100.0, y: 150.0, phase: Phase.Change, by: -0.5 }" }) }
+            2 => { Hands.pinch(host, 3, 0.0, 100.0, 150.0); .Some(Step { name: "its end", wants: "Event.Pinch { host: $host, x: 100.0, y: 150.0, phase: Phase.End" }) }
+            _ => .None
+        }
+        "page" => page(mut s, host, i)
+        "locked" => locked(mut s, i)
+        "media" => match i {
+            0 => {
+                // It pauses: one that plays would take the keys from what the person listens to.
+                mac.show_playing(mac.Playing { title: "Song", artist: "Ann", at: 12.5, length: 200.0, paused: true, next: true, picture: icon() })
+                s.log.push(read(3))
+                .Some(Step { name: "what plays", wants: "Song by Ann, 12.5 of 200, rate 0, picture 36, keys 111110111" })
+            }
+            1 => { for key in 0..8 { Hands.media(key.to_i32(), 0.0) }; .Some(Step { name: "the first key", wants: "Event.Media { 0: Media.Play }" }) }
+            2 => .Some(Step { name: "its other half", wants: "Event.Media { 0: Media.Pause }" })
+            3 => .Some(Step { name: "one key for both", wants: "Event.Media { 0: Media.Toggle }" })
+            4 => .Some(Step { name: "stop", wants: "Event.Media { 0: Media.Stop }" })
+            5 => .Some(Step { name: "next", wants: "Event.Media { 0: Media.Next }" })
+            6 => .Some(Step { name: "ahead", wants: "Event.Media { 0: Media.Ahead }" })
+            7 => .Some(Step { name: "back", wants: "Event.Media { 0: Media.Back }" })
+            8 => { Hands.media(8, 61.5); .Some(Step { name: "to a place", wants: "Event.Media { 0: Media.Seek { 0: 61.5 } }" }) }
+            9 => { mac.show_playing(mac.Playing { title: "Live", paused: true, previous: true }); s.log.push(read(3)); .Some(Step { name: "no length, no next one", wants: "Live by , 0 of 0, rate 0, picture 0, keys 111101110" }) }
+            10 => { mac.stop_playing(); s.log.push(read(3)); .Some(Step { name: "nothing plays", wants: "nothing, keys 000000000" }) }
+            _ => .None
+        }
+        "person" => match i {
+            0 => { s.log.push(std.text.show(mac.unlock_ways())); .Some(Step { name: "how the person can prove it", wants: "UnlockWays { any: true" }) }
+            1 => { unlock(mut s); .Some(Step { name: "a finger", wants: "Event.Unlock { 0: Unlock.Yes }" }) }
+            2 => { s.log.push(read(5)); .Some(Step { name: "and why", wants: "unlock it" }) }
+            3 => { unlock(mut s); .Some(Step { name: "a wrong one, again and again", wants: "Event.Unlock { 0: Unlock.TooManyTries }" }) }
+            4 => { unlock(mut s); .Some(Step { name: "no", wants: "Event.Unlock { 0: Unlock.No }" }) }
+            5 => { s.log.push("camera ${std.text.show(mac.device_allowed(.Camera))}"); .Some(Step { name: "the camera is allowed", wants: "camera Option.Some { value: true }" }) }
+            6 => { mac.ask_device(.Camera) catch { mac.NoReason { .. } => s.log.push("no reason") }; .Some(Step { name: "asked again, the same", wants: "Event.Device { device: Device.Camera, allowed: true }" }) }
+            7 => { mac.ask_device(.Microphone) catch { mac.NoReason { .. } => s.log.push("no reason") }; .Some(Step { name: "the bundle has no reason for the microphone", wants: "no reason" }) }
+            8 => { mac.stay_awake(.Mac, "try music"); .Some(Step {}) }
+            9 => { s.log.push(read(4)); .Some(Step { name: "awake for music", wants: "PreventUserIdleSystemSleep try music" }) }
+            10 => { mac.stay_awake(.Screen, "try call"); .Some(Step {}) }
+            11 => { s.log.push(read(4)); .Some(Step { name: "then for a call only", wants: "PreventUserIdleDisplaySleep try call" }) }
+            12 => { mac.stay_awake(.No); .Some(Step {}) }
+            13 => { s.log.push(read(4)); .Some(Step { name: "it may sleep again", wants: "nothing" }) }
+            _ => .None
+        }
+        "choose" => match i {
+            0 => { s.log.push("${choose(host)} ${choose(host)} ${choose(0)}"); .Some(Step { name: "a panel for programs, and only one", wants: "true false false" }) }
+            1 => .Some(Step {})
+            2 => { s.log.push(below(host)); .Some(Step { name: "what stands in it", wants: "Choose for this. / Show:|Known|Always" }) }
+            // The usual program for this kind, one that knows only numbers, a folder, and a file.
+            3 => { s.log.push(rows(host)); .Some(Step { name: "only known programs, and folders on the way", wants: "1010" }) }
+            4 => { s.asked = asked(); s.log.push("${s.asked > 0}"); .Some(Step { name: "the panel asks which rows are grey", wants: "true" }) }
+            5 => { let _ = Hands.panel(host, 1, []); s.log.push(rows(host)); .Some(Step { name: "all programs", wants: "1110" }) }
+            // It does so in its own time.
+            6 | 7 | 8 | 9 => .Some(Step {})
+            10 => { s.log.push("again ${asked() > s.asked}"); .Some(Step { name: "it asks again after that", wants: "again true" }) }
+            11 => { let _ = Hands.panel(host, 2, bytes(OTHER)); s.log.push(below(host)); .Some(Step { name: "nobody knows if this one can", wants: "Choose for this. / Show:|All|Always|!|Unsure" }) }
+            12 => { let _ = Hands.panel(host, 2, bytes(usual())); s.log.push(below(host)); .Some(Step { name: "this one can", wants: "Choose for this. / Show:|All|Always|Can" }) }
+            13 => { let _ = Hands.panel(host, 3, []); s.log.push(below(host)); .Some(Step { name: "always", wants: "Choose for this. / Show:|All|Always*|Can" }) }
+            14 => {
+                let _ = Hands.panel(host, 4, [])
+                .Some(Step { name: "Open", wants: "Event.Program { file: $PLIST, program: ${usual()}, always: true }" })
+            }
+            15 => { s.log.push(chosen()); .Some(Step { name: "the file opens there, from now on always", wants: "${usual()}, usual ${usual()} for com.apple." }) }
+            16 => { s.log.push("${choose(host)}"); .Some(Step { name: "another one", wants: "true" }) }
+            17 => .Some(Step {})
+            18 => { let _ = Hands.panel(host, 5, []); .Some(Step {}) }
+            19 => {
+                let n: u64 = 0
+                for x in s.log { if x.starts_with("Event.Program") { n += 1 } }
+                s.log.push("$n, ${below(host)}")
+                .Some(Step { name: "no is no", wants: "1, no panel" })
+            }
+            _ => .None
+        }
+        "save" => match i {
+            0 => { s.log.push("${saves(host)} ${saves(host)} ${saves(0)}"); .Some(Step { name: "a panel for a file, and only one", wants: "true false false" }) }
+            1 => .Some(Step {})
+            2 => { s.log.push(if Hands.panel(host, 6, []) == 0 { "no panel" } else { read(6) }); .Some(Step { name: "name and folder", wants: "a b.txt in /Users/Shared" }) }
+            3 => { let _ = Hands.panel(host, 4, []); .Some(Step { name: "Save", wants: "Event.SavePlace { path: /Users/Shared/a b.txt }" }) }
+            4 => { s.log.push("${saves(host)}"); .Some(Step { name: "another one", wants: "true" }) }
+            5 => .Some(Step {})
+            6 => { let _ = Hands.panel(host, 5, []); .Some(Step { name: "no is no", wants: "Event.SavePlace { path:  }" }) }
+            _ => .None
+        }
+        "opened" => if i == 0 { .Some(Step { name: "the file that started the program", wants: "Event.Files { 0: [" }) } else { .None }
+        _ => .None
+    }
+}
+
+fn note(mut s: State, id: str, text: str) needs { mac.Sys } {
+    let picture = std.enc.base64_decode_vec(std.bytes.of_str(ICON), .Standard) catch { std.Malformed { .. } => [] }
+    let n = mac.Note { id: id.clone(), group: "try", title: "Ann", body: text.clone(), picture, reply: "Reply", buttons: [mac.Button { id: "read", title: "Mark as Read" }] }
+    mac.notify(n) catch { mac.NoBundle { .. } => s.log.push("no bundle") }
+}
+
+fn other(url: str, allowed: [str]) -> bool needs { mac.Sys } { provide { mac.Others.Live } { mac.open_other(url, allowed) } }
+
+fn opens(path: str) -> str needs { mac.Sys } { provide { mac.Others.Live } { match try mac.open_file(path) { .Ok(_) => "opened", .Err(_) => "no program" } } }
+
+const PLIST: str = "/System/Library/CoreServices/SystemVersion.plist"
+/// It opens no files.
+const OTHER: str = "/System/Applications/Calculator.app"
+fn choose(host: u64) -> bool needs { mac.Sys } { (try mac.choose_program(host, PLIST, mac.ChooserWords { ask: "Choose for this.", show: "Show:", known: "Known", all: "All", always: "Always", can: "Can", unsure: "Unsure" })).is_ok() }
+fn saves(host: u64) -> bool needs { mac.Sys } { (try mac.save_file(host, "/Users/Shared", "a b.txt")).is_ok() }
+fn usual() -> str needs { mac.Sys } { provide { mac.Others.Live } { match mac.programs_for(PLIST).usual { .Some(x) => x.path.clone(), .None => "" } } }
+fn rows(host: u64) -> str needs { Hands, mac.Sys } { if Hands.panel(host, 0, bytes("${usual()}|$OTHER|/Applications|$PLIST")) == 0 { "no panel" } else { read(6) } }
+fn below(host: u64) -> str needs { Hands } {
+    Hands.below(host)
+    read(12)
+}
+fn asked() -> u64 needs { Hands } { std.num.parse_u64(read(11).replace("asked ", "")) catch { std.Malformed { .. } | std.Overflow { .. } => 0 } }
+fn chosen() -> str needs { Hands, mac.Sys } { provide { mac.Others.Live } {
+    if (try mac.open_with(PLIST, usual())).is_err() { return "no program" }
+    mac.make_usual(PLIST, usual())
+    read(10)
+} }
+
+fn proxy_script() -> str needs { mac.ProxySys } { match try mac.ask_proxy_script("http://127.0.0.1:1", "//1.2.3.4:443", 1000) { .Ok(_) => "asked", .Err(e) => std.text.show(e) } }
+
+fn unlock(mut s: State) needs { mac.Sys } { mac.ask_unlock("unlock it") catch { mac.NoReason { .. } => s.log.push("no reason") } }
+
+fn out(host: u64) -> bool needs { mac.Sys } { (try mac.drag(host, mac.Copied { files: [FILE] })).is_ok() }
+
+/// The names of the menus in the bar.
+fn titles(bar: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let from: u64 = 0
+    for i in 0..bar.len() {
+        let c = bar.byte(i)
+        if c == '[' { if depth == 0 { out.push(bar[from..i].clone()) }; depth += 1 }
+        if c == ']' { depth -= 1 }
+        if c == '|' && depth == 0 { from = i + 1 }
+    }
+    out
+}
+
+fn run(mut s: State, host: u64, now: u64) needs { Hands, mac.Sys, mac.ProxySys, std.sys.Env, std.sys.Stdio } {
+    let met = if s.now.name.is_empty() { s.step == 0 || now - s.since > 300_000_000 } else {
+        let found = false
+        while !found && s.seen < s.log.len() { found = s.log[s.seen].starts_with(s.now.wants) && s.log[s.seen].contains(s.now.holds); s.seen += 1 }
+        found
+    }
+    // A step has 4 seconds. Two of `locked` once failed on a busy Mac (load 34), and none in three runs after it: try again before you search.
+    if !met && now - s.since < 4_000_000_000 { return }
+    if !s.now.name.is_empty() {
+        std.sys.Stdio.eprintln("${if met { "ok  " } else { "FAIL" }} ${s.now.name}")
+        if !met {
+            s.bad += 1
+            std.sys.Stdio.eprintln("     wanted: ${s.now.wants} ${s.now.holds}")
+            for l in s.log { std.sys.Stdio.eprintln("     log: $l") }
+        }
+    }
+    // After four of them the rest would only wait.
+    let next: Option<Step> = if s.bad < 4 { act(mut s, host) } else { .None }
+    match move next {
+        .Some(next) => {
+            s.now = move next
+            s.since = now
+            s.step += 1
+        }
+        .None => {
+            std.sys.Stdio.eprintln("${s.step} steps, ${s.bad} bad")
+            s.done = true
+        }
+    }
+}
+
+fn icon() -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(ICON), .Standard) catch { std.Malformed { .. } => [] } }
+
+/// A speech bubble, 36 x 36, PNG.
+const ICON: str = "iVBORw0KGgoAAAANSUhEUgAAACQAAAAkCAYAAADhAJiYAAAAhUlEQVR4nO3TWQrAMAwD0dz/0skNWkceGUMsyGeH122tmW/757RAlOFUiAVGYRAUjUmhXBgJ5cZcoaowYRQRw0D0+0/38I/RDVIndR1PJ9V2YeT+gAb0HKj8t5fuAgLxd+JqRi6+QSG9aOQrRDSkGHFCa4WpQklrhXGhkLXCELCStUC8twPfM1nDywicAwAAAABJRU5ErkJggg=="

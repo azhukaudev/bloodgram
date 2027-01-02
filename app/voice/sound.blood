@@ -1,0 +1,86 @@
+/// What happens to the samples of the microphone before they are packed: `media_audio_capture.cpp`. All of it is for 48000 in a second.
+namespace voice
+
+/// `kDefaultFrequency`
+pub const RATE: u64 = 48_000
+/// `kStartRampSamples`, `kStartFilterSamples`, `kStartBlendSamples`
+const RAMP: u64 = 960
+const FILTER: u64 = 12_000
+const BLEND: u64 = 960
+
+/// `StartCorrection`: a microphone that has just been opened begins with a bang and a hum. The first quarter of a second goes through
+/// a filter that holds back what is below 60 hertz, and grows from silence.
+struct Start { at: u64 = 0, is_primed: bool = false, input1: f64 = 0.0, input2: f64 = 0.0, output1: f64 = 0.0, output2: f64 = 0.0 }
+
+/// `CorrectStart`, for the samples that follow those of the last call.
+fn Start.correct(mut s: Start, mut samples: Vec<i16>) {
+    let from = s.at
+    s.at += samples.len()
+    if from >= FILTER + BLEND { return }
+    let w = 2.0 * std.f64.PI * 60.0 / RATE.to_f64()
+    let cosine = std.f64.cos(w)
+    // `kStartHighPassQ` is one through the root of two.
+    let alpha = std.f64.sin(w) / (2.0 * (1.0 / std.f64.sqrt(2.0)))
+    let a0 = 1.0 + alpha
+    let (b0, a1, a2) = ((1.0 + cosine) / (2.0 * a0), -2.0 * cosine / a0, (1.0 - alpha) / a0)
+    for i in 0..std.num.min(samples.len(), FILTER + BLEND - from) {
+        let input = samples[i].to_f64()
+        if !s.is_primed {
+            if samples[i] == 0 { continue }
+            s.is_primed = true
+            s.input1 = input
+            s.input2 = input
+        }
+        let output = b0 * (input - 2.0 * s.input1 + s.input2) - a1 * s.output1 - a2 * s.output2
+        s.input2 = s.input1
+        s.input1 = input
+        s.output2 = s.output1
+        s.output1 = output
+        let at = from + i
+        let gain = std.num.min(at, RAMP).to_f64() / RAMP.to_f64()
+        let blend = (if at > FILTER { at - FILTER } else { 0 }).to_f64() / BLEND.to_f64()
+        samples[i] = std.num.clamp(std.f64.round(gain * (output + blend * (input - output))), -32768.0, 32767.0).to_i16()
+    }
+}
+
+/// How loud a sample is, from 0 to 32768.
+fn loud(x: i16) -> u32 { x.to_i32().abs().to_u32() }
+
+/// `kWaveformSamplesCount`: the bars of a voice message.
+const BARS: u64 = 100
+/// The loudest sample of so many is one value.
+const EACH: u64 = 480
+/// Of all values together the bars are made.
+struct Peaks { values: Vec<u8> = [], top: u32 = 0, count: u64 = 0 }
+fn Peaks.add(mut p: Peaks, samples: [i16]) {
+    for x in samples {
+        p.top = std.num.max(p.top, loud(x))
+        p.count += 1
+        if p.count == EACH {
+            p.values.push((p.top / 256).to_u8())
+            p.top = 0
+            p.count = 0
+        }
+    }
+}
+/// `CollectWaveform`: 0 to 31 for each bar, or nothing for a sound of less than a second.
+fn Peaks.bars(p: Peaks) -> Vec<u8> {
+    let count = p.values.len()
+    if count < BARS { return [] }
+    let tops: Vec<u32> = []
+    let (top, sum) = (0u32, 0u64)
+    for x in p.values {
+        top = std.num.max(top, x.to_u32() * 256)
+        sum += BARS
+        if sum >= count {
+            sum -= count
+            tops.push(top)
+            top = 0
+        }
+    }
+    let whole: u64 = 0
+    for x in tops { whole += x.to_u64() }
+    // What is far louder than the rest does not make the rest small.
+    let most = std.num.max((whole.to_f64() * 1.8 / tops.len().to_f64()).to_u32(), 2500)
+    [std.num.min(std.num.min(x, most) * 31 / most, 31).to_u8() for x in tops]
+}

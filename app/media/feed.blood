@@ -1,0 +1,87 @@
+/// The thread that gives FFmpeg the bytes of a file which is still loading. FFmpeg waits inside of a read, so it cannot
+/// be the thread that reads, and the main thread would be too slow: FFmpeg asks for four kilobytes at a time.
+namespace media
+
+/// What this thread hears.
+enum Need {
+    /// FFmpeg reads from this one now.
+    Source(native.media.Source)
+    /// Of the source `run`, that is, the `run`th one. Older ones wait for nothing.
+    Bytes { run: u64, offset: u64, amount: u64 }
+    /// The start of the file is understood.
+    Header
+    Came { offset: u64, bytes: Vec<u8> }
+    Kept { entry: u64, bytes: Vec<u8>, sizes: Vec<u64> }
+    Failed
+}
+
+/// Where FFmpeg calls. It holds no services there, so it only passes the wish on.
+linear struct Hatch { need: std.sync.Sink<Need>, run: u64 }
+
+fn want(token: u64, offset: i64, amount: i32) {
+    let h = std.hot.box_take<Hatch>(token)
+    let _ = h.need.try_send(.Bytes { run: h.run, offset: offset.to_u64(), amount: amount.to_u64() })
+    std.hot.box_put(token, move h)
+}
+fn Hatch.release(move h: Hatch) {
+    let Hatch { need, .. } = move h
+    std.sync.Sink.release(move need)
+}
+
+/// What the feeding thread works with. `size` is 0 if the file is in memory, and then it only waits for the end.
+linear struct Feeder { needs: std.sync.Receiver<Need>, back: std.sync.Sink<Event>, bell: u64, size: u64, has_cache: bool, speaker: Speaker, id: u64 }
+
+fn feed(move f: Feeder) needs { native.media.Sys, native.audio.Sys, mtp.MainThread } {
+    if f.size == 0 { while (try f.needs.recv()).is_ok() {} } else { f.run() }
+    f.speaker.leave(f.id)
+    f.tell(.Gone)
+    Feeder.release(move f)
+}
+fn Feeder.release(move f: Feeder) {
+    let Feeder { needs, back, speaker, .. } = move f
+    std.sync.Receiver.release(move needs)
+    std.sync.Sink.release(move back)
+    Speaker.release(move speaker)
+}
+
+fn Feeder.run(f: Feeder) needs { native.media.Sys, mtp.MainThread } {
+    let r = parts.video.Reader.new(f.size, f.has_cache)
+    let source: Option<native.media.Source> = .None
+    let run: u64 = 0
+    let waits: Option<(u64, u64)> = .None
+    let out = std.bytes.Bytes.new()
+    let is_told = false
+    loop {
+        for w in move r.take_wishes() { f.tell(.Wish(move w)) }
+        let x = f.needs.recv() catch { std.sync.ChannelClosed => break }
+        match move x {
+            .Source(s) => {
+                source = .Some(s)
+                run += 1
+                waits = .None
+            },
+            .Bytes { run: of, offset, amount } => if of == run { waits = .Some((offset, amount)) },
+            .Header => r.header_done(),
+            .Came { offset, bytes } => r.came(offset, move bytes),
+            .Kept { entry, bytes, sizes } => r.cached(entry, bytes, sizes),
+            .Failed => r.load_failed(),
+        }
+        let .Some(s) = source else { continue }
+        if waits is .Some((offset, amount)) {
+            out.clear()
+            if r.fill(offset, amount, mut out) is .Done {
+                waits = .None
+                let _ = s.give(out.view_of())
+            }
+        }
+        if r.trouble is .Some(t) {
+            // First, so that `Told.Broken` comes behind it.
+            if !is_told { f.tell(.Trouble(t)) }
+            is_told = true
+            s.stop()
+        }
+    }
+    r.finish()
+    for w in move r.take_wishes() { f.tell(.Wish(move w)) }
+}
+fn Feeder.tell(f: Feeder, move e: Event) needs { mtp.MainThread } { if f.back.try_send(move e).is_ok() { mtp.MainThread.notify(f.bell) } }

@@ -1,0 +1,211 @@
+/// A folder that somebody shares by a link: which of its chats to join (`api/api_chat_filters.cpp`). The same box offers chats
+/// that came into a shared folder since.
+namespace folders
+
+struct Offer {
+    at: app.At
+    /// Of the link. Empty: these are the new chats of a folder that is here.
+    slug: str
+    /// 0: it is not here yet.
+    folder: i32 = 0
+    title: parts.text.Rich = parts.text.plain("")
+    /// Nothing moves in the title.
+    is_still: bool = false
+    /// Chats to join, those we are in, and those that nobody can open any more.
+    fresh: Vec<data.PeerId> = []
+    there: Vec<data.PeerId> = []
+    lost: Vec<data.PeerId> = []
+    chosen: Vec<data.PeerId> = []
+    /// The server is asked: what is behind the link, or to let us in.
+    ticket: u64 = 0
+    /// The person sees it.
+    is_open: bool = false
+    // From `settle`
+    rows: Picks = Picks {}
+    tabs: Vec<Near> = []
+    /// What the button says, if the title has emoji that `ui.kit.button` cannot draw.
+    word: Option<Near> = .None
+}
+/// A folder beside the shared one, or that one itself.
+struct Near { id: i32, title: parts.text.Rich, host: u64, name: parts.text.Short }
+
+pub enum OfferMsg {
+    /// Somebody pressed the link.
+    Link { slug: str }
+    /// The bar above the list of this folder is pressed, or closed.
+    News(i32)
+    Hide(i32)
+    Pressed(data.PeerId)
+    /// All, or none if all of them are chosen.
+    All
+    /// In a window of its own, to look before one joins.
+    Apart(data.PeerId)
+    Scrolled { by: f32 }
+    Join
+    Closed
+}
+
+fn State.on_offer(mut s: State, mut d: data.Store, m: OfferMsg, mut out: app.Out) {
+    if m is .Link { slug } {
+        // `_checkFilterInviteRequestId`: the last link counts. What we join goes on.
+        if s.offer is .Some(old) && !old.is_open { out.cancel(old.ticket) }
+        let ticket = out.ask(tl.rpc.chatlists.CheckChatlistInvite { slug: tl.Str.of(slug) }) { f => .Folders(.Offered(f)) }
+        s.offer = .Some(Offer { at: out.at, slug: slug.clone(), ticket })
+        return
+    }
+    if m is .Hide(id) { return d.hide_folder_news(id, false, mut out) }
+    // `ProcessFilterUpdate`
+    if m is .News(id) {
+        let peers = d.folder_news(id)
+        if peers.is_empty() || d.folder(id).is_none() { return }
+        if s.offer is .Some(old) && !old.is_open { out.cancel(old.ticket) }
+        let o = Offer { at: out.at, slug: "", folder: id }
+        o.put(d, peers, [])
+        o.open(d, mut out)
+        s.offer = .Some(move o)
+        return
+    }
+    let .Some(was) = move std.mem.replace(mut s.offer, .None) else { return }
+    let o = move was
+    if o.at == out.at && o.is_open { match m {
+        .Pressed(peer) => if o.chosen.contains(peer) { o.chosen.retain({ q => q != peer }) } else if o.fresh.contains(peer) { o.chosen.push(peer) },
+        .All => o.chosen = if o.chosen.len() == o.fresh.len() { [] } else { o.fresh.clone() },
+        .Apart(peer) => out.effects.push(.Open { account: out.at.account, peer, spot: app.Spot {} }),
+        .Scrolled { by } => o.rows.scroll = std.num.max(o.rows.scroll + by, 0.0),
+        .Join => {
+            if o.fresh.is_empty() && o.lost.is_empty() { return give_keys_back(d, o.folder, mut out) }
+            o.join(d, mut out)
+        },
+        .Closed => return give_keys_back(d, o.folder, mut out),
+        .Link { .. } | .News(_) | .Hide(_) => {},
+    } }
+    s.offer = .Some(move o)
+}
+/// `ImportInvite`
+fn Offer.join(mut o: Offer, d: data.Store, mut out: app.Out) {
+    if o.ticket != 0 || o.chosen.is_empty() { return }
+    // As they stand in the list.
+    let peers = [d.input(q) for q in o.fresh if o.chosen.contains(q)]
+    let count = peers.len()
+    // Not of this window: the account joins also when it is gone.
+    let at = out.at
+    out.at = at.of_account()
+    let folder = o.folder
+    o.ticket = if o.slug.is_empty() { out.try_ask(tl.rpc.chatlists.JoinChatlistUpdates { chatlist: tl.InputChatlist { filter_id: folder }, peers }) { f => .Folders(.Joined { f, count, news: folder }) } }
+        else { out.try_ask(tl.rpc.chatlists.JoinChatlistInvite { slug: tl.Str.of(o.slug), peers }) { f => .Folders(.Joined { f, count, news: 0 }) } }
+    out.at = at
+}
+
+/// `CheckFilterInvite`
+fn State.offered(mut s: State, mut d: data.Store, p: lng.Pack, ticket: u64, move x: Result<tl.chatlists.ChatlistInvite, net.Error>, mut out: app.Out) {
+    if !(s.offer is .Some(o) && o.ticket == ticket) { return }
+    let .Some(was) = move std.mem.replace(mut s.offer, .None) else { return }
+    let o = move was
+    o.ticket = 0
+    match move x {
+        .Ok(.ChatlistInvite(x)) => {
+            d.add_people(x.users, x.chats)
+            o.title = parts.text.received(x.title.text.shown(), x.title.entities)
+            o.is_still = x.is_title_noanimate()
+            o.put(d, [data.PeerId.of(q) for q in x.peers], [])
+        },
+        .Ok(.ChatlistInviteAlready(x)) => {
+            d.add_people(x.users, x.chats)
+            o.folder = x.filter_id
+            o.put(d, [data.PeerId.of(q) for q in x.missing_peers], [data.PeerId.of(q) for q in x.already_peers])
+            // It came on another device, and we have not heard of it.
+            if d.folder(o.folder).is_none() { o.ticket = out.ask(tl.rpc.messages.GetDialogFilters {}) { f => .Folders(.Listed(f)) } }
+        },
+        .Err(e) => return if e.code == 400 { out.note(lng.group_invite_bad_link.now(p)) },
+    }
+    if o.folder == 0 && o.fresh.is_empty() && o.lost.is_empty() { return out.note(lng.group_invite_bad_link.now(p)) }
+    if o.ticket == 0 { o.open(d, mut out) }
+    s.offer = .Some(move o)
+}
+fn State.listed(mut s: State, mut d: data.Store, p: lng.Pack, ticket: u64, move x: Result<tl.messages.DialogFilters, net.Error>, mut out: app.Out) {
+    if move x.ok() is .Some(x) { d.know_folders(x) }
+    if !(s.offer is .Some(o) && o.ticket == ticket) { return }
+    let .Some(was) = move std.mem.replace(mut s.offer, .None) else { return }
+    let o = move was
+    o.ticket = 0
+    if d.folder(o.folder).is_none() { return out.note(lng.group_invite_bad_link.now(p)) }
+    o.open(d, mut out)
+    s.offer = .Some(move o)
+}
+/// `ToggleChatsController::prepare`
+fn Offer.put(mut o: Offer, d: data.Store, fresh: Vec<data.PeerId>, there: Vec<data.PeerId>) {
+    for q in fresh { if d.about(q).is_forbidden { if !o.lost.contains(q) { o.lost.push(q) } } else if !o.fresh.contains(q) { o.fresh.push(q) } }
+    for q in there { if !o.fresh.contains(q) && !o.lost.contains(q) && !o.there.contains(q) { o.there.push(q) } }
+    o.chosen = o.fresh.clone()
+}
+fn Offer.open(mut o: Offer, d: data.Store, mut out: app.Out) {
+    if o.folder != 0 { if d.folder(o.folder) is .Some(f) {
+        o.title = f.title.clone()
+        o.is_still = f.is_still
+    } }
+    o.is_open = true
+    // The answer can come while the person types: Enter must not join.
+    out.focus(out.at.win(), offer_panel().child("buttons").child(if o.is_whole() { "ok" } else { "cancel" }))
+}
+/// `fullyAdded`
+fn Offer.is_whole(o: Offer) -> bool { o.fresh.is_empty() && o.lost.is_empty() }
+
+fn State.joined(mut s: State, mut d: data.Store, p: lng.Pack, ticket: u64, count: u64, news: i32, move x: Result<tl.Updates, net.Error>, mut out: app.Out) {
+    let o: Option<Offer> = .None
+    if s.offer is .Some(now) && now.ticket == ticket { o = move std.mem.replace(mut s.offer, .None) }
+    if o is .Some(o) { out.at = o.at }
+    match move x {
+        .Ok(u) => {
+            d.apply(u, mut out)
+            if news != 0 { d.hide_folder_news(news, true, mut out) }
+            let .Some(o) = o else { return }
+            out.note(joined_note(o.title.text, o.folder == 0, count, p))
+            give_keys_back(d, o.folder, mut out)
+        },
+        .Err(e) => {
+            let .Some(was) = move o else { return }
+            let o = move was
+            o.ticket = 0
+            s.offer = .Some(move o)
+            out.note(why_not(d, p, e))
+        },
+    }
+}
+/// `ShowImportToast`
+fn joined_note(folder: str, is_new: bool, count: u64, p: lng.Pack) -> str {
+    let n = lng.Count.of(count.to_i64())
+    let (head, tail) = if is_new { (lng.FiltersAddedTitle { folder: folder.clone() }.now(p), lng.FiltersAddedAlso { count: n }.now(p)) }
+        else { (lng.FiltersUpdatedTitle { folder: folder.clone() }.now(p), lng.FiltersUpdatedAlso { count: n }.now(p)) }
+    "$head\n$tail"
+}
+/// `ShowImportError`, `ShowSaveError`
+fn why_not(d: data.Store, p: lng.Pack, e: net.Error) -> str {
+    match e.what {
+        "CHANNELS_TOO_MUCH" => no_more_chats(d, p),
+        "FILTER_INCLUDE_TOO_MUCH" => more_with(d, lng.FilterChatsLimit1 { count: lng.Count.of(d.folder_chats_limit().to_i64()) }.now(p), lng.FilterChatsLimit2 { count: lng.Count.of(d.folder_chats_limit_for(true).to_i64()) }.now(p)),
+        "CHATLISTS_TOO_MUCH" => no_more_shared(d, p),
+        "INVITES_TOO_MUCH" => no_more_links(d, p),
+        "USER_CHANNELS_TOO_MUCH" => lng.filters_link_group_admin_error.now(p).to_owned(),
+        "INVITE_SLUG_EXPIRED" => lng.group_invite_bad_link.now(p).to_owned(),
+        what => if intro.is_flood(e) { lng.flood_error.now(p).to_owned() } else { what.clone() },
+    }
+}
+/// A limit, and that Premium has a higher one.
+fn more_with(d: data.Store, now: str, then: str) -> str { (if d.about(d.me).is_premium { now.clone() } else { "$now $then" }).replace("**", "") }
+/// `ChannelsLimitBox`
+fn no_more_chats(d: data.Store, p: lng.Pack) -> str {
+    let (few, many) = (d.config.int("channels_limit_default", 500), d.config.int("channels_limit_premium", 1000))
+    let is_premium = d.about(d.me).is_premium
+    let now = lng.ChannelsLimit1 { count: lng.Count.of(if is_premium { many } else { few }) }.now(p)
+    "$now ${if is_premium { lng.channels_limit2_final.now(p).to_owned() } else { lng.ChannelsLimit2 { count: lng.Count.of(many) }.now(p) }}".replace("**", "")
+}
+/// `ShareableFiltersLimitBox`
+fn no_more_shared(d: data.Store, p: lng.Pack) -> str {
+    let (few, many) = (d.config.int("chatlists_joined_limit_default", 2), d.config.int("chatlists_joined_limit_premium", 20))
+    more_with(d, lng.FilterSharedLimit1 { count: lng.Count.of(if d.about(d.me).is_premium { many } else { few }) }.now(p), lng.FilterSharedLimit2 { count: lng.Count.of(many) }.now(p))
+}
+/// `FilterLinksLimitBox`
+fn no_more_links(d: data.Store, p: lng.Pack) -> str {
+    let (few, many) = (d.config.int("chatlist_invites_limit_default", 3), d.config.int("chatlist_invites_limit_premium", 20))
+    more_with(d, lng.FilterLinksLimit1 { count: lng.Count.of(if d.about(d.me).is_premium { many } else { few }) }.now(p), lng.FilterLinksLimit2 { count: lng.Count.of(many) }.now(p))
+}

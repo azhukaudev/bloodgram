@@ -1,0 +1,581 @@
+namespace proxies
+
+fn list(out: app.Out) -> Vec<str> { [x.host.clone() for x in out.values.get(PROXIES, 0).list] }
+/// The page is open and has these, all with the port 1080.
+fn opened(hosts: [str], use: Use = .System, chosen: str = "") -> (State, app.Out) {
+    let out = app.Out {}
+    out.values.set(PROXIES, 0, Settings { list: [one(h) for h in hosts], use, chosen: if chosen.is_empty() { .None } else { .Some(one(chosen)) } }, 0)
+    let s = State {}
+    s.on(.Opened, mut out)
+    (move s, move out)
+}
+fn State.id(s: State, host: str) -> u64 {
+    if s.page is .Some(p) { for r in p.rows { if r.proxy.host == host { return r.id } } }
+    0
+}
+fn State.pick(mut s: State, host: str, x: Deed, mut out: app.Out) {
+    let id = s.id(host)
+    s.on(.Menu(id), mut out)
+    let i: Option<u64> = .None
+    if s.page is .Some(p) { if p.menu is .Some(m) { i = m.all.find_index({ y => y == x }) } }
+    s.on(if i is .Some(n) { .Picked(n) } else if s.has_menu() { .Closed } else { .Tick }, mut out)
+}
+/// How many wishes for `net` there are of each kind: use, reconnect, check, drop.
+fn wishes(out: app.Out) -> (u64, u64, u64, u64) {
+    let n = (0u64, 0u64, 0u64, 0u64)
+    for e in out.effects { if e is .Proxies(w) { match w { .Use => n.0 += 1, .Reconnect { .. } => n.1 += 1, .Check { .. } => n.2 += 1, .Drop { .. } => n.3 += 1, .Browser(_) => {} } } }
+    n
+}
+fn State.fill(mut s: State, kind: Kind, host: str, port: str, user: str = "", password: str = "", secret: str = "") {
+    let .Some(p) = move std.mem.replace(mut s.page, .None) else { return }
+    if move std.mem.replace(mut p.edit, .None) is .Some(e) {
+        let n = Edit { id: e.id, kind }
+        for (part, text) in [(Part.Host, host.clone()), (.Port, port.clone()), (.User, user.clone()), (.Password, password.clone()), (.Secret, secret.clone()), (.Address, host.clone())] { let _ = n.typed(part, ui.FieldChange { operation: .Paste, selection: ui.TextField {}.selection, text: text.clone() }) }
+        p.edit = .Some(move n)
+    }
+    s.page = .Some(move p)
+}
+fn State.wrong(s: State) -> Option<Part> {
+    if s.page is .Some(p) { if p.edit is .Some(e) { return e.wrong } }
+    .None
+}
+fn State.is_editing(s: State) -> bool { match s.page { .Some(p) => p.edit.is_some(), .None => false } }
+
+test "every proxy but a page is checked when the list opens, and the checks end with it" {
+    let out = app.Out {}
+    out.values.set(PROXIES, 0, Settings { list: [one("a.example"), Proxy { kind: .Web, host: "w.example", port: 443 }, one("b.example")] }, 0)
+    let s = State {}
+    s.on(.Opened, mut out)
+    s.on(.Opened, mut out)
+    assert wishes(out) == (0, 0, 2, 0) && s.trials.len() == 2
+    let open = s.trials[1].ticket
+    s.heard(.Checked { ticket: s.trials[0].ticket, result: .Unavailable }, out)
+    s.on(.Closed, mut out)
+    assert wishes(out) == (0, 0, 2, 1) && s.trials.is_empty() && s.page.is_none()
+    // Only the check that has no answer has to end.
+    let ended: Vec<u64> = []
+    for e in out.effects { if e is .Proxies(w) { if w is .Drop { ticket } { ended.push(ticket) } } }
+    assert ended == [open]
+}
+
+test "a deleted proxy is gone at once, and comes back to its place" {
+    let (s, out) = opened(["a", "b", "c", "d"])
+    s.pick("b", .Delete, mut out)
+    s.pick("c", .Delete, mut out)
+    assert list(out) == ["a", "d"] && wishes(out).0 == 0
+    s.pick("b", .Restore, mut out)
+    assert list(out) == ["a", "b", "d"]
+    s.pick("c", .Restore, mut out)
+    assert list(out) == ["a", "b", "c", "d"]
+    s.pick("d", .Delete, mut out)
+    s.pick("d", .Restore, mut out)
+    assert list(out) == ["a", "b", "c", "d"]
+    // Once the page has closed it is too late.
+    s.pick("a", .Delete, mut out)
+    s.on(.Closed, mut out)
+    s.on(.Opened, mut out)
+    assert s.id("a") == 0 && list(out) == ["b", "c", "d"]
+}
+
+test "the proxy in use is turned off when it is deleted, and on when it comes back" {
+    let (s, out) = opened(["a", "b"], .Own, "a")
+    s.pick("a", .Delete, mut out)
+    let x = out.values.get(PROXIES, 0)
+    assert x.use == .System && x.chosen.is_none() && wishes(out).0 == 1
+    s.pick("a", .Restore, mut out)
+    assert host(out) == "a" && wishes(out).0 == 2
+    // It was only chosen: nobody has to connect anew.
+    let (s, out) = opened(["a", "b"], .Nothing, "a")
+    s.pick("a", .Delete, mut out)
+    assert out.values.get(PROXIES, 0).chosen.is_none()
+    s.pick("a", .Restore, mut out)
+    let x = out.values.get(PROXIES, 0)
+    assert x.use == .Nothing && x.chosen == .Some(one("a")) && wishes(out).0 == 0
+    // Another one was taken meanwhile.
+    let (s, out) = opened(["a", "b"], .Own, "a")
+    s.pick("a", .Delete, mut out)
+    s.on(.Chosen(s.id("b")), mut out)
+    s.pick("a", .Restore, mut out)
+    assert host(out) == "b" && list(out) == ["a", "b"]
+}
+
+test "a click uses a proxy, but not a deleted one and not twice" {
+    let (s, out) = opened(["a", "b"])
+    s.on(.Chosen(s.id("b")), mut out)
+    s.on(.Chosen(s.id("b")), mut out)
+    assert host(out) == "b" && wishes(out).0 == 1
+    s.pick("a", .Delete, mut out)
+    s.on(.Chosen(s.id("a")), mut out)
+    s.on(.Chosen(77), mut out)
+    assert host(out) == "b" && wishes(out).0 == 1
+}
+
+test "what is saved is used at once" {
+    let (s, out) = opened(["a", "b"])
+    s.on(.Add, mut out)
+    s.fill(.Http, "new", "8080")
+    s.on(.Save, mut out)
+    assert !s.is_editing() && list(out) == ["a", "b", "new"] && host(out) == "new" && wishes(out) == (1, 0, 3, 0)
+    // The old one is no longer checked, and the new one takes its place.
+    s.pick("a", .Edit, mut out)
+    s.fill(.Socks5, "z", "1080", "u", "p")
+    s.on(.Save, mut out)
+    assert list(out) == ["z", "b", "new"] && host(out) == "z" && wishes(out) == (2, 0, 4, 1) && s.trials.len() == 3
+    // The list has this one.
+    s.pick("z", .Edit, mut out)
+    s.fill(.Socks5, "b", "1080", "u", "p")
+    s.on(.Save, mut out)
+    assert list(out) == ["b", "new"] && host(out) == "b" && s.id("z") == 0 && s.trials.len() == 2
+    // It has it, but deleted.
+    s.pick("b", .Delete, mut out)
+    s.on(.Add, mut out)
+    s.fill(.Socks5, "b", "1080", "u", "p")
+    s.on(.Save, mut out)
+    assert list(out) == ["b", "new"] && host(out) == "b"
+    // A deleted one that is edited comes back.
+    s.pick("new", .Delete, mut out)
+    s.pick("new", .Edit, mut out)
+    s.on(.Save, mut out)
+    assert list(out) == ["b", "new"] && host(out) == "new"
+}
+
+test "a proxy that cannot work is not saved" {
+    let (s, out) = opened([])
+    s.on(.Add, mut out)
+    let good = "00112233445566778899aabbccddeeff"
+    for (kind, host, port, user, password, secret, wrong) in [
+        (Kind.Mtproto, "", "443", "", "", good.clone(), Part.Host), (.Mtproto, "  ", "443", "", "", good.clone(), .Host), (.Mtproto, "a", "", "", "", good.clone(), .Port),
+        (.Socks5, "a", "0", "", "", "", .Port), (.Socks5, "a", "65536", "", "", "", .Port), (.Http, "a", "1", "", "p", "", .User),
+        (.Mtproto, "a", "1", "", "", "", .Secret), (.Mtproto, "a", "1", "", "", "0011", .Secret),
+        (.Web, "", "", "", "", good.clone(), .Address), (.Web, "http://a.example", "", "", "", good.clone(), .Address), (.Web, "1.2.3.4", "", "", "", good.clone(), .Address),
+        (.Web, "a.example", "", "", "", "", .Secret), (.Web, "a.example", "", "", "", "0011", .Secret),
+    ] {
+        s.fill(kind, host, port, user, password, secret)
+        s.on(.Save, mut out)
+        assert s.is_editing() && s.wrong() == .Some(wrong) && list(out).is_empty()
+    }
+    s.fill(.Mtproto, " a ", "65535", "", "", good)
+    s.on(.Save, mut out)
+    assert out.values.get(PROXIES, 0).list == [Proxy { kind: .Mtproto, host: "a", port: 65535, password: good.clone() }]
+}
+
+fn put(mut e: Edit, part: Part, text: str) -> bool { e.typed(part, ui.FieldChange { operation: .Paste, selection: (match part { .Host => e.host, .Port => e.port, _ => e.secret }).selection, text: text.clone() }) }
+
+test "fields take only what can be in them" {
+    let e = Edit { id: 0, kind: .Mtproto }
+    assert put(mut e, .Host, "1.2.3.4:443") && e.host.value == "1.2.3.4" && e.port.value == "443"
+    e.host.set("")
+    assert put(mut e, .Host, "proxy.example:") && e.host.value == "proxy.example" && e.port.value.is_empty()
+    e.host.set("")
+    // These are addresses of IPv6.
+    assert !put(mut e, .Host, "2001:") && !put(mut e, .Host, "db8::1") && e.host.value == "2001:db8::1"
+    e.host.set("")
+    assert !put(mut e, .Host, "1,2,3,4") && e.host.value == "1.2.3.4" && e.host.selection.caret == 7
+    e.port.set("12")
+    e.port.select(1, 1)
+    // The mark of a wrong field goes when that field changes, not when another does.
+    e.wrong = .Some(.Port)
+    let _ = put(mut e, .Secret, "")
+    assert e.wrong == .Some(.Port)
+    let _ = put(mut e, .Port, "a9 ü")
+    assert e.wrong.is_none()
+    assert e.port.value == "192" && e.port.selection.caret == 2
+    let _ = put(mut e, .Secret, " ee_A-z/+=")
+    assert e.secret.value == "ee_A-z"
+}
+
+test "Enter goes through the fields, and stays in one that must not be empty" {
+    let e = Edit { id: 0, kind: .Mtproto }
+    assert e.after(.Host).is_none() && e.after(.Port).is_none()
+    e.host.set("a")
+    e.port.set("1")
+    assert e.after(.Host) == .Some(.Port) && e.after(.Port) == .Some(.Secret) && e.after(.Secret).is_none()
+    e.kind = .Socks5
+    assert e.after(.Port) == .Some(.User) && e.after(.User) == .Some(.Password) && e.after(.Password).is_none()
+    e.kind = .Web
+    assert e.after(.Address).is_none()
+    e.page.set("a.example")
+    assert e.after(.Address) == .Some(.Secret)
+}
+
+/// Whatever a person does, the list on the disk is what the page shows, and what is in use is in the list.
+test "any order of clicks leaves a list that fits together" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let names = ["a", "b", "c", "d", "e"]
+    let (s, out) = opened(["a", "b", "c"], [Use.System, .Own, .Nothing][r.below(3)], ["", "a", "c"][r.below(3)])
+    for _ in 0..300 {
+        let name = names[r.below(5)]
+        match r.below(9) {
+            0 | 1 => s.on(.Chosen(s.id(name)), mut out),
+            2 | 3 => s.pick(name, .Delete, mut out),
+            4 => s.pick(name, .Restore, mut out),
+            5 => {
+                if r.below(2) == 0 { s.on(.Add, mut out) } else { s.pick(name, .Edit, mut out) }
+                s.fill(.Socks5, names[r.below(5)], "1080", "u", "p")
+                s.on(.Save, mut out)
+                if s.is_editing() { s.on(.Closed, mut out) }
+            },
+            6 => s.on(.Use([Use.System, .Own, .Nothing][r.below(3)]), mut out),
+            7 => if r.below(5) == 0 {
+                s.on(.Closed, mut out)
+                s.on(.Opened, mut out)
+            },
+            _ => if s.trials.len() > 0 { s.heard(.Checked { ticket: s.trials[r.below(s.trials.len())].ticket, result: .Available { ping: 5 } }, out) },
+        }
+        let x = out.values.get(PROXIES, 0)
+        assert s.page.is_some()
+        let .Some(p) = s.page else { return }
+        assert p.menu.is_none() && p.edit.is_none()
+        assert [q.proxy.clone() for q in p.rows if !q.is_deleted] == x.list
+        for i in 0..x.list.len() { assert x.list.find_index({ y => y == x.list[i] }) == .Some(i) }
+        for t in s.trials { assert p.with(t.proxy).is_some() }
+        assert s.trials.len() == p.rows.len()
+        if x.chosen is .Some(c) { assert x.list.contains(c) }
+        // `opened` can begin with a use that has no choice.
+        if x.chosen.is_none() { assert x.now().kind == .None }
+    }
+}
+
+// The screen
+
+fn State.has_menu(s: State) -> bool { match s.page { .Some(p) => p.menu.is_some(), .None => false } }
+fn page_id() -> ui.Id { panel("proxies").child("body") }
+fn parts_id() -> ui.Id { page_id().child("parts") }
+fn State.now_marked(s: State) -> str {
+    if s.page is .Some(p) { if p.find(p.marked) is .Some(i) { return p.rows[i].proxy.host.clone() } }
+    ""
+}
+/// The main window with the page open.
+fn screen(hosts: [Proxy], use: Use, chosen: Option<Proxy>) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(3)
+    d.s.out.values.set(PROXIES, 0, Settings { list: [h.clone() for h in hosts], use, chosen: chosen.clone() }, 0)
+    d.say(.Proxies(app.At {}, .Opened))
+    d
+}
+
+test "the page works with the pointer" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = screen([one("a.example"), one("b.example"), one("c.example")], .System, .None)
+    defer d.close()
+    let rows = parts_id().child("list").child("rows")
+    let _ = d.turn()
+    for (i, use) in [(0u64, Use.Nothing), (1, .System), (2, .Own), (1, .System)] {
+        assert d.press(.Main, panel("proxies").child("use").index(i).child("option").child("action"))
+        assert out_use(d) == use
+    }
+    assert d.press(.Main, rows.index(2).child("choose")) && host(d.s.out) == "b.example"
+    assert d.press(.Main, rows.index(1).child("line").child("more").child("action"))
+    d.save(.Main, "proxies-menu")
+    // A click elsewhere takes the menu away.
+    assert d.press(.Main, parts_id().child("ipv6").child("action")) && !d.s.proxies.has_menu()
+    assert d.press(.Main, rows.index(1).child("line").child("more").child("action"))
+    assert d.press(.Main, page_id().child("menu").child("deeds").child("frame").child("middle").child("panel").index(4).child("box").child("item"))
+    assert list(d.s.out) == ["b.example", "c.example"]
+    assert d.press(.Main, parts_id().child("buttons").child("add")) && d.s.proxies.is_editing()
+    // The fields have the keyboard.
+    d.typed(.Main, "1.2.3.4:443")
+    d.key(.Main, 13)
+    d.typed(.Main, "00")
+    if d.s.proxies.page is .Some(p) { if p.edit is .Some(e) { assert e.host.value == "1.2.3.4" && e.port.value == "443" && e.secret.value == "00" } }
+    d.key(.Main, 13)
+    assert d.s.proxies.wrong() == .Some(.Secret)
+    d.save(.Main, "proxies-wrong")
+    d.key(.Main, 27)
+    assert !d.s.proxies.is_editing() && d.s.proxies.page.is_some()
+    d.key(.Main, 27)
+    assert d.s.proxies.page.is_none()
+} }
+
+test "the page works with the keys alone" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = screen([one("h$i.example") for i in 0..12], .System, .None)
+    defer d.close()
+    let _ = d.turn()
+    d.key(.Main, ui.engine.HOST_KEY_DOWN)
+    assert d.s.proxies.now_marked() == "h0.example"
+    d.key(.Main, ui.engine.HOST_KEY_UP)
+    for _ in 0..20 { d.key(.Main, ui.engine.HOST_KEY_DOWN) }
+    assert d.s.proxies.now_marked() == "h11.example"
+    d.save(.Main, "proxies-long")
+    d.key(.Main, 13)
+    assert host(d.s.out) == "h11.example"
+    // It is on the screen.
+    assert d.press(.Main, parts_id().child("list").child("rows").index(12).child("line").child("more").child("action"))
+    for _ in 0..5 { d.key(.Main, ui.engine.HOST_KEY_DOWN) }
+    d.key(.Main, 13)
+    assert list(d.s.out).len() == 11 && host(d.s.out).is_empty()
+} }
+
+test "the server says that the proxy is wrong: one question" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = screen([one("a.example")], .Own, .Some(one("a.example")))
+    defer d.close()
+    d.take(.Proxies(.Bad(one("a.example"))))
+    d.save(.Main, "proxies-bad")
+    d.key(.Main, 27)
+    assert !d.s.proxies.asks && host(d.s.out) == "a.example" && d.s.proxies.page.is_some()
+    d.s.proxies.choose(.Some(one("b.example")), .Own, mut d.s.out)
+    d.take(.Proxies(.Bad(one("b.example"))))
+    d.key(.Main, 13)
+    assert !d.s.proxies.asks && host(d.s.out).is_empty() && out_use(d) == .System
+} }
+fn out_use(d: app.Drive) -> Use { d.s.out.values.get(PROXIES, 0).use }
+
+test "a page that was open for somebody who is gone closes" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1, 2)
+    d.say(.Proxies(app.At {}, .Opened))
+    d.say(.Proxies(app.At {}, .Add))
+    d.say(.Account { index: 1 })
+    assert d.s.proxies.page.is_none()
+} }
+
+test "a lost connection shows after a second, and counts" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    let at = app.At {}
+    d.take(.Online { account: 0, is_online: false })
+    d.wait(600)
+    d.take(.Online { account: 0, is_online: false })
+    d.wait(399)
+    assert link_height(d.s, at) == 0.0
+    d.wait(1)
+    assert link_height(d.s, at) > 0.0 && d.s.accounts[0].retry_at == 0
+    // A short wait is not worth a number.
+    d.take(.Online { account: 0, is_online: false, wait: 3999 })
+    assert d.s.accounts[0].retry_at == 0
+    d.take(.Online { account: 0, is_online: false, wait: 5000 })
+    assert d.s.accounts[0].retry_at == d.s.out.now + 5_000_000_000 && d.s.out.timers.len() > 0
+    d.wait(7000)
+    assert d.s.out.timers.find_index({ t => t.name == "tick" }).is_none()
+    d.take(.Online { account: 0, is_online: true })
+    assert link_height(d.s, at) == 0.0
+    // Back within the second: nothing is left that could still say "away".
+    d.take(.Online { account: 0, is_online: false })
+    d.take(.Online { account: 0, is_online: true })
+    assert d.s.out.timers.find_index({ t => t.name == "away" }).is_none()
+    d.wait(5000)
+    assert link_height(d.s, at) == 0.0
+    d.s.out.values.set(PROXIES, 0, Settings { list: [one("a")], use: .Own, chosen: .Some(one("a")) }, 0)
+    assert link_height(d.s, at) > 0.0
+} }
+
+test "a program that starts without a connection says so after three seconds" { provide { parts.text.Shaper.Fixed } {
+    let s = app.State.new(1)
+    s.out.now = 1_000_000_000
+    app.take(mut s, .Started)
+    let away: Vec<u64> = [(t.due - s.out.now) / 1_000_000 for t in s.out.timers if t.name == "away"]
+    assert away == [3000]
+} }
+
+test "how it looks: the list, the fields, the line of the connection" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let long = "${"a-very-long-name-without-a-space".repeat(3)}.example"
+    let secret = Proxy { kind: .Mtproto, host: "149.154.160.10", port: 443, password: "00112233445566778899aabbccddeeff" }
+    let d = screen([secret.clone(), one("a.example"), Proxy { kind: .Http, host: long.clone(), port: 65535 }, one("x"), one("مثال.example"), one("last.example")], .Own, .Some(secret.clone()))
+    defer d.close()
+    d.s.proxies.on(.Menu(4), mut d.s.out)
+    d.s.proxies.on(.Picked(1), mut d.s.out)
+    d.take(.Proxies(.Checked { ticket: d.s.proxies.trials[1].ticket, result: .Available { ping: 48 } }))
+    d.take(.Proxies(.Checked { ticket: d.s.proxies.trials[2].ticket, result: .Unavailable }))
+    d.save(.Main, "proxies")
+    d.light()
+    d.save(.Main, "proxies-light")
+    assert d.clean(.Main) == ""
+    d.say(.Proxies(app.At {}, .Rotates(true)))
+    d.save(.Main, "proxies-rotates-light")
+    d.say(.Proxies(app.At {}, .Add))
+    d.save(.Main, "proxies-new-light")
+    d.light(false)
+    d.say(.Proxies(app.At {}, .Closed))
+    d.say(.Proxies(app.At {}, .Closed))
+    d.save(.Main, "proxies-link")
+    d.take(.Online { account: 0, is_online: false, wait: 12_000 })
+    d.wait(1000)
+    d.save(.Main, "proxies-link-waits")
+    // The smallest window.
+    let c = screen([one(long), secret, one("a.example"), one("b.example"), one("c.example")], .Own, .Some(one(long)))
+    defer c.close()
+    c.say(.Shell(.Sized { win: .Main, w: 380.0, h: 480.0 }))
+    c.save(.Main, "proxies-small")
+    c.say(.Proxies(app.At {}, .Rotates(true)))
+    c.save(.Main, "proxies-rotates-small")
+    c.say(.Proxies(app.At {}, .Add))
+    c.say(.Proxies(app.At {}, .Kind(.Socks5)))
+    c.save(.Main, "proxies-new-small")
+    c.say(.Proxies(app.At {}, .Closed))
+    c.say(.Proxies(app.At {}, .Closed))
+    c.save(.Main, "proxies-link-small")
+    // An empty list, and nobody is signed in.
+    let e = app.Drive.signed_out()
+    defer e.close()
+    e.say(.Proxies(app.At {}, .Opened))
+    assert e.s.proxies.page.is_some()
+    e.save(.Main, "proxies-none")
+} }
+
+const SECRET: str = "00112233445566778899aabbccddeeff"
+fn web(host: str, path: str = "") -> Proxy { Proxy { kind: .Web, host: host.clone(), port: 443, user: path.clone(), password: SECRET } }
+
+test "the address of a page has no port, and comes back as it was typed" {
+    let (s, out) = opened([])
+    s.on(.Add, mut out)
+    s.fill(.Web, " HTTPS://A.example/way/in/ ", "", "", "", SECRET)
+    s.on(.Save, mut out)
+    let x = out.values.get(PROXIES, 0)
+    assert x.list == [web("a.example", "way/in")] && x.chosen == .Some(web("a.example", "way/in")) && x.list[0].shown() == "a.example/way/in"
+    // Nobody checks it.
+    assert wishes(out) == (1, 0, 0, 0)
+    s.pick("a.example", .Edit, mut out)
+    if s.page is .Some(p) { if p.edit is .Some(e) { assert e.page.value == "a.example/way/in" && e.secret.value == SECRET && e.host.value.is_empty() && e.port.value.is_empty() } }
+    s.on(.Save, mut out)
+    assert out.values.get(PROXIES, 0).list == x.list
+}
+
+fn browsers(out: app.Out) -> Vec<str> {
+    let r = Vec.new<str>()
+    for e in out.effects { if e is .Proxies(w) { if w is .Browser(p) { r.push(p.host.clone()) } } }
+    r
+}
+fn State.offers(mut s: State, host: str, mut out: app.Out) -> Vec<Deed> {
+    s.on(.Menu(s.id(host)), mut out)
+    let r: Vec<Deed> = []
+    if s.page is .Some(p) { if p.menu is .Some(m) { r = m.all.clone() } }
+    s.on(.Closed, mut out)
+    r
+}
+
+test "the browser is offered while the page of the proxy in use does not work" {
+    let out = app.Out {}
+    out.values.set(PROXIES, 0, Settings { use: .Own, chosen: .Some(web("a.example")), list: [web("a.example"), web("b.example")] }, 0)
+    let s = State {}
+    s.on(.Opened, mut out)
+    for (state, can) in [(mtp.WebProxyState.Connecting, false), (.NeedsBrowser, true), (.Connected, false), (.Failed, true)] {
+        s.heard(.Page { proxy: web("a.example"), state }, out)
+        assert s.offers("a.example", mut out) == (if can { [Deed.Edit, .Select, .Browse, .Share, .Code, .Delete] } else { [Deed.Edit, .Select, .Share, .Code, .Delete] })
+        assert s.offers("b.example", mut out) == [Deed.Edit, .Select, .Share, .Code, .Delete]
+    }
+    s.pick("a.example", .Browse, mut out)
+    assert browsers(out) == ["a.example"]
+    // The question comes once for each time it stops working, and goes when it works.
+    s.heard(.Page { proxy: web("a.example"), state: .NeedsBrowser }, out)
+    assert s.asks_browser
+    s.heard(.Page { proxy: web("a.example"), state: .Connected }, out)
+    assert !s.asks_browser
+    s.heard(.Page { proxy: web("a.example"), state: .NeedsBrowser }, out)
+    s.on(.Wait, mut out)
+    assert !s.asks_browser && browsers(out).len() == 1
+    s.heard(.Page { proxy: web("a.example"), state: .NeedsBrowser }, out)
+    s.on(.Browse, mut out)
+    assert !s.asks_browser && browsers(out).len() == 2
+    // It is turned off, and word of its page comes late.
+    s.on(.Use(.Nothing), mut out)
+    s.heard(.Page { proxy: web("a.example"), state: .NeedsBrowser }, out)
+    assert !s.asks_browser && s.offers("a.example", mut out) == [Deed.Edit, .Select, .Share, .Code, .Delete]
+    s.on(.Browse, mut out)
+    s.heard(.Page { proxy: web("a.example"), state: .Idle }, out)
+    assert browsers(out).len() == 2 && s.web.is_none()
+}
+
+/// The height of what changes with the kind.
+fn room(mut d: app.Drive) -> f32 needs { ui.WindowHost, parts.text.Shaper } {
+    for _ in 0..2 { let _ = d.turn() }
+    let h: f32 = 0.0
+    let .Some(i) = d.r.find_slot(.Main) else { return h }
+    if move d.r.take_slot(i) is .Some(slot) {
+        if slot.session.scene.rect_of(panel("proxy").child("room")) is .Some(r) { h = r.h }
+        d.r.restore_slot(i, move slot)
+    }
+    h
+}
+
+test "how a page looks: its fields, its states, the question about the browser" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = screen([web("a.example", "way/in"), web("b.example"), one("c.example")], .Own, .Some(web("a.example", "way/in")))
+    defer d.close()
+    let _ = d.turn()
+    for (state, word) in [(mtp.WebProxyState.Connecting, lng.proxy_connecting), (.Connected, lng.proxy_online), (.NeedsBrowser, lng.proxy_web_waiting), (.Failed, lng.proxy_unavailable), (.Idle, lng.proxy_not_tested)] {
+        d.take(.Proxies(.Page { proxy: web("a.example", "way/in"), state }))
+        if d.s.proxies.page is .Some(p) { assert d.s.proxies.said(p.rows[0], d.s.out.values.get(PROXIES, 0), d.s, app.At {}).0 == word.now(d.s.pack) }
+    }
+    d.take(.Proxies(.Page { proxy: web("a.example", "way/in"), state: .NeedsBrowser }))
+    d.save(.Main, "proxies-web-question")
+    d.key(.Main, 27)
+    assert !d.s.proxies.asks_browser && d.s.proxies.page.is_some()
+    d.say(.Proxies(app.At {}, .Menu(1)))
+    d.save(.Main, "proxies-web-menu")
+    d.key(.Main, 27)
+    d.take(.Proxies(.Page { proxy: web("a.example", "way/in"), state: .NeedsBrowser }))
+    d.key(.Main, 13)
+    assert !d.s.proxies.asks_browser && browsers(d.s.out) == ["a.example"]
+    d.say(.Proxies(app.At {}, .Add))
+    assert d.press(.Main, panel("proxy").child("kind").child("items").child("WEB"))
+    d.save(.Main, "proxies-web-new")
+    assert room(mut d) == REST
+    d.say(.Proxies(app.At {}, .Kind(.Http)))
+    assert room(mut d) == REST
+    // A language with longer words.
+    d.s.pack.switch_to_file("long.strings", std.bytes.of_str("\"lng_proxy_web_warning\" = \"${"Long words ".repeat(40)}\";"))
+    d.say(.Proxies(app.At {}, .Kind(.Web)))
+    assert room(mut d) > REST + 40.0
+    let c = screen([web("a.example")], .Own, .Some(web("a.example")))
+    defer c.close()
+    c.light()
+    c.say(.Shell(.Sized { win: .Main, w: 380.0, h: 480.0 }))
+    c.say(.Proxies(app.At {}, .Menu(1)))
+    c.say(.Proxies(app.At {}, .Picked(0)))
+    c.save(.Main, "proxies-web-edit-small")
+    // The address has the keyboard.
+    c.typed(.Main, ".org")
+    assert match c.s.proxies.page { .Some(p) => match p.edit { .Some(e) => e.page.value == "a.example.org", .None => false }, .None => false }
+} }
+
+test "over the settings the keyboard goes back to the row" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = app.Drive.with_chats(2)
+    defer d.close()
+    d.say(.Settings(app.At {}, .Opened))
+    d.say(.Settings(app.At {}, .Chosen("proxies")))
+    assert d.s.proxies.page.is_some()
+    d.key(.Main, 27)
+    assert d.s.proxies.page.is_none() && d.s.settings.is_open
+    d.key(.Main, 13)
+    assert d.s.proxies.page.is_some()
+} }
+
+test "the settings say what the connection goes through" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(8, 2)
+    defer d.close()
+    let at = app.At {}
+    let own = Settings { use: .Own, chosen: .Some(Proxy { host: "127.0.0.1", port: 1080 }) }
+    d.take(.Online { account: 0, is_online: false })
+    assert value(d.s, at) == "Default (connecting...)"
+    d.take(.Online { account: 0, is_online: true, transport: "TCP/IPv4" })
+    assert value(d.s, at) == "Default (TCP/IPv4 used)"
+    // The other account has a connection of its own.
+    assert value(d.s, app.At { account: 1 }) == "Default (connecting...)"
+    // A proxy of the Mac is no choice of the person, and one that is turned off does not count.
+    for use in [Use.System, .Nothing] {
+        d.s.out.keep(PROXIES, Settings { use, ..own.clone() })
+        assert value(d.s, at) == "Default (TCP/IPv4 used)"
+    }
+    d.s.out.keep(PROXIES, own)
+    assert value(d.s, at) == "TCP/IPv4 with proxy"
+    d.key(.Main, 0x2c, app.CMD)
+    d.save(.Main, "connection-row")
+    d.take(.Online { account: 0, is_online: false, wait: 5000 })
+    assert value(d.s, at) == "Connecting through proxy..."
+} }
+
+/// The window with this kind of connection, as bytes.
+fn seen_with(mut d: app.Drive, transport: str, name: str) -> Vec<u8> needs { ui.WindowHost, parts.text.Shaper, std.sys.Env } {
+    d.take(.Online { account: 0, is_online: true, transport: transport.clone() })
+    d.save(.Main, name)
+    let all = Vec.filled<u8>(4 * 1024 * 1024, 0)
+    let _ = d.r.with_window(.Main) { mut sh => let _ = sh.read_pixels(mut all.items.slice_mut(0, all.len())) }
+    all
+}
+
+test "a long connection in a small window ends in dots" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(8)
+    defer d.close()
+    d.say(.Shell(.Sized { win: .Main, w: 380.0, h: 480.0 }))
+    d.key(.Main, 0x2c, app.CMD)
+    let short = seen_with(mut d, "TCP/IPv4", "connection-row-small")
+    let long = seen_with(mut d, "HTTP/IPv6 over a road that is much too long for this row", "connection-row-long")
+    // What does not fit is not there, beside the row or below it.
+    let other = seen_with(mut d, "HTTP/IPv6 over a road that ends in quite another way than this one", "connection-row-other")
+    assert short.view_of().any({ x => x != 0 }) && long != short && long == other
+} }

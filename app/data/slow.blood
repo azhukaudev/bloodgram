@@ -1,0 +1,52 @@
+/// The pause between two messages of ours in a group (`slowmodeApplied`, `slowmodeSecondsLeft`), and the boosts that lift it.
+namespace data
+
+/// `unrestrictedByBoosts`: what is forbidden to all does not hold for us, nor does the pause.
+fn Store.is_lifted(d: Store, peer: PeerId) -> bool { match d.full.get(peer) { .Some(f) => f.boosts_needed > 0 && f.boosts >= f.boosts_needed, .None => false } }
+/// How many more it takes. 0: boosts change nothing here.
+fn Store.missing_boosts(d: Store, peer: PeerId) -> i32 { match d.full.get(peer) { .Some(f) => std.num.max(std.i32.saturating_sub(f.boosts_needed, f.boosts), 0), .None => 0 } }
+
+/// How long we still have to wait, in seconds.
+pub fn Store.slow_left(d: Store, peer: PeerId, now: i32) -> i32 {
+    if !d.about(peer).rights.is_slow || d.is_lifted(peer) { return 0 }
+    let .Some(f) = d.full.get(peer) else { return 0 }
+    if f.wrote == 0 { 0 } else { std.num.clamp(f.wrote - now + f.pause, 0, f.pause) }
+}
+/// `growSlowmodeLastMessage`
+fn Store.wrote_at(mut d: Store, peer: PeerId, when: i32) {
+    if !peer.is_channel() { return }
+    let i = d.full_of(peer)
+    d.full.items[i].wrote = std.num.max(d.full.items[i].wrote, when)
+}
+/// The server wants us to wait. The original counts the whole pause again; the server says how much of it is left.
+fn Store.must_wait(mut d: Store, peer: PeerId, why: str, mut out: app.Out) {
+    if why.starts_with(TOLL_CHANGED) { return d.toll_changed(peer, why, mut out) }
+    if !peer.is_channel() || !why.starts_with(WAIT) { return }
+    let left = (try std.num.parse_i64(why[WAIT.len()..why.len()])).ok() ?? return
+    let pause = match d.full.get(peer) { .Some(f) => f.pause, .None => 0 }
+    if pause.to_i64() < left { return d.ask_full(peer, mut out) }
+    d.wrote_at(peer, out.date - pause + left.to_i32())
+}
+const WAIT: str = "SLOWMODE_WAIT_"
+
+/// `latestSendingMessage`: the newest of ours that the server does not have yet.
+fn Store.is_sending(d: Store, peer: PeerId) -> bool { match d.chat(peer) { .Some(c) => c.messages.view_of().find_index({ m => m.is_local() && !m.has_failed() && !m.is_told() }).is_some(), .None => false } }
+
+/// `showSlowmodeError`: why nothing can go out right now.
+pub fn Store.pause(d: Store, peer: PeerId, now: i32) -> Option<Ban> {
+    if !d.about(peer).rights.is_slow { return .None }
+    let left = d.slow_left(peer, now)
+    if left > 0 { .Some(.Wait(left)) } else if d.is_sending(peer) { .Some(.Slow) } else { .None }
+}
+/// Why this text cannot go out, now or later.
+pub fn Store.text_ban(d: Store, room: Room, text: parts.text.Rich) -> Option<Ban> {
+    if text.text.trim().is_empty() { return .None }
+    if d.refusal_in(room) is .Some(why) { return .Some(.No(.Text, why)) }
+    if d.about(room.peer).rights.is_slow && parts.text.messages(text, d.text_limit()).len() > 1 { .Some(.TooLong) } else { .None }
+}
+/// `GetErrorForSending` for messages of `from` with a comment before them.
+pub fn Store.send_ban(d: Store, to: PeerId, from: PeerId, ids: Vec<i64>, text: parts.text.Rich, now: i32) -> Option<Ban> {
+    if d.forward_ban(to, from, ids, !text.text.trim().is_empty()) is .Some(b) { return .Some(b) }
+    if d.text_ban(Room.whole(to), text) is .Some(b) { return .Some(b) }
+    d.pause(to, now)
+}

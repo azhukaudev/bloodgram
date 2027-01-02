@@ -1,0 +1,273 @@
+namespace folders
+
+fn channel(id: i64) -> tl.Peer { .PeerChannel(tl.d.PeerChannel { channel_id: id }) }
+fn trips() -> tl.TextWithEntities { tl.TextWithEntities { text: tl.Str.of("Trips"), entities: [] } }
+/// Two to join, and one that nobody can open.
+fn strangers() -> Vec<tl.Chat> {
+    let named = match app.fake.group(201, "Mountain Huts", tl.d.Channel.BROADCAST | tl.d.Channel.LEFT) { .Channel(x) => tl.Chat.Channel(tl.d.Channel { username: .Some(tl.Str.of("huts")), participants_count: .Some(12_345), ..x.clone() }), x => x }
+    let plain = match app.fake.group(202, "Weekend Hikers", tl.d.Channel.MEGAGROUP | tl.d.Channel.LEFT) { .Channel(x) => tl.Chat.Channel(tl.d.Channel { participants_count: .Some(48), ..x.clone() }), x => x }
+    [named, plain, .ChannelForbidden(tl.d.ChannelForbidden { id: 203, access_hash: 1, title: tl.Str.of("Closed Club") })]
+}
+fn fresh_invite(ids: Vec<i64> = [203, 201, 202]) -> tl.chatlists.ChatlistInvite {
+    .ChatlistInvite(tl.d.chatlists.ChatlistInvite { title: trips(), emoticon: .Some(tl.Str.of("✈️")), peers: [channel(i) for i in ids], chats: strangers(), users: [] })
+}
+/// The person is in 102 and 103 of the shared folder with the id 5.
+fn more_invite(missing: Vec<i64>) -> tl.chatlists.ChatlistInvite {
+    .ChatlistInviteAlready(tl.d.chatlists.ChatlistInviteAlready { filter_id: 5, missing_peers: [channel(i) for i in missing], already_peers: [channel(102), channel(103)], chats: strangers(), users: [] })
+}
+fn press_link(mut d: app.Drive, at: app.At = HOME) needs { parts.text.Shaper } { d.say(.Links(at, .Clicked(links.Click { url: "https://t.me/addlist/AbC-1" }))) }
+fn invite(mut d: app.Drive, x: tl.chatlists.ChatlistInvite) needs { parts.text.Shaper } {
+    press_link(mut d)
+    assert d.answer { q: tl.rpc.chatlists.CheckChatlistInvite =>
+        assert q.slug.shown() == "AbC-1"
+        x.clone()
+    }
+}
+fn is_offered(d: app.Drive) -> bool { d.s.folders.offer is .Some(o) && o.is_open }
+/// The rows: `+` chosen, `-` not chosen, `=` in it already, `x` lost.
+fn rows(d: app.Drive) -> str {
+    let .Some(o) = d.s.folders.offer else { return "" }
+    let out = ""
+    for i in 0..o.count() {
+        let q = o.peer(i)
+        let mark = if o.chosen.contains(q) { "+" } else if o.there.contains(q) { "=" } else if o.lost.contains(q) { "x" } else { "-" }
+        out.push(" $mark${q.bare()}")
+    }
+    out.trim().clone()
+}
+fn part(name: str) -> ui.Id { offer_panel().child("buttons").child(name) }
+fn done(update: Option<tl.Update> = .None) -> tl.Updates {
+    let all: Vec<tl.Update> = []
+    if update is .Some(u) { all.push(u.clone()) }
+    .Updates(tl.d.Updates { updates: all, users: [], chats: [], date: 1, seq: 0 })
+}
+fn joined_ids(peers: Vec<tl.InputPeer>) -> Vec<i64> { [match p { .InputPeerChannel(x) => x.channel_id, _ => 0 } for p in peers] }
+
+test "a folder behind a link is added with the chats that one wants" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_work()
+    defer d.close()
+    let _ = d.turn()
+    invite(mut d, fresh_invite())
+    // Those that can be joined first, and all of them chosen.
+    std.test.assert_eq("rows", rows(d), "+201 +202 x203")
+    d.save(.Main, "add-dark")
+    d.press(.Main, offer_panel().child("rows").child("c${data.PeerId.channel(202).raw}"))
+    std.test.assert_eq("one less", rows(d), "+201 -202 x203")
+    // Nobody can join this one.
+    say(mut d, .Offer(.Pressed(data.PeerId.channel(203))))
+    std.test.assert_eq("lost", rows(d), "+201 -202 x203")
+    d.press(.Main, offer_panel().child("head").child("all"))
+    std.test.assert_eq("all", rows(d), "+201 +202 x203")
+    d.press(.Main, offer_panel().child("head").child("all"))
+    std.test.assert_eq("none", rows(d), "-201 -202 x203")
+    d.light()
+    d.save(.Main, "add-none-light")
+    d.press(.Main, part("join"))
+    assert d.asked<tl.rpc.chatlists.JoinChatlistInvite>().is_none()
+    // The order is that of the list.
+    say(mut d, .Offer(.Pressed(data.PeerId.channel(202))))
+    say(mut d, .Offer(.Pressed(data.PeerId.channel(201))))
+    d.press(.Main, part("join"))
+    d.press(.Main, part("join"))
+    assert is_offered(d)
+    assert d.answer { q: tl.rpc.chatlists.JoinChatlistInvite =>
+        assert q.slug.shown() == "AbC-1" && joined_ids(q.peers) == [201, 202]
+        done(.Some(.UpdateDialogFilter(tl.d.UpdateDialogFilter { id: 7, filter: tl.Opt.of(.DialogFilterChatlist(tl.d.DialogFilterChatlist { id: 7, title: trips(), pinned_peers: [], include_peers: [.InputPeerChannel(tl.d.InputPeerChannel { channel_id: 201, access_hash: 1 })] })) })))
+    }
+    // The updates of the answer have brought it, and it was asked once.
+    assert has(d, 7) && !is_offered(d) && d.asked<tl.rpc.chatlists.JoinChatlistInvite>().is_none()
+    std.test.assert_eq("note", note(d), "Folder Trips Added\nYou also joined 2 chats.")
+    d.save(.Main, "added-light")
+} }
+
+test "a folder that one joins is there, also while the difference is on its way" { provide { parts.text.Shaper.Fixed } {
+    let d = with_work()
+    invite(mut d, fresh_invite())
+    d.take(.Reset { account: 0 })
+    assert d.asked<tl.rpc.updates.GetDifference>().is_some()
+    say(mut d, .Offer(.Join))
+    assert d.answer { _q: tl.rpc.chatlists.JoinChatlistInvite =>
+        done(.Some(.UpdateDialogFilter(tl.d.UpdateDialogFilter { id: 7, filter: tl.Opt.of(.DialogFilterChatlist(tl.d.DialogFilterChatlist { id: 7, title: trips(), pinned_peers: [], include_peers: [.InputPeerChannel(tl.d.InputPeerChannel { channel_id: 201, access_hash: 1 })] })) })))
+    }
+    assert has(d, 7)
+} }
+
+test "a folder that one has offers only what is new in it" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_shared()
+    defer d.close()
+    let _ = d.turn()
+    invite(mut d, more_invite([202, 201]))
+    std.test.assert_eq("rows", rows(d), "+202 +201 =102 =103")
+    d.save(.Main, "more-dark")
+    say(mut d, .Offer(.Pressed(data.PeerId.channel(102))))
+    std.test.assert_eq("pale", rows(d), "+202 +201 =102 =103")
+    say(mut d, .Offer(.Pressed(data.PeerId.channel(202))))
+    d.press(.Main, part("join"))
+    // Also with a folder that is here, the link is what counts.
+    assert d.asked<tl.rpc.chatlists.JoinChatlistUpdates>().is_none()
+    assert d.answer { q: tl.rpc.chatlists.JoinChatlistInvite =>
+        assert joined_ids(q.peers) == [201]
+        done()
+    }
+    std.test.assert_eq("note", note(d), "Folder Trips Updated\nYou have joined 1 new chat.")
+    // Nothing is new.
+    invite(mut d, more_invite([]))
+    std.test.assert_eq("whole", rows(d), "=102 =103")
+    d.save(.Main, "whole-dark")
+    d.key(.Main, 13)
+    assert !is_offered(d) && d.asked<tl.rpc.chatlists.JoinChatlistInvite>().is_none()
+} }
+
+test "a folder from another device is fetched first" { provide { parts.text.Shaper.Fixed } {
+    let d = with_work()
+    d.s.accounts[0].data.add_people([], [app.fake.group(102, "City News", tl.d.Channel.BROADCAST), app.fake.group(103, "Hikers", tl.d.Channel.MEGAGROUP)])
+    invite(mut d, more_invite([201]))
+    assert !is_offered(d)
+    assert d.answer { _q: tl.rpc.messages.GetDialogFilters => tl.messages.DialogFilters { filters: [work(), shared()] } }
+    assert is_offered(d) && has(d, 5)
+    std.test.assert_eq("rows", rows(d), "+201 =102 =103")
+    // It is gone again.
+    let d = with_work()
+    invite(mut d, more_invite([201]))
+    assert d.answer { _q: tl.rpc.messages.GetDialogFilters => tl.messages.DialogFilters { filters: [work()] } }
+    assert !is_offered(d)
+    std.test.assert_eq("note", note(d), "This invite link is invalid or has expired.")
+} }
+
+test "a wrong link says so, and the last link counts" { provide { parts.text.Shaper.Fixed } {
+    let d = with_work()
+    press_link(mut d)
+    assert d.refuse<tl.rpc.chatlists.CheckChatlistInvite>(400, "INVITE_SLUG_EXPIRED")
+    std.test.assert_eq("expired", note(d), "This invite link is invalid or has expired.")
+    let d = with_work()
+    press_link(mut d)
+    assert d.answer { _q: tl.rpc.chatlists.CheckChatlistInvite => fresh_invite([]) }
+    std.test.assert_eq("empty", note(d), "This invite link is invalid or has expired.")
+    // Other troubles are not the fault of the link.
+    let d = with_work()
+    press_link(mut d)
+    assert d.refuse<tl.rpc.chatlists.CheckChatlistInvite>(403, "FORBIDDEN")
+    assert note(d) == "" && !is_offered(d)
+    press_link(mut d)
+    press_link(mut d)
+    assert d.answer { _q: tl.rpc.chatlists.CheckChatlistInvite => fresh_invite() }
+    assert is_offered(d) && d.asked<tl.rpc.chatlists.CheckChatlistInvite>().is_none()
+} }
+
+test "a limit is told, and the box stays" { provide { parts.text.Shaper.Fixed } {
+    let d = with_work()
+    invite(mut d, fresh_invite())
+    for (what, says) in [
+        ("CHANNELS_TOO_MUCH", "You are a member of 500 groups and channels. Please leave some before joining a new one — or upgrade to Telegram Premium to double the limit to 1000 groups and channels.")
+        ("FILTER_INCLUDE_TOO_MUCH", "Sorry, you can't add more than 100 chats to a folder. You can increase this limit to 200 by subscribing to Telegram Premium.")
+        ("CHATLISTS_TOO_MUCH", "Sorry, you can't add more than 2 shareable folders. You can increase the limit to 20 folders by subscribing to Telegram Premium.")
+        ("INVITE_SLUG_EXPIRED", "This invite link is invalid or has expired.")
+    ] {
+        say(mut d, .Offer(.Join))
+        assert d.refuse<tl.rpc.chatlists.JoinChatlistInvite>(400, what)
+        std.test.assert_eq(what, note(d), says)
+        assert is_offered(d) && rows(d) == "+201 +202 x203"
+    }
+} }
+
+test "joining goes on when the box is closed" { provide { parts.text.Shaper.Fixed } {
+    let d = with_work()
+    invite(mut d, fresh_invite())
+    say(mut d, .Offer(.Join))
+    say(mut d, .Offer(.Closed))
+    assert !is_offered(d)
+    assert d.answer { _q: tl.rpc.chatlists.JoinChatlistInvite => done(.Some(.UpdateDialogFilter(tl.d.UpdateDialogFilter { id: 7, filter: tl.Opt.of(.DialogFilterChatlist(tl.d.DialogFilterChatlist { id: 7, title: trips(), pinned_peers: [], include_peers: [] })) }))) }
+    assert has(d, 7) && note(d) == ""
+} }
+
+test "a chat of a shared folder opens in a window of its own" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_work()
+    defer d.close()
+    let _ = d.turn()
+    invite(mut d, fresh_invite())
+    // Only one with a name can be looked at.
+    d.press(.Main, offer_panel().child("rows").child("c${data.PeerId.channel(201).raw}").child("apart"))
+    assert d.s.open.any({ x => x.s.peer == data.PeerId.channel(201) && x.at.window != 0 })
+    std.test.assert_eq("still chosen", rows(d), "+201 +202 x203")
+} }
+
+test "sixty chats with long names fit, and the wheel moves them" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_folders([work("Work & family 👨‍👩‍👧‍👦")])
+    defer d.close()
+    let _ = d.turn()
+    let chats: Vec<tl.Chat> = []
+    for i in 0i64..60 {
+        let name = match i % 4 { 0 => "Donaudampfschifffahrtselektrizitätenhauptbetriebswerkbauunterbeamtengesellschaft", 1 => "מטיילים בסוף השבוע", 2 => "x", _ => "🏔️🥾 Alpine\nHikers" }
+        chats.push(app.fake.group(300 + i, name, tl.d.Channel.MEGAGROUP | tl.d.Channel.LEFT))
+    }
+    let title = tl.TextWithEntities { text: tl.Str.of("WWWWWWWWWWWW"), entities: [] }
+    invite(mut d, .ChatlistInvite(tl.d.chatlists.ChatlistInvite { title: move title, emoticon: .None, peers: [channel(300 + i) for i in 0i64..60], chats, users: [] }))
+    d.save(.Main, "worst-dark")
+    d.wheel(.Main, 450, 300, 100_000)
+    d.save(.Main, "worst-end-dark")
+    d.press(.Main, offer_panel().child("rows").child("c${data.PeerId.channel(359).raw}"))
+    assert d.s.folders.offer is .Some(o) && o.chosen.len() == 59 && !o.chosen.contains(data.PeerId.channel(359))
+} }
+
+test "a link in a window of its own opens the box there" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_work()
+    defer d.close()
+    let _ = d.turn()
+    d.s.out.effects.push(.Open { account: 0, peer: person(1), spot: app.Spot {} })
+    d.say(.Woke)
+    let _ = d.turn()
+    let .Some(i) = d.s.open.find_index({ x => x.at.window != 0 }) else { assert false }
+    let at = d.s.open[i].at
+    press_link(mut d, at)
+    assert d.answer { _q: tl.rpc.chatlists.CheckChatlistInvite => fresh_invite() }
+    d.save(at.win(), "window-dark")
+    d.press(at.win(), offer_panel().child("rows").child("c${data.PeerId.channel(202).raw}"))
+    std.test.assert_eq("rows", rows(d), "+201 -202 x203")
+    // The window goes, and the box with it.
+    d.say(.Shell(.Closed(at.win())))
+    assert d.s.folders.offer.is_none()
+} }
+
+fn custom(offset: i32, id: i64) -> tl.MessageEntity { .MessageEntityCustomEmoji(tl.d.MessageEntityCustomEmoji { offset, length: 2, document_id: id }) }
+/// All emoji are there, and some way into their movement.
+fn drawn(mut d: app.Drive, mut g: app.Animator) needs { ui.WindowHost, native.rust.Sys, native.media.Sys, native.image.Sys, parts.text.Shaper } {
+    for _ in 0..3 { reactions.go_on(mut d, mut g) }
+    assert reactions.until(mut d, mut g, reactions.all_here)
+    for _ in 0..40 { reactions.go_on(mut d, mut g) }
+}
+
+test "the button of an offered folder has the custom emoji of its name" { provide { ui.WindowHost, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, native.rust.Sys, native.media.Sys, native.image.Sys, parts.text.Shaper.Live } {
+    let (pin, cocoon) = (std.sys.Fs.read("pkg/parts/pictures/fixtures/pin.tgs")?, std.sys.Fs.read("pkg/parts/pictures/fixtures/cocoon.tgs")?)
+    let g = app.Animator.open()
+    let d = with_work()
+    defer d.close()
+    d.kept.insert("0 file 2 5", (cocoon.clone(), true))
+    d.kept.insert("0 file 2 6", (pin.clone(), true))
+    let _ = d.turn()
+    // The second one takes the colour of its text.
+    let title = tl.TextWithEntities { text: tl.Str.of("🙂 Trips 🙂"), entities: [custom(0, 5), custom(9, 6)] }
+    invite(mut d, .ChatlistInvite(tl.d.chatlists.ChatlistInvite { title, peers: [channel(201), channel(202)], chats: strangers(), users: [] }))
+    let _ = d.turn()
+    assert d.answer { q: tl.rpc.messages.GetCustomEmojiDocuments => [reactions.emoji_doc(id, (if id == 5 { cocoon } else { pin }).len(), 0, id == 6) for id in q.document_id] }
+    drawn(mut d, mut g)
+    assert d.s.folders.offer is .Some(o) && o.word is .Some(w) && w.title.text == "Add 🙂 Trips 🙂 (2)"
+    // The one in the button is white. The list above it ends before it.
+    assert d.seen[0].1.movers.any({ m => m.ink == 0x1ffffff })
+    d.save(.Main, "add-emoji-dark")
+    d.light()
+    drawn(mut d, mut g)
+    d.save(.Main, "add-emoji-light")
+    say(mut d, .Offer(.All))
+    drawn(mut d, mut g)
+    d.save(.Main, "add-emoji-none-light")
+    d.press(.Main, part("join"))
+    assert d.asked<tl.rpc.chatlists.JoinChatlistInvite>().is_none()
+    say(mut d, .Offer(.All))
+    // Over an emoji, too: it is not in the way.
+    d.press(.Main, part("join").child("says").child("word").child("e0"))
+    assert d.answer { q: tl.rpc.chatlists.JoinChatlistInvite =>
+        assert joined_ids(q.peers) == [201, 202]
+        done()
+    }
+    g.close()
+} }

@@ -1,0 +1,179 @@
+namespace data
+
+/// A message in the town that names us. `root`: its topic.
+fn naming_us(id: i32, root: i32 = 0) -> tl.Message { in_town(id, root, tl.d.Message.MENTIONED | tl.d.Message.MEDIA_UNREAD) }
+/// One of ours with a new reaction.
+fn liked_there(id: i32, is_new: bool = true) -> tl.Message { match in_town(id, 0, tl.d.Message.OUT) { .Message(m) => .Message(tl.d.Message { reactions: tl.Opt.of(new_heart(is_new)), ..m }), x => x } }
+fn new_heart(is_new: bool = true) -> tl.MessageReactions {
+    let heart = tl.Reaction.ReactionEmoji(tl.d.ReactionEmoji { emoticon: tl.Str.of("❤") })
+    tl.MessageReactions { flags: 0, results: [tl.ReactionCount { reaction: heart.clone(), count: 1 }], recent_reactions: .Some([tl.MessagePeerReaction { flags: if is_new { tl.MessagePeerReaction.UNREAD } else { 0 }, peer_id: app.fake.peer(1), date: 1, reaction: heart }]) }
+}
+fn few(all: Vec<tl.Message>, count: i32, pts: i32 = 5) -> tl.messages.Messages { .ChannelMessages(tl.d.messages.ChannelMessages { pts, count, messages: all.clone(), topics: [], chats: [], users: [] }) }
+/// The number that waits, and the ids that are known.
+fn nudged(d: app.Drive, k: Nudge, part: RoomPart = .Whole) -> (i32, Vec<i64>) {
+    let room = Room { peer: TOWN, part }
+    (d.s.accounts[0].data.nudge_count(room, k), match d.s.accounts[0].data.nudges.get_view((room, k)) { .Some(x) => x.ids.clone(), .None => [] })
+}
+fn ask_nudges(mut d: app.Drive, part: RoomPart = .Whole) {
+    d.s.out.at = app.At {}
+    d.s.accounts[0].data.look_nudges(Room { peer: TOWN, part }, mut d.s.out)
+}
+fn told_waiting(mut d: app.Drive, k: Nudge, n: i32, part: RoomPart = .Whole) { d.s.accounts[0].data.count_nudges(Room { peer: TOWN, part }, k, n) }
+fn look_at(mut d: app.Drive, reacted: Vec<i64>, seen: Vec<i64>) -> Vec<i64> {
+    d.s.out.at = app.At {}
+    d.s.accounts[0].data.read_contents(TOWN, reacted, seen, mut d.s.out)
+}
+fn plain_town() -> app.Drive needs { parts.text.Shaper } { town([app.fake.group(50, "Town", RIGHTS)]) }
+
+test "the oldest mentions are asked for, and the next ones when few are left" { provide { parts.text.Shaper.Fixed } {
+    let d = plain_town()
+    ask_nudges(mut d)
+    assert d.waits() == 0
+    told_waiting(mut d, .Mention, 12)
+    ask_nudges(mut d)
+    ask_nudges(mut d)
+    assert d.answer { q: tl.rpc.messages.GetUnreadMentions =>
+        assert q.peer is .InputPeerChannel(p) && p.channel_id == 50
+        assert q.top_msg_id is .None && q.offset_id == 1 && q.add_offset == -10 && q.limit == 10 && q.max_id == 0 && q.min_id == 0
+        few([naming_us(110i32 - i.to_i32()) for i in 0..10], 12)
+    }
+    let room = Room.whole(TOWN)
+    assert nudged(d, .Mention) == (12, [101, 102, 103, 104, 105, 106, 107, 108, 109, 110]) && d.s.accounts[0].data.first_nudge(room, .Mention) == .Some(101)
+    ask_nudges(mut d)
+    assert d.waits() == 0
+    // Whoever sees them has read them, and the server hears it once.
+    assert look_at(mut d, [], [101, 102, 103, 104, 105, 106, 1300]) == [101, 102, 103, 104, 105, 106] && look_at(mut d, [], [101, 102]).is_empty()
+    assert d.answer { q: tl.rpc.channels.ReadMessageContents => assert q.id == [101, 102, 103, 104, 105, 106]; true }
+    assert nudged(d, .Mention) == (6, [107, 108, 109, 110])
+    ask_nudges(mut d)
+    assert d.answer { q: tl.rpc.messages.GetUnreadMentions =>
+        assert q.offset_id == 110 && q.add_offset == -101 && q.limit == 100
+        few([naming_us(120), naming_us(115)], 6)
+    }
+    assert nudged(d, .Mention) == (6, [107, 108, 109, 110, 115, 120])
+    // One comes, and one goes.
+    write_there(mut d, naming_us(1301), 6)
+    tell_town(mut d, .UpdateDeleteChannelMessages(tl.d.UpdateDeleteChannelMessages { channel_id: 50, messages: [109], pts: 7, pts_count: 1 }))
+    assert nudged(d, .Mention) == (6, [107, 108, 110, 115, 120, 1301])
+} }
+
+test "the number is what the server has, and after a refusal it is not asked again and again" { provide { parts.text.Shaper.Fixed } {
+    let d = plain_town()
+    told_waiting(mut d, .Reaction, 3)
+    ask_nudges(mut d)
+    assert d.refuse<tl.rpc.messages.GetUnreadReactions>(500, "TIMEOUT")
+    ask_nudges(mut d)
+    assert d.waits() == 0 && nudged(d, .Reaction).0 == 3 && d.s.accounts[0].data.first_nudge(Room.whole(TOWN), .Reaction) is .None
+    d.s.accounts[0].data.enter(Room.whole(TOWN))
+    ask_nudges(mut d)
+    // It gives one that was read in the meantime.
+    assert d.answer { q: tl.rpc.messages.GetUnreadReactions => assert q.offset_id == 1 && q.add_offset == -10; few([liked_there(200, false)], 3) }
+    assert nudged(d, .Reaction) == (0, [])
+    ask_nudges(mut d)
+    assert d.waits() == 0
+} }
+
+fn hear_heart(mut d: app.Drive, id: i32) needs { parts.text.Shaper } {
+    tell_town(mut d, .UpdateMessageReactions(tl.d.UpdateMessageReactions { peer: whose(TOWN), msg_id: id, reactions: new_heart() }))
+}
+test "a reaction to a message that we do not have is put among those that we know" { provide { parts.text.Shaper.Fixed } {
+    let d = plain_town()
+    told_waiting(mut d, .Reaction, 2)
+    ask_nudges(mut d)
+    assert d.answer { _q: tl.rpc.messages.GetUnreadReactions => few([liked_there(300), liked_there(200)], 2) }
+    // Behind the last one nobody needs it: the next page has it.
+    hear_heart(mut d, 400)
+    d.wait(5)
+    assert d.asked<tl.rpc.channels.GetMessages>() is .None
+    hear_heart(mut d, 250)
+    d.wait(5)
+    assert d.answer { _q: tl.rpc.channels.GetMessages => few([liked_there(250)], 1) }
+    assert nudged(d, .Reaction).1 == [200, 250, 300]
+    assert look_at(mut d, [200, 250], [200]).is_empty() && nudged(d, .Reaction).1 == [300]
+} }
+
+test "a topic has its own, and all of them are read at once" { provide { parts.text.Shaper.Fixed } {
+    let d = forum()
+    let rain = RoomPart.Topic(100)
+    told_waiting(mut d, .Mention, 5)
+    told_waiting(mut d, .Mention, 3, rain)
+    ask_nudges(mut d, rain)
+    assert d.answer { q: tl.rpc.messages.GetUnreadMentions => assert q.top_msg_id == .Some(100); few([naming_us(1203, 100), naming_us(1202, 100)], 3) }
+    write_there(mut d, naming_us(1301, 100), 6)
+    write_there(mut d, naming_us(1302, 200), 7)
+    assert nudged(d, .Mention, rain) == (4, [1202, 1203]) && nudged(d, .Mention, .Topic(200)) == (1, [1302]) && nudged(d, .Mention).0 == 7
+    for _ in 0..2 { d.s.accounts[0].data.read_nudges(Room { peer: TOWN, part: rain }, .Mention, mut d.s.out) }
+    for offset in [7i32, 0] { assert d.answer { q: tl.rpc.messages.ReadMentions => assert q.top_msg_id == .Some(100); tl.messages.AffectedHistory { pts: 7, pts_count: 0, offset } } }
+    assert d.asked<tl.rpc.messages.ReadMentions>() is .None
+    assert nudged(d, .Mention, rain) == (0, []) && nudged(d, .Mention) == (3, []) && nudged(d, .Mention, .Topic(200)).0 == 1
+    // The whole group has them all. A refusal leaves them.
+    d.s.accounts[0].data.read_nudges(Room.whole(TOWN), .Mention, mut d.s.out)
+    assert d.refuse<tl.rpc.messages.ReadMentions>(500, "TIMEOUT") && nudged(d, .Mention).0 == 3
+    d.s.accounts[0].data.read_nudges(Room.whole(TOWN), .Mention, mut d.s.out)
+    assert d.answer { q: tl.rpc.messages.ReadMentions => assert q.top_msg_id is .None; tl.messages.AffectedHistory { pts: 7, pts_count: 0, offset: 0 } }
+    assert nudged(d, .Mention).0 == 0 && nudged(d, .Mention, .Topic(200)) == (0, [])
+    // They do not come back with the next look.
+    assert look_at(mut d, [], [1202, 1302]).is_empty() && d.asked<tl.rpc.channels.ReadMessageContents>() is .None
+} }
+
+test "who has which button" { provide { parts.text.Shaper.Fixed } {
+    let d = town([app.fake.group(50, "Town", RIGHTS), app.fake.group(60, "News", tl.d.Channel.BROADCAST), small(70, 0)])
+    let s = d.s.accounts[0].data
+    let cases: Vec<(Room, bool, bool)> = [
+        (Room.whole(TOWN), true, true), (Room { peer: TOWN, part: .Topic(100) }, false, false), (Room.whole(channel(60)), false, false), (Room.whole(group(70)), true, true), (Room.whole(PeerId.user(1)), false, true)
+    ]
+    for (room, mention, reaction) in cases { assert s.has_nudges(room, .Mention) == mention && s.has_nudges(room, .Reaction) == reaction }
+} }
+
+/// What a server has of these, from new to old.
+fn mentions_page(q: tl.rpc.messages.GetUnreadMentions, all: Vec<i64>, pts: i32) -> tl.messages.Messages {
+    let n = all.len().to_i64()
+    let from = n - seek_id(all, q.offset_id.to_i64()).to_i64() + q.add_offset.to_i64()
+    let xs = [naming_us(all[(n - 1 - i).to_u64()].to_i32()) for i in std.num.max(from, 0)..std.num.max(std.num.min(from + q.limit.to_i64(), n), 0)]
+    few(xs, n.to_i32(), pts)
+}
+
+/// Whatever happens, the number is that of the server, and the oldest ones are known without a gap.
+test "mentions come, are read and go"(seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let r = std.rand.seeded(seed)
+    let d = plain_town()
+    let there = [i.to_i64() for i in 1..1290 if r.below(30) == 0]
+    let (last, pts): (i32, i32) = (1300, 5)
+    told_waiting(mut d, .Mention, there.len().to_i32())
+    for _ in 0..60 {
+        let known = [id for id in there if d.s.accounts[0].data.message(TOWN, id).is_some()]
+        match r.below(5) {
+            0 | 1 => {
+                last += 1 + r.below(3).to_i32()
+                pts += 1
+                there.push(last.to_i64())
+                write_there(mut d, naming_us(last), pts)
+            },
+            2 => if !known.is_empty() {
+                let id = known[r.below(known.len())]
+                pts += 1
+                there.retain({ x => x != id })
+                tell_town(mut d, .UpdateDeleteChannelMessages(tl.d.UpdateDeleteChannelMessages { channel_id: 50, messages: [id.to_i32()], pts, pts_count: 1 }))
+            },
+            3 => {
+                let seen = [id for id in known if r.below(3) == 0]
+                assert look_at(mut d, [], seen) == seen
+                there.retain({ x => !seen.contains(x) })
+            },
+            _ => if !known.is_empty() {
+                let id = known[r.below(known.len())]
+                there.retain({ x => x != id })
+                tell_town(mut d, .UpdateChannelReadMessagesContents(tl.d.UpdateChannelReadMessagesContents { channel_id: 50, messages: [id.to_i32()] }))
+            },
+        }
+        ask_nudges(mut d)
+        let asked: u64 = 0
+        while d.answer({ q: tl.rpc.messages.GetUnreadMentions => mentions_page(q, there, pts) }) {
+            ask_nudges(mut d)
+            asked += 1
+            assert asked < 3
+        }
+        let (count, ids) = nudged(d, .Mention)
+        assert count == there.len().to_i32() && ids.len() >= std.num.min(there.len(), 5) && ids == there.slice(0, ids.len())
+    }
+} }

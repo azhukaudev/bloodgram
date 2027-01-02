@@ -1,0 +1,107 @@
+#!/usr/bin/python3 -I
+"""What goes beside the program of a version, and what never goes out.
+
+    tools/source --check   looks whether a tracked file has the api_id or the api_hash from ~/.config/bloodgram/telegram-api
+                           (or BLOODGRAM_API). It says where, and never what
+    tools/source --libraries OUT [COMMIT]   writes OUT/Bloodgram-VERSION-libraries.tar, to lie beside the ZIP of that version:
+                           the sources of all libraries in native/pins.toml, for the day when an address of them has gone
+"""
+import argparse, hashlib, os, pathlib, posixpath, re, subprocess, sys, tarfile, tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def git(*args, folder=ROOT):
+    # Neither the name nor the settings of the person.
+    env = {"PATH": os.environ["PATH"], "HOME": "/var/empty", "GIT_CONFIG_NOSYSTEM": "1", "TZ": "UTC"}
+    return subprocess.run(["git", *args], cwd=folder, env=env, check=True, stdout=subprocess.PIPE).stdout
+
+
+def check():
+    path = pathlib.Path(os.environ.get("BLOODGRAM_API") or "~/.config/bloodgram/telegram-api").expanduser()
+    pair = path.read_bytes().split() if path.is_file() else []
+    if not pair:
+        # As for everybody who only builds the program.
+        return print(f"ok: source, but {path} has no pair to look for")
+    found = re.compile(rb"(?<![0-9A-Za-z])(" + b"|".join(map(re.escape, pair)) + rb")(?![0-9A-Za-z])", re.I)
+    bad = []
+    for name in git("ls-files", "-z").decode().split("\0")[:-1]:
+        f = ROOT / name
+        data = f.read_bytes() if f.is_file() else b""
+        bad += [f"{name}:{data.count(10, 0, m.start()) + 1}: the pair of api_id and api_hash" for m in found.finditer(data)]
+        if found.search(name.encode()):
+            bad.append("the name of a file: the pair of api_id and api_hash")
+    if bad:
+        sys.exit("\n".join(bad))
+    print("ok: source")
+
+
+def version(text):
+    return re.search(rb'^pub const VERSION: str = "([\d.]+)"', text, re.M)[1].decode()
+
+
+ABOUT = """The sources of the libraries in Bloodgram {version}, as their authors publish them. How each is changed and built is in
+native/pins.toml of the source of Bloodgram. The changes themselves are in patches.git, and ours on top of them in
+bloodgram-patches. NAME.git is a git repository with one commit: `git clone NAME.git` shows its files.
+
+To build Bloodgram with them: BLOODGRAM_SOURCES=FOLDER native/build.sh, where FOLDER is this one.
+"""
+
+
+def libraries(folder, commit):
+    """The same commit gives the same bytes, with the same version of git."""
+    title = f"Bloodgram-{version(git('show', f'{commit}:app/app.blood'))}-libraries"
+    pins = git("show", f"{commit}:native/pins.toml").decode()
+    out = folder / f"{title}.tar"
+    if out.exists():
+        sys.exit(f"source: {out} is there already")
+    with tempfile.TemporaryDirectory() as t:
+        t = pathlib.Path(t)
+        (t / "README.txt").write_text(ABOUT.format(version=title.split("-")[1]))
+        for name, body in re.findall(r"^\[([\w-]+)\]\n(.*?)(?=^\[|\Z)", pins, re.M | re.S):
+            pin = dict(re.findall(r'^(\w+) = "([^"\n]+)"$', body, re.M))
+            if "file" in pin:
+                f = t / posixpath.basename(pin["file"])
+                subprocess.run(["curl", "-fsSL", "-o", f, pin["file"]], check=True)
+                if hashlib.sha256(f.read_bytes()).hexdigest() != pin["sha256"]:
+                    sys.exit(f"source: {f.name} is not the pinned file")
+            if "source" in pin:
+                f = t / f"{name}.git"
+                f.mkdir()
+                git("init", "-q", "--bare", "-b", "main", "--template=", folder=f)
+                git("fetch", "-q", "--depth", "1", pin["source"], pin["commit"], folder=f)
+                git("update-ref", "refs/heads/main", pin["commit"], folder=f)
+                # What a server sends is packed in another way each time.
+                git("-c", "pack.threads=1", "repack", "-adFq", folder=f)
+                (f / "FETCH_HEAD").unlink()
+        for name in git("ls-tree", "-r", "-z", "--name-only", commit, "native/patches").decode().split("\0")[:-1]:
+            f = t / "bloodgram-patches" / posixpath.relpath(name, "native/patches")
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(git("show", f"{commit}:{name}"))
+        folder.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(out, "w", format=tarfile.PAX_FORMAT) as tar:
+            for f in sorted(t.rglob("*")):
+                x = tar.gettarinfo(f, f"{title}/{f.relative_to(t)}")
+                x.uid = x.gid = x.mtime = 0
+                x.uname = x.gname = ""
+                x.mode = 0o755 if x.isdir() else 0o644
+                tar.addfile(x, f.open("rb") if x.isfile() else None)
+    print(f"ok: {out}, {out.stat().st_size >> 20} MB")
+
+
+def main():
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    what = a.add_mutually_exclusive_group(required=True)
+    what.add_argument("--check", action="store_true")
+    what.add_argument("--libraries", type=pathlib.Path, metavar="OUT")
+    a.add_argument("commit", nargs="?", default="HEAD")
+    a = a.parse_args()
+    if a.check:
+        return check()
+    libraries(a.libraries.absolute(), git("rev-parse", "--verify", f"{a.commit}^{{commit}}").decode().strip())
+
+
+try:
+    main()
+except subprocess.CalledProcessError as e:
+    sys.exit(f"source: {' '.join(map(str, e.cmd[:2]))} failed")

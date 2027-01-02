@@ -1,0 +1,138 @@
+/// Single messages that somebody needs and we do not have: the one that is answered to, the one that is pinned.
+/// `ApiWrap::requestMessageData`
+namespace data
+
+@derive(Copy) struct Wanted {
+    id: i32
+    /// Ids count for each channel, and once for all the others.
+    channel: Option<PeerId>
+    /// Not every update says it.
+    peer: Option<PeerId>
+    /// It was looked at elsewhere, so if it names us, that is one mention less.
+    is_read: bool
+    /// The request that asks for it, or 0.
+    round: u64 = 0
+}
+
+/// `kSmallDelayMs`
+const SMALL_DELAY: u64 = 5
+
+/// Asks for a message, once, together with all others that are needed at the same time. `News.Changed` tells when it is here, or
+/// when the server does not have it: then `is_lost` says so. `is_read`: it was looked at elsewhere.
+/// This may be called on every turn: what brought nothing is asked for again only after the chat has something new, or after
+/// `new_session`.
+pub fn Store.want(mut d: Store, peer: PeerId, id: i64, mut out: app.Out, is_read: bool = false) {
+    if id <= 0 || id > END || d.message(peer, id).is_some() || d.is_lost(peer, id) { return }
+    if !is_read && d.tried.lookup((peer, id)) == .Some(d.newest_of(peer)) { return }
+    d.want_one(if peer.is_channel() { .Some(peer) } else { .None }, .Some(peer), id.to_i32(), is_read, mut out)
+}
+/// `resolveDependent`: a note such as "Ann pinned a photo" needs the message that it speaks of. For the last message of a chat.
+pub fn Store.want_meant(mut d: Store, peer: PeerId, mut out: app.Out) {
+    let of: Option<(PeerId, i64)> = match d.chats.get(peer) {
+        .Some(c) => match c.newest_at() { .Some(i) => if c.messages[i].is_service() { c.messages[i].meant(peer) } else { .None }, .None => .None },
+        .None => .None,
+    }
+    if of is .Some(x) { d.want(x.0, x.1, mut out) }
+}
+/// The server has said that there is no such message.
+pub fn Store.is_lost(d: Store, peer: PeerId, id: i64) -> bool { d.lost.contains((peer, id)) }
+
+/// Nobody gave it to us, for whatever reason, or it was deleted. `HistoryMessageReply::updateData` with `force`
+pub fn Store.is_missing(d: Store, peer: PeerId, id: i64) -> bool { if d.message(peer, id).is_some() { !d.shows(peer, id) } else { d.is_lost(peer, id) || d.tried.contains((peer, id)) } }
+/// `message`, without one that waits to be deleted.
+pub fn Store.shown(d: Store, peer: PeerId, id: i64) -> Option<view Message> from { d } {
+    if d.shows(peer, id) { d.message(peer, id) } else { .None }
+}
+
+fn Store.newest_of(d: Store, peer: PeerId) -> i64 { match d.chats.get(peer) { .Some(c) => c.newest(), .None => 0 } }
+
+fn Store.want_one(mut d: Store, channel: Option<PeerId>, peer: Option<PeerId>, id: i32, is_read: bool, mut out: app.Out) {
+    if d.fetching.find_index({ x => x.id == id && x.channel == channel }) is .Some(i) {
+        if is_read { d.fetching[i].is_read = true }
+        if peer.is_some() { d.fetching[i].peer = peer }
+        return
+    }
+    let is_first = d.fetching.find_index({ x => x.round == 0 }).is_none()
+    d.fetching.push(Wanted { id, channel, peer, is_read })
+    if is_first { out.later("wanted", SMALL_DELAY, .Data(out.at, .Wanted)) }
+}
+
+/// `resolveMessageDatas`: one request for what is outside of channels, and one for each channel.
+fn Store.fetch(mut d: Store, mut out: app.Out) {
+    let places: Vec<Option<PeerId>> = []
+    for x in d.fetching { if x.round == 0 && !places.contains(x.channel) { if x.channel is .None { let _ = try places.insert(0, .None) } else { places.push(x.channel) } } }
+    for channel in places {
+        d.rounds += 1
+        let round = d.rounds
+        let ids = Vec.new<i32>()
+        for i in 0..d.fetching.len() { if d.fetching[i].round == 0 && d.fetching[i].channel == channel {
+            d.fetching[i].round = round
+            ids.push(d.fetching[i].id)
+        } }
+        ids.sort()
+        let id = [tl.InputMessage.InputMessageID(tl.d.InputMessageID { id: x }) for x in ids]
+        let _ = match channel {
+            .Some(p) => out.ask(tl.rpc.channels.GetMessages { channel: d.input_channel(p), id: move id }) { f => .Data(.Wanted(f, round)) },
+            .None => out.ask(tl.rpc.messages.GetMessages { id: move id }) { f => .Data(.Wanted(f, round)) },
+        }
+    }
+}
+
+/// `processExistingMessages`, `finalizeMessageDataRequest`
+fn Store.fetched(mut d: Store, f: net.For<tl.messages.Messages>, round: u64, a: net.Answer, mut out: app.Out) {
+    let mine = Vec.new<Wanted>()
+    let others = Vec.new<Wanted>()
+    for x in std.mem.replace(mut d.fetching, []) { if x.round == round { mine.push(x) } else { others.push(x) } }
+    d.fetching = move others
+    let page = (move try a.read(f)).ok()
+    let got: Vec<(PeerId, i64, u32)> = match page {
+        .Some(.Messages(x)) => d.keep_single(x.messages, x.users, x.chats),
+        .Some(.MessagesSlice(x)) => d.keep_single(x.messages, x.users, x.chats),
+        .Some(.ChannelMessages(x)) => {
+            if !mine.is_empty() { if mine[0].channel is .Some(p) { d.arrived(p, x.pts, 0, .Count, mut out) } }
+            d.keep_single(x.messages, x.users, x.chats)
+        },
+        _ => [],
+    }
+    // After a refusal nobody knows more than before.
+    let is_told = match page { .Some(.Messages(_)) | .Some(.MessagesSlice(_)) | .Some(.ChannelMessages(_)) => true, _ => false }
+    for w in mine {
+        if w.peer is .Some(peer) { if d.message(peer, w.id.to_i64()).is_none() { d.tried.insert((peer, w.id.to_i64()), d.newest_of(peer)) } else { let _ = d.tried.remove((peer, w.id.to_i64())) } }
+        let id = w.id.to_i64()
+        if !is_told {
+            if w.peer is .Some(peer) { d.news.push(.Changed { peer, id }) }
+            continue
+        }
+        if got.find_index({ x => x.1 == id && (w.channel is .None || w.channel == .Some(x.0)) }) is .Some(i) {
+            let (peer, _, flags) = got[i]
+            if w.is_read && flags & (MENTIONED | OUT) == MENTIONED { d.unnudge(peer, id, match d.message(peer, id) { .Some(m) => m.topic(), .None => 0 }, .Mention) }
+            d.check_nudge(peer, id)
+            d.news.push(.Changed { peer, id })
+        } else if w.peer is .Some(peer) {
+            let _ = d.lost.insert((peer, id))
+            d.news.push(.Changed { peer, id })
+        }
+    }
+}
+
+/// Puts messages beside the ranges that are known, which stay as long as they are. Returns the chat, the id and the flags of each.
+fn Store.keep_single(mut d: Store, messages: Vec<tl.Message>, users: Vec<tl.User>, chats: Vec<tl.Chat>) -> Vec<(PeerId, i64, u32)> {
+    d.add_people(users, chats)
+    let got = Vec.new<(PeerId, i64, u32)>()
+    for m in messages {
+        let .Some(peer) = peer_of(m) else { continue }
+        let .Some(x) = Message.of(m) else { continue }
+        got.push((peer, x.id, x.flags))
+        d.note_people(peer, m)
+        d.learn_poll(peer, x)
+        let i = d.ensure(peer)
+        let c = d.chats.items[i]
+        if c.find(x.id).is_some() { continue }
+        // It is newer than all we know. The update that brings it must find it new, or nobody counts it as unread.
+        if c.has_end() && x.id > c.newest() && !c.known.is_empty() { continue }
+        if !peer.is_channel() { let _ = d.owners.insert(x.id.to_i32(), peer) }
+        d.note_delivery(peer, m)
+        let _ = d.chats.items[i].put(move x)
+    }
+    got
+}

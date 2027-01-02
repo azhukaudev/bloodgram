@@ -1,0 +1,116 @@
+/// Files that are broken on purpose, through every door that reads what comes from others. What comes out does not count: the
+/// sanitizers look on (`tools/sanitize`), and the process has to live.
+namespace native.proof
+
+/// Numbers where a sum over sizes turns around.
+const EDGES: [u32; 8] = [0, 1, 0x7f, 0xff, 0x7fffffff, 0x80000000, 0xfffffffe, 0xffffffff]
+
+/// One to six wounds: a byte, a number, a piece that is gone, comes twice or comes from elsewhere, or the end cut off.
+fn hurt(whole: [u8], mut r: std.rand.Rng) -> Vec<u8> {
+    let data = whole.to_vec()
+    for _ in 0..r.below(6) + 1 {
+        let n = data.len()
+        if n < 16 { return data }
+        // Half of them near the start, where the sizes and the counts are.
+        let at = r.below(if r.below(2) == 0 { std.num.min(n, 400) } else { n })
+        let len = std.num.min(r.below(64) + 1, n - at)
+        match r.below(8) {
+            0 | 1 => { data[at] = r.below(256).to_u8() }
+            2 => { data[at] = data[at] ^ (1u8 << r.below(8).to_u8()) }
+            3 | 4 => {
+                let edge = EDGES[r.below(8)]
+                for i in 0..std.num.min(4, n - at) { data[at + i] = (edge >> (24 - i.to_u32() * 8)).to_u8() }
+            }
+            5 => { data = joined(data[0..at], data[at + len..n]) }
+            6 => { data = joined(data[0..at + len], data[at..n]) }
+            _ => if r.below(4) == 0 { data = data[0..at + 1].to_vec() } else {
+                let from = r.below(n - len + 1)
+                for i in 0..len { data[at + i] = data[from + i] }
+            }
+        }
+    }
+    data
+}
+
+fn joined(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = a.to_vec()
+    for x in b { out.push(x) }
+    out
+}
+
+/// Hands over the file as it is, and then `rounds` times with something broken.
+fn damaged(area: str, path: str, file: [u8], seed: u64, rounds: u64) needs { Digest, native.media.Sys, native.image.Sys, native.rust.Sys, native.crypto.Sys } {
+    let r = std.rand.seeded(seed)
+    for round in 0..rounds + 1 {
+        let data = if round == 0 { file.to_vec() } else { hurt(file, mut r) }
+        let out = ""
+        match area {
+            "media" => {
+                probe(path, data, mut out)
+                video(path, data, mut out)
+                // No path, so that only what is in memory is played.
+                sound("", data, mut out)
+                write_copy(path, data, mut out)
+                shown(data)
+            }
+            "image" => looked_at(data, mut r)
+            "lottie" => drawn(data)
+            "markdown" => for limit in [1u64 << 24, 4096] { let _ = try native.rust.parse_markdown(data, r.below(1 << 16).to_u32(), 0x1F, limit) }
+            "math" => {
+                let tex: Vec<u16> = [data[i * 2].to_u16() | (data[i * 2 + 1].to_u16() << 8) for i in 0..data.len() / 2]
+                for width in [720i32 * 64, 64, 0] { let _ = formula(tex, width) }
+            }
+            // A public key, with what its text is called.
+            _ => {
+                let pem = "-----BEGIN $area KEY-----\n${std.enc.base64_str(data, .Standard)}\n-----END $area KEY-----\n"
+                if (try native.crypto.RsaKey.from_pem(pem)) is .Ok(key) { let _ = try key.encrypt(Vec.filled(256, 1u8)) }
+            }
+        }
+    }
+}
+
+/// As the player does it: on the card where it can, turned and made smaller there.
+fn shown(file: [u8]) needs { native.media.Sys } {
+    let source = native.media.Source.bytes(file)
+    defer source.free()
+    let input = native.media.Input.open(source, PLAIN) catch { native.media.MediaError { .. } => return }
+    defer input.free()
+    let _ = probed(mut input)
+    let .Some(index) = input.best(native.media.VIDEO) else { return }
+    let _ = input.picture(index)
+    let decoder = native.media.Decoder.new(input, index, native.media.DecoderOptions { hw: true, threads: .Some(0), max_area: 1920 * 1088 }) catch { native.media.MediaError { .. } => return }
+    defer decoder.free()
+    let presenter = native.media.Presenter.new()
+    defer presenter.free()
+    let turn: i32 = 0
+    while next_of(input, index) is .Some(packet) {
+        let _ = try decoder.send(packet)
+        packet.free()
+        while (try decoder.receive()) is .Ok(frame) {
+            if (try presenter.run(frame, 97, 61, turn * 90)) is .Ok(surface) {
+                let _ = surface.pixels()
+                surface.free()
+            }
+            frame.free()
+            turn = (turn + 1) % 4
+        }
+    }
+}
+
+fn looked_at(file: [u8], mut r: std.rand.Rng) needs { native.image.Sys } {
+    let _ = try native.image.measure(file)
+    let .Ok(p) = try native.image.read(file, if r.below(2) == 0 { 0 } else { 20 }) else { return }
+    if native.image.is_progressive_jpeg(file) { return }
+    let _ = try native.image.make_progressive_jpeg(file)
+    let _ = try native.image.webp_of(p.rgba, p.width.to_i32(), p.height.to_i32(), true, 75, [])
+}
+
+fn drawn(json: [u8]) needs { native.rust.Sys } {
+    let l = native.rust.Lottie.new(json, .Color2, [0xFFFFFFu32, 0x3390EC]) catch { native.rust.BadLottie {} => return }
+    defer l.free()
+    for size in [(64u32, 64u32), (1, 1), (100, 7)] {
+        let pixels = Vec.filled(size.0.to_u64() * size.1.to_u64(), 0u32)
+        for part in 0u32..4 { let _ = l.render(l.frames.to_f32() * part.to_f32() / 3.0, size.0, size.1, mut pixels) }
+        for odd in [-1.0f32, 1.0e30, 0.0 / 0.0] { let _ = l.render(odd, size.0, size.1, mut pixels) }
+    }
+}

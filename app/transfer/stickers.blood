@@ -1,0 +1,103 @@
+/// Stickers in messages: which document is one, its files, and the box in which it stands or moves. `DocumentData::sticker`, `Sticker`.
+/// Still to come: the outline (`PhotoPathSize`) while the file loads, and the effect of a Premium one.
+namespace transfer
+
+/// How large it wants to be, in pixels, by the word of the one who sent it. Never 0.
+@derive(Copy) pub struct Sticker { id: i64, pub w: u32, pub h: u32 }
+
+/// `st::maxStickerSize`
+const STICKER: f32 = 224.0
+/// `kStickerSideSize`
+const STICKER_PIXELS: u32 = 512
+/// `Storage::kMaxStickerBytesSize`
+const MOST_STICKER: i64 = 2097152
+/// `kLargestStickerSide` of `GoodStickerDimensions`, squared.
+const STICKER_AREA: i64 = 6553600
+
+pub fn sticker_in(m: data.Message) -> Option<Sticker> { sticker_of(file_in(m)?) }
+/// Its document, if it is a sticker.
+pub fn sticker_file(m: data.Message) -> Option<tl.d.Document> {
+    let f = file_in(m)?
+    if sticker_of(f).is_some() { .Some(move f) } else { .None }
+}
+/// Its document, if it is a GIF that can be saved.
+pub fn gif_file(m: data.Message) -> Option<tl.d.Document> {
+    let f = file_in(m)?
+    if data.is_gif(f) && m.lasts() == 0 { .Some(move f) } else { .None }
+}
+fn file_in(m: data.Message) -> Option<tl.d.Document> {
+    let .Some(.MessageMediaDocument(x)) = m.media() else { return .None }
+    match x.document.get() { .Some(.Document(f)) => .Some(f.clone()), _ => .None }
+}
+
+/// Without a message it is one of the panel or of a pack.
+fn sticker_at(d: data.Store, peer: data.PeerId, message: i64, id: i64) -> Option<tl.d.Document> {
+    if message == 0 { return d.sticker(id) }
+    let .Some(m) = d.message(peer, message) else { return .None }
+    let .Some(f) = sticker_file(m) else { return .None }
+    if f.id == id { .Some(move f) } else { .None }
+}
+
+/// `DocumentData::setattributes`. A file that is too large or has no size stays a file.
+pub fn sticker_of(f: tl.d.Document) -> Option<Sticker> {
+    let (is_drawn, is_filmed) = (f.mime_type.text == "application/x-tgsticker", f.mime_type.text == "video/webm")
+    let (is_marked, is_other, has_set) = (false, false, false)
+    let (w, h): (i32, i32) = if is_drawn { (STICKER_PIXELS.to_i32(), STICKER_PIXELS.to_i32()) } else { (0, 0) }
+    for a in f.attributes { match a {
+        .DocumentAttributeSticker(x) => {
+            is_marked = true
+            has_set = x.stickerset is .InputStickerSetID(_)
+        },
+        .DocumentAttributeCustomEmoji(_) => is_marked = true,
+        .DocumentAttributeImageSize(x) => {
+            w = x.w
+            h = x.h
+        },
+        .DocumentAttributeVideo(x) => {
+            w = x.w
+            h = x.h
+            is_other = true
+        },
+        .DocumentAttributeAudio(_) | .DocumentAttributeAnimated => is_other = true,
+        _ => {},
+    } }
+    // Any "video/webm" that does not say what it is, and any drawn one, is a sticker without the mark.
+    if !is_marked && !is_drawn && (!is_filmed || is_other) { return .None }
+    if f.size > MOST_STICKER { return .None }
+    if is_filmed && has_set && (w <= 0 || h <= 0) { if thumb_of(f) is .Some(t) {
+        let s = parts.pictures.fit(t.w * STICKER_PIXELS, t.h * STICKER_PIXELS, ui.Size { w: STICKER_PIXELS.to_f32(), h: STICKER_PIXELS.to_f32() }, 1.0)
+        w = s.w.to_i32()
+        h = s.h.to_i32()
+    } }
+    if w <= 0 || h <= 0 || (!is_drawn && w.to_i64() * h.to_i64() > STICKER_AREA) { return .None }
+    .Some(Sticker { id: f.id, w: w.to_u32(), h: h.to_u32() })
+}
+
+/// `DownscaledSize`: it only becomes smaller. `most`: how wide there is room.
+pub fn Sticker.size(s: Sticker, most: f32) -> ui.Size {
+    let r = parts.pictures.fit(s.w, s.h, ui.Size { w: std.num.min(most, STICKER), h: STICKER }, 1.0)
+    ui.Size { w: std.num.max(std.f32.ceil(r.w), 1.0), h: std.num.max(std.f32.ceil(r.h), 1.0) }
+}
+
+/// It loads whatever the rules of automatic download say: `AutoDownload::Should`. The thumbnail comes only where there is no outline:
+/// `Sticker::dataMediaCreated`.
+fn State.sticker_sources(s: State, d: data.Store, peer: data.PeerId, message: i64, id: i64) -> Vec<Source> {
+    let .Some(f) = sticker_at(d, peer, message, id) else { return [] }
+    let all = Vec.new<Source>()
+    let has_outline = match f.thumbs() { .Some(x) => x.any({ y => y is .PhotoPathSize(_) }), .None => false }
+    if !has_outline { if s.thumb_source(f) is .Some(x) { all.push(Source { stage: .Part, ..move x }) } }
+    all.push(s.whole_file(f))
+    all
+}
+
+/// In a box of `size`.
+pub fn sticker(a: app.State, at: app.At, peer: data.PeerId, message: i64, x: Sticker, key: str, size: ui.Size, mut v: ui.View<app.Msg>, mut seen: app.Seen, is_still: bool = false) {
+    let m = app.Mover { is_still, p: Picture { account: at.account, what: .Sticker { peer, message, id: x.id }, side: std.num.max(size.w, size.h).to_u32() } }
+    v.stack(key, ui.Box.fixed(size.w, size.h)) { mut v =>
+        let (moving, still) = seen.mover(v, m, true)
+        if !seen.has(m) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: size.w, h: size.h }, fill: a.look.colors().surface, radius: 12.0 }) }
+        parts.pictures.moving(mut v, "it", size, moving, still)
+        // The row says it already.
+        v.decorative()
+    }
+}

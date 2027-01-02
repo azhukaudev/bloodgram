@@ -1,0 +1,111 @@
+namespace proxies
+
+fn one(host: str) -> Proxy { Proxy { host: host.clone(), port: 1080, user: "u", password: "p" } }
+
+/// The proxy in use, or nothing.
+fn host(out: app.Out) -> str { text_of(out.values.get(PROXIES, 0).now().host) }
+
+test "a new person has what the original begins with: the proxy that macOS names" {
+    let x = app.Out {}.values.get(PROXIES, 0)
+    assert x.use == .System && x.list.is_empty() && x.chosen.is_none() && x.try_ipv6
+    assert x.now().kind == .None && x.now().is_system
+    // Only then: a proxy that is turned off, and a list without a choice, mean directly.
+    x.use = .Nothing
+    assert x.now().kind == .None && !x.now().is_system
+    x.use = .Own
+    assert x.now().kind == .None && !x.now().is_system
+}
+
+test "the proxy in use is the chosen one while it is on" {
+    let out = app.Out {}
+    let s = State {}
+    s.choose(.Some(one("a.example")), .Own, mut out)
+    let now = out.values.get(PROXIES, 0).now()
+    assert now.kind == .Socks5 && now.host == std.bytes.of_str("a.example") && now.port == 1080 && Proxy.of(now) == one("a.example")
+    s.choose(.Some(one("a.example")), .Nothing, mut out)
+    let x = out.values.get(PROXIES, 0)
+    assert x.now().kind == .None && x.chosen == .Some(one("a.example"))
+    assert out.effects.len() == 2
+}
+
+test "all that a proxy has is there after a restart" {
+    for kind in [Kind.Socks5, .Http, .Mtproto, .Web] {
+        let p = Proxy { kind, host: "a.example", port: 443, user: "path/\"ü\"", password: "ee00" }
+        let x = Settings { use: .Own, chosen: .Some(p.clone()), list: [p.clone(), one("b.example")], try_ipv6: false }
+        let y = (try std.json.decode<Settings>(std.json.encode(x))).ok() ?? Settings {}
+        assert y.use == .Own && y.chosen == x.chosen && y.list == x.list && !y.try_ipv6
+        assert Proxy.of(p.data()) == p
+    }
+}
+
+test "a check is known by its ticket, and a new one replaces it" {
+    let out = app.Out {}
+    let s = State {}
+    s.check(one("a.example"), mut out)
+    s.check(one("b.example"), mut out)
+    let (a, b) = (s.trials[0].ticket, s.trials[1].ticket)
+    assert a != b && out.effects.len() == 2
+    s.heard(.Checked { ticket: a, result: .Available { ping: 7 } }, out)
+    assert s.trials[0].result == .Some(.Available { ping: 7 }) && s.trials[1].result.is_none()
+    // This one is still under way and has to stop, the other one has ended.
+    s.check(one("b.example"), mut out)
+    assert out.effects.len() == 4 && out.effects[2] is .Proxies(.Drop { ticket }) && ticket == b
+    s.check(one("a.example"), mut out)
+    assert out.effects.len() == 5 && s.trials.len() == 2
+    s.heard(.Checked { ticket: b, result: .Unavailable }, out)
+    assert s.trials[0].result.is_none() && s.trials[1].result.is_none()
+}
+
+test "only the proxy in use can be a bad one, and another choice ends that" {
+    let out = app.Out {}
+    let s = State {}
+    s.heard(.Bad(one("a.example")), out)
+    assert s.bad.is_none()
+    s.choose(.Some(one("a.example")), .Own, mut out)
+    s.heard(.Bad(one("b.example")), out)
+    assert s.bad.is_none()
+    s.heard(.Bad(one("a.example")), out)
+    assert s.bad == .Some(one("a.example")) && s.asks
+    // Once is enough.
+    s.on(.Keep, mut out)
+    s.heard(.Bad(one("a.example")), out)
+    assert s.bad.is_some() && !s.asks
+    s.choose(.Some(one("a.example")), .Own, mut out)
+    assert s.bad.is_some()
+    s.choose(.Some(one("b.example")), .Own, mut out)
+    assert s.bad.is_none()
+    s.choose(.Some(one("a.example")), .Own, mut out)
+    s.heard(.Bad(one("a.example")), out)
+    assert s.asks
+    s.on(.Disable, mut out)
+    let x = out.values.get(PROXIES, 0)
+    assert s.bad.is_none() && !s.asks && x.use == .System && x.chosen == .Some(one("a.example"))
+    s.heard(.Bad(one("a.example")), out)
+    assert s.bad.is_none()
+}
+
+test "IPv6 is for the account that asked, and only when it changes" {
+    let out = app.Out { at: app.At { account: 3 } }
+    let s = State {}
+    s.set_ipv6(true, mut out)
+    assert out.effects.is_empty()
+    s.set_ipv6(false, mut out)
+    assert !out.values.get(PROXIES, 0).try_ipv6 && out.effects.len() == 1 && out.effects[0] is .Proxies(.Reconnect { account }) && account == 3
+}
+
+test "turning it on without a choice takes the last one" {
+    let out = app.Out {}
+    let s = State {}
+    s.on(.Use(.Own), mut out)
+    assert out.effects.is_empty() && out.values.get(PROXIES, 0).use == .System
+    out.values.set(PROXIES, 0, Settings { list: [one("a.example"), one("b.example")] }, 0)
+    s.on(.Use(.Own), mut out)
+    s.on(.Use(.Own), mut out)
+    assert host(out) == "b.example" && out.effects.len() == 1
+    s.on(.Use(.Nothing), mut out)
+    assert !out.values.get(PROXIES, 0).is_on() && out.effects.len() == 2
+    s.on(.Use(.Own), mut out)
+    assert host(out) == "b.example" && out.effects.len() == 3
+    s.on(.Ipv6(false), mut out)
+    assert !out.values.get(PROXIES, 0).try_ipv6 && out.effects.len() == 4
+}

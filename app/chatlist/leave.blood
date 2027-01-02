@@ -1,0 +1,109 @@
+/// The question before a chat is cleared, deleted or left.
+namespace chatlist
+
+pub struct Farewell {
+    peer: data.PeerId
+    /// Only the messages go: the chat stays.
+    clears: bool
+    for_all: bool = false
+    /// The bot is blocked, too.
+    blocks: bool = false
+    /// It goes out of the folders that name it.
+    unnames: bool = false
+    /// Who owns the group or the channel after us: `SelectFutureOwnerbox`.
+    heir: Option<data.PeerId> = .None
+}
+pub enum Then { Heir(net.For<tl.User>, data.PeerId, bool), Joined(net.For<tl.messages.ChatInviteJoinResult>, data.PeerId) }
+
+/// `DeleteChatBox`, `DeleteMessagesBox`: the person said yes.
+fn State.leave(mut s: State, mut d: data.Store, pack: lng.Pack, mut out: app.Out) {
+    let .Some(q) = move std.mem.replace(mut s.farewell, .None) else { return }
+    let peer = q.peer
+    if q.clears {
+        // A channel has one history for all.
+        d.hold(.Clear { chats: [peer], for_all: q.for_all || d.about(peer).kind == .Channel }, lng.undo_history_cleared.now(pack), pack, mut out)
+    } else if d.about(peer).is_creator && !q.for_all && q.heir is .None {
+        // `LeaveAsCreator`
+        if s.heir != 0 { return }
+        let unnames = q.unnames
+        s.heir = out.ask(tl.rpc.messages.GetFutureChatCreatorAfterLeave { peer: d.input(peer) }) { f => .Chatlist(.Heir(f, peer, unnames)) }
+    } else { goodbye(mut d, data.Leaving { peer, for_all: q.for_all, blocks: q.blocks, unnames: q.unnames }, pack, mut out) }
+}
+pub fn got(mut s: State, mut d: data.Store, t: Then, a: net.Answer, pack: lng.Pack, mut out: app.Out) {
+    match t { .Joined(f, peer) => s.joined(mut d, peer, move try a.read(f), pack, mut out), .Heir(f, peer, unnames) => {
+        s.heir = 0
+        // Nobody would own it, or nobody knows: then we leave.
+        if move (try a.read(f)).ok() is .Some(.User(u)) {
+            let heir = data.PeerId.user(u.id)
+            d.add_people([.User(u)], [])
+            s.farewell = .Some(Farewell { peer, clears: false, unnames, heir: .Some(heir) })
+        } else { goodbye(mut d, data.Leaving { peer, unnames }, pack, mut out) }
+    } }
+}
+/// `DeleteText`
+fn goodbye(mut d: data.Store, x: data.Leaving, pack: lng.Pack, mut out: app.Out) {
+    let k = match d.about(x.peer).kind {
+        .Person | .Bot => lng.undo_chat_deleted,
+        .Channel => if x.for_all { lng.undo_channel_deleted } else { lng.undo_channel_left },
+        _ => if x.for_all { lng.undo_group_deleted } else { lng.undo_group_left },
+    }
+    d.hold(.Delete { chats: [x] }, k.now(pack), pack, mut out)
+}
+
+/// What the question says.
+fn Farewell.text(q: Farewell, d: data.Store, pack: lng.Pack) -> str {
+    let a = d.about(q.peer)
+    let name = d.title(pack, q.peer)
+    if q.heir is .Some(p) {
+        let (user, chat) = (d.name(p).to_owned(), name)
+        return if a.kind == .Group { lng.LeaveNextOwnerBoxAboutLegacy { user, chat }.now(pack) } else { lng.LeaveNextOwnerBoxAbout { user, chat }.now(pack) }.replace("**", "")
+    }
+    let text = if q.peer == d.me { words(pack, lng.sure_delete_saved_messages) } else { match a.kind {
+        .Person | .Bot => lng.SureDeleteHistory { contact: name }.now(pack),
+        // The break in it is for a narrower box.
+        .Channel => if q.clears { lng.SureDeleteChannelHistory { channel: name }.now(pack) } else { words(pack, lng.sure_leave_channel).replace("\n", " ") },
+        _ => if q.clears { lng.SureDeleteGroupHistory { group: name }.now(pack) } else { words(pack, lng.sure_leave_group) },
+    } }
+    // "This action cannot be undone." It can, for a few seconds: nothing leaves for the server before the note with "Undo" has gone.
+    let parts = text.split("\n\n")
+    if parts.len() > 1 { text = std.text.join([x.clone() for x in parts[0..parts.len() - 1]], "\n\n") }
+    if q.clears && a.is_group() && !d.can_clear_for_all(q.peer) { text = "$text\n\n${lng.delete_clear_for_me.now(pack)}" }
+    text.replace("**", "")
+}
+fn Farewell.title(q: Farewell, d: data.Store, pack: lng.Pack) -> str {
+    let kind = d.about(q.peer).kind
+    if q.clears { return words(pack, lng.profile_clear_history) }
+    if q.heir is .Some(_) { return words(pack, if kind == .Channel { lng.leave_next_owner_box_title } else { lng.leave_next_owner_box_title_group }) }
+    if q.peer != d.me && (kind == .Person || kind == .Bot) { words(pack, lng.profile_delete_conversation) } else { d.title(pack, q.peer) }
+}
+
+fn draw_farewell(q: Farewell, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let d = a.data(at)
+    let kit = a.look.kit()
+    let kind = d.about(q.peer).kind
+    let is_person = kind == .Person || kind == .Bot
+    ui.kit.dialog(mut v, "farewell", true, q.title(d, a.pack), kit, .Chatlist(at, .Away)) { mut v =>
+        v.text("text", q.text(d, a.pack), v.style(ui.Style { color: .Some(a.look.colors().text) }))
+        if q.heir is .None {
+            if if q.clears { d.can_clear_for_all(q.peer) } else { d.can_delete_for_all(q.peer) } {
+                let label = if is_person { lng.DeleteForOtherCheck { user: d.short_name(q.peer).to_owned() }.now(a.pack).replace("**", "") } else { words(a.pack, lng.delete_for_everyone_check) }
+                ui.kit.checkbox(mut v, "all", label, if q.for_all { .Checked } else { .Unchecked }, .Chatlist(at, .ForAll), kit)
+            }
+            if kind == .Bot && !q.clears { ui.kit.checkbox(mut v, "block", words(a.pack, lng.profile_block_bot), if q.blocks { .Checked } else { .Unchecked }, .Chatlist(at, .Blocks), kit) }
+            if kind != .Person && !q.clears && !d.naming(q.peer, a.out.date).is_empty() {
+                let label = if kind == .Bot { lng.filters_checkbox_remove_bot } else if kind == .Channel { lng.filters_checkbox_remove_channel } else { lng.filters_checkbox_remove_group }
+                ui.kit.checkbox(mut v, "folders", words(a.pack, label), if q.unnames { .Checked } else { .Unchecked }, .Chatlist(at, .Unnames), kit)
+            }
+        }
+        if q.clears && d.can_set_timer(q.peer) { v.row("later", ui.Box { h: .Hug }) { mut v =>
+            let now = d.timer(q.peer)
+            ui.kit.button(mut v, "timer", words(a.pack, if now == 0 { lng.enable_auto_delete } else { lng.edit_auto_delete_settings }), ui.kit.ButtonStyle { size: .Sm }, kit, .Chatlist(at, .Did { peer: q.peer, deed: .Timer { now } }))
+        } }
+        v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "cancel", words(a.pack, lng.cancel), ui.kit.ButtonStyle {}, kit, .Chatlist(at, .Away))
+            ui.kit.button(mut v, "ok", words(a.pack, if q.clears || is_person || q.for_all { lng.box_delete } else { lng.box_leave }), ui.kit.ButtonStyle { kind: .Danger }, kit, .Chatlist(at, .Leave))
+        }
+        // Enter is not enough to delete a chat: `SafeSubmitOnEnter`.
+        if q.clears { v.key(.Enter, ui.Mods {}, .Chatlist(at, .Leave)) }
+    }
+}

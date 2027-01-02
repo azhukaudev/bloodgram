@@ -1,0 +1,152 @@
+/// What a message costs in Stars, and that nobody pays without a word: `starsPerMessageChecked`, `SendPaymentHelper`.
+/// Whoever sends asks `Store.pay` first, and hands on the `Manner` that it gets. Without it the senders of this folder send nothing
+/// where a message costs (`is_unpaid`). No request says more than what was accepted, so when the price goes up meanwhile the server refuses.
+/// Left out: the toast that takes many messages back (`WithPaidSendUndo`). In its place many are asked about again.
+namespace data
+
+/// `HasStarsPerMessage`, `starsPerMessage`, `messageMoneyRestrictionsKnown`: that it costs comes with the peer, and how much with its full info.
+@derive(Copy, Eq, Show) pub struct Toll { costs: bool = false, stars: i64 = 0, is_known: bool = false }
+fn Toll.of(x: Option<i64>, was: Option<view About>) -> Toll {
+    if x is .None { return Toll {} }
+    match was { .Some(w) => if w.toll.costs { w.toll } else { Toll { costs: true } }, .None => Toll { costs: true } }
+}
+
+/// So many messages to one chat, at this price for each.
+@derive(Copy, Eq, Show) pub struct Due { pub peer: PeerId, pub messages: i64, pub each: i64 }
+pub fn stars_of(all: Vec<Due>) -> i64 {
+    let n: i64 = 0
+    for x in all { n += x.messages * x.each }
+    n
+}
+/// `Data::Credits`: what the person has.
+pub struct Purse {
+    pub stars: Option<i64> = .None
+    /// When the server said so, in nanoseconds.
+    at: u64 = 0
+    ticket: u64 = 0
+    /// What the person has just said yes to. It is good for one time.
+    accepted: Option<Vec<Due>> = .None
+}
+/// `kReloadThreshold`
+const PURSE_AGAIN: u64 = 60000 * MS
+
+/// `markPeerTrustedPayForMessage`: up to this price for each message nobody asks again.
+@derive(std.Json, Copy) struct Trust { peer: u64, stars: i64 }
+const TRUSTED: disk.Kept<Vec<Trust>> = disk.Kept { name: "trusted_tolls", of: .Account, first: [] }
+/// `kMinMessages`, `kMinStars`
+const MANY: i64 = 3
+const MUCH: i64 = 100
+
+/// Leave to send, from `Store.pay`.
+pub struct Paid { dues: Vec<Due> }
+pub fn Paid.manner(p: Paid, peer: PeerId, m: Manner) -> Manner { match p.dues.find_index({ x => x.peer == peer }) { .Some(i) => Manner { stars: p.dues[i].each, ..m }, .None => m } }
+
+/// `starsPerMessageChecked`: admins write for nothing.
+fn Store.toll(d: Store, peer: PeerId) -> Toll {
+    let a = d.about(peer)
+    if peer == d.me || a.is_creator || a.rights.is_admin { return Toll {} }
+    if a.kind == .Monoforum { if a.direct is .Some(p) { if d.about(p).answers_direct { return Toll {} } } }
+    a.toll
+}
+/// For one message. 0: nothing, or nobody has said how much.
+pub fn Store.price(d: Store, peer: PeerId) -> i64 { d.toll(peer).stars }
+/// It costs, and that was not accepted.
+fn Store.is_unpaid(d: Store, peer: PeerId, m: Manner) -> bool {
+    let t = d.toll(peer)
+    t.costs && (!t.is_known || t.stars > m.stars)
+}
+/// `allow_paid_stars` for so many messages: never more than what was accepted.
+fn Store.pays(d: Store, peer: PeerId, m: Manner, messages: u64) -> Option<i64> {
+    let each = std.num.min(m.stars, d.price(peer))
+    if each <= 0 { .None } else { .Some(each * messages.to_i64()) }
+}
+
+/// How many messages `send_text` makes of it.
+pub fn Store.count_texts(d: Store, text: parts.text.Rich, link: Link) -> u64 {
+    let n = parts.text.messages(text, d.text_limit()).len()
+    if n == 0 && link.is_named() && link.is_manual { 1 } else { n }
+}
+/// How many wait above the field.
+pub fn Store.count_forwards(d: Store, room: Room) -> u64 { match d.forwarding(room) { .Some(x) => x.ids.len(), .None => 0 } }
+
+fn Store.dues(d: Store, to: Vec<(PeerId, u64)>) -> Vec<Due> { [Due { peer: x.0, messages: x.1.to_i64(), each: d.price(x.0) } for x in to if x.1 > 0 && d.toll(x.0).costs] }
+/// The price of each, and what the person has. If that is too little, it must be of now: they may have bought some on the phone.
+pub fn Store.knows_dues(d: Store, to: Vec<(PeerId, u64)>, out: app.Out) -> bool {
+    let all = d.dues(to)
+    if all.is_empty() { return true }
+    let .Some(has) = d.purse.stars else { return false }
+    all.all({ x => d.toll(x.peer).is_known }) && (stars_of(all) <= has || out.now <= d.purse.at + PURSE_AGAIN)
+}
+/// Somebody is still to answer that.
+pub fn Store.asks_dues(d: Store, to: Vec<(PeerId, u64)>) -> bool {
+    d.purse.ticket != 0 || to.any({ x => !d.toll(x.0).is_known && match d.full.get(x.0) { .Some(f) => f.ticket != 0, .None => false } })
+}
+fn Store.learn_dues(mut d: Store, to: Vec<(PeerId, u64)>, mut out: app.Out) {
+    for x in d.dues(to) { if !d.toll(x.peer).is_known { d.ask_full(x.peer, mut out) } }
+    if d.purse.ticket == 0 && (d.purse.stars is .None || out.now > d.purse.at + PURSE_AGAIN) {
+        d.purse.ticket = out.ask(tl.rpc.payments.GetStarsStatus { peer: .InputPeerSelf }) { f => .Data(.Purse(f)) }
+    }
+}
+fn Store.got_purse(mut d: Store, f: net.For<tl.payments.StarsStatus>, a: net.Answer, mut out: app.Out) {
+    d.purse.ticket = 0
+    let .Some(x) = (try a.read(f)).ok() else { return }
+    d.add_people(x.users, x.chats)
+    d.set_purse(x.balance, out)
+}
+fn Store.set_purse(mut d: Store, x: tl.StarsAmount, out: app.Out) {
+    let .StarsAmount(s) = x else { return }
+    d.purse.stars = .Some(s.amount)
+    d.purse.at = out.now
+}
+
+/// `SendPaymentHelper::check`: may so many messages go to these chats? If somebody has to be asked first, or the server, there is
+/// nothing, and `again` is said as soon as they may.
+pub fn Store.pay(mut d: Store, to: Vec<(PeerId, u64)>, move again: app.Msg, mut out: app.Out) -> Option<Paid> {
+    let accepted = move std.mem.replace(mut d.purse.accepted, .None)
+    let dues = d.dues(to)
+    if dues.is_empty() { return .Some(Paid { dues }) }
+    if !d.knows_dues(to, out) {
+        d.learn_dues(to, mut out)
+        out.effects.push(.Say(.Pay(out.at, .Wait { to: to.clone(), again: Box.new(move again) })))
+        return .None
+    }
+    if stars_of(dues) == 0 { return .Some(Paid { dues }) }
+    if stars_of(dues) > (d.purse.stars ?? 0) || !(accepted == .Some(dues.clone()) || trusts(dues, out)) {
+        out.effects.push(.Say(.Pay(out.at, .Ask { dues, again: Box.new(move again) })))
+        return .None
+    }
+    .Some(Paid { dues })
+}
+/// `isPeerTrustedPayForMessage`
+fn trusts(dues: Vec<Due>, out: app.Out) -> bool {
+    if dues.len() != 1 || dues[0].messages >= MANY || stars_of(dues) >= MUCH { return false }
+    out.kept(TRUSTED).any({ x => x.peer == dues[0].peer.raw && x.stars >= dues[0].each })
+}
+/// The person says yes. `is_always`: also the next time.
+pub fn Store.accept(mut d: Store, dues: Vec<Due>, is_always: bool, mut out: app.Out) {
+    d.purse.accepted = .Some(dues.clone())
+    if is_always && dues.len() == 1 {
+        let all = [x for x in out.kept(TRUSTED) if x.peer != dues[0].peer.raw]
+        all.push(Trust { peer: dues[0].peer.raw, stars: dues[0].each })
+        out.keep(TRUSTED, all)
+    }
+}
+/// What was accepted is not for anything else.
+pub fn Store.end_accepted(mut d: Store) { d.purse.accepted = .None }
+
+/// `setStarsPerMessage`. Where it costs nothing any more, the next price is asked about.
+fn Store.set_toll(mut d: Store, peer: PeerId, stars: i64, mut out: app.Out) {
+    let .Some(k) = d.peers.find(peer) else { return }
+    d.peers.items[k].about.toll = Toll { costs: stars > 0, stars, is_known: true }
+    if stars == 0 {
+        let all = out.kept(TRUSTED)
+        if all.any({ x => x.peer == peer.raw }) { out.keep(TRUSTED, [x for x in all if x.peer != peer.raw]) }
+    }
+}
+/// The price is another one: `sendMessageFail`.
+pub const TOLL_CHANGED: str = "ALLOW_PAYMENT_REQUIRED_"
+fn Store.toll_changed(mut d: Store, peer: PeerId, why: str, mut out: app.Out) {
+    let stars = (try std.num.parse_i64(why[TOLL_CHANGED.len()..why.len()])).ok() ?? 0
+    if stars > 0 { d.set_toll(peer, stars, mut out) }
+    d.ask_full(peer, mut out)
+}

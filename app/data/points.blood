@@ -1,0 +1,120 @@
+/// `PtsWaiter`: whether the updates of the account, or of one channel, come without a gap, and when to ask for what is missing.
+/// It decides and remembers; `difference.blood` does the asking.
+namespace data
+
+pub struct Points {
+    good: i32 = 0
+    last: i32 = 0
+    count: i32 = 0
+    /// Something is missing.
+    is_waiting: bool = false
+    /// The channel is open, so it is asked again and again.
+    is_polling: bool = false
+    /// The difference is on its way. Until it is here everything counts.
+    is_asking: bool = false
+    /// Came too early, by `pts` and then by when it came.
+    early: Vec<(i32, Arrival)> = []
+    /// When to ask for the difference, or 0: `_whenGetDiffByPts`.
+    late_at: u64 = 0
+    /// When to ask again after an error, or 0, and how many seconds the next error costs: `_whenGetDiffAfterFail`.
+    again_at: u64 = 0
+    patience: u64 = 1
+    /// For the journal: since when something is missing, and since when the difference is on its way. 0 when that has been told.
+    missing: u64 = 0
+    asked: u64 = 0
+}
+
+/// What the points were for.
+enum Arrival {
+    /// A request of ours: `updateAndApply` without an update.
+    Count
+    /// A sent message, which is known already: `updateShortSentMessage`.
+    Sent
+    Update(tl.Update)
+}
+
+/// `kWaitForSkippedTimeout`
+const SKIPPED: u64 = 1000
+const MS: u64 = 1_000_000
+
+pub fn Points.current(p: Points) -> i32 { p.good }
+
+fn Points.init(mut p: Points, pts: i32) {
+    p.good = pts
+    p.last = pts
+    p.count = pts
+    p.early = []
+}
+fn Points.set_asking(mut p: Points, is_asking: bool) {
+    p.is_asking = is_asking
+    if is_asking { p.early = [] }
+}
+
+/// `updateAndApply`: the updates to apply now. That can be more than this one, or none.
+fn Points.arrived(mut p: Points, pts: i32, count: i32, move a: Arrival, now: u64) -> Vec<tl.Update> {
+    if !p.is_asking {
+        if pts <= p.good && count > 0 { return [] }
+        if !p.check(pts, count, now) {
+            if !(a is .Count) { p.put(pts, move a) }
+            return []
+        }
+    }
+    if a is .Count { return p.release() }
+    if p.is_waiting && !p.early.is_empty() {
+        p.put(pts, move a)
+        return p.release()
+    }
+    if move a is .Update(u) { [move u] } else { [] }
+}
+
+/// False if this has to wait. What costs no points never waits.
+fn Points.check(mut p: Points, pts: i32, count: i32, now: u64) -> bool {
+    if p.good <= 0 {
+        p.init(pts)
+        return true
+    }
+    p.last = std.num.max(p.last, pts)
+    p.count += count
+    if p.last == p.count {
+        p.good = p.last
+        return true
+    }
+    p.is_waiting = true
+    if p.missing == 0 { p.missing = now }
+    p.ask_in(if p.last < p.count { 1 } else { SKIPPED }, now)
+    count == 0
+}
+
+fn Points.put(mut p: Points, pts: i32, move a: Arrival) {
+    let at = p.early.find_index({ x => x.0 > pts }) ?? p.early.len()
+    let _ = try p.early.insert(at, (pts, move a))
+}
+
+/// `applySkippedUpdates`
+fn Points.release(mut p: Points) -> Vec<tl.Update> {
+    let all = Vec.new<tl.Update>()
+    if !p.is_waiting { return move all }
+    p.is_waiting = false
+    p.check_waiting()
+    for x in move std.mem.replace(mut p.early, []) { if move x.1 is .Update(u) { all.push(move u) } }
+    all
+}
+
+/// `setWaitingForShortPoll`: ask in so many milliseconds, or never.
+fn Points.poll(mut p: Points, ms: Option<u64>, now: u64) {
+    p.is_polling = ms.is_some()
+    if ms is .Some(n) { p.ask_in(n, now) } else { p.check_waiting() }
+}
+
+/// `whenGetDiffChanged`: the earlier time counts.
+fn Points.ask_in(mut p: Points, ms: u64, now: u64) {
+    let at = now + ms * MS
+    if p.late_at == 0 || p.late_at > at { p.late_at = at }
+}
+fn Points.check_waiting(mut p: Points) { if !p.is_waiting && !p.is_polling { p.late_at = 0 } }
+
+/// `failDifferenceStartTimerFor`. Until then `is_asking` stays, so what comes meanwhile is left to the next difference.
+fn Points.failed(mut p: Points, now: u64) {
+    p.again_at = now + p.patience * 1000 * MS
+    if p.patience < 64 { p.patience *= 2 }
+}

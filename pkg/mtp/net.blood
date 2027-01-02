@@ -1,0 +1,214 @@
+/// What the main thread and the threads of the sessions share. One lock guards all of it. Whoever holds the lock only
+/// moves messages between lists: sealing, opening and sockets stay outside.
+namespace mtp
+
+pub const DISCONNECTED: i32 = 0
+pub const CONNECTING: i32 = 1
+pub const CONNECTED: i32 = 2
+
+/// How long an answer may take to tell the server's time.
+const FAST_REQUEST_DURATION: i64 = 500
+
+pub struct SessionOptions {
+    pub system_lang_code: Vec<u8> = []
+    pub cloud_lang_code: Vec<u8> = []
+    pub lang_pack_name: Vec<u8> = []
+    pub proxy: ProxyData = ProxyData {}
+    pub use_ipv4: bool = true
+    pub use_ipv6: bool = true
+    pub use_http: bool = true
+    pub use_tcp: bool = true
+}
+
+/// An answer, or an update if `request_id` is 0.
+/// `sent`, `came`: when the request went out the last time and when the answer was here, in milliseconds of `now`. 0 if nobody knows.
+pub struct Response { pub body: Vec<u8>, pub outer_msg_id: u64, pub request_id: i32, pub sent: i64 = 0, pub came: i64 = 0 }
+
+/// `initConnection` tells the server this. `locale` is for HTTP alone: the language and country of the system, as `en-US`.
+pub struct AppInfo { pub api_id: i32, pub device_model: Vec<u8>, pub system_version: Vec<u8>, pub app_version: Vec<u8>, pub locale: str = "" }
+
+/// What a session's own thread has to do, in the order asked.
+pub enum Job {
+    Start
+    Connect { after_config: bool }
+    TryToSend
+    SendPing
+    UpdateKey
+    Restart { generation: u64 }
+    CheckConnection
+    OptionsChanged
+    CdnConfigChanged
+    /// `proxyDomainResolved`: for the connections that look for `host`. No `ips` means that nobody knows it.
+    DomainResolved { host: Vec<u8>, ips: Vec<Vec<u8>>, expire_at: i64 }
+    /// The first job of a check: see `Probe`.
+    Check { proxy: ProxyData, to: Vec<Target>, timeout: i64 }
+    /// The last job: call `Worker.finish` and drop the worker.
+    Finish
+    /// Open the connection `link`. A proxy of type MTProto brings its own address.
+    Open { link: u64, protocol: Protocol, ip: str, port: i32, secret: Vec<u8>, protocol_dc_id: i16, check_for_key: bool, proxy: ProxyData }
+}
+
+/// `InvokeQueued`: calls that go to another object, in the order made.
+pub enum Post {
+    // For the session `dc`, on the main thread.
+    SendAnything { dc: i32, can_wait: i64 }
+    ResumeAndSend { dc: i32 }
+    StateChanged { dc: i32, state: i32, transport: str, is_through: bool }
+    ResetDone { dc: i32 }
+    TryToReceive { dc: i32 }
+    // For the instance, on the main thread.
+    RequestConfig
+    RequestConfigIfOld
+    RequestCdnConfig
+    RestartedByTimeout { dc: i32 }
+    TemporaryKeyChanged { dc: i32 }
+    PersistentKeyChanged { dc: i32, key: Option<AuthKey> }
+    KeyDestroyedOnServer { dc: i32, key_id: u64 }
+    KeyPossiblyDestroyed { dc: i32 }
+    SyncHttpTime
+    ResolveProxyDomain { host: Vec<u8> }
+    GoodProxyDomain { host: Vec<u8>, ip: Vec<u8> }
+    ProxyResolved { host: Vec<u8>, ips: Vec<Vec<u8>>, expire_at: i64 }
+    Web { op: WebOp }
+    Stream { name: StreamName, what: StreamAsk }
+    ProxyChecked { id: u64, result: CheckResult }
+    Config { config: tl.Config }
+    AddressesChanged
+    BadConfiguration { proxy: ProxyData }
+    /// The sessions that were killed until now can go: call `Session.close` for each.
+    DestroySessions
+    /// `base::unixtime::updates()`: the server's time is another one now.
+    TimeChanged
+    // For the worker `worker` of the session `dc`. Dropped if that one is gone.
+    Work { dc: i32, worker: u64, job: Job }
+}
+
+pub struct Net {
+    pub options: DcOptions
+    pub app: AppInfo
+    pub is_test_mode: bool = false
+    pub is_keys_destroyer: bool = false
+    pub prefer_ipv6: bool = false
+    pub dcenters: Flat<Dcenter>
+    /// Requests that somebody waits for: only an answer ends them.
+    pub callbacks: std.Set<i32>
+    pub posts: Vec<Post>
+    priv timeout_hints: Flat<i64>
+    priv last_timeout_hint: i64 = 0
+    fast_request: i64 = FAST_REQUEST_DURATION
+}
+
+pub fn Net.new(move options: DcOptions, move app: AppInfo) -> Net {
+    Net { options: move options, app: move app, dcenters: Flat.new<Dcenter>(), callbacks: std.Set.new<i32>(), posts: [], timeout_hints: Flat.new<i64>() }
+}
+
+/// `connectTimeoutHint`: how long the last connections took.
+fn Net.timeout_hint(n: Net, dc: i32) -> i64 {
+    match n.timeout_hints.find(dc_key(dc)) {
+        .Some(i) => std.num.max(n.timeout_hints.values[i], n.last_timeout_hint),
+        .None => n.last_timeout_hint,
+    }
+}
+
+fn Net.set_timeout_hint(mut n: Net, dc: i32, timeout: i64) {
+    if !n.timeout_hints.insert(dc_key(dc), timeout) {
+        if n.timeout_hints.find(dc_key(dc)) is .Some(i) { n.timeout_hints.values[i] = timeout }
+    }
+    n.last_timeout_hint = timeout
+}
+
+fn Net.dc(n: Net, dc: i32) -> u64 {
+    let i = n.dcenters.find(dc_key(dc))
+    assert i.is_some()
+    i ?? 0
+}
+
+/// `SessionData` and the parts of `Session` that both threads use.
+pub struct SessionData {
+    pub dc: i32
+    /// The id of the `Dcenter` that has the keys.
+    pub dcenter: i32
+    /// False once the session is killed: nothing goes to it any more.
+    pub alive: bool = true
+    /// The `Session` is gone too, only a worker may be left.
+    closed: bool = false
+    pub options: SessionOptions
+    pub generation: u64 = 0
+    /// By request id.
+    pub to_send: Flat<Request>
+    /// By message id.
+    pub have_sent: Flat<Request>
+    pub received: Vec<Response>
+    /// What the worker `state_of` said last about its state, and when it tries a failed connection again.
+    state_of: u64 = 0
+    state: i32 = DISCONNECTED
+    retry_will_finish: i64 = 0
+    priv creation: CreatingKeyType = .None
+}
+
+pub fn SessionData.new(dc: i32, dcenter: i32, move options: SessionOptions) -> SessionData {
+    SessionData { dc, dcenter, options: move options, to_send: Flat.new<Request>(), have_sent: Flat.new<Request>(), received: [] }
+}
+
+/// `SessionPrivate::getState`: milliseconds until the next try as a negative number, or one of the three states.
+/// A worker that has just begun is not connected, whatever the one before it said.
+fn SessionData.current_state(d: SessionData, worker: u64) -> i32 needs { std.sys.Clock } {
+    if d.state_of != worker { return DISCONNECTED }
+    if d.state >= 0 || d.retry_will_finish == 0 { return d.state }
+    let left = (now() - d.retry_will_finish).to_i32()
+    if left >= 0 { -1 } else { left }
+}
+
+fn SessionData.post(d: SessionData, mut n: Net, move p: Post) { if d.alive { n.posts.push(move p) } }
+
+/// The first good answer: `initConnection` did its work, unless the options changed since.
+fn SessionData.notify_inited(d: SessionData, mut n: Net, o: SessionOptions, generation: u64) {
+    let same = generation == d.generation && o.cloud_lang_code == d.options.cloud_lang_code
+        && o.system_lang_code == d.options.system_lang_code && o.lang_pack_name == d.options.lang_pack_name
+        && o.proxy.same(d.options.proxy)
+    if same && d.alive { n.dcenters.values[n.dc(d.dcenter)].connection_inited = true }
+}
+
+fn SessionData.connection_inited(d: SessionData, n: Net) -> bool { d.alive && n.dcenters.values[n.dc(d.dcenter)].connection_inited }
+
+fn SessionData.temporary_key(d: SessionData, n: Net, kind: DcType) -> Option<AuthKey> {
+    if d.alive { n.dcenters.values[n.dc(d.dcenter)].temporary_key(kind) } else { .None }
+}
+
+fn SessionData.persistent_key(d: SessionData, n: Net) -> Option<AuthKey> {
+    if d.alive { n.dcenters.values[n.dc(d.dcenter)].persistent.clone() } else { .None }
+}
+
+fn SessionData.acquire_key_creation(mut d: SessionData, mut n: Net, kind: DcType) -> CreatingKeyType {
+    if !d.alive { return .None }
+    assert d.creation == .None
+    d.creation = n.dcenters.values[n.dc(d.dcenter)].acquire_key_creation(kind)
+    d.creation
+}
+
+/// `persistent` is the key that the temporary one was tied to, nothing for a CDN.
+fn SessionData.release_key_creation_on_done(mut d: SessionData, mut n: Net, temporary: AuthKey, persistent: Option<AuthKey>) -> bool {
+    if !d.alive { return false }
+    let was = std.mem.replace(mut d.creation, .None)
+    assert was != .None
+    let ok = n.dcenters.values[n.dc(d.dcenter)].release_key_creation_on_done(was, temporary, persistent)
+    n.posts.push(if was == .Persistent {
+        .PersistentKeyChanged { dc: d.dcenter, key: persistent.clone() }
+    } else {
+        .TemporaryKeyChanged { dc: d.dcenter }
+    })
+    ok
+}
+
+fn SessionData.release_key_creation_on_fail(mut d: SessionData, mut n: Net) {
+    if !d.alive { return }
+    let was = std.mem.replace(mut d.creation, .None)
+    assert was != .None
+    n.dcenters.values[n.dc(d.dcenter)].release_key_creation_on_fail(was)
+}
+
+fn SessionData.destroy_temporary_key(d: SessionData, mut n: Net, key_id: u64) {
+    if d.alive && n.dcenters.values[n.dc(d.dcenter)].destroy_temporary_key(key_id) {
+        n.posts.push(.TemporaryKeyChanged { dc: d.dcenter })
+    }
+}

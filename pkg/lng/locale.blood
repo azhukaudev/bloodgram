@@ -1,0 +1,247 @@
+/// How the user's macOS writes numbers, days and times. `Locale.system` asks once at start and when the settings
+/// change; drawing then needs no system.
+namespace lng
+
+pub struct Locale {
+    /// Language and region, as `QLocale::system().name()` with "-": `mtp.AppInfo.locale` for HTTP.
+    pub name: str = "en-US"
+    /// The first language of the settings, as `Platform::SystemLanguage()`: `system_lang_code` of `initConnection`. Its
+    /// region can be another one than in `name`.
+    pub language: str = "en-US"
+    /// Two capital letters, as `Platform::SystemCountry()`. Empty when the settings name none.
+    pub country: str = "US"
+    pub zero: str = "0"
+    pub point: str = "."
+    pub group: str = ","
+    pub minus: str = "-"
+    /// Digits in the last group, in the others, and how many must stand before the last one for it to be split off. No
+    /// groups at all when `least` is 0.
+    pub least: i64 = 3
+    pub higher: i64 = 3
+    pub first: i64 = 1
+    /// Patterns of Unicode for a short day and a short time.
+    pub day: str = "M/d/yy"
+    pub time: str = "h:mm\u{202f}a"
+    pub am: str = "AM"
+    pub pm: str = "PM"
+    /// The part of the day at each hour, for the regions that say "3:07 in the afternoon". Empty elsewhere.
+    pub parts: Vec<str> = []
+    pub zone: time.TimeZone = time.TimeZone.utc()
+    /// `QLocale().firstDayOfWeek()`
+    pub week_start: std.time.Weekday = .Sun
+}
+
+/// Writes a day or a time by a pattern of Unicode, such as `dd.MM.yy`.
+priv fn Locale.written(r: Locale, pattern: str, t: std.time.DateTime) -> str {
+    let out = ""
+    let at: u64 = 0
+    let quoted = false
+    while at < pattern.len() {
+        let c = pattern.byte(at)
+        if c == '\'' {
+            // Two of them are one that shows.
+            if at + 1 < pattern.len() && pattern.byte(at + 1) == '\'' {
+                out.push("'")
+                at += 2
+            } else {
+                quoted = !quoted
+                at += 1
+            }
+            continue
+        }
+        if quoted || !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+            let size = std.text.scalar_len(c)
+            out.push(pattern[at..at + size])
+            at += size
+            continue
+        }
+        let end = at
+        while end < pattern.len() && pattern.byte(end) == c { end += 1 }
+        let size = end - at
+        let hour = t.time.hour.to_i64()
+        match c {
+            'y' => { out.push(if size == 2 { r.padded((t.date.year % 100).to_i64(), 2) } else { r.padded(t.date.year.to_i64(), size) }) }
+            'M' | 'L' => { out.push(r.padded(t.date.month.to_i64(), size)) }
+            'd' => { out.push(r.padded(t.date.day.to_i64(), size)) }
+            'H' => { out.push(r.padded(hour, size)) }
+            'k' => { out.push(r.padded(if hour == 0 { 24 } else { hour }, size)) }
+            'K' => { out.push(r.padded(hour % 12, size)) }
+            'h' => { out.push(r.padded(if hour % 12 == 0 { 12 } else { hour % 12 }, size)) }
+            'm' => { out.push(r.padded(t.time.minute.to_i64(), size)) }
+            's' => { out.push(r.padded(t.time.second.to_i64(), size)) }
+            'B' if !r.parts.is_empty() => { out.push(r.parts[hour.to_u64()]) }
+            'a' | 'b' | 'B' => { out.push(if hour < 12 { r.am } else { r.pm }) }
+            _ => {}
+        }
+        at = end
+    }
+    out
+}
+priv fn Locale.padded(r: Locale, n: i64, size: u64) -> str {
+    let text = "$n"
+    while text.len() < size { text = "0$text" }
+    digits(r, text)
+}
+
+/// The day and time of a moment in seconds since 1970, in the user's time zone.
+pub fn Locale.moment(r: Locale, at: i64) -> std.time.DateTime {
+    std.time.at_offset(std.time.Timestamp { ns: at * 1000000000 }, r.zone.offset_at(at).offset_secs.to_i64())
+}
+/// The moment when a clock of the user shows this, as `QDateTime(date, time)`: the first of two in autumn. A time that spring
+/// leaves out counts from before the change.
+pub fn Locale.unix(r: Locale, t: std.time.DateTime) -> i64 {
+    let local = std.time.days_from_civil(t.date) * 86400 + t.time.hour.to_i64() * 3600 + t.time.minute.to_i64() * 60 + t.time.second.to_i64()
+    let zone = match r.zone.resolve_local(local) { .Unique(z) => z, .Ambiguous { earlier, .. } => earlier, .Gap { before, .. } => before }
+    local - zone.offset_secs.to_i64()
+}
+/// `QLocale().toString(date, QLocale::ShortFormat)`
+pub fn Locale.short_day(r: Locale, at: i64) -> str { r.written(r.day, r.moment(at)) }
+/// `QLocale().toString(time, QLocale::ShortFormat)`
+pub fn Locale.short_time(r: Locale, at: i64) -> str { r.written(r.time, r.moment(at)) }
+
+@repr(transparent) @derive(Copy) priv struct CoreRef { priv raw: u64 }
+@repr(C) @derive(Copy) priv struct CoreRange { at: i64, n: i64 }
+
+/// The few functions of CoreFoundation that tell the user's region.
+pub shareable extern service Core {
+    fn release(o: CoreRef) = "CFRelease"
+    fn string(alloc: Option<CoreRef>, @ptr units: [u16], n: i64) -> CoreRef = "CFStringCreateWithCharacters"
+    fn string_size(s: CoreRef) -> i64 = "CFStringGetLength"
+    fn string_units(s: CoreRef, move range: CoreRange, @ptr mut out: [u16]) = "CFStringGetCharacters"
+    fn current_locale() -> CoreRef = "CFLocaleCopyCurrent"
+    fn locale(alloc: Option<CoreRef>, identifier: CoreRef) -> CoreRef = "CFLocaleCreate"
+    fn locale_identifier(locale: CoreRef) -> CoreRef = "CFLocaleGetIdentifier"
+    fn locale_value(locale: CoreRef, key: CoreRef) -> Option<CoreRef> = "CFLocaleGetValue"
+    fn current_calendar() -> CoreRef = "CFCalendarCopyCurrent"
+    fn first_weekday(calendar: CoreRef) -> i64 = "CFCalendarGetFirstWeekday"
+    fn calendar_identifier(calendar: CoreRef) -> CoreRef = "CFCalendarGetIdentifier"
+    fn dates(alloc: Option<CoreRef>, locale: CoreRef, date_style: i64, time_style: i64) -> CoreRef = "CFDateFormatterCreate"
+    fn date_pattern(f: CoreRef) -> CoreRef = "CFDateFormatterGetFormat"
+    fn set_date_pattern(f: CoreRef, pattern: CoreRef) = "CFDateFormatterSetFormat"
+    fn date_text(alloc: Option<CoreRef>, f: CoreRef, seconds: f64) -> CoreRef = "CFDateFormatterCreateStringWithAbsoluteTime"
+    fn numbers(alloc: Option<CoreRef>, locale: CoreRef, style: i64) -> CoreRef = "CFNumberFormatterCreate"
+    fn number_text(alloc: Option<CoreRef>, f: CoreRef, kind: i64, mut value: f64) -> CoreRef = "CFNumberFormatterCreateStringWithValue"
+}
+
+/// `kCFNumberDoubleType`
+priv const DOUBLE: i64 = 13
+/// `kCFDateFormatterNoStyle`, `kCFDateFormatterShortStyle` and `kCFNumberFormatterDecimalStyle`
+priv const NO_STYLE: i64 = 0
+priv const SHORT_STYLE: i64 = 1
+priv const DECIMAL_STYLE: i64 = 1
+
+/// What the settings of macOS say. A calendar other than the Gregorian one is not supported: its users see Gregorian
+/// days in the order of their region.
+pub fn Locale.system() -> Locale needs { Core, std.sys.Fs } {
+    let locale = Core.current_locale()
+    let (name, language, country) = names(locale)
+    let calendar = Core.current_calendar()
+    if from_core(Core.calendar_identifier(calendar)) != "gregorian" {
+        let name = from_core(Core.locale_identifier(locale)).split("@")[0].clone()
+        Core.release(locale)
+        locale = named_locale("$name@calendar=gregorian")
+    }
+    let out = read_locale(locale)
+    // 1 is Sunday.
+    out.week_start = [std.time.Weekday.Sun, .Mon, .Tue, .Wed, .Thu, .Fri, .Sat][((Core.first_weekday(calendar) + 6) % 7).to_u64()]
+    for o in [locale, calendar] { Core.release(o) }
+    let zone = std.sys.Fs.read("/etc/localtime") ?? []
+    out.zone = time.TimeZone.parse(zone) ?? time.TimeZone.utc()
+    out.name = name
+    out.language = language
+    out.country = country
+    out
+}
+
+/// The text behind a key such as `kCFLocaleCountryCode`, or an empty one.
+priv fn locale_text(locale: CoreRef, key: str) -> str needs { Core } {
+    let key = to_core("${key}Key")
+    let out = if Core.locale_value(locale, key) is .Some(x) { from_core(x) } else { "" }
+    Core.release(key)
+    out
+}
+/// `Locale.name`, `Locale.language` and `Locale.country`
+priv fn names(locale: CoreRef) -> (str, str, str) needs { Core } {
+    let language = locale_text(locale, "kCFLocaleLanguageCode")
+    let country = locale_text(locale, "kCFLocaleCountryCode")
+    let first = locale_text(locale, "kCFLocaleCollatorIdentifier")
+    if first.is_empty() { first = from_core(Core.locale_identifier(locale)) }
+    (if country.is_empty() { language } else { "$language-$country" }, if first.is_empty() { "en" } else { first }, country)
+}
+
+priv fn named_locale(name: str) -> CoreRef needs { Core } {
+    let text = to_core(name)
+    let out = Core.locale(.None, text)
+    Core.release(text)
+    out
+}
+
+priv fn to_core(text: str) -> CoreRef needs { Core } {
+    let units = std.utf16.utf8_to_utf16(text)
+    Core.string(.None, units, units.len().to_i64())
+}
+priv fn from_core(s: CoreRef) -> str needs { Core } {
+    let n = Core.string_size(s)
+    let units: Vec<u16> = Vec.filled(n.to_u64(), 0)
+    Core.string_units(s, CoreRange { at: 0, n }, mut units)
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+/// The text, which is ours to release.
+priv fn taken(s: CoreRef) -> str needs { Core } {
+    let out = from_core(s)
+    Core.release(s)
+    out
+}
+
+/// Everything but the time zone.
+priv fn read_locale(locale: CoreRef) -> Locale needs { Core } {
+    let out = Locale {}
+    let days = Core.dates(.None, locale, SHORT_STYLE, NO_STYLE)
+    let times = Core.dates(.None, locale, NO_STYLE, SHORT_STYLE)
+    let numbers = Core.numbers(.None, locale, DECIMAL_STYLE)
+    out.day = from_core(Core.date_pattern(days))
+    out.time = from_core(Core.date_pattern(times))
+    // One moment in each hour of a day in winter. Sorted, they start at midnight in every time zone.
+    let by_hour = to_core("HH|a|B")
+    Core.set_date_pattern(times, by_hour)
+    let hours = [taken(Core.date_text(.None, times, (864060 + 3600 * h).to_f64())) for h in 0i64..24]
+    hours.sort()
+    out.am = hours[0].split("|")[1].clone()
+    out.pm = hours[12].split("|")[1].clone()
+    if out.time.contains("B") { out.parts = [h.split("|")[2].clone() for h in hours] }
+    let zero = 0.0
+    out.zero = taken(Core.number_text(.None, numbers, DOUBLE, mut zero))
+    let sample = -12345678.5
+    out.learn(taken(Core.number_text(.None, numbers, DOUBLE, mut sample)))
+    for small in [1234.0f64, 12345.0] {
+        let value = small
+        if out.least > 0 && !taken(Core.number_text(.None, numbers, DOUBLE, mut value)).contains(out.group) { out.first += 1 }
+    }
+    for o in [days, times, numbers, by_hour] { Core.release(o) }
+    out
+}
+
+/// Reads the signs and the sizes of the groups off -12345678.5 as the system writes it.
+priv fn Locale.learn(mut r: Locale, sample: str) {
+    let zero: u32 = std.text.decode_char(r.zero, 0).c
+    let signs: Vec<str> = [""]
+    let sizes: Vec<i64> = []
+    for one in sample.chars() {
+        let c: u32 = one
+        if (c >= zero && c <= zero + 9) || (zero == 0x3007 && c >= 0x3021 && c <= 0x3029) {
+            if sizes.len() < signs.len() { sizes.push(0) }
+            sizes[sizes.len() - 1] += 1
+        } else {
+            if signs.len() == sizes.len() { signs.push("") }
+            signs[signs.len() - 1].push_char(one)
+        }
+    }
+    // The sign stands first, then the groups, then the point with the 5 after it.
+    let n = sizes.len()
+    if n < 2 { return }
+    r.minus = signs[0].clone()
+    r.point = signs[n - 1].clone()
+    r.least = if n > 2 { sizes[n - 2] } else { 0 }
+    r.higher = if n > 3 { sizes[n - 3] } else { r.least }
+    if n > 2 { r.group = signs[1].clone() }
+}

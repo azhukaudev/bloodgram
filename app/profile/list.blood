@@ -1,0 +1,180 @@
+/// All members of a group or a channel, on a page of their own: info/members/info_members_widget.cpp, and `Role::Profile` of
+/// boxes/peers/edit_participants_box.cpp. Of a person the groups in common: info/common_groups/info_common_groups_inner_widget.cpp.
+/// Who they are is in `app/data/who.blood`.
+/// A right click on a row opens the menu of `app/manage/members.blood`.
+/// Still to come: a search.
+namespace profile
+
+@derive(Copy) pub enum ListMsg {
+    /// A click on the row that leads here.
+    Opened
+    Slow
+    /// After an error.
+    Again
+    Scrolled(f32)
+    /// The keyboard goes to the row of this one.
+    Marked(data.PeerId)
+    /// A click on a row.
+    Chosen(data.PeerId)
+}
+/// `order`: if they are sorted here, and not by the server. `height`: of what can be seen. `near`: when more were asked for the last
+/// time. After an error only the person makes us ask again.
+struct List { order: Option<Vec<data.PeerId>> = .None, height: f32 = 0.0, near: Option<(u64, f32, f32)> = .None, is_slow: bool = false }
+
+const SMALL: f32 = 32.0
+/// How long the list may take before the page shows that it loads, in milliseconds.
+const PATIENCE: u64 = 300
+/// The next members are asked for when so many screens are left: `kPreloadPagesCount` of `PeerListBox`.
+const AHEAD: f32 = 4.0
+
+/// Whether the page has the row that leads here. Of a group that hides its members only an admin sees them: `canViewMembers`.
+fn has_members(d: data.Store, peer: data.PeerId) -> bool {
+    match d.about(peer).kind {
+        // They come with its full info.
+        .Group => d.is_in(peer) && !data.members_of(d, peer).is_empty(),
+        .Supergroup => d.sees_members(peer) == .Some(true),
+        .Channel => d.sees_members(peer) == .Some(true) && d.about(peer).members > 0,
+        _ => data.common_with(d, peer) > 0,
+    }
+}
+fn section_of(d: data.Store, peer: data.PeerId) -> lng.Key { if peer.is_user() { lng.profile_common_groups_section } else if d.about(peer).kind == .Channel { lng.profile_subscribers_section } else { lng.profile_participants_section } }
+fn title_of(d: data.Store, pack: lng.Pack, peer: data.PeerId) -> str {
+    let n = if peer.is_user() { data.common_with(d, peer) } else { d.about(peer).members }
+    if n <= 0 { return section_of(d, peer).now(pack).to_owned() }
+    let count = lng.Count.decimal(n.to_i64())
+    if peer.is_user() { lng.ProfileCommonGroups { count }.now(pack) } else if d.about(peer).kind == .Channel { lng.ChatStatusSubscribers { count }.now(pack) } else { lng.ChatStatusMembers { count }.now(pack) }
+}
+fn Stand.rows(x: Stand, d: data.Store) -> [data.PeerId] from { x, d } { match x.list.order { .Some(all) => all.view_of(), .None => data.members_of(d, x.room().peer) } }
+fn row_id(x: Stand, is_beside: bool, peer: data.PeerId) -> ui.Id { page_id(is_beside).index(x.pages.len()).child("rows").index(peer.raw).child("open") }
+
+fn State.on_list(mut s: State, i: u64, mut d: data.Store, m: ListMsg, covers: bool, mut out: app.Out) {
+    let peer = s.all[i].room().peer
+    let k = s.all[i].pages.len() - 1
+    match m {
+        .Opened => {
+            if s.all[i].page().part != .About { return }
+            s.all[i].pages.push(Page { room: s.all[i].room(), part: .List })
+            s.all[i].list = List {}
+            s.give_keys(covers, mut out)
+            ask_again(mut d, peer, mut out)
+        },
+        .Again => {
+            s.all[i].list = List {}
+            ask_again(mut d, peer, mut out)
+        },
+        .Slow => s.all[i].list.is_slow = true,
+        .Scrolled(by) => s.all[i].pages[k].scroll += by,
+        .Marked(id) => {
+            let .Some(n) = s.all[i].rows(d).find_index({ x => x == id }) else { return }
+            let (scroll, height) = (s.all[i].pages[k].scroll, s.all[i].list.height)
+            s.all[i].pages[k].scroll = std.num.max(std.num.min(scroll, n.to_f32() * ROW), (n + 1).to_f32() * ROW - height)
+            out.focus(out.at.win(), row_id(s.all[i], !covers, id))
+        },
+        .Chosen(id) => {
+            if !peer.is_user() { return out.effects.push(.Profile { at: out.at, room: data.Room.whole(id) }) }
+            // `showForum`: the topics are in the main window, in the column that the page may hide.
+            if out.at.window != 0 { return out.effects.push(.Show { at: out.at, peer: id, way: .Step }) }
+            if covers { s.leave(out.at) }
+            chatlist.open_row(d, id, mut out)
+        },
+    }
+}
+fn ask_again(mut d: data.Store, peer: data.PeerId, mut out: app.Out) {
+    out.later("profile.slow", PATIENCE, .Profile(out.at, .List(.Slow)))
+    data.open_members(mut d, peer, mut out)
+}
+
+fn State.settle_list(mut s: State, i: u64, mut d: data.Store, pack: lng.Pack, height: f32, mut out: app.Out) {
+    let peer = s.all[i].room().peer
+    let k = s.all[i].pages.len() - 1
+    s.all[i].list.order = data.members_in_order(d, peer, out.date)
+    s.all[i].list.height = std.num.max(height, ROW)
+    let n = s.all[i].rows(d).len()
+    s.all[i].pages[k].scroll = std.num.clamp(s.all[i].pages[k].scroll, 0.0, s.all[i].most(n))
+    let (first, end) = s.all[i].seen(n)
+    for peer in s.all[i].rows(d)[first..end] { out.ages(d.status_ages(pack, peer, out.date)) }
+    let near = (n, s.all[i].page().scroll, s.all[i].list.height)
+    if s.all[i].list.near == .Some(near) || near.1 + near.2 * (AHEAD + 1.0) < n.to_f32() * ROW { return }
+    s.all[i].list.near = .Some(near)
+    if d.about(peer).kind != .Group { data.more_members(mut d, peer, mut out) }
+}
+/// How far the list goes.
+fn Stand.most(x: Stand, n: u64) -> f32 { std.num.max(n.to_f32() * ROW - x.list.height, 0.0) }
+/// The rows that can be seen.
+fn Stand.seen(x: Stand, n: u64) -> (u64, u64) {
+    let first = (x.page().scroll / ROW).to_u64()
+    (std.num.min(first, n), std.num.min(first + (x.list.height / ROW).to_u64() + 2, n))
+}
+
+fn draw_list(x: Stand, a: app.State, at: app.At, is_beside: bool, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let d = a.data(at)
+    let all = x.rows(d)
+    let n = all.len()
+    if n == 0 { return nobody(x, a, at, mut v) }
+    let (top, most) = (x.page().scroll, x.most(n))
+    let (first, end) = x.seen(n)
+    if !is_beside || x.has_keys { v.key(.Down, ui.Mods {}, .Profile(at, .List(.Marked(all[first])))) }
+    let has_status = !x.room().peer.is_user()
+    v.list("rows", ui.Box { h: .Fill }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW - top, sticky: .None, count: n }) { mut v =>
+        seen.within(v)
+        for i in first..end { row(x.room().peer, all, i, has_status, a, at, mut v, mut seen) }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind {
+        .Wheel { dy, .. } => .Send(.Profile(at, .List(.Scrolled(std.num.clamp(top + dy, 0.0, most) - top)))),
+        _ => .Pass,
+    } }
+}
+fn nobody(x: Stand, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let (d, t, peer) = (a.data(at), a.look.colors(), x.room().peer)
+    v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        if data.has_all_members(d, peer) { v.text("text", (if peer.is_user() { lng.bot_groups_not_found } else { lng.blocked_list_not_found }).now(a.pack), v.style(ui.Style { color: .Some(t.muted) })) }
+        else if d.about(peer).kind != .Group && !data.is_asking_members(d, peer) { app.draw_failed(a, .Profile(at, .List(.Again)), mut v) }
+        else if x.list.is_slow { ui.kit.spinner(mut v, "slow", 16.0, t.muted) }
+    }
+}
+/// `MemberListRow::refreshStatus`. Whether a bot reads all messages comes with the marks of the admins, who always do.
+fn below(d: data.Store, pack: lng.Pack, peer: data.PeerId, now: i32) -> (str, bool) {
+    let a = d.about(peer)
+    if a.kind == .Bot { return (lng.status_bot.now(pack).to_owned(), false) }
+    if a.kind != .Person { return ((if a.kind == .Channel { lng.channel_status } else { lng.group_status }).now(pack).to_owned(), false) }
+    if d.fixed_status(pack, peer) is .Some(text) { return (text, false) }
+    (pack.online_text(a.seen, now.to_i64()), a.seen.is_online(now.to_i64()))
+}
+/// Who made it, and who is an admin: the words that stand beside their names in the chat, too.
+fn mark_of(d: data.Store, pack: lng.Pack, there: data.PeerId, id: data.PeerId) -> str {
+    if there.is_user() { return "" }
+    let (role, rank) = (data.role_in(d, there, id), data.rank_in(d, there, id))
+    if !rank.is_empty() { return rank }
+    (if role == .Owner { lng.owner_badge } else if role == .Admin || d.job(there, id) is .Some(_) { lng.admin_badge } else { return "" }).now(pack).to_owned()
+}
+/// `there`: of whom the list is.
+fn row(there: data.PeerId, all: [data.PeerId], i: u64, has_status: bool, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let (d, t, peer) = (a.data(at), a.look.colors(), all[i])
+    let name = d.name(peer).to_owned()
+    let name = if d.about(peer).is_deleted { lng.deleted.now(a.pack).to_owned() } else { name }
+    let (says, is_online) = below(d, a.pack, peer, a.out.date)
+    v.stack_ix(peer.raw, ui.Box { h: .Fixed(ROW), max_w: MOST, pad: ui.Insets.xy(EDGE, 0.0) }) { mut v =>
+        let id = v.scope_id().child("open")
+        v.button_box("open", "", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.surface), radius: 6.0, focus_for: id }), .Profile(at, .List(.Chosen(peer))))
+        if !there.is_user() { v.on_input_masked(ui.InputMask.of(.Down)) { move e => match e.kind {
+            .Down { button, .. } => if button is .Right || (button is .Left && e.mods.ctrl) { .Send(.Manage(at, .Member(.Asked { peer: there, id: peer, x: e.rect.x + e.x, y: e.rect.y + e.y }))) } else { .Pass },
+            _ => .Pass,
+        } } }
+        if i > 0 { v.on_key(.Up, ui.Mods {}, .Profile(at, .List(.Marked(all[i - 1])))) }
+        if i + 1 < all.len() { v.on_key(.Down, ui.Mods {}, .Profile(at, .List(.Marked(all[i + 1])))) }
+        let mark = mark_of(d, a.pack, there, peer)
+        v.describe_label(if !has_status { name.clone() } else if mark.is_empty() { "$name, $says" } else { "$name, $mark, $says" })
+        v.row("line", ui.Box { h: .Fill, gap: GAP, align: .Center, pad: ui.Insets.xy(EDGE, 0.0) }) { mut v =>
+            v.decorative()
+            transfer.face(a, at, peer, "face", SMALL, mut v, mut seen)
+            v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                v.row("name", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                    v.text_box("text", name, .Hug, .Fixed(18.0), v.style(ui.Style { color: .Some(t.text) }))
+                    chatlist.badge(d.about(peer), a, mut v)
+                }
+                if has_status { v.text_box("below", says, .Fill, .Fixed(15.0), v.style(ui.Style { font: ui.Font { size_pt: 11.5, face: ui.FACE_REGULAR, tabular_digits: true }, color: .Some(if is_online { a.look.tint(.Ok) } else { t.muted }) })) }
+            }
+            if !mark.is_empty() { v.text_box("mark", mark, .Hug, .Fixed(15.0), v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })) }
+        }
+    }
+}

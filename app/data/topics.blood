@@ -1,0 +1,580 @@
+/// The topics of a group: `Data::Forum`, `Data::ForumTopic`, and the reading of `Data::RepliesList`. Their messages lie in the group.
+/// What a person does with one is in `topic_deeds.blood`.
+namespace data
+
+pub struct ForumTopic {
+    /// The id of its first message.
+    pub id: i64
+    pub title: str = ""
+    /// An emoji. 0: the first letter of the title stands on `color`.
+    pub icon: i64 = 0
+    pub color: i32 = 0
+    pub by: PeerId = PeerId { raw: 0 }
+    pub date: i32 = 0
+    pub is_mine: bool = false
+    pub is_closed: bool = false
+    pub is_hidden: bool = false
+    /// The place among the pinned ones, from 1; 0 is not pinned.
+    pub pin: u32 = 0
+    /// Its newest message by the word of the server. 0: there is none. `.None`: nobody knows.
+    pub top: Option<i64> = .None
+    /// Where it stands among the topics. 0: not in the list.
+    pub sort: i64 = 0
+    /// The date and the id of the newest message that was here: `_timeId`.
+    dated: i64 = 0
+    /// 0: the server has not said it. 1: nobody has read any.
+    pub read_till: i64 = 0
+    pub unread: Option<i32> = .None
+    /// As `Chat.counted`.
+    counted: i64 = 0
+    pub read_out: i64 = 0
+    pub mentions: i32 = 0
+    pub reactions: i32 = 0
+    pub votes: i32 = 0
+    /// What was set for this topic alone.
+    pub notify: tl.Opt<tl.PeerNotifySettings> = .None
+    /// The tone from before it was silenced here.
+    tone: tl.Opt<tl.NotificationSound> = .None
+    /// Deleted for the person, who can still take it back: `pendingRemoval`.
+    is_going: bool = false
+    /// No topic at all, but the comments of a post, or the answers to a message: `threads.blood`.
+    is_thread: bool = false
+    /// What the server has of the text that was begun here.
+    draft: tl.Opt<tl.d.DraftMessage> = .None
+    /// The request for the number of unread messages.
+    counting: u64 = 0
+    /// The server hears soon how far the person has read. Then the request for it.
+    is_telling: bool = false
+    telling: u64 = 0
+}
+
+/// `ForumOffsets`
+@derive(Copy, Eq) struct TopicPlace { date: i32 = 0, message: i32 = 0, topic: i32 = 0 }
+
+pub struct Forum {
+    places: Map<i64, u64> = Map.new<i64, u64>()
+    pub topics: Vec<ForumTopic> = []
+    /// `sort` and id, the newest last.
+    pub order: Vec<(i64, i64)> = []
+    /// The page on its way, and where it starts: a date, a message and a topic.
+    page: u64 = 0
+    offset: TopicPlace = TopicPlace {}
+    wants_page: bool = false
+    /// All topics are here.
+    pub is_whole: bool = false
+    /// `_staleRootIds`: to ask for one by one, and the request.
+    stale: Vec<i64> = []
+    renewing: u64 = 0
+    /// `_topicsDeleted`
+    gone: Set<i64> = Set.new<i64>()
+    /// `ViewAsMessages`, and the request that says it.
+    is_flat: bool = false
+    flattening: u64 = 0
+    /// The topic that was open last. 0: none.
+    last: i64 = 0
+    /// `MonoAndForumUnreadInvalidatePending`
+    is_unsure: bool = false
+}
+fn Forum.find(f: Forum, id: i64) -> Option<u64> { f.places.lookup(id) }
+fn Forum.ensure(mut f: Forum, id: i64) -> u64 {
+    let _ = f.gone.remove(id)
+    if f.find(id) is .Some(k) { return k }
+    f.places.insert(id, f.topics.len())
+    f.topics.push(ForumTopic { id })
+    f.topics.len() - 1
+}
+
+/// Takes a topic out. False: it is not here.
+fn Forum.drop(mut f: Forum, id: i64) -> bool {
+    let .Some(k) = f.find(id) else { return false }
+    let _ = f.topics.try_remove(k)
+    f.order.retain({ x => x.1 != id })
+    f.places = Map.new<i64, u64>()
+    for n in 0..f.topics.len() { f.places.insert(f.topics[n].id, n) }
+    true
+}
+
+pub enum TopicThen {
+    Page(net.For<tl.messages.ForumTopics>, PeerId)
+    Some(net.For<tl.messages.ForumTopics>, PeerId)
+    Unread(net.For<tl.messages.DiscussionMessage>, PeerId, i64)
+    Told(net.For<bool>, PeerId, i64)
+    Flat(net.For<tl.Updates>, PeerId)
+    /// The name, or whether it is closed.
+    Edited(net.For<tl.Updates>, PeerId, i64)
+    Pinned(net.For<tl.Updates>)
+    Gone(net.For<tl.messages.AffectedHistory>, PeerId, i64)
+    /// By the random number that the person's topic went out with.
+    Made(net.For<tl.Updates>, i64)
+}
+
+/// `kTopicsFirstLoad`, `kLoadedTopicsMinCount`
+const FIRST_TOPICS: i32 = 20
+/// `kTopicsPerPage`
+const TOPICS: i32 = 500
+/// `kStalePerRequest`
+const STALE_TOPICS: u64 = 100
+/// `kReadRequestTimeout`
+const READ_TOPIC: u64 = 3000
+
+// -- For sections
+
+pub fn Store.topic(d: Store, peer: PeerId, id: i64) -> Option<view ForumTopic> { match d.topic_or_thread(peer, id) { .Some(t) if !t.is_thread => .Some(t), _ => .None } }
+fn Store.topic_or_thread(d: Store, peer: PeerId, id: i64) -> Option<view ForumTopic> { match d.forums.get(peer) { .Some(f) => match f.find(id) { .Some(k) => f.topics.get_view(k), .None => .None }, .None => .None } }
+
+/// How many messages of others in the room nobody has read, as far as we know.
+pub fn Store.unread_here(d: Store, room: Room) -> i32 {
+    match room.part {
+        .Whole => match d.chats.get(room.peer) { .Some(c) => c.unread, .None => 0 },
+        .Topic(root) => match d.topic_or_thread(room.peer, root) { .Some(t) => t.unread ?? 0, .None => 0 },
+        .With(_) => 0,
+    }
+}
+/// Where a person goes on reading, or `END`. Whoever has read nothing in a topic begins at its first message.
+pub fn Store.unread_at(d: Store, room: Room) -> i64 {
+    match room.part {
+        .Whole => d.unread_over(room.peer),
+        .Topic(root) => match d.topic_or_thread(room.peer, root) {
+            .Some(t) => {
+                let till = d.topic_till(room.peer, t)
+                // Under a post that has no comments yet a person sees the post.
+                if t.is_thread && till == 1 { return 1 }
+                if till == 0 || t.unread == .Some(0) { END } else if till == 1 { 1 } else { till + 1 }
+            },
+            .None => END,
+        },
+        .With(_) => END,
+    }
+}
+/// The first message of others in this range that was not read. In a topic that nobody has read there is no line above it.
+pub fn Store.first_unread(d: Store, room: Room, r: Range) -> Option<i64> {
+    let .Topic(root) = room.part else { return d.first_unread_over(room.peer, r) }
+    let t = d.topic_or_thread(room.peer, root)?
+    let till = d.topic_till(room.peer, t)
+    if till <= 1 || t.unread == .Some(0) || r.till <= till { return .None }
+    for id in d.ids_in(room, std.num.max(r.from, till + 1), std.num.min(r.till, END)) { if d.message(room.peer, id) is .Some(m) { if !m.is_out() { return .Some(id) } } }
+    .None
+}
+/// A person has opened it: who knows nothing of the topic asks for it, and for its pinned messages.
+pub fn Store.enter(mut d: Store, room: Room) {
+    // It counts no mentions, and nothing is pinned there.
+    if d.is_thread(room) { return }
+    if d.about(room.peer).is_forum && !room.is_new() { d.forums.items[d.topics_of(room.peer)].last = match room.part { .Topic(root) => root, _ => 0 } }
+    if room.part is .With(_) { let _ = d.gallery(room, .Pinned) }
+    for k in [Nudge.Mention, Nudge.Reaction] { d.count_nudges(room, k, d.nudge_count(room, k)) }
+    let .Topic(root) = room.part else { return }
+    if room.is_new() { return }
+    if d.topic(room.peer, root) is .None { d.renew_topic(room.peer, root) }
+    let _ = d.gallery(room, .Pinned)
+}
+
+// -- Asking
+
+/// The place of the topics of this group.
+fn Store.topics_of(mut d: Store, peer: PeerId) -> u64 { match d.forums.find(peer) { .Some(i) => i, .None => d.forums.put(peer, Forum {}) } }
+/// Something is to ask for in this group at the end of the turn.
+fn Store.owe_topics(mut d: Store, peer: PeerId) { if !d.asking_topics.contains(peer) { d.asking_topics.push(peer) } }
+/// `preloadTopics`: a group with topics has come into the list, or one there has them now.
+fn Store.want_topics(mut d: Store, peer: PeerId) {
+    let i = d.topics_of(peer)
+    if d.forums.items[i].order.len() >= FIRST_TOPICS.to_u64() || d.forums.items[i].is_whole { return }
+    d.forums.items[i].wants_page = true
+    d.owe_topics(peer)
+}
+/// `requestTopic`
+fn Store.renew_topic(mut d: Store, peer: PeerId, id: i64) {
+    let i = d.topics_of(peer)
+    if !d.forums.items[i].stale.contains(id) { d.forums.items[i].stale.push(id) }
+    d.owe_topics(peer)
+}
+/// `topicDeleted`
+fn Store.is_topic_gone(d: Store, peer: PeerId, id: i64) -> bool { match d.forums.get(peer) { .Some(f) => f.gone.contains(id), .None => false } }
+/// `reloadTopics`: more happened than we were told.
+fn Store.reload_topics(mut d: Store, peer: PeerId, mut out: app.Out) {
+    if !d.about(peer).is_forum { return }
+    let i = d.topics_of(peer)
+    if d.forums.items[i].page != 0 { out.cancel(d.forums.items[i].page) }
+    d.forums.items[i].page = 0
+    d.forums.items[i].offset = TopicPlace {}
+    d.forums.items[i].is_whole = false
+    d.forums.items[i].wants_page = true
+    d.forums.items[i].stale = [t.id for t in d.forums.items[i].topics if t.id > 0]
+    d.owe_topics(peer)
+}
+/// `requestTopics`, `requestSomeStale`, `requestUnreadCount`
+fn Store.ask_topics(mut d: Store, mut out: app.Out) {
+    if d.asking_topics.is_empty() { return }
+    for peer in std.mem.take(mut d.asking_topics) {
+        let i = d.topics_of(peer)
+        if !d.about(peer).is_forum {
+            d.count_unread(peer, i, mut out)
+            continue
+        }
+        let from = d.forums.items[i].offset
+        if d.forums.items[i].wants_page && d.forums.items[i].page == 0 && !d.forums.items[i].is_whole {
+            d.forums.items[i].wants_page = false
+            let q = tl.rpc.messages.GetForumTopics { peer: d.input(peer), offset_date: from.date, offset_id: from.message, offset_topic: from.topic, limit: if from.date == 0 { FIRST_TOPICS } else { TOPICS } }
+            d.forums.items[i].page = out.ask(q) { f => .Data(.Topics(.Page(f, peer))) }
+        }
+        // The first page may have them.
+        let is_first = from.message == 0 && d.forums.items[i].page != 0
+        if !is_first && d.forums.items[i].renewing == 0 && !d.forums.items[i].stale.is_empty() {
+            let all = std.mem.take(mut d.forums.items[i].stale)
+            all.sort()
+            let n = std.num.min(all.len(), STALE_TOPICS)
+            d.forums.items[i].stale = all.slice(n, all.len())
+            let q = tl.rpc.messages.GetForumTopicsByID { peer: d.input(peer), topics: [x.to_i32() for x in all.slice(0, n)] }
+            d.forums.items[i].renewing = out.ask(q) { f => .Data(.Topics(.Some(f, peer))) }
+        }
+        d.count_unread(peer, i, mut out)
+    }
+}
+/// `requestUnreadCount`
+fn Store.count_unread(mut d: Store, peer: PeerId, i: u64, mut out: app.Out) {
+    let is_forum = d.about(peer).is_forum
+    for k in 0..d.forums.items[i].topics.len() {
+        let t = d.forums.items[i].topics[k]
+        // What is on its way brings the number.
+        if t.is_thread == is_forum || t.unread.is_some() || t.counting != 0 || (t.top is .None && !t.is_thread) || t.is_telling || t.telling != 0 { continue }
+        let root = t.id
+        d.forums.items[i].topics[k].counting = out.ask(tl.rpc.messages.GetDiscussionMessage { peer: d.input(peer), msg_id: root.to_i32() }) { f => .Data(.Topics(.Unread(f, peer, root))) }
+    }
+}
+
+fn Store.got_topics(mut d: Store, t: TopicThen, a: net.Answer, mut out: app.Out) {
+    match t {
+        .Page(f, peer) => {
+            let i = d.topics_of(peer)
+            if d.forums.items[i].page != f.id { return }
+            d.forums.items[i].page = 0
+            match move try a.read(f) {
+                .Ok(x) => {
+                    let was = d.forums.items[i].offset
+                    d.take_topics(peer, x, mut out)
+                    for one in x.topics {
+                        let id = topic_id(one)
+                        let top: Option<i64> = match d.topic(peer, id) { .Some(t) => t.top, .None => .None }
+                        let date: Option<i32> = match top { .Some(top) => match d.message(peer, top) { .Some(m) => .Some(m.date), .None => .None }, .None => .None }
+                        if date is .Some(x) {
+                            d.forums.items[i].offset.date = x
+                            d.forums.items[i].offset.message = (top ?? 0).to_i32()
+                        }
+                        d.forums.items[i].offset.topic = id.to_i32()
+                    }
+                    d.forums.items[i].is_whole = x.topics.is_empty() || x.topics.len().to_i64() == x.count.to_i64() || d.forums.items[i].offset == was
+                },
+                .Err(e) => {
+                    d.forums.items[i].is_whole = true
+                    if e.what == "CHANNEL_FORUM_MISSING" { if d.peers.find(peer) is .Some(p) { d.peers.items[p].about.is_forum = false } }
+                },
+            }
+            d.owe_topics(peer)
+        },
+        .Some(f, peer) => {
+            let i = d.topics_of(peer)
+            d.forums.items[i].renewing = 0
+            if move (try a.read(f)).ok() is .Some(x) { d.take_topics(peer, x, mut out) }
+            d.owe_topics(peer)
+        },
+        .Told(f, peer, root) => if d.topic_at(peer, root.to_i32()) is .Some((i, k)) {
+            if d.forums.items[i].topics[k].telling != f.id { return }
+            d.forums.items[i].topics[k].telling = 0
+            // `reloadUnreadCountIfNeeded`
+            if d.forums.items[i].topics[k].unread is .None { d.owe_topics(peer) }
+        },
+        .Flat(f, peer) => if d.forums.find(peer) is .Some(i) { if d.forums.items[i].flattening == f.id { d.forums.items[i].flattening = 0 } },
+        .Edited(f, peer, root) => d.edited_topic(peer, root, f, a, mut out),
+        .Pinned(f) => if move (try a.read(f)).ok() is .Some(u) { d.apply(move u, mut out) },
+        .Gone(f, peer, root) => d.deleted_topic(peer, root, f, a, mut out),
+        .Made(f, random) => d.topic_answered(random, f, a, mut out),
+        .Unread(f, peer, root) => {
+            let i = d.topics_of(peer)
+            let .Some(k) = d.forums.items[i].find(root) else { return }
+            if move (try a.read(f)).ok() is .Some(x) {
+                d.forums.items[i].topics[k].counting = 0
+                d.add_people(x.users, x.chats)
+                d.forums.items[i].topics[k].read_to((x.read_inbox_max_id ?? 0).to_i64(), .Some(x.unread_count))
+                if d.forums.items[i].topics[k].is_thread { d.thread_read(peer, root, (x.read_inbox_max_id ?? 0).to_i64()) }
+            }
+        },
+    }
+}
+fn topic_id(x: tl.ForumTopic) -> i64 { match x { .ForumTopic(t) => t.id.to_i64(), .ForumTopicDeleted(t) => t.id.to_i64() } }
+
+// -- From the server
+
+/// `applyReceivedTopics`
+fn Store.take_topics(mut d: Store, peer: PeerId, x: tl.messages.ForumTopics, mut out: app.Out) {
+    let _ = d.keep_single(x.messages, x.users, x.chats)
+    if peer.is_channel() { d.arrived(peer, x.pts, 0, .Count, mut out) }
+    d.add_topics(peer, x.topics, mut out)
+}
+/// The same for those that come along with messages: `PeerData::processTopics`.
+fn Store.add_topics(mut d: Store, peer: PeerId, xs: Vec<tl.ForumTopic>, mut out: app.Out) {
+    if xs.is_empty() || !d.about(peer).is_forum { return }
+    let i = d.topics_of(peer)
+    for x in xs { match x {
+        .ForumTopic(t) => {
+            let id = t.id.to_i64()
+            let k = d.forums.items[i].ensure(id)
+            d.forums.items[i].topics[k].fill(t)
+            // A short one says nothing about what is unread.
+            if !t.is_short() {
+                d.count_nudges(Room { peer, part: .Topic(id) }, .Mention, t.unread_mentions_count)
+                d.count_nudges(Room { peer, part: .Topic(id) }, .Reaction, t.unread_reactions_count)
+                d.forums.items[i].stale.retain({ s => s != id })
+                d.forums.items[i].pin_topic(id, t.is_pinned(), false)
+                // One that is missing does not clear what we have.
+                if t.draft.get() is .Some(x) { if x is .DraftMessage(_) { d.hear_draft(Room { peer, part: .Topic(id) }, x, mut out) } }
+            }
+            d.sort_topic(peer, i, id)
+        },
+        .ForumTopicDeleted(t) => {
+            let id = t.id.to_i64()
+            d.forums.items[i].stale.retain({ s => s != id })
+            if id == GENERAL {
+                let _ = d.forums.items[i].ensure(id)
+                d.sort_topic(peer, i, id)
+            } else { d.lose_topic(peer, id) }
+        },
+    } }
+}
+/// `ForumTopic::applyTopic`. `Store.count_nudges` has the mentions and the reactions.
+fn ForumTopic.fill(mut t: ForumTopic, x: tl.d.ForumTopic) {
+    t.is_thread = false
+    t.title = x.title.shown()
+    t.icon = x.icon_emoji_id ?? 0
+    t.color = x.icon_color
+    t.by = PeerId.of(x.from_id)
+    t.date = x.date
+    t.is_mine = x.is_my()
+    t.is_closed = x.is_closed()
+    t.is_hidden = x.is_hidden()
+    if x.is_short() { return }
+    t.notify = kept(x.notify_settings)
+    t.top = .Some(x.top_message.to_i64())
+    if x.read_inbox_max_id.to_i64() >= t.read_till { t.counted = x.top_message.to_i64() }
+    t.read_to(x.read_inbox_max_id.to_i64(), .Some(x.unread_count))
+    t.read_out = std.num.max(t.read_out, x.read_outbox_max_id.to_i64())
+    t.votes = x.unread_poll_votes_count
+}
+/// `applyTopicDeleted`
+fn Store.lose_topic(mut d: Store, peer: PeerId, id: i64) {
+    let i = d.topics_of(peer)
+    let _ = d.forums.items[i].gone.insert(id)
+    if !d.forums.items[i].drop(id) { return }
+    d.forget_nudges(peer, .Some(.Topic(id)))
+    // `destroyMessagesByTopic`
+    let all: Vec<i64> = match d.chats.get(peer) { .Some(c) => [m.id for m in c.messages if m.is_regular() && m.topic() == id], .None => [] }
+    for x in all {
+        if !peer.is_channel() { let _ = d.owners.remove(x.to_i32()) }
+        d.drop_message(peer, x)
+    }
+}
+
+/// `addPinned`, or with `is_first` `setPinned`.
+fn Forum.pin_topic(mut f: Forum, id: i64, is_on: bool, is_first: bool) {
+    let .Some(k) = f.find(id) else { return }
+    if (f.topics[k].pin != 0) == is_on { return }
+    if !is_on {
+        f.topics[k].pin = 0
+        return
+    }
+    let last: u32 = 0
+    for n in 0..f.topics.len() { if f.topics[n].pin != 0 {
+        if is_first { f.topics[n].pin += 1 }
+        last = std.num.max(last, f.topics[n].pin)
+    } }
+    f.topics[k].pin = if is_first { 1 } else { last + 1 }
+}
+/// Its place by its pin or by its newest message. One whose message is not known stays where it was.
+fn Store.sort_topic(mut d: Store, peer: PeerId, i: u64, id: i64) {
+    let .Some(k) = d.forums.items[i].find(id) else { return }
+    let t = d.forums.items[i].topics[k]
+    let was = t.sort
+    let old = if t.dated != 0 { t.dated } else { t.date.to_i64() << 32 | t.id }
+    let dated = match t.top { .Some(top) => match d.message(peer, top) { .Some(m) => m.date.to_i64() << 32 | top, .None => old }, .None => old }
+    // `adjustedChatListTimeId`: a draft brings it up.
+    let drafted: i64 = match t.draft.get() { .Some(x) => x.date.to_i64() << 32 | (dated & 0xffff_ffff), .None => 0 }
+    let sort = if t.is_going { 0 } else if t.pin != 0 { std.i64.MAX - t.pin.to_i64() } else if t.top == .Some(0) { 0 } else { std.num.max(dated, drafted) }
+    d.forums.items[i].topics[k].dated = dated
+    if was == sort { return }
+    d.forums.items[i].topics[k].sort = sort
+    d.forums.items[i].order.retain({ x => x.1 != id })
+    if sort == 0 { return }
+    let at = d.forums.items[i].order.find_index({ x => x.0 > sort || (x.0 == sort && x.1 > id) }) ?? d.forums.items[i].order.len()
+    let _ = try d.forums.items[i].order.insert(at, (sort, id))
+}
+
+/// `Store.change` for the updates that are about topics.
+fn Store.change_topics(mut d: Store, u: tl.Update, mut out: app.Out) {
+    match u {
+        .UpdateReadChannelDiscussionInbox(x) => {
+            let (group, root, till) = (PeerId.channel(x.channel_id), x.top_msg_id.to_i64(), x.read_max_id.to_i64())
+            d.topic_read(group, root, till)
+            d.thread_read(group, root, till)
+            // The copy in the group may not be here.
+            if x.broadcast_id is .Some(channel) { if x.broadcast_post is .Some(post) { d.comments_read(PeerId.channel(channel), post.to_i64(), till) } }
+        },
+        .UpdateReadChannelDiscussionOutbox(x) => {
+            let peer = PeerId.channel(x.channel_id)
+            if d.topic_at(peer, x.top_msg_id) is .Some((i, k)) { d.forums.items[i].topics[k].read_out = std.num.max(d.forums.items[i].topics[k].read_out, x.read_max_id.to_i64()) }
+        },
+        .UpdatePinnedForumTopic(x) => {
+            let peer = PeerId.of(x.peer)
+            let id = x.topic_id.to_i64()
+            if d.topic_at(peer, x.topic_id) is .Some((i, _)) {
+                d.forums.items[i].pin_topic(id, x.is_pinned(), true)
+                d.sort_topics(peer, i)
+            } else if d.about(peer).is_forum { d.renew_topic(peer, id) }
+        },
+        .UpdatePinnedForumTopics(x) => {
+            let peer = PeerId.of(x.peer)
+            if !d.about(peer).is_forum { return }
+            let i = d.topics_of(peer)
+            let .Some(order) = x.order else { return d.reload_topics(peer, mut out) }
+            for id in order { if d.forums.items[i].find(id.to_i64()).is_none() { return d.reload_topics(peer, mut out) } }
+            for k in 0..d.forums.items[i].topics.len() {
+                let id = d.forums.items[i].topics[k].id
+                d.forums.items[i].topics[k].pin = match order.find_index({ x => x.to_i64() == id }) { .Some(n) => n.to_u32() + 1, .None => 0 }
+            }
+            d.sort_topics(peer, i)
+        },
+        .UpdateEditForumTopic(x) => if d.topic_at(PeerId.of(x.peer), x.topic_id) is .Some((i, k)) { d.forums.items[i].topics[k].edit(x.title, x.icon_emoji_id, x.closed, x.hidden) },
+        .UpdateNotifySettings(x) => if x.peer is .NotifyForumTopic(p) { if d.topic_at(PeerId.of(p.peer), p.top_msg_id) is .Some((i, k)) { 
+            d.forums.items[i].topics[k].notify = kept(x.notify_settings)
+            d.watch_mutes(mut out)
+        } },
+        _ => {},
+    }
+}
+fn Store.topic_at(d: Store, peer: PeerId, id: i32) -> Option<(u64, u64)> {
+    let i = d.forums.find(peer)?
+    .Some((i, d.forums.items[i].find(id.to_i64())?))
+}
+fn Store.sort_topics(mut d: Store, peer: PeerId, i: u64) { for id in [t.id for t in d.forums.items[i].topics] { d.sort_topic(peer, i, id) } }
+fn ForumTopic.edit(mut t: ForumTopic, title: Option<tl.Str>, icon: Option<i64>, closed: Option<bool>, hidden: Option<bool>) {
+    if title is .Some(x) { t.title = x.shown() }
+    if icon is .Some(x) { t.icon = x }
+    if closed is .Some(x) { t.is_closed = x }
+    if hidden is .Some(x) { t.is_hidden = x }
+}
+
+// -- Messages
+
+/// `Forum::applyTopicAdded`, `ForumTopic::applyItemAdded`: somebody wrote just now, or a message of ours has its id.
+fn Store.came_to_topic(mut d: Store, peer: PeerId, id: i64) {
+    if !d.about(peer).is_forum { return d.came_to_thread(peer, id) }
+    let i = d.topics_of(peer)
+    let .Some(m) = d.message(peer, id) else { return }
+    let (root, is_mine, by, date) = (m.topic(), m.is_out(), m.from, m.date)
+    let action: Option<tl.MessageAction> = match m.more.get() { .Some(x) => x.action.clone(), .None => .None }
+    if action is .Some(.MessageActionTopicCreate(x)) {
+        let k = d.forums.items[i].ensure(id)
+        d.forums.items[i].topics[k].edit(.Some(x.title.clone()), .Some(x.icon_emoji_id ?? 0), .None, .None)
+        d.forums.items[i].topics[k].color = x.icon_color
+        d.forums.items[i].topics[k].by = by
+        d.forums.items[i].topics[k].date = date
+        d.forums.items[i].topics[k].is_mine = is_mine
+    }
+    // `enforceTopicFor`
+    let .Some(k) = d.forums.items[i].find(root) else { if d.forums.items[i].gone.contains(root) { return } else { return d.renew_topic(peer, root) } }
+    if action is .Some(.MessageActionTopicEdit(x)) { d.forums.items[i].topics[k].edit(x.title, x.icon_emoji_id, x.closed, x.hidden) }
+    d.forums.items[i].topics[k].top = .Some(std.num.max(d.forums.items[i].topics[k].top ?? 0, id))
+    d.forums.items[i].topics[k].count(id, is_mine, 1)
+    if d.forums.items[i].topics[k].unread is .None { d.owe_topics(peer) }
+    d.sort_topic(peer, i, root)
+}
+/// `ForumTopic::applyItemRemoved`: `m` is no longer here.
+fn Store.went_from_topic(mut d: Store, peer: PeerId, m: Message) {
+    if !m.is_regular() { return }
+    if !d.about(peer).is_forum { return d.went_from_thread(peer, m) }
+    let root = m.topic()
+    let .Some((i, k)) = d.topic_at(peer, root.to_i32()) else { return }
+    d.forums.items[i].topics[k].count(m.id, m.is_out(), 0 - 1)
+    if d.forums.items[i].topics[k].top != .Some(m.id) { return }
+    d.forums.items[i].topics[k].top = .None
+    d.renew_topic(peer, root)
+}
+/// `changeUnreadCountByPost`. The original counts what we wrote ourselves until it hears that we have read it. We do not.
+fn ForumTopic.count(mut t: ForumTopic, id: i64, is_mine: bool, by: i32) {
+    if by > 0 && id <= t.counted { return }
+    if t.read_till == 0 { t.unread = .None } else if !is_mine && id > t.read_till { if t.unread is .Some(n) { t.unread = .Some(std.num.max(n + by, 0)) } }
+}
+
+// -- Reading
+
+/// `setInboxReadTill`
+fn ForumTopic.read_to(mut t: ForumTopic, till: i64, left: Option<i32>) {
+    let till = std.num.max(till, 1)
+    if till < t.read_till { return }
+    let is_new = till > t.read_till
+    t.read_till = till
+    let is_end = t.top is .Some(top) && top != 0 && till >= top
+    if is_end { t.unread = .Some(0) } else if is_new || left.is_some() { t.unread = left }
+}
+/// We read it this far on another device.
+fn Store.topic_read(mut d: Store, peer: PeerId, root: i64, till: i64) {
+    let .Some((i, k)) = d.topic_at(peer, root.to_i32()) else { return }
+    let t = d.forums.items[i].topics[k]
+    if till < t.read_till { return }
+    let left = d.left_in(Room { peer, part: .Topic(root) }, t, till)
+    d.forums.items[i].topics[k].read_to(till, left)
+    if d.forums.items[i].topics[k].unread is .None { d.owe_topics(peer) }
+}
+/// `RepliesList::readTill`: the person has seen the topic up to `till`, or has written there.
+pub fn Store.read_topic(mut d: Store, peer: PeerId, root: i64, till: i64, mut out: app.Out) {
+    let .Some((i, k)) = d.topic_at(peer, root.to_i32()) else { return }
+    let t = d.forums.items[i].topics[k]
+    let is_thread = t.is_thread
+    if till <= d.topic_till(peer, t) || till >= END { return }
+    let left = d.left_in(Room { peer, part: .Topic(root) }, t, till)
+    let is_fast = left is .None || match d.message(peer, till) { .Some(m) => m.is_out(), .None => false }
+    d.forums.items[i].topics[k].read_to(till, left)
+    if is_thread { d.thread_read(peer, root, till) }
+    if is_fast { return d.tell_topic(peer, root, mut out) }
+    if d.forums.items[i].topics[k].is_telling { return }
+    d.forums.items[i].topics[k].is_telling = true
+    out.later("topic ${peer.raw} $root", READ_TOPIC, .Data(out.at.of_account(), .Entry(.ReadTopic(peer, root))))
+}
+/// `sendReadTillRequest`
+fn Store.tell_topic(mut d: Store, peer: PeerId, root: i64, mut out: app.Out) {
+    let .Some((i, k)) = d.topic_at(peer, root.to_i32()) else { return }
+    let t = d.forums.items[i].topics[k]
+    if t.telling != 0 { out.cancel(t.telling) }
+    let ticket = out.ask(tl.rpc.messages.ReadDiscussion { peer: d.input(peer), msg_id: root.to_i32(), read_max_id: d.topic_till(peer, t).to_i32() }) { f => .Data(.Topics(.Told(f, peer, root))) }
+    d.forums.items[i].topics[k].is_telling = false
+    d.forums.items[i].topics[k].telling = ticket
+    d.owe(ticket, out)
+}
+/// The program ends, and some were read just now.
+fn Store.tell_topics(mut d: Store, mut out: app.Out) {
+    let all: Vec<(PeerId, i64)> = []
+    for peer in d.forums.places.keys_view() { if d.forums.get(peer) is .Some(f) { for t in f.topics { if t.is_telling { all.push((peer, t.id)) } } } }
+    for (peer, root) in all { d.tell_topic(peer, root, mut out) }
+}
+/// `ComputeUnreadCountLocally`: how many stay unread behind `till`, if that can be known.
+fn Store.left_in(d: Store, room: Room, t: ForumTopic, till: i64) -> Option<i32> {
+    if d.others_in(room, till + 1, END) is .Some(n) { return .Some(n) }
+    if till == t.read_till { return t.unread }
+    // Nobody has read any, so the number that the server gave may be no number.
+    if t.read_till <= 1 { return .None }
+    let (was, read) = (t.unread?, d.others_in(room, t.read_till + 1, till)?)
+    .Some(std.num.max(was - read, 0))
+}
+/// How many messages of others lie there, if all of them are known.
+fn Store.others_in(d: Store, room: Room, from: i64, till: i64) -> Option<i32> {
+    let n: i32 = 0
+    let c = d.chats.get(room.peer)?
+    if c.range_at(from) is .Some(r) { if till <= r.till {
+        for m in d.between(room.peer, from, till) { if m.is_regular() && !m.is_out() && m.is_in(room.part, d.me) { n += 1 } }
+        return .Some(n)
+    } }
+    let g = d.shared.get(room, .All)?
+    // More came than we were told, and the room does not know it yet.
+    if g.cuts != d.cuts_of(room.peer) { return .None }
+    let p = g.parts.get_view(g.part(from)?)?
+    if till > p.range.till { return .None }
+    for id in p.ids { if id >= from && id <= till { if d.message(room.peer, id) is .Some(m) { if !m.is_out() { n += 1 } } } }
+    .Some(n)
+}

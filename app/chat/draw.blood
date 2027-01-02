@@ -1,0 +1,252 @@
+namespace chat
+
+fn State.draw(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let d = a.data(at)
+    v.col("chat", ui.Box { h: .Fill, pad: shell.under(a, at) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(HEAD), align: .Center, gap: 8.0, pad: ui.Insets { left: a.chat_lead(at), top: 0.0, right: PAD, bottom: 0.0 } }) { mut v =>
+            if s.picked is .Rows(ids) { return picked(s, ids, a, d, at, mut v) }
+            if search.is_inside(a, at) { return search.draw_inside(a, at, mut v, mut seen) }
+            if s.has_back { ui.kit.icon_button(mut v, "back", lng.go_back.now(a.pack), "chevron.left", .Md, .Ghost, a.look.kit(), .Chat(at, .Away)) }
+            s.head.draw(a, at, s.peer, mut v)
+            // A new topic has nothing to find.
+            if !s.room().is_new() {
+                ui.kit.icon_button(mut v, "find", lng.dlg_filter.now(a.pack), "magnifyingglass", .Md, .Ghost, a.look.kit(), .Search(at, .Inside(.Open { room: s.room() })))
+                v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Search(at, .Inside(.Open { room: s.room() })))
+            }
+            if !s.has_menu(d) { return }
+            ui.kit.icon_button(mut v, "more", lng.chat_menu.now(a.pack), "ellipsis", .Md, .Ghost, a.look.kit(), menu(s, a, at))
+        }
+        // A click in the head is then not for the field below.
+        if search.is_inside(a, at) { v.on_input_masked(ui.InputMask.of(.Down)) { move e => match e.kind { .Down { button: .Left, .. } => .Send(.Search(at, .Inside(.Focus))), _ => .Pass } } }
+        search.draw_tags(a, at, mut v, mut seen)
+        s.stranger.draw(a, at, s.peer, mut v)
+        if s.pins.is_shown { draw_pin(s, a, at, mut v, mut seen) }
+        v.stack("room", ui.Box { h: .Fill }) { mut v =>
+            if search.is_inside_listed(a, at) { return search.draw_inside_list(a, at, mut v, mut seen) }
+            if s.rows.is_empty() { empty(s, a, at, mut v) } else { list(s, a, d, at, mut v, mut seen) }
+        }
+        if a.placed(at) is .Some(i) && !s.is_lost { compose.draw(a.open[i].field, a, at, !(s.picked is .None), mut v, mut seen) }
+        if search.is_inside(a, at) { v.key(.Escape, ui.Mods {}, .Search(at, .Inside(.Back))) }
+        // `MainWidget::handleHistoryBack`. The first one that takes a key has it, so this is what is left. A window of one chat stays, but goes back in it.
+        if at.window == 0 || s.has_back { v.key(.Escape, ui.Mods {}, if s.has_back { .Chat(at, .Away) } else if a.topics.of is .Some(p) { if p == s.peer { .Chat(at, .Away) } else { .Topics(at, .Back) } } else if a.chatlist.is_archive && !d.is_archived(s.peer) { .Chatlist(at, .Back) } else { .Chat(at, .Away) }) }
+    }
+    if s.has_menu(d) { v.key(.Char { ch: '\\' }, ui.Mods { cmd: true }, menu(s, a, at)) }
+    s.draw_key(a, at, mut v)
+    // A click beside everything does not take the keyboard from the field.
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e => match e.kind { .Down { button: .Left, .. } => .Send(.Compose(at, .Focus)), _ => .Pass } }
+}
+
+fn list(s: State, a: app.State, d: data.Store, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let floats = s.is_moving && s.first < s.rows.len() && s.top + s.rows[s.first].lead.card <= 0.0
+    let pointed = s.piece_at(s.over)
+    v.list("messages", ui.Box { h: .Fill }, ui.ListAt { first: s.first, end: s.end, anchor: s.first, top: s.top, sticky: .None, count: s.rows.len() }) { mut v =>
+        seen.within(v)
+        let behind = ui.Color.mix_srgb(a.look.colors().bg, a.look.tint(.Link), CHOSEN)
+        let (plain, chosen) = (v.style(ui.Style {}), v.style(ui.Style { bg: .Some(behind) }))
+        for i in s.first..s.end {
+            if s.rows[i].under != 0 { continue }
+            let (.Some(m), .Some(p)) = (d.message(s.peer, s.rows[i].id), s.placed(i)) else { continue }
+            let r = s.rows[i]
+            let (peer, says) = (s.from(d, r.id), s.beside(i, p.says))
+            let mood = s.mood(says)
+            mood.uncovers = s.uncovers(r.id)
+            mood.pointed = pointed
+            mood.pressed = s.held_key(d, r.id)
+            // The words of a quote are marked in place of the message.
+            let marked = if s.lit.is_some() && says == s.marked { 0 } else { s.marked }
+            // Of an album that is not selected as a whole only these parts are marked.
+            mood.parts = [x for x in r.album if s.has_picked(x) || marked == x]
+            let is_chosen = s.has_picked(r.id) || marked == r.id
+            if !r.album.is_empty() { is_chosen = marked == r.id || mood.parts.len() == r.album.len() }
+            if is_chosen {
+                mood.parts = []
+                mood.behind = .Some(behind)
+            }
+            mood.parts = [real(x) for x in mood.parts]
+            v.col_ix((r.id & std.i64.MAX).to_u64(), ui.Box { h: .Fixed(r.h) }) { mut v =>
+                if r.lead.card > 0.0 { strangers.draw_card(a, at, s.peer, mut v) }
+                if r.lead.bar { bar(a, mut v) }
+                if r.lead.has_line() { v.row("day", ui.Box { h: .Fixed(LEAD), align: .Center, justify: .Center, gap: 6.0 }) { mut v => if !floats || i != s.first {
+                    if r.lead.day { day(s, a, at, m, false, mut v) }
+                    if r.lead.topic { topic_pill(s, a, at, m, false, mut v) }
+                } } }
+                v.stack("message", ui.Box { h: .Fixed(p.h), style: if is_chosen { chosen } else { plain } }) { mut v =>
+                    // `HistoryInner::processPainted`: a post of a channel counts when most of it was there.
+                    seen.mark(v, .Read { peer, id: real(if r.album.is_empty() { r.id } else { r.album[r.album.len() - 1] }) }, if d.about(s.peer).kind == .Channel { .Point(0.8) } else if d.waits_for_middle(s.room(), if r.album.is_empty() { [r.id] } else { r.album.clone() }) { .Point(0.5) } else { .Any })
+                    message.draw(p, a, at, peer, m, mood, mut v, mut seen)
+                    if s.shares(d, i) { share.button(p, a, mut v) } else if s.leads(d, i).is_some() { s.original_button(p, a, mut v) }
+                    if s.corner_at(d, i) is .Some(c) { s.corner.draw(c, a, d.chosen(s.peer, if r.album.is_empty() { r.id } else { r.album[0] }), mut v) }
+                    if s.hint.is_shown && s.hint.id == r.id && s.hint.at is .Reaction(k) { message.hint(p, k, a, mut v) }
+                }
+                if r.is_start { talk_line(a, s.behind(i).is_some(), mut v) }
+                draw_adverts(r, a, at, s.peer, mut v, mut seen)
+                v.describe_label(message.spoken(a, d, peer, m, [real(x) for x in r.album]))
+                if s.has_rows() { v.describe(if s.has_picked(r.id) { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "") }
+            }
+        }
+    }
+    v.describe_label(lng.sr_message_list.now(a.pack))
+    v.on_input_masked(ui.InputMask.of(.Wheel).with(.Down).with(.Move).with(.Up).with(.Cancel).with(.Leave).with(.Text)) { move e =>
+        if a.carry.is_on() { match e.kind {
+            .Move => return .Send(.Carry(at, .Moved { x: e.rect.x + e.x, y: e.rect.y + e.y })),
+            .Up { button: .Left } => return .Send(.Carry(at, .Dropped { x: e.rect.x + e.x, y: e.rect.y + e.y })),
+            .Cancel => return .Send(.Carry(at, .Away)),
+            _ => {},
+        } }
+        if a.player.ring(at.account) is .Some(_) && !s.has_rows() && (!(e.kind is .Down { .. }) || s.under(d, e.x, e.y) is .Some((.File, _, _))) { if a.player.drag(at, e, s.ring_at(a, at)) is .Some(m) { return .Send(move m) } }
+        let t: Touch = match e.kind {
+            .Wheel { dy, .. } => return .Send(.Chat(at, .Scrolled { by: dy, over: .Some(Spot { x: e.x, y: e.y }) })),
+            .Down { button, .. } if button is .Right || (button is .Left && e.mods.ctrl) => .Menu { x: e.x, y: e.y, at_x: e.rect.x + e.x, at_y: e.rect.y + e.y, has_cmd: e.mods.cmd },
+            .Down { button: .Left, clicks } => .Down { x: e.x, y: e.y, clicks, mods: e.mods },
+            .Move => {
+                if s.held.is_some() { return .Send(.Chat(at, .Touch(.Move { x: e.x, y: e.y }))) }
+                let (cursor, id, hint) = (s.cursor_at(d, e.x, e.y), s.corner_of(d, e.x, e.y), s.hint_of(a, at.account, e.x, e.y))
+                let over: Option<Spot> = .Some(Spot { x: e.x, y: e.y })
+                if cursor == s.cursor && id == s.corner.id && hint.is_same(s.hint) && s.piece_at(over) == s.piece_at(s.over) { return .Pass }
+                .Over { cursor, id, x: e.rect.x, y: e.rect.y, hint, over }
+            },
+            .Up { button: .Left } => .Up { x: e.x, y: e.y, at_x: e.rect.x + e.x, at_y: e.rect.y + e.y },
+            .Text { text } => return if s.shows.has_field() { .Send(.Compose(at, .Typed { text: text.clone() })) } else { .Pass },
+            .Cancel => .Lost,
+            .Leave => if s.cursor == .Default && s.corner.id == 0 && s.hint.id == 0 && s.over.is_none() { return .Pass } else { .Over { cursor: .Default, id: 0, x: 0.0, y: 0.0 } },
+            _ => return .Pass,
+        }
+        .Send(.Chat(at, .Touch(t)))
+    }
+    s.draw_strokes(a, d, at, mut v)
+    match s.picked {
+        .None => {},
+        .Text { .. } => {
+            touch(mut v, .Char { ch: 'c' }, ui.Mods { cmd: true }, at, .Copy)
+            touch(mut v, .Escape, ui.Mods {}, at, .Clear)
+            for (key, right) in [(ui.KeyIn.Left, false), (ui.KeyIn.Right, true)] {
+                touch(mut v, key, ui.Mods { shift: true }, at, .Extend { right, unit: .Grapheme })
+                touch(mut v, key, ui.Mods { shift: true, opt: true }, at, .Extend { right, unit: .Word })
+            }
+            for (key, right) in [(ui.KeyIn.Home, false), (ui.KeyIn.End, true)] { touch(mut v, key, ui.Mods { shift: true }, at, .Extend { right, unit: .Line }) }
+        },
+        .Rows(_) => {
+            for key in [ui.KeyIn.Backspace, ui.KeyIn.Delete] { touch(mut v, key, ui.Mods {}, at, .Delete) }
+            touch(mut v, .Char { ch: 'c' }, ui.Mods { cmd: true }, at, .Copy)
+            touch(mut v, .Escape, ui.Mods {}, at, .Clear)
+        },
+    }
+    for (key, by) in [(ui.KeyIn.PageUp, -1.0f32), (ui.KeyIn.PageDown, 1.0f32)] { v.key(key, ui.Mods {}, .Chat(at, .Paged { by })) }
+    v.key(.Home, ui.Mods {}, .Chat(at, .First))
+    v.key(.End, ui.Mods {}, .Chat(at, .Down {}))
+    s.draw_frame(d, mut v)
+    s.draw_tip(a, at, mut v)
+    if floats { if d.message(s.peer, s.rows[s.first].id) is .Some(m) {
+        // The next line pushes this one out.
+        let y = s.top + s.rows[s.first].h
+        let (k, up): (u64, f32) = (s.first + 1, 0.0)
+        while k < s.end && y < LEAD {
+            if s.rows[k].lead.has_line() { up = y - LEAD + if s.rows[k].lead.bar { LEAD } else { 0.0 } }
+            y += s.rows[k].h
+            k += 1
+        }
+        v.stack("float", ui.Box { h: .Fixed(LEAD) }) { mut v =>
+            v.row("day", ui.Box { h: .Fixed(LEAD), align: .Center, justify: .Center, gap: 6.0, pad: ui.Insets { left: 0.0, top: std.num.min(up, 0.0) * 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                day(s, a, at, m, true, mut v)
+                if s.has_topics { topic_pill(s, a, at, m, true, mut v) }
+            }
+        }
+        v.decorative()
+    } }
+    corners(s, a, d, at, mut v)
+}
+
+fn touch(mut v: ui.View<app.Msg>, key: ui.KeyIn, mods: ui.Mods, at: app.At, move t: Touch) { v.key(key, mods, .Chat(at, .Touch(move t))) }
+
+/// How much of the colour of selected words is behind a selected message.
+const CHOSEN: f32 = 0.2
+/// Messages are selected, and not words in one.
+pub fn State.has_rows(s: State) -> bool { s.picked is .Rows(_) }
+fn State.has_picked(s: State, id: i64) -> bool { match s.picked { .Rows(ids) => ids.contains(id), _ => false } }
+fn State.mood(s: State, id: i64) -> message.Mood {
+    let (a, b): (u64, u64) = match s.picked { .Text { id: x, from, to, .. } if x == id => (from, to), _ => if s.marked == id { s.lit ?? (0, 0) } else { (0, 0) } }
+    message.Mood { from: a, to: b, is_open: s.shows_spoilers(id), since: s.since, is_picking: s.has_rows() }
+}
+
+const NARROW: f32 = 360.0
+/// The head while messages are selected.
+fn picked(s: State, ids: Vec<i64>, a: app.State, d: data.Store, at: app.At, mut v: ui.View<app.Msg>) {
+    let theme = a.look.kit()
+    let count = picked_count(a.pack, ids.len())
+    v.row("count", ui.Box {}) { mut v =>
+        // The buttons leave room for the number, and in a wide chat for the word.
+        let is_narrow = a.chat_size(at).w + PAD - a.chat_lead(at) < NARROW
+        v.text("text", if is_narrow { "${ids.len()}" } else { count.clone() }, v.style(ui.Style { font: ui.Font { size_pt: 15.0, face: ui.FACE_SEMIBOLD, tabular_digits: true } }))
+        v.describe_label(count)
+    }
+    v.space()
+    if ids.all({ id => d.can_send_now(s.peer, id) }) { ui.kit.icon_button(mut v, "now", lng.selected_send_now.now(a.pack), "paperplane", .Md, .Ghost, theme, .Actions(at, .SendNow { peer: s.peer, ids: ids.clone() })) }
+    if !s.has_secret(d, ids) { ui.kit.icon_button(mut v, "copy", lng.context_copy_text.now(a.pack), "doc.on.doc", .Md, .Ghost, theme, .Chat(at, .Touch(.Copy))) }
+    if ids.all({ id => d.can_forward(s.from(d, id), real(id)) }) { ui.kit.icon_button(mut v, "forward", lng.selected_forward.now(a.pack), "arrowshape.turn.up.right", .Md, .Ghost, theme, .Chat(at, .Touch(.Forward))) }
+    if !ids.is_empty() && d.can_delete_all(s.from(d, ids[0]), [real(x) for x in ids]) { ui.kit.icon_button(mut v, "delete", lng.selected_delete.now(a.pack), "trash", .Md, .Ghost, theme, .Chat(at, .Touch(.Delete))) }
+    ui.kit.icon_button(mut v, "clear", lng.selected_clear.now(a.pack), "xmark", .Md, .Ghost, theme, .Chat(at, .Touch(.Clear)))
+}
+
+fn day(s: State, a: app.State, at: app.At, m: data.Message, floats: bool, mut v: ui.View<app.Msg>) {
+    let t = a.look.colors()
+    let pill = v.style(ui.Style { corners: .Capsule, bg: .Some(t.surface), border_w: if floats { 1.0 } else { 0.0 }, border: .Some(t.border), hover_bg: if s.shows == .Plans { .None } else { .Some(t.border) }, pad: ui.Insets.xy(12.0, 0.0) })
+    v.row("pill", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, style: pill }) { mut v =>
+        if s.shows != .Plans { v.on_click(.Calendar(at, .Opened { room: s.room(), date: m.date, is_search: s.shows == .History && search.is_inside(a, at) })) }
+        v.text("text", day_words(a, m), v.style(ui.Style { color: .Some(t.muted), font: ui.Font { size_pt: 11.5, face: ui.FACE_MEDIUM } }))
+    }
+}
+
+/// Where the messages begin that were not read.
+fn bar(a: app.State, mut v: ui.View<app.Msg>) {
+    let t = a.look.colors()
+    v.col("bar", ui.Box { h: .Fixed(LEAD), justify: .Center }) { mut v =>
+        v.row("in", ui.Box { h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(t.surface) }) }) { mut v =>
+            v.text("text", lng.unread_bar_some.now(a.pack), v.style(ui.Style { color: .Some(t.muted), font: ui.Font { size_pt: 11.5, face: ui.FACE_MEDIUM } }))
+        }
+    }
+}
+
+/// No messages: they are on their way, there are none, or we may not read them.
+fn empty(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    // `EmptyPainter`, `lng_forum_topic_created_title_my`
+    if s.room().is_new() { return v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 4.0, pad: ui.Insets.all(24.0) }) { mut v =>
+        v.text("title", lng.forum_topic_created_title_my.now(a.pack), v.style(ui.Style { color: .Some(a.look.colors().text), font: ui.Font { size_pt: 15.0, face: ui.FACE_SEMIBOLD }, text_align: .Some(.Center) }))
+        v.text("text", lng.forum_topic_created_body_my.now(a.pack), v.style(ui.Style { color: .Some(a.look.colors().muted), text_align: .Some(.Center) }))
+    } }
+    // `AboutView::makeAboutBot`
+    let says = if s.goal is .None && !s.is_lost && !s.is_failed && s.part == .Whole { a.data(at).bot_says(s.peer) } else { "" }
+    if !says.is_empty() { return v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+        v.col("says", ui.Box { w: .Hug, h: .Hug, max_w: ABOUT_W, gap: 4.0, pad: ui.Insets.xy(16.0, 12.0), style: v.style(ui.Style { bg: .Some(a.look.colors().surface), radius: 12.0 }) }) { mut v =>
+            v.text("title", lng.bot_description.now(a.pack), v.style(ui.Style { color: .Some(a.look.colors().text), font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD } }))
+            v.text("text", says, v.style(ui.Style { color: .Some(a.look.colors().text) }))
+        }
+    } }
+    if s.is_lost || s.is_failed || s.goal is .None {
+        v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+            if s.is_failed && !s.is_lost { return app.draw_failed(a, .Chat(at, .Shown), mut v) }
+            let words = if !s.is_lost { lng.chat_intro_default_title.now(a.pack) } else if a.data(at).about(s.peer).is_group() { lng.group_not_accessible.now(a.pack) } else { lng.channel_not_accessible.now(a.pack) }
+            if s.has_top() && strangers.card_height(a.data(at), s.peer) > 0.0 { strangers.draw_card(a, at, s.peer, mut v) }
+            v.text("text", words, v.style(ui.Style { color: .Some(a.look.colors().muted), text_align: .Some(.Center) }))
+        }
+        return
+    }
+    if !s.is_slow { return }
+    v.col("shape", ui.Box { h: .Fill, gap: 12.0, justify: .End, pad: ui.Insets.all(16.0) }) { mut v => for i in 0..SHAPES.len() {
+        v.row_ix(i, ui.Box { justify: if i % 3 == 1 { .End } else { .Start } }) { mut v =>
+            ui.kit.skeleton(mut v, "bubble", .Fixed(SHAPES[i].0), .Fixed(SHAPES[i].1), 12.0, a.look.kit())
+        }
+    } }
+}
+const ABOUT_W: f32 = 360.0
+const SHAPES: [(f32, f32); 5] = [(220.0, 36.0), (160.0, 54.0), (300.0, 36.0), (240.0, 72.0), (180.0, 36.0)]
+
+/// What the time, a picture or a name says after a moment.
+fn State.draw_tip(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    if !s.hint.is_shown || s.hint.at is .Reaction(_) { return }
+    let d = a.data(at)
+    let i = s.row(s.hint.id) ?? return
+    let (.Some(p), .Some(m)) = (s.placed(i), d.message(s.peer, s.hint.id)) else { return }
+    let top = s.top + s.rows[i].lead.height()
+    for k in s.first..i { top += s.rows[k].h }
+    message.tooltip(p, s.hint.at, a, at.account, d, s.from(d, s.hint.id), m, top, s.size.w, mut v)
+}

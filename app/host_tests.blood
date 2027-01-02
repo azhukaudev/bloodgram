@@ -1,0 +1,226 @@
+namespace app
+
+/// The chat 4 of `Drive.with_chats` with its newest page, which nobody has read yet.
+fn unread() -> Drive needs { parts.text.Shaper } {
+    let d = Drive.with_chats(20)
+    d.say(.Chatlist(At { account: 0 }, .Chosen(data.PeerId { raw: 4 })))
+    let _ = d.answer { q: tl.rpc.messages.GetHistory => fake.page(q, 4, 997) }
+    d
+}
+
+test "nothing is read while nobody sits at the Mac, and all of it when the person is back" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = unread()
+    defer d.close()
+    d.s.out.idle = d.s.out.away_after
+    for _ in 0..3 { let _ = d.turn() }
+    assert d.asked<tl.rpc.messages.ReadHistory>().is_none()
+    d.take(.Updates { account: 0, updates: fake.update(4, 1001, 2, "new") })
+    for _ in 0..3 { let _ = d.turn() }
+    assert d.asked<tl.rpc.messages.ReadHistory>().is_none()
+    d.s.out.idle = 0
+    for _ in 0..3 { let _ = d.turn() }
+    let .Some((_, q)) = d.asked<tl.rpc.messages.ReadHistory>() else { assert false }
+    assert q.max_id == 1001
+} }
+
+test "nothing is read behind a box" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = unread()
+    defer d.close()
+    d.say(.Proxies(At {}, .Opened))
+    for _ in 0..3 { let _ = d.turn() }
+    assert d.asked<tl.rpc.messages.ReadHistory>().is_none()
+    d.say(.Proxies(At {}, .Closed))
+    for _ in 0..3 { let _ = d.turn() }
+    assert d.asked<tl.rpc.messages.ReadHistory>() is .Some((_, q)) && q.max_id == 997
+} }
+
+test "nothing is read behind the settings, in a window of any size" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    for w in [380.0f32, 900.0] {
+        let d = unread()
+        defer d.close()
+        d.say(.Shell(.Sized { win: .Main, w, h: 600.0 }))
+        d.say(.Settings(At {}, .Opened))
+        for _ in 0..3 { let _ = d.turn() }
+        assert d.asked<tl.rpc.messages.ReadHistory>().is_none() && !d.seen[0].1.plays
+        d.say(.Settings(At {}, .Closed))
+        for _ in 0..3 { let _ = d.turn() }
+        assert d.asked<tl.rpc.messages.ReadHistory>().is_some() && d.seen[0].1.plays
+    }
+} }
+
+test "a person who was here a moment ago reads" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = unread()
+    defer d.close()
+    d.s.out.idle = d.s.out.away_after - 1
+    for _ in 0..3 { let _ = d.turn() }
+    let .Some((_, q)) = d.asked<tl.rpc.messages.ReadHistory>() else { assert false }
+    assert q.max_id == 997
+} }
+
+fn pings(s: State) -> u64 {
+    let n: u64 = 0
+    for e in s.out.effects { if e is .Ping { .. } { n += 1 } }
+    n
+}
+fn checks(s: State) -> u64 {
+    let n: u64 = 0
+    for e in s.out.effects { if e is .CheckConnections { n += 1 } }
+    n
+}
+
+test "after sleep the connections are checked, and the server is asked if it was quiet for long" { provide { parts.text.Shaper.Fixed } {
+    let d = Drive.with_chats(1, 2)
+    assert pings(d.s) == 0 && checks(d.s) == 0
+    d.s.out.date += 61
+    let .Some(woke) = news_of(.Power(.Woke)) else { assert false }
+    d.take(move woke)
+    // Only for the account that is shown.
+    assert pings(d.s) == 1 && checks(d.s) == 1
+    let .Some(again) = news_of(.Power(.Woke)) else { assert false }
+    d.take(move again)
+    assert pings(d.s) == 1 && checks(d.s) == 2
+    d.s.out.date += 61
+    let done: u64 = 2
+    for e in [mac.Event.Power(.ScreensOn), mac.Event.Network] {
+        let .Some(x) = news_of(e) else { assert false }
+        d.take(move x)
+        assert pings(d.s) == 1 && checks(d.s) == done + 1
+        done += 1
+    }
+} }
+
+test "sleep with nobody signed in asks nobody" { provide { parts.text.Shaper.Fixed } {
+    let d = Drive.signed_out()
+    d.s.out.date += 1000
+    d.take(.Slept)
+    assert pings(d.s) == 0 && checks(d.s) == 1
+} }
+
+test "the state knows when the screen is locked" { provide { parts.text.Shaper.Fixed } {
+    let d = Drive.open()
+    assert !d.s.is_screen_locked
+    let .Some(on) = news_of(.Power(.Locked)) else { assert false }
+    d.take(move on)
+    assert d.s.is_screen_locked
+    let .Some(off) = news_of(.Power(.Unlocked)) else { assert false }
+    d.take(move off)
+    assert !d.s.is_screen_locked
+    // The microphone has to close before the Mac sleeps.
+    assert news_of(.Power(.WillSleep)) is .Some(.Sleeps) && news_of(.Power(.ScreensOff)).is_none()
+} }
+
+test "an address that macOS hands over is opened" { provide { parts.text.Shaper.Fixed } {
+    let d = Drive.with_chats(1)
+    d.s.accounts[0].data.add_people([], [fake.group(500, "Club")])
+    d.say(.Shell(.Closed(.Main)))
+    let .Some(x) = news_of(.Link("tg://privatepost?channel=500&post=3")) else { assert false }
+    d.take(move x)
+    assert !d.s.shell.is_hidden && d.s.open.len() == 1 && d.s.open[0].s.peer == data.PeerId.channel(500)
+    assert news_of(.Files(["/a.txt"])).is_none()
+} }
+
+test "a test hears nothing of the Mac" { provide { mac.Sys, ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = Drive.signed_out()
+    defer d.close()
+    assert !Host {}.hear(d.r, mut d.s, { _web, _what => {} }) && d.s.out.idle == 0
+} }
+
+fn fronts(s: State) -> Vec<(Win, bool)> {
+    let r: Vec<(Win, bool)> = []
+    for e in s.out.effects { if e is .Front { win, activate } { r.push((win, activate)) } }
+    r
+}
+test "the main window comes back before the others, and the keyboard stays where it is" { provide { ui.WindowHost, mac.Sys, parts.text.Shaper.Live } {
+    let d = Drive.with_chats(1)
+    defer d.close()
+    d.say(.Shell(.Closed(.Main)))
+    d.say(.Shell(.Front))
+    assert !d.s.shell.is_hidden && fronts(d.s) == [(.Main, false)]
+    let _ = d.turn()
+    let waits = d.s.out.effects.len()
+    d.s.out.effects.push(.Front { win: .Chat(7), activate: true })
+    // Nobody opens this window any more, and a test touches none that is there.
+    Host {}.perform(d.r, mut d.s)
+    assert fronts(d.s) == [] && d.s.out.effects.len() == waits - 1
+} }
+
+fn pings_of(h: mtp.Host) -> u64 {
+    let n: u64 = 0
+    h.town { mut t => n = t.pings }
+    n
+}
+test "after sleep the server hears from the connection at once, and not a half minute later" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        for _ in 0..40 { let _ = l.step() }
+        let before = pings_of(h)
+        for _ in 0..40 { let _ = l.step() }
+        assert pings_of(h) == before
+        take(mut l.s, .Slept)
+        l.wait(h, "ping", { t => t.pings > before })
+        assert checks(l.s) == 0
+        Life.quit(move l)
+    }
+}
+
+test "the server has heard that the person is offline before the program ends" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        l.post(.Main, ui.engine.EV_FOCUS)
+        l.wait(h, "word that the person is here", { t => t.count(tl.rpc.account.UpdateStatus.ID) == 1 })
+        on(mut l.s, .Shell(.Quit))
+        let turns: u64 = 0
+        while l.step() {
+            turns += 1
+            assert turns < 10_000
+        }
+        let heard: u64 = 0
+        h.town { mut t => heard = t.count(tl.rpc.account.UpdateStatus.ID) }
+        assert heard == 2 && !l.s.out.waiting.contains(l.s.accounts[0].data.status.ticket)
+        Life.quit(move l)
+    }
+}
+
+test "a person who watches a video is there, and leaves only some time after it" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv, std.sys.SystemFs, native.image.Sys } {
+    let d = viewer.with_film()?
+    defer d.close()
+    let away = d.s.out.away_after
+    let minute: u64 = 60_000_000_000
+    d.s.sits(away)
+    assert d.s.out.idle == 0 && !d.s.out.is_away()
+    d.s.out.now += minute
+    d.s.sits(away + minute)
+    assert !d.s.out.is_away()
+    // It stops, and nobody has touched the Mac since long before.
+    d.say(.Viewer(.Film(.Toggled)))
+    d.s.out.now += away - 1
+    d.s.sits(away * 3)
+    assert !d.s.out.is_away()
+    d.s.out.now += 1
+    d.s.sits(away * 3 + 1)
+    assert d.s.out.is_away()
+    // Whoever takes the mouse is back at once.
+    d.s.sits(5)
+    assert d.s.out.idle == 5
+} }
+
+test "files from the panel go to who asked" {
+    let e = mac.Event.Chosen(["/a", "/b"])
+    // Only a folder is wanted beside them.
+    assert news_of(e) is .Some(.FolderChosen { path }) && path == "/a"
+    assert news_of(mac.Event.Chosen([])) is .Some(.FolderChosen { path }) && path == ""
+    let .Some(.Chosen { at, paths }) = news_of(e, .Some(At { window: 7 })) else { assert false }
+    assert at == At { window: 7 } && paths == ["/a", "/b"]
+}

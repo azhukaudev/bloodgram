@@ -1,0 +1,239 @@
+/// Opens a file that a person saved, and asks first if it can do harm: `LaunchWithWarning`. Whoever has such a file says
+///
+///     .Opening(at, .Opened { path, is_trusted })
+///
+/// A file without an ending never opens by itself: the person chooses the program. They can do so for every saved file with
+///
+///     .Opening(at, .With { path, x, y })
+///
+/// What a person allowed for good stands on a page of the settings, in `page.blood`.
+namespace opening
+
+pub struct State {
+    /// At most one for each place.
+    asks: Vec<app.Placed<Question>> = []
+    menu: Option<app.Placed<Menu>> = .None
+    /// The endings on the page of the settings, with spaces between them.
+    typed: ui.TextField = ui.TextField {}
+}
+/// The programs for a file. It is not drawn before `programs` are there.
+struct Menu { path: str, x: f32, y: f32, programs: Option<mac.Programs> = .None, state: ui.kit.MenuState = ui.kit.MenuState { open: true } }
+@derive(Eq, Show) enum Row { Program(str), Line, Other }
+struct Question { path: str, why: Why, is_ticked: bool = false }
+@derive(Copy, Eq, Show) enum Why {
+    Program
+    /// Nobody knows what this kind of file does.
+    Unknown
+    /// It may load something, and then a stranger sees where the person is.
+    Address
+}
+
+pub enum Msg {
+    /// `is_trusted`: from a channel that Telegram has verified.
+    Opened { path: str, is_trusted: bool }
+    Ticked, Yes, Closed
+    /// Shows the programs for this file, at this place of the window.
+    With { path: str, x: f32, y: f32 }
+    Reached { is_down: bool }
+    /// A row of the menu, counted with its lines.
+    Picked(u64)
+    /// The page of the settings opens.
+    Listed
+    Typed(ui.FieldChange)
+    /// Whether to ask before a file that can tell where the person is.
+    Warns(bool)
+}
+
+/// Endings of names that open without a question from now on.
+const TRUSTED: disk.Kept<Vec<str>> = disk.Kept { name: "trusted_files", of: .Program, first: [] }
+/// `ipRevealWarning`
+const WARNS: disk.Kept<bool> = disk.Kept { name: "warns_address", of: .Program, first: true }
+
+/// The place shows something else, or its window closed.
+pub fn State.leave(mut s: State, at: app.At) {
+    s.asks.retain({ x => x.at != at })
+    if s.menu is .Some(m) && m.at == at { s.menu = .None }
+}
+/// The account is gone.
+pub fn State.forget(mut s: State, account: u64) {
+    s.asks.retain({ x => x.at.account != account })
+    if s.menu is .Some(m) && m.at.account == account { s.menu = .None }
+}
+
+pub fn on(mut s: State, pack: lng.Pack, msg: Msg, mut out: app.Out) {
+    let at = out.at
+    if msg is .Opened { path, is_trusted } {
+        s.leave(at)
+        let path = path.clone()
+        return match does(path, is_trusted, out.kept(TRUSTED), out.kept(WARNS)) {
+            .Open => out.effects.push(.OpenFile { at, path }),
+            .Choose => out.effects.push(.ChooseProgram { at, path }),
+            .Show => out.effects.push(.Reveal { path }),
+            .Ask(why) => s.asks.push(app.Placed { at, s: Question { path, why } }),
+        }
+    }
+    match msg {
+        .Listed => {
+            s.typed.set(std.text.join(out.kept(TRUSTED), " "))
+            return out.focus(.Main, field_id())
+        },
+        .Typed(x) => {
+            parts.fields.type_within(mut s.typed, x, MOST_TEXT)
+            let all = endings(s.typed.value)
+            if all != out.kept(TRUSTED) { out.keep(TRUSTED, all) }
+            return
+        },
+        .Warns(x) => return out.keep(WARNS, x),
+        _ => {},
+    }
+    if msg is .With { path, x, y } {
+        s.leave(at)
+        s.menu = .Some(app.Placed { at, s: Menu { path: path.clone(), x, y } })
+        return out.effects.push(.FindPrograms { at, path: path.clone() })
+    }
+    if s.menu is .Some(m) && m.at == at { return s.on_menu(pack, msg, mut out) }
+    let .Some(i) = s.asks.find_index({ x => x.at == at }) else { return }
+    if msg is .Ticked { return s.asks[i].s.is_ticked = !s.asks[i].s.is_ticked }
+    let q = s.asks[i].s.clone()
+    s.leave(at)
+    if msg is .Yes {
+        if q.is_ticked && q.why == .Address { out.keep(WARNS, false) }
+        if q.is_ticked && q.why != .Address {
+            let all = out.kept(TRUSTED)
+            // Two windows can ask about the same kind.
+            if !all.contains(ending(q.path)) { all.push(ending(q.path)) }
+            // And the page can be open in a third.
+            s.typed.set(std.text.join(all, " "))
+            out.keep(TRUSTED, all)
+        }
+        out.effects.push(.OpenFile { at, path: q.path })
+    }
+}
+
+/// After `Effect.FindPrograms`.
+pub fn found(mut s: State, path: str, move programs: mac.Programs, mut out: app.Out) {
+    let .Some(m) = move std.mem.replace(mut s.menu, .None) else { return }
+    if m.at != out.at || m.s.path != path { return s.menu = .Some(move m) }
+    // `UnsafeShowOpenWithDropdown` shows no menu then, and `OpenWith` goes on with the choice among all.
+    if programs.usual.is_none() && programs.others.is_empty() { return out.effects.push(.ChooseProgram { at: out.at, path: path.clone() }) }
+    m.s.programs = .Some(move programs)
+    s.menu = .Some(move m)
+    out.focus(out.at.win(), app.menu_id())
+}
+fn State.on_menu(mut s: State, pack: lng.Pack, msg: Msg, mut out: app.Out) {
+    let .Some(m) = move std.mem.replace(mut s.menu, .None) else { return }
+    if msg is .Reached { is_down } {
+        let list = m.s.list(pack)
+        let _ = if is_down { m.s.state.move_next(list) } else { m.s.state.move_prev(list) }
+        return s.menu = .Some(move m)
+    }
+    if msg is .Picked(i) { match m.s.rows().get_cloned(i) ?? .Line {
+        .Program(program) => out.effects.push(.OpenWith { path: m.s.path.clone(), program, always: false }),
+        .Other => out.effects.push(.ChooseProgram { at: out.at, path: m.s.path.clone() }),
+        .Line => {},
+    } }
+    out.effects.push(.Say(.Chat(out.at, .Touch(.Back))))
+}
+/// The usual one stands alone on top, as in Finder.
+fn Menu.rows(m: Menu) -> Vec<Row> {
+    let .Some(p) = m.programs else { return [] }
+    let out: Vec<Row> = []
+    if p.usual is .Some(x) {
+        out.push(.Program(x.path.clone()))
+        out.push(.Line)
+    }
+    for x in p.others { out.push(.Program(x.path.clone())) }
+    if !p.others.is_empty() { out.push(.Line) }
+    out.push(.Other)
+    out
+}
+fn Menu.name(m: Menu, path: str) -> str {
+    if m.programs is .Some(p) {
+        if p.usual is .Some(x) && x.path == path { return x.name.clone() }
+        for x in p.others { if x.path == path { return x.name.clone() } }
+    }
+    ""
+}
+fn Menu.list(m: Menu, pack: lng.Pack) -> Vec<ui.kit.MenuEntry> {
+    [match x {
+        .Line => ui.kit.MenuEntry.Separator,
+        .Program(path) => ui.kit.MenuEntry.Action { id: "", label: m.name(path), destructive: false },
+        .Other => ui.kit.MenuEntry.Action { id: "", label: lng.mac_choose_program_menu.now(pack).to_owned(), destructive: false },
+    } for x in m.rows()]
+}
+/// For the panel where a program is chosen: `UnsafeShowOpenWith`.
+pub fn words(path: str, pack: lng.Pack) -> mac.ChooserWords {
+    let parts = path.split("/")
+    let file = parts[parts.len() - 1].clone()
+    mac.ChooserWords {
+        ask: lng.MacChooseText { file: file.clone() }.now(pack), show: lng.mac_enable_filter.now(pack).to_owned(), known: lng.mac_recommended_apps.now(pack).to_owned()
+        all: lng.mac_all_apps.now(pack).to_owned(), always: if ending(path).is_empty() { "" } else { lng.mac_always_open_with.now(pack).to_owned() }
+        can: lng.MacThisAppCanOpen { file: file.clone() }.now(pack), unsure: lng.MacNotKnownApp { file }.now(pack)
+    }
+}
+
+@derive(Copy, Eq, Show) enum Does { Open, Choose, Show, Ask(Why) }
+
+fn does(path: str, is_trusted: bool, trusted: Vec<str>, warns: bool) -> Does {
+    let end = ending(path)
+    if end.is_empty() { return .Choose }
+    // The other Telegram on this Mac would take a theme.
+    if has(THEMES, end) { return .Show }
+    if has(PROGRAMS, end) && !trusted.contains(end) { return .Ask(.Program) }
+    // The original opens everything from there. But somebody can take such a channel over.
+    if is_trusted && has(KNOWN, end) { return .Open }
+    // One that nobody knows, like a document with macros, still asks when these warnings are off.
+    if warns && has(ASKING, end) { return .Ask(.Address) }
+    if has(KNOWN, end) || trusted.contains(end) { return .Open }
+    .Ask(.Unknown)
+}
+/// `FileExtension`, in small letters and without the dot. "" if there is none.
+fn ending(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == '.' { return std.text.ascii_lower_str(path[i + 1..path.len()].clone()) }
+        if b == ' ' || b == '/' || b == '\\' { return "" }
+    }
+    ""
+}
+fn has(all: str, end: str) -> bool { all.split(" ").contains(end) }
+
+/// `DetectNameType`: the kinds that macOS runs.
+const PROGRAMS: str = "applescript action app bin command csh osx workflow terminal url caction mpkg pkg scpt scptd xhtm xhtml webarchive $MORE_PROGRAMS"
+/// The original does not count these: scripts, what leads to another place, settings of the system, and disks with programs on them.
+const MORE_PROGRAMS: str = "tool sh zsh bash ksh py rb pl jar class ipa mobileconfig prefpane fileloc inetloc webloc dmg iso img"
+/// `DetectLaunchType`: files that can load something from the network.
+const ASKING: str = "htm html svg m4v m3u m3u8 xhtml xml kml kmz xspf wpl docx dotx docm dotm xlsx xltx xlsm xltm xlsb pptx ppsx potx pptm ppsm potm"
+const THEMES: str = "tdesktop-theme tdesktop-palette tgios-theme attheme tdesktop-endpoints"
+/// `DetectNameType`: pictures, videos, sounds, documents, archives and other harmless files. `PROGRAMS` counts more.
+const KNOWN: str = "afdesign ai avif bmp dng gif heic icns ico jfif jpeg jpg jpg-large jxl nef png png-large psd qoi raw sketch svg tga tif tiff webp 3g2 3gp 3gpp aep avi flv h264 m4s m4v mkv mov mp4 mpeg mpg ogv srt tgs tgv vob webm wmv aac ac3 aif amr caf cda cue flac m4a m4b mid midi mp3 ogg opus wav wma pdf doc docx ppt pptx pps ppsx xls xlsx txt rtf odt ods odp csv text log tl tex xspf xml djvu diag ps ost kml pub epub mobi cbr cbz fb2 prc ris pem p7b m3u m3u8 wpd wpl htm html xhtml key 7z arj bz2 gz rar tar xz z zip zst c cc cpp cxx h m mm swift cs ts class java css ninja cmake patch diff plist gyp gitignore strings asoundrc torrent csr json xaml md keylayout sql sln xib mk dmg img iso vcd pdb eot ics ips ipa core mem pcap ovpn part pcapng dmp pkpass dat zxp crash file bak gbr plain dlc fon fnt otf ttc ttf gpx db rss cur"
+
+pub fn draw(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    if s.menu is .Some(m) && m.at == at && m.s.programs.is_some() { app.draw_menu(mut v, m.s.x, m.s.y, m.s.state, a.out.slide, m.s.list(a.pack), a.look.kit(), .Opening(at, .Closed), { is_down => .Opening(at, .Reached { is_down }) }, { i => .Opening(at, .Picked(i)) }) }
+    let .Some(i) = s.asks.find_index({ x => x.at == at }) else { return }
+    let q = s.asks[i].s
+    let kit = a.look.kit()
+    ui.kit.dialog(mut v, "open-file", true, "", kit, .Opening(at, .Closed)) { mut v =>
+        v.text_box("text", q.text(a.pack), .Fill, .Hug, v.style(ui.Style { color: .Some(a.look.colors().text) }))
+        let label = if q.why == .Address { lng.launch_exe_dont_ask } else { lng.launch_dont_ask }
+        ui.kit.checkbox(mut v, "remember", label.now(a.pack), if q.is_ticked { .Checked } else { .Unchecked }, .Opening(at, .Ticked), kit)
+        v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "no", lng.cancel.now(a.pack), ui.kit.ButtonStyle {}, kit, .Opening(at, .Closed))
+            if q.why == .Program { ui.kit.button(mut v, "yes", lng.launch_exe_sure.now(a.pack), ui.kit.ButtonStyle { kind: .Danger }, kit, .Opening(at, .Yes)) } else {
+                // Enter is not enough to start a program.
+                v.key(.Enter, ui.Mods {}, .Opening(at, .Yes))
+                ui.kit.button(mut v, "yes", lng.launch_other_sure.now(a.pack), ui.kit.ButtonStyle { kind: .Primary }, kit, .Opening(at, .Yes))
+            }
+        }
+    }
+}
+fn Question.text(q: Question, pack: lng.Pack) -> str {
+    let extension = ".${ending(q.path)}"
+    match q.why {
+        .Program => lng.LaunchExeWarning { extension }.now(pack),
+        .Unknown => lng.LaunchOtherWarning { extension }.now(pack),
+        .Address => lng.launch_svg_warning.now(pack).to_owned(),
+    }
+}

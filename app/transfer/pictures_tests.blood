@@ -1,0 +1,315 @@
+namespace transfer
+
+/// A small landscape, another one for each number, as a server has it.
+fn landscape(n: i64, w: u32 = 160, h: u32 = 160) -> Vec<u8> needs { native.image.Sys } fails { native.image.Unreadable } {
+    let k = n.to_u64()
+    let sky = ((k * 47 % 120 + 90).to_f32(), (k * 83 % 100 + 100).to_f32(), (k * 29 % 90 + 150).to_f32())
+    let pixels = Vec.with_capacity<u32>(w.to_u64() * h.to_u64())
+    for y in 0..h { for x in 0..w {
+        let (fx, fy) = (x.to_f32() * 160.0 / w.to_f32(), y.to_f32() * 160.0 / h.to_f32())
+        let c = (sky.0 + fy * 0.4, sky.1 + fy * 0.2, sky.2 - fy * 0.3)
+        let (dx, dy) = (fx - 40.0 - (k * 13 % 80).to_f32(), fy - 48.0)
+        if dx * dx + dy * dy < 340.0 { c = (255.0, 238.0, 190.0) }
+        let far = 105.0 - 26.0 * std.f32.sin(fx / 31.0 + k.to_f32())
+        let near = 128.0 - 16.0 * std.f32.sin(fx / 22.0 + k.to_f32() * 2.0)
+        if fy > far { c = (sky.0 * 0.5, sky.1 * 0.6, sky.2 * 0.6) }
+        if fy > near { c = (sky.0 * 0.25, sky.1 * 0.35, sky.2 * 0.3) }
+        pixels.push(0xff000000 | byte(c.0) << 16 | byte(c.1) << 8 | byte(c.2))
+    } }
+    native.image.jpeg_of_words(pixels, w.to_i32(), h.to_i32(), native.image.JpegOptions { quality: 87, dots_x: 2835, dots_y: 2835 })?
+}
+
+fn byte(x: f32) -> u32 { std.num.clamp(x, 0.0f32, 255.0).to_u32() }
+
+fn person(id: i64) -> data.PeerId { data.PeerId { raw: id.to_u64() } }
+/// This person has the photo `photo` in a data centre, or none if it is 0.
+fn with_photo(id: i64, name: str, photo: i64, dc: i32 = 4) -> tl.User {
+    let p: tl.UserProfilePhoto = if photo == 0 { .UserProfilePhotoEmpty } else { .UserProfilePhoto(tl.d.UserProfilePhoto { photo_id: photo, dc_id: dc }) }
+    .User(tl.d.User { id, access_hash: .Some(id * 7), first_name: .Some(tl.Str.of(name)), photo: tl.Opt.of(move p) })
+}
+/// Person 1, as a list of members has them.
+fn short(photo: i64) -> tl.User { .User(tl.d.User { flags: tl.d.User.MIN, id: 1, photo: tl.Opt.of(.UserProfilePhoto(tl.d.UserProfilePhoto { photo_id: photo, dc_id: 4 })) }) }
+fn people(mut d: app.Drive, move users: Vec<tl.User>, account: u64 = 0) needs { parts.text.Shaper } {
+    d.take(.Updates { account, updates: .Updates(tl.d.Updates { updates: [], users: move users, chats: [], date: 1_700_002_000, seq: 0 }) })
+}
+
+/// The number of the photo that a request asks for.
+fn photo_of(q: tl.rpc.upload.GetFile) -> i64 { match q.location { .InputPeerPhotoFileLocation(x) => x.photo_id, _ => 0 } }
+/// Answers until one photo is whole, and says which one it was.
+fn serve(mut d: app.Drive) -> i64 needs { parts.text.Shaper, native.image.Sys } fails { native.image.Unreadable } {
+    loop {
+        let .Some((_, q)) = move d.asked<tl.rpc.upload.GetFile>() else { return 0 }
+        let n = photo_of(q)
+        let file = if q.offset == 0 { landscape(n)? } else { [] }
+        assert d.answer { _q: tl.rpc.upload.GetFile => part(file.clone()) }
+        // Nobody knows the size of a face. Only a part that is not made of whole kilobytes is surely the last one.
+        if q.offset != 0 || file.len() % 1024 != 0 { return n }
+    }
+}
+fn part(move bytes: Vec<u8>) -> tl.upload.File { .File(tl.d.upload.File { r#type: .FileJpeg, mtime: 0, bytes: move bytes }) }
+/// Sends everything that is asked for until nothing is.
+fn serve_all(mut d: app.Drive) -> Vec<i64> needs { ui.WindowHost, parts.text.Shaper, native.image.Sys } fails { native.image.Unreadable } {
+    let sent = Vec.new<i64>()
+    loop {
+        let _ = d.turn()
+        let n = serve(mut d)?
+        if n == 0 { return sent }
+        sent.push(n)
+        let _ = d.pictures()
+    }
+}
+
+/// Until new pictures have faded in.
+fn faded(mut d: app.Drive) needs { std.sys.Clock, ui.WindowHost, parts.text.Shaper } {
+    d.wait(600)
+    // `ui` fades by the real clock.
+    let end = d.r.now_ns() + 500_000_000
+    while d.r.now_ns() < end {
+        std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+        d.r.sample_clock()
+        d.r.invalidate_all()
+        let _ = d.turn()
+    }
+    d.r.invalidate_all()
+}
+
+const NAMES: [str; 11] = ["Ada Moss", "Garden club", "Boris Lind", "Mina Okafor", "Tea on Sunday", "Jon Reyes", "Elif Kaya", "Choir", "Noor Haddad", "Petra Vogel", "Sam Whitlock"]
+
+test "the chat list shows faces" { provide { std.sys.Clock.Live, ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv, native.image.Sys } {
+    let d = app.Drive.with_chats(11)
+    defer d.close()
+    // Two have no photo.
+    people(mut d, [with_photo(i, NAMES[i.to_u64() - 1], if i == 3 || i == 9 { 0 } else { 100 + i }, if i % 2 == 0 { 2 } else { 4 }) for i in 1i64..12])
+    let _ = d.turn()
+    // What the server gets for the first one.
+    let .Some((ticket, q)) = move d.asked<tl.rpc.upload.GetFile>() else { return assert false }
+    assert q.offset == 0 && q.limit == 131072 && q.flags == tl.rpc.upload.GetFile.CDN_SUPPORTED
+    assert q.location is .InputPeerPhotoFileLocation(x) && !x.is_big() && x.photo_id == 101 && x.peer is .InputPeerUser(p) && p.user_id == 1 && p.access_hash == 7
+    for e in d.s.out.effects { if e is .Ask(a) && a.ticket == ticket { assert a.dc == mtp.download_dc_id(4, 0) } }
+    let sent = serve_all(mut d)?
+    sent.sort()
+    // Nobody sees the last chat yet.
+    assert sent == [101i64, 102, 104, 105, 106, 107, 108, 110]
+    faded(mut d)
+    d.save(.Main, "faces-dark")
+    d.s.out.keep(app.LOOK, app.Look { is_light: true })
+    d.say(.Woke)
+    d.save(.Main, "faces-light")
+    d.say(.Chatlist(app.At {}, .Scrolled { by: 100.0 }))
+    assert serve_all(mut d)? == [111i64]
+    d.say(.Chatlist(app.At {}, .Scrolled { by: -100.0 }))
+    assert serve_all(mut d)?.is_empty()
+} }
+
+test "faces with odd names, and some that do not load" { provide { std.sys.Clock.Live, ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv, native.image.Sys } {
+    let d = app.Drive.with_chats(12)
+    defer d.close()
+    let names = ["A", "Donaudampfschifffahrtselektrizitätenhauptbetriebswerkbauunter", "محمد عبد الله", "🦊", "🦊 Fox", "", "李小龙", "a-b c-d", "Ω", "x x x x x x", "Q", "Zoë"]
+    people(mut d, [with_photo(i, names[i.to_u64() - 1], if i % 4 == 0 { 100 + i } else if i % 4 == 1 { 200 + i } else { 0 }) for i in 1i64..13])
+    let _ = d.turn()
+    let asked = Vec.new<i64>()
+    while move d.asked<tl.rpc.upload.GetFile>() is .Some((_, q)) {
+        let n = photo_of(q)
+        asked.push(n)
+        if n < 200 { let _ = serve(mut d)? } else if n % 8 == 1 { assert d.refuse<tl.rpc.upload.GetFile>(400, "PHOTO_INVALID") } else {
+            assert d.answer { _q: tl.rpc.upload.GetFile => part(std.bytes.of_str("this is no picture")) }
+        }
+        let _ = d.turn()
+        let _ = d.pictures()
+        let _ = d.turn()
+    }
+    faded(mut d)
+    d.save(.Main, "faces-worst")
+    // Nothing twice, also not what failed or could not be read.
+    let once = Set.new<i64>()
+    for n in asked { assert once.insert(n) }
+    assert asked.len() >= 5
+    // Until there is another photo.
+    people(mut d, [with_photo(1, "A", 301)])
+    assert serve_all(mut d)? == [301i64]
+} }
+
+test "two windows and two accounts load a face once each" { provide { ui.WindowHost, parts.text.Shaper.Live, native.image.Sys } {
+    let d = app.Drive.with_chats(2, 2)
+    defer d.close()
+    for a in 0..2 { people(mut d, [with_photo(1, "Ann", 101)], a) }
+    let _ = d.turn()
+    assert d.asked<tl.rpc.upload.GetFile>().is_some()
+    // The other account has people of its own.
+    d.say(.Account { index: 1 })
+    let _ = d.turn()
+    let at = [match e { .Ask(a) => a.at.account, _ => 9 } for e in d.s.out.effects if e is .Ask(_)]
+    assert at == [0u64, 1]
+    // Nobody sees the first account any more: its file comes, but nobody reads it.
+    assert serve(mut d)? == 101
+    assert d.pictures() == 0
+    assert serve(mut d)? == 101
+    assert d.pictures() == 1
+    // Then it is needed again, and the cache of the first account has it.
+    d.say(.Account { index: 0 })
+    assert serve_all(mut d)?.is_empty()
+    assert d.pictures() == 1
+} }
+
+test "a picture that nobody waits for any more is dropped, and a new photo replaces the old one" { provide { ui.WindowHost, parts.text.Shaper.Live, native.image.Sys } {
+    let d = app.Drive.with_chats(1)
+    defer d.close()
+    people(mut d, [with_photo(1, "Ann", 101)])
+    let _ = d.turn()
+    people(mut d, [with_photo(1, "Ann", 102)])
+    let _ = d.turn()
+    // Both are asked for, and the old one comes late.
+    assert serve(mut d)? == 101
+    assert d.pictures() == 0
+    assert serve(mut d)? == 102
+    assert d.pictures() == 1
+    // Short news about a person say nothing about the photo, unless the server allowed it.
+    people(mut d, [short(103)])
+    assert serve_all(mut d)?.is_empty()
+    people(mut d, [.User(tl.d.User { flags: tl.d.User.APPLY_MIN_PHOTO, id: 1, first_name: .Some(tl.Str.of("Ann")), photo: tl.Opt.of(.UserProfilePhoto(tl.d.UserProfilePhoto { photo_id: 102, dc_id: 4 })) })])
+    people(mut d, [short(104)])
+    assert serve_all(mut d)? == [104i64]
+} }
+
+test "a face that the window refuses, or whose reference ran out, is not asked for again" { provide { ui.WindowHost, parts.text.Shaper.Live, native.image.Sys } {
+    let d = app.Drive.with_chats(2)
+    defer d.close()
+    people(mut d, [with_photo(1, "Ann", 101), with_photo(2, "Ben", 102)])
+    let _ = d.turn()
+    assert serve(mut d)? == 101
+    let jobs = app.files(mut d.s, mut d.seen)
+    // As in the program: the window draws while a thread reads.
+    let _ = d.turn()
+    for j in jobs {
+        let x = Read { account: j.account, what: j.what, stage: j.stage }
+        // `ui` takes no side above 16,384.
+        for side in j.sides { x.pictures.push((side, native.image.Picture { rgba: Vec.filled<u8>(80_000, 9), width: 20_000, height: 1, opaque: true })) }
+        app.hang(mut d.r, mut d.s, mut d.seen, x)
+    }
+    assert d.refuse<tl.rpc.upload.GetFile>(400, "FILE_REFERENCE_EXPIRED")
+    // Without another event of the program.
+    assert d.s.accounts[0].transfer.coming.is_empty()
+    assert serve_all(mut d)?.is_empty()
+    // The next photo is another picture.
+    people(mut d, [with_photo(1, "Ann", 201), with_photo(2, "Ben", 202)])
+    assert serve_all(mut d)? == [201i64, 202]
+} }
+
+test "a face comes from the cache, and what is damaged there comes from the server" { provide { ui.WindowHost, parts.text.Shaper.Live, native.image.Sys } {
+    let d = app.Drive.with_chats(2)
+    defer d.close()
+    let _ = d.kept.insert("0 face 4 101", (landscape(101)?, true))
+    people(mut d, [with_photo(1, "Ann", 101), with_photo(2, "Ben", 102)])
+    assert serve_all(mut d)? == [102i64]
+    assert d.kept.get_view("0 face 4 102") is .Some(x) && x.0 == landscape(102)? && x.1
+    // Another program start: both are there.
+    let e = app.Drive.with_chats(2)
+    defer e.close()
+    e.kept = std.mem.replace(mut d.kept, Map.new<str, (Vec<u8>, bool)>())
+    people(mut e, [with_photo(1, "Ann", 101), with_photo(2, "Ben", 102)])
+    let _ = e.turn()
+    assert e.pictures() == 2
+    assert e.asked<tl.rpc.upload.GetFile>().is_none()
+} }
+
+/// The data centre of the oldest request, with its shift.
+fn dc_of(d: app.Drive) -> i32 {
+    for e in d.s.out.effects { if e is .Ask(a) && d.s.out.waiting.contains(a.ticket) { return a.dc } }
+    0
+}
+
+fn closed(d: app.Drive) -> Vec<i32> { [match e { .Idle { dc, .. } => dc, _ => 0 } for e in d.s.out.effects if e is .Idle { .. }] }
+
+test "a face from a CDN, and connections that nobody needs any more" { provide { ui.WindowHost, parts.text.Shaper.Live, native.image.Sys, native.crypto.Sys, std.sys.Random.Live } {
+    let d = app.Drive.with_chats(1)
+    defer d.close()
+    people(mut d, [with_photo(1, "Ann", 101)])
+    let _ = d.turn()
+    let file = landscape(101)?
+    let (key, iv) = (Vec.filled<u8>(32, 5), Vec.filled<u8>(16, 6))
+    // To lock is the same as to unlock.
+    let locked = (Locked { task: 0, offset: 0, key: key.clone(), iv: iv.clone(), bytes: file.clone() }).open()
+    assert dc_of(d) == mtp.download_dc_id(4, 0)
+    assert d.answer { _q: tl.rpc.upload.GetFile => tl.upload.File.FileCdnRedirect(tl.d.upload.FileCdnRedirect { dc_id: 203, file_token: [1u8], encryption_key: key.clone(), encryption_iv: iv.clone(),
+        file_hashes: [tl.FileHash { offset: 0, limit: 131072, hash: native.crypto.sha256(file)[..].to_vec() }] }) }
+    assert dc_of(d) == mtp.download_dc_id(203, 0)
+    assert d.answer { q: tl.rpc.upload.GetCdnFile =>
+        assert q.file_token[..] == [1u8][..]
+        tl.upload.CdnFile.CdnFile(tl.d.upload.CdnFile { bytes: locked.bytes.clone() })
+    }
+    assert d.pictures() == 0
+    d.compute()
+    assert d.pictures() == 1
+    // `kKillSessionTimeout`
+    d.wait(14_990)
+    assert closed(d).is_empty()
+    d.wait(20)
+    assert closed(d) == [mtp.download_dc_id(4, i.to_i32()) for i in 0..8]
+} }
+
+/// `Desk` gives these errors on, and nobody signs in there.
+test "a CDN that wants a sign-in or does not know the file ends the download" { provide { ui.WindowHost, parts.text.Shaper.Live, native.image.Sys, native.crypto.Sys, std.sys.Random.Live } {
+    for (code, what) in [(401i32, "AUTH_KEY_UNREGISTERED"), (400, "FILE_ID_INVALID")] {
+        let d = app.Drive.with_chats(1)
+        defer d.close()
+        people(mut d, [with_photo(1, "Ann", 101)])
+        let _ = d.turn()
+        assert d.answer { _q: tl.rpc.upload.GetFile => tl.upload.File.FileCdnRedirect(tl.d.upload.FileCdnRedirect { dc_id: 203, file_token: [1u8], encryption_key: Vec.filled<u8>(32, 5), encryption_iv: Vec.filled<u8>(16, 6), file_hashes: [] }) }
+        assert dc_of(d) == mtp.download_dc_id(203, 0)
+        assert d.refuse<tl.rpc.upload.GetCdnFile>(code, what)
+        assert dc_of(d) == 0
+        assert d.s.accounts[0].transfer.tasks.is_empty()
+    }
+} }
+
+test "threads read the pictures" { provide { native.image.Sys, std.sys.Threads.Live, std.sys.SystemFs, std.os.Libc, net.Pipes, net.Bell } {
+    let ends: [i32; 2] = [0, 0]
+    assert net.Pipes.pipe(mut ends) == 0
+    let files = Vec.new<Vec<u8>>()
+    for n in 1i64..6 { files.push(if n == 5 { [1u8, 2] } else { landscape(n)? }) }
+    let r = Readers.open(2, ends[1].to_u64())
+    for n in 1i64..6 { r.give(Job { account: 0, what: .Face { peer: person(n), photo: n }, stage: .Whole, file: files[n.to_u64() - 1].clone(), sides: [32u32, 40] }) }
+    let got = Vec.new<i64>()
+    let bell: [u8; 1] = [0]
+    while got.len() < 5 {
+        // One byte for each.
+        assert net.Pipes.read(ends[0], mut bell, 1) == 1
+        while move r.take() is .Some(x) {
+            let .Face { photo, .. } = x.what else { return assert false }
+            got.push(photo)
+            assert [(p.0, p.1.width) for p in x.pictures] == (if photo == 5 { [] } else { [(32u32, 64u32), (40, 80)] })
+        }
+    }
+    got.sort()
+    assert got == [1i64, 2, 3, 4, 5]
+    // Closing does not wait for the work that is left.
+    for n in 1i64..400 { r.give(Job { account: 0, what: .Face { peer: person(n), photo: n }, stage: .Whole, file: files[0].clone(), sides: [40u32] }) }
+    r.close()
+    assert net.Pipes.write(ends[1], bell, 1) == 1
+    let bells = Vec.filled<u8>(1000, 0)
+    assert net.Pipes.read(ends[0], mut bells, 1000) < 300
+} }
+
+/// The cache and the threads do not hear that somebody signed out.
+test "late answers for somebody who signed out go nowhere" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv, native.crypto.Sys } {
+    let d = app.Drive.with_chats(1, 2)
+    defer d.close()
+    let bytes = content(3, 0, 2 * SMALL_PART)
+    let _ = give(mut d.s, 0, .Disk { name: "a", path: "/a", size: bytes.len(), thumb: .None })
+    let tickets = [p.ticket for p in d.s.accounts[0].transfer.up.parts]
+    d.s.out.at = app.At {}
+    let task = d.s.accounts[0].transfer.load(4, .File(.InputPeerPhotoFileLocation(tl.d.InputPeerPhotoFileLocation { peer: .InputPeerSelf, photo_id: 1 })), 0, 0, "face", mut d.s.out)
+    let other = d.s.out.waiting.len()
+    d.take(.SignedOut { account: 0 })
+    assert d.s.active == 1 && tickets.len() == 2 && d.s.out.waiting.len() < other
+    d.s.out.effects.clear()
+    let was = d.waits()
+    d.take(.Found(Reply { account: 0, answer: .File { task, file: .Some(Found { bytes: bytes.clone(), is_whole: true }) } }))
+    for ticket in tickets { d.take(.Fetched(Fetched { account: 0, what: .Read { ticket, call: [1u8], md5: "" } })) }
+    d.take(.Unlocked { account: 0, part: (Locked { task, offset: 0, key: Vec.filled<u8>(32, 1), iv: Vec.filled<u8>(16, 1), bytes: [1u8] }).open() })
+    assert d.s.out.effects.is_empty() && d.waits() == was
+    // The next one has a place of their own.
+    d.s.out.at = app.At {}
+    assert d.s.add_account() == 2
+    assert d.s.accounts[0].stage == .Gone && d.s.accounts[0].transfer.tasks.is_empty() && d.s.accounts[0].transfer.up.queue.is_empty()
+} }

@@ -1,0 +1,130 @@
+/// What we write is compared with the original in native.proof, and so is what we read. Here: hostile files, and what
+/// callers can get wrong.
+namespace native.image
+
+const FOLDER: str = "pkg/native/proof/fixtures/image"
+const FILES: [(str, Kind); 9] = [
+    ("turned.jpg", .Jpeg), ("cut.jpg", .Jpeg), ("cmyk.jpg", .Jpeg), ("alpha.webp", .Webp), ("animated.webp", .Webp)
+    ("alpha.avif", .Avif), ("alpha.heic", .Heif), ("turned.jxl", .Jxl), ("described.jxl", .Jxl)
+]
+
+fn file(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("$FOLDER/$name")? }
+
+fn refused<T>(result: Result<T, Unreadable>) -> bool { result.is_err() }
+
+/// A small JPEG that says it is this large.
+fn boast(width: u32, height: u32) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = file("turned.jpg")?
+    // The first frame header: a marker, two bytes of length, the depth, the height and the width.
+    let at: u64 = 2
+    while !(data[at] == 0xFF && (data[at + 1] == 0xC0 || data[at + 1] == 0xC2)) { at += 1 }
+    let sides: [u32; 4] = [height >> 8, height & 255, width >> 8, width & 255]
+    for i in 0..4u64 { data[at + 5 + i] = sides[i].to_u8() }
+    data
+}
+
+test "the kind comes from the first bytes" {
+    provide { std.sys.SystemFs, Sys } {
+        for f in FILES {
+            let data = file(f.0)?
+            assert Kind.of(data) is .Some(k) && k == f.1
+            assert measure(data)?.kind == f.1
+            assert measure(data)?.animated == (f.0 == "animated.webp")
+        }
+        assert Kind.of([]).is_none() && Kind.of([0xFFu8]).is_none()
+        // macOS reads these too, but they are not on the list.
+        assert Kind.of(std.bytes.of_str("II*\0 a TIFF")).is_none()
+        assert Kind.of(std.bytes.of_str("%PDF-1.7 and more")).is_none()
+        assert refused(try measure([])) && refused(try read([]))
+    }
+}
+
+test "macOS must find the same kind as we did" {
+    provide { std.sys.SystemFs, Sys } {
+        for f in FILES {
+            let data = file(f.0)?
+            for k in [Kind.Jpeg, .Webp, .Png, .Gif, .Bmp, .Avif, .Heif, .Jxl] {
+                let raw = RawHead { width: 0, height: 0, frames: 0 }
+                assert (Sys.c_head(k.code(), data, mut raw) == 0) == (k == f.1)
+            }
+        }
+    }
+}
+
+test "a picture is refused by the size it claims" {
+    provide { std.sys.SystemFs, Sys } {
+        // 256 MB of pixels is the most.
+        assert measure(boast(8192, 8192)?)?.width == 8192
+        assert refused(try measure(boast(8193, 8192)?))
+        assert refused(try read(boast(8193, 8192)?, 100))
+        assert refused(try read(boast(65500, 65500)?, 100))
+        assert refused(try measure(boast(0, 10)?))
+    }
+}
+
+test "a smaller picture keeps its shape and stays upright" {
+    provide { std.sys.SystemFs, Sys } {
+        for name in ["turned.jpg", "turned.jxl"] {
+            let data = file(name)?
+            let whole = read(data)?
+            assert measure(data)?.width == whole.width && measure(data)?.height == whole.height
+            assert whole.width == 37 && whole.height == 61
+            let small = read(data, 30)?
+            assert small.height == 30 && small.width == 18 && small.rgba.len() == 18 * 30 * 4
+            let same = read(data, 5000)?
+            assert same.rgba == whole.rgba
+        }
+    }
+}
+
+test "damaged files give a picture or nothing" (seed: u64) {
+    provide { std.sys.SystemFs, Sys } {
+        let r = std.rand.seeded(seed)
+        for f in FILES {
+            let whole = file(f.0)?
+            for round in 0..12u64 {
+                let data = whole.clone()
+                if round % 3 == 0 { data = data.slice(0, r.below(data.len()) + 1) }
+                for _ in 0..r.below(8) {
+                    // Most of what can go wrong is near the start.
+                    let near = if r.below(2) == 0 { std.num.min(data.len(), 200) } else { data.len() }
+                    data[r.below(near)] = r.below(256).to_u8()
+                }
+                let side = if round % 4 == 0 { 20u32 } else { 0 }
+                let .Ok(p) = try read(data, side) else { continue }
+                assert p.width > 0 && p.height > 0
+                assert p.rgba.len() == p.width.to_u64() * p.height.to_u64() * 4
+                assert side == 0 || (p.width <= side && p.height <= side)
+            }
+        }
+    }
+}
+
+/// Four squares, each brighter than the one before, and then the count begins again. Without that new beginning, which the other kind of
+/// JPEG does not get, the step back is larger than a JPEG can hold: this is read, and cannot be written.
+const TOO_BRIGHT: str = "ffdb00430001010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101ffc0000b080008004001011100ffc4001400010000000000000000000000000000000bffc40014100100000000000000000000000000000000ffdd00040004ffda0008010100003f007ff3ff009ffcff00efffd07ff3ff009ffcff00efffd9"
+
+test "a picture that fails after much is written is refused" {
+    provide { Sys } {
+        // The comment is longer than the first buffer, so the library has changed to another one when it finds the mistake.
+        let data: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xFE, 0x20, 0x00]
+        for _ in 0..0x1FFEu64 { data.push('a') }
+        let rest = std.enc.hex_decode_vec(TOO_BRIGHT)?
+        for b in rest { data.push(b) }
+        for _ in 0..20 { assert refused(try make_progressive_jpeg(data)) }
+    }
+}
+
+test "encoders refuse pixels of the wrong size" {
+    provide { Sys } {
+        let options = JpegOptions { dots_x: 2835, dots_y: 2835 }
+        assert refused(try jpeg_of_words([0u32, 0, 0], 2, 2, options))
+        assert refused(try jpeg_of_words([], 0, 0, options))
+        assert refused(try jpeg_of_bytes([0u8, 0, 0], 2, 2, true, options))
+        assert refused(try jpeg_of_bytes([0u8, 0, 0, 0], 2, 2, false, options))
+        assert refused(try webp_of([0u8; 12], 2, 2, true, 75, []))
+        assert refused(try webp_of([0u8; 12], -2, -2, false, 75, []))
+        assert refused(try make_progressive_jpeg([0xFFu8, 0xD8, 0]))
+        assert !is_progressive_jpeg([])
+    }
+}

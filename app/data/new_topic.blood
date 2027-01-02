@@ -1,0 +1,164 @@
+/// A topic that the person makes: `Forum::reserveCreatingId`, `Histories::sendCreateTopicRequest`. It is only here until something is
+/// written in it, under a number below 0. What is sent there waits until the server has given it a number of its own.
+/// Still to come: the topics of a bot, and an emoji for a new one.
+namespace data
+
+/// `ForumTopicIconColors`
+pub const TOPIC_COLORS: [i32; 6] = [0x6fb9f0, 0xffd67e, 0xcb86db, 0x8eee98, 0xff93b2, 0xfb6f5f]
+
+/// `random` is 0 until the server is asked for it.
+struct Making { room: Room, random: i64 = 0, waits: Vec<Post> = [] }
+/// A request that brings something into a room, with the random numbers of its messages.
+enum Post {
+    Text(tl.rpc.messages.SendMessage, i64)
+    /// A text with a preview that has to be named.
+    Linked(tl.rpc.messages.SendMedia, i64)
+    File(tl.rpc.messages.SendMedia, i64)
+    /// What a bot has found.
+    Found(tl.rpc.messages.SendInlineBotResult, i64)
+    Album(tl.rpc.messages.SendMultiMedia, Vec<i64>)
+    Forward(tl.rpc.messages.ForwardMessages, Vec<i64>)
+}
+
+/// The server does not have this topic yet.
+pub fn Room.is_new(r: Room) -> bool { match r.part { .Topic(root) => root < 0, _ => false } }
+/// `convertTopicReplyToId`: for those who still hold the number from before.
+fn Store.real_room(d: Store, room: Room) -> Room { match d.made_topics.lookup(room) { .Some(id) => Room { peer: room.peer, part: .Topic(id) }, .None => room } }
+
+/// `PeerData::canCreateTopics`
+pub fn Store.can_make_topic(d: Store, peer: PeerId) -> bool {
+    let a = d.about(peer)
+    a.is_forum && (a.rights.topics || !a.rights.holds(tl.ChatBannedRights.MANAGE_TOPICS))
+}
+/// It has no messages, and nobody else sees it. Gives its number.
+pub fn Store.make_topic(mut d: Store, peer: PeerId, title: str, color: i32, out: app.Out) -> i64 {
+    d.last_local += 1
+    let root = 0 - d.last_local
+    let i = d.topics_of(peer)
+    let k = d.forums.items[i].ensure(root)
+    d.forums.items[i].topics[k] = ForumTopic { id: root, title: title.clone(), color, by: d.me, date: out.date, is_mine: true, top: .Some(0), unread: .Some(0) }
+    d.making.push(Making { room: Room { peer, part: .Topic(root) } })
+    root
+}
+/// `applyColorId`
+pub fn Store.color_topic(mut d: Store, peer: PeerId, root: i64, color: i32) { if root < 0 { if d.topic_at(peer, root.to_i32()) is .Some((i, k)) { d.forums.items[i].topics[k].color = color } } }
+
+/// Nobody has written in this new topic, so it goes with the one who leaves it.
+pub fn Store.is_unsent(d: Store, room: Room) -> bool { d.making.any({ x => x.room == room && x.random == 0 }) }
+pub fn Store.unsent_topics(d: Store) -> Vec<Room> { [x.room for x in d.making if x.random == 0] }
+/// `ForumTopic::discard`
+pub fn Store.discard_topic(mut d: Store, room: Room, mut out: app.Out) {
+    let .Topic(root) = room.part else { return }
+    if !d.is_unsent(room) { return }
+    d.making.retain({ x => x.room != room })
+    for x in d.outgoing { if x.room() == room && x.upload != 0 { out.cancel(x.upload) } }
+    d.outgoing.retain({ x => x.room() != room })
+    for id in d.local_ids(room.peer, root) { d.forsake(room.peer, id, mut out) }
+    let _ = d.drafts.remove(room.field())
+    let _ = d.forwards.remove(room)
+    d.lose_topic(room.peer, root)
+}
+/// Ours that the server does not have, in this topic.
+fn Store.local_ids(d: Store, peer: PeerId, root: i64) -> Vec<i64> { match d.chats.get(peer) { .Some(c) => [m.id for m in c.messages if m.is_local() && m.topic() == root], .None => [] } }
+
+/// `sendPreparedMessage`: one after the other in each chat. In a new topic they wait, and the first one makes it.
+fn Store.post(mut d: Store, room: Room, move p: Post, mut out: app.Out) {
+    let room = d.real_room(room)
+    if room.is_new() { return d.wait_for_topic(room, move p, mut out) }
+    let peer = room.peer
+    let i = d.ensure(peer)
+    let last = d.chats.items[i].last_send
+    let ticket = match move p {
+        .Text(q, random) => out.ask(q, { f => .Data(.Sent(f, room, random)) }, last),
+        .Linked(q, random) => out.ask(q, { f => .Data(.Sent(f, room, random)) }, last),
+        .File(q, random) => out.ask(q, { f => .Data(.FilesSent(f, peer, [random])) }, last),
+        .Found(q, random) => out.ask(q, { f => .Data(.FilesSent(f, peer, [random])) }, last),
+        .Album(q, randoms) => out.ask(q, { f => .Data(.FilesSent(f, peer, randoms.clone())) }, last),
+        .Forward(q, randoms) => out.ask(q, { f => .Data(.Forwarded(f, peer, randoms.clone())) }, last),
+    }
+    d.chats.items[i].last_send = ticket
+    d.sent(i, ticket, .Send, mut out)
+}
+/// `sendCreateTopicRequest`
+fn Store.wait_for_topic(mut d: Store, room: Room, move p: Post, mut out: app.Out) {
+    let .Some(n) = d.making.find_index({ x => x.room == room }) else { return }
+    d.making[n].waits.push(move p)
+    if d.making[n].random != 0 { return }
+    let .Topic(root) = room.part else { return }
+    let (title, color): (str, i32) = match d.topic(room.peer, root) { .Some(t) => (t.title.clone(), t.color), .None => return }
+    let random = out.random()
+    d.making[n].random = random
+    let ticket = out.ask(tl.rpc.messages.CreateForumTopic { peer: d.input(room.peer), title: tl.Str.of(title), icon_color: .Some(color), random_id: random }) { f => .Data(.Topics(.Made(f, random))) }
+    d.owe(ticket, out)
+}
+fn Store.is_topic_on_its_way(d: Store, random: i64) -> bool { random != 0 && d.making.any({ x => x.random == random }) }
+
+/// `checkTopicCreated`, `Forum::created`: the server calls it `id`, and what waited goes out.
+fn Store.topic_made(mut d: Store, random: i64, id: i64, mut out: app.Out) {
+    let .Some(n) = d.making.find_index({ x => x.random == random }) else { return }
+    let .Some(x) = move d.making.try_remove(n) else { return }
+    let .Topic(was) = x.room.part else { return }
+    let (old, peer) = (x.room, x.room.peer)
+    let room = Room { peer, part: .Topic(id) }
+    d.made_topics.insert(old, id)
+    let i = d.topics_of(peer)
+    // Its first message may have come before.
+    if d.forums.items[i].find(id) is .Some(_) { let _ = d.forums.items[i].drop(was) } else if d.forums.items[i].find(was) is .Some(k) {
+        let _ = d.forums.items[i].places.remove(was)
+        d.forums.items[i].places.insert(id, k)
+        d.forums.items[i].topics[k].id = id
+        d.forums.items[i].topics[k].read_till = id
+    }
+    d.forums.items[i].last = id
+    d.renew_topic(peer, id)
+    // Nobody else has written there.
+    let g = d.gallery(room, .All)
+    d.shared.items[g].add([], Range { from: 0, till: END }, .Some(0))
+
+    let c = d.ensure(peer)
+    for local in d.local_ids(peer, was) { if d.chats.items[c].find(local) is .Some(k) {
+        let more = match d.chats.items[c].messages[k].more.get() { .Some(x) => x.to_owned(), .None => continue }
+        let .Some(.MessageReplyHeader(h)) = more.reply_to.get() else { continue }
+        let answers: Option<i32> = if h.reply_to_msg_id == .Some(was.to_i32()) { .Some(id.to_i32()) } else { h.reply_to_msg_id }
+        let reply_to = tl.Opt.of(tl.MessageReplyHeader.MessageReplyHeader(tl.d.MessageReplyHeader { reply_to_msg_id: answers, reply_to_top_id: .Some(id.to_i32()), ..h.clone() }))
+        d.chats.items[c].messages[k].more = tl.Opt.of(More { reply_to: move reply_to, ..move more })
+    } }
+    for k in 0..d.sendings.len() { if d.sendings[k].peer == peer && d.sendings[k].part == old.part { d.sendings[k].part = room.part } }
+    for k in 0..d.outgoing.len() { if d.outgoing[k].room() == old { d.outgoing[k].part = room.part } }
+    if move d.drafts.remove(old.field()) is .Some(draft) { d.set_draft(room.field(), move draft, mut out) }
+    if move d.forwards.remove(old) is .Some(f) { d.forwards.insert(room, move f) }
+    d.news.push(.TopicMade { peer, was, id })
+    for p in move x.waits { d.post(room, p.moved(was.to_i32(), id.to_i32()), mut out) }
+}
+fn Post.moved(p: Post, was: i32, id: i32) -> Post {
+    match p {
+        .Text(q, r) => .Text(tl.rpc.messages.SendMessage { reply_to: moved(q.reply_to, was, id), ..q.clone() }, r),
+        .Linked(q, r) => .Linked(tl.rpc.messages.SendMedia { reply_to: moved(q.reply_to, was, id), ..q.clone() }, r),
+        .File(q, r) => .File(tl.rpc.messages.SendMedia { reply_to: moved(q.reply_to, was, id), ..q.clone() }, r),
+        .Found(q, r) => .Found(tl.rpc.messages.SendInlineBotResult { reply_to: moved(q.reply_to, was, id), ..q.clone() }, r),
+        .Album(q, r) => .Album(tl.rpc.messages.SendMultiMedia { reply_to: moved(q.reply_to, was, id), ..q.clone() }, r.clone()),
+        .Forward(q, r) => .Forward(tl.rpc.messages.ForwardMessages { top_msg_id: .Some(id), ..q.clone() }, r.clone()),
+    }
+}
+fn moved(r: tl.Opt<tl.InputReplyTo>, was: i32, id: i32) -> tl.Opt<tl.InputReplyTo> {
+    let .Some(.InputReplyToMessage(m)) = r.get() else { return r.clone() }
+    tl.Opt.of(tl.InputReplyTo.InputReplyToMessage(tl.d.InputReplyToMessage { reply_to_msg_id: if m.reply_to_msg_id == was { id } else { m.reply_to_msg_id }, top_msg_id: .Some(id), ..m.clone() }))
+}
+
+/// The original leaves what waited there for ever when the server refuses. Here the words go back into the field, and the next try
+/// makes the topic again.
+fn Store.topic_answered(mut d: Store, random: i64, f: net.For<tl.Updates>, a: net.Answer, mut out: app.Out) {
+    let why: str = match move try a.read(f) {
+        .Ok(u) => { d.apply(move u, mut out); "" },
+        .Err(e) => e.what.clone(),
+    }
+    let .Some(n) = d.making.find_index({ x => x.random == random }) else { return }
+    d.making[n].random = 0
+    let peer = d.making[n].room.peer
+    if !why.is_empty() { d.news.push(.NotSent { peer, why: why.clone() }) }
+    for p in move std.mem.take(mut d.making[n].waits) { match p {
+        .Text(_, r) | .Linked(_, r) => d.not_taken(peer, r, why, mut out),
+        .File(_, r) | .Found(_, r) => d.fail(peer, r, why),
+        .Album(_, all) | .Forward(_, all) => for r in all { d.fail(peer, r, why) },
+    } }
+}

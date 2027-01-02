@@ -1,0 +1,363 @@
+/// mtproto/mtproto_proxy_data.cpp. Texts are UTF-8 here.
+namespace mtp
+
+@derive(Copy, Eq)
+pub enum ProxyType { None, Socks5, Http, Mtproto, Web }
+
+@derive(Copy, Eq)
+pub enum ProxyStatus { Valid, Unsupported, IncorrectSecret, Invalid }
+
+/// For `Web`, `user` holds the path. `resolved_ips` are the known addresses of `host`, the best one first. They are good
+/// until `resolved_expire_at`, in milliseconds of `now`.
+pub struct ProxyData {
+    pub kind: ProxyType = .None
+    pub host: Vec<u8> = []
+    pub port: u32 = 0
+    pub user: Vec<u8> = []
+    pub password: Vec<u8> = []
+    pub resolved_ips: Vec<Vec<u8>> = []
+    pub resolved_expire_at: i64 = 0
+    /// With `.None`: as the system says, see `SystemProxies`.
+    pub is_system: bool = false
+}
+
+const WEB_PROXY_LINK_SECRET_MARKER: u8 = 0x70
+
+pub fn ProxyData.valid(p: ProxyData) -> bool { p.status() == .Valid }
+
+/// All proxies that are not valid are equal.
+pub fn ProxyData.same(a: ProxyData, b: ProxyData) -> bool {
+    if !a.valid() { return !b.valid() }
+    a.kind == b.kind && a.host == b.host && a.port == b.port && a.user == b.user && a.password == b.password
+}
+
+pub fn ProxyData.is_mtproto(p: ProxyData) -> bool { p.kind is .Mtproto | .Web }
+
+pub fn ProxyData.status(p: ProxyData) -> ProxyStatus {
+    if p.kind == .Web {
+        if p.host.is_empty() || normalize_web_host(p.host) != p.host || p.port != 443 || normalize_web_path(p.user) != p.user { return .Invalid }
+        let r = password_status(p.password)
+        if r != .Valid { return r }
+        let secret = p.secret()
+        return if secret.len() >= 21 && secret[0] == 0xee { .Unsupported } else { .Valid }
+    }
+    if p.kind == .None || p.host.is_empty() || p.port == 0 { return .Invalid }
+    if p.kind == .Mtproto { password_status(p.password) } else { .Valid }
+}
+
+/// The host is a name that `ResolvingConnection` looks up itself.
+pub fn ProxyData.try_custom_resolve(p: ProxyData) -> bool { p.kind is .Socks5 | .Mtproto && !is_ipv6(p.host) && !is_four_numbers(p.host) }
+
+/// `applyDomainIps`: somebody asked for the addresses of `host`. Known addresses keep their places. False if this proxy
+/// has another host.
+pub fn ProxyData.apply_ips(mut p: ProxyData, host: [u8], ips: [Vec<u8>], expire_at: i64) -> bool {
+    if !p.try_custom_resolve() || p.host != host { return false }
+    p.resolved_expire_at = expire_at
+    let fresh = ips.to_vec()
+    let kept = Vec.new<Vec<u8>>()
+    for ip in p.resolved_ips {
+        if fresh.find_index({ x => x == ip }) is .Some(i) {
+            let _ = fresh.try_remove(i)
+            kept.push(ip.clone())
+        }
+    }
+    for ip in fresh { kept.push(ip.clone()) }
+    p.resolved_ips = move kept
+    true
+}
+
+/// `setGoodProxyDomain`: a connection to `ip` worked, so it goes first. False if nothing changed.
+pub fn ProxyData.prefer_ip(mut p: ProxyData, host: [u8], ip: [u8]) -> bool {
+    if !p.try_custom_resolve() || p.host != host { return false }
+    let .Some(i) = p.resolved_ips.find_index({ x => x == ip }) else { return false }
+    if i == 0 { return false }
+    let _ = p.resolved_ips.try_remove(i)
+    let _ = try p.resolved_ips.insert(0, ip.to_vec())
+    true
+}
+
+/// `ToDirectIpProxy`: the same proxy at its address number `i`.
+fn ProxyData.at_ip(p: ProxyData, i: u64) -> ProxyData {
+    ProxyData { kind: p.kind, host: p.resolved_ips[i].clone(), port: p.port, user: p.user.clone(), password: p.password.clone() }
+}
+
+/// `secretFromMtprotoPassword`: empty if the password is no secret.
+pub fn ProxyData.secret(p: ProxyData) -> Vec<u8> {
+    if is_hex_password(p.password) { return from_hex(p.password) }
+    if is_base64_password(p.password) { return from_base64(p.password) }
+    []
+}
+
+/// `qthelp::is_ipv6`
+pub fn is_ipv6(ip: [u8]) -> bool { !ip.any({ c => c == '.' }) && ip.any({ c => c == ':' }) }
+
+/// `^\d+\.\d+\.\d+\.\d+$`, where `$` also stands in front of a last line break.
+fn is_four_numbers(host: [u8]) -> bool {
+    let d = if !host.is_empty() && host[host.len() - 1] == '\n' { host[0..host.len() - 1] } else { host }
+    let dots: u64 = 0
+    let digits: u64 = 0
+    for c in d {
+        if is_digit(c) { digits += 1; continue }
+        if c != '.' || digits == 0 { return false }
+        dots += 1
+        digits = 0
+    }
+    dots == 3 && digits > 0
+}
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+fn is_hex_digit(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+fn is_hex_password(d: [u8]) -> bool { d.len() >= 32 && d.len() % 2 == 0 && d.all({ c => is_hex_digit(c) }) }
+
+/// Without one or two `=` at the end.
+fn base64_inner(d: [u8]) -> [u8] from { d } {
+    let end = d.len()
+    for _ in 0..2 { if end > 0 && d[end - 1] == '=' { end -= 1 } }
+    d[0..end]
+}
+
+fn is_base64_password(d: [u8]) -> bool {
+    d.len() >= 22 && d.len() % 4 != 1 && base64_inner(d).all({ c => is_letter(c) || is_digit(c) || c == '_' || c == '-' })
+}
+
+pub fn password_status(d: [u8]) -> ProxyStatus {
+    if is_hex_password(d) {
+        let size = d.len() / 2
+        let (a, b) = (lower(d[0]), lower(d[1]))
+        return if size == 16 || (size == 17 && a == 'd' && b == 'd') || (size >= 21 && a == 'e' && b == 'e') { .Valid } else { .Unsupported }
+    }
+    if !is_base64_password(d) { return .Invalid }
+    let size = base64_inner(d).len() * 3 / 4
+    let (a, b) = (d[0], d[1])
+    if size < 16 { return .Invalid }
+    if size == 16 || (size == 17 && a == '3' && ((b >= 'Q' && b <= 'Z') || (b >= 'a' && b <= 'f'))) || (size >= 21 && a == '7' && b >= 'g' && b <= 'v') {
+        return .Valid
+    }
+    // Somebody wrote the hex form into the start of the other one.
+    if size >= 21 && lower(a) == 'e' && lower(b) == 'e' { .IncorrectSecret } else { .Unsupported }
+}
+
+fn hex_value(c: u8) -> u8 { if is_digit(c) { c - '0' } else { lower(c) - 'a' + 10 } }
+
+fn from_hex(d: [u8]) -> Vec<u8> {
+    let r = Vec.with_capacity<u8>(d.len() / 2)
+    for i in 0..d.len() / 2 { r.push(hex_value(d[2 * i]) * 16 + hex_value(d[2 * i + 1])) }
+    r
+}
+
+/// `QByteArray::fromBase64` with `Base64UrlEncoding`: skips what is no digit.
+fn from_base64(d: [u8]) -> Vec<u8> {
+    let r = Vec.with_capacity<u8>(d.len() * 3 / 4)
+    let (buffer, bits) = (0u32, 0u32)
+    for c in d {
+        if base64_digit(c) is .Some(x) {
+            buffer = (buffer << 6) | x
+            bits += 6
+            if bits >= 8 {
+                bits -= 8
+                r.push((buffer >> bits).to_u8())
+                buffer = buffer & ((1 << bits) - 1)
+            }
+        }
+    }
+    r
+}
+
+fn base64_digit(c: u8) -> Option<u32> {
+    if c >= 'A' && c <= 'Z' { return .Some((c - 'A').to_u32()) }
+    if c >= 'a' && c <= 'z' { return .Some((c - 'a').to_u32() + 26) }
+    if is_digit(c) { return .Some((c - '0').to_u32() + 52) }
+    if c == '-' { .Some(62) } else if c == '_' { .Some(63) } else { .None }
+}
+
+/// The same with `AbortOnBase64DecodingErrors`: nothing if anything is wrong.
+fn from_base64_strict(d: [u8]) -> Vec<u8> {
+    for i in 0..d.len() {
+        if base64_digit(d[i]).is_some() { continue }
+        if d[i] != '=' || d.len() % 4 != 0 { return [] }
+        if i == d.len() - 1 || (i == d.len() - 2 && d[i + 1] == '=') { break }
+        return []
+    }
+    from_base64(d)
+}
+
+fn to_base64(d: [u8]) -> Vec<u8> {
+    let digits = std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+    let r = Vec.with_capacity<u8>(d.len() * 4 / 3 + 1)
+    let (buffer, bits) = (0u32, 0u32)
+    for c in d {
+        buffer = ((buffer << 8) | c.to_u32()) & 0xffff
+        bits += 8
+        while bits >= 6 {
+            bits -= 6
+            r.push(digits[((buffer >> bits) & 63).to_u64()])
+        }
+    }
+    if bits > 0 { r.push(digits[((buffer << (6 - bits)) & 63).to_u64()]) }
+    r
+}
+
+fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+fn without_spaces(d: [u8]) -> [u8] from { d } {
+    let (from, end) = (0u64, d.len())
+    while from < end && is_space(d[from]) { from += 1 }
+    while end > from && is_space(d[end - 1]) { end -= 1 }
+    d[from..end]
+}
+
+fn to_ascii_host(d: [u8]) -> Vec<u8> {
+    // Like Qt, takes a name without other letters as it is.
+    if d.all({ c => c < 0x80 }) { return d.to_vec().map({ c => lower(c) }) }
+    let .Some(name) = (try std.text.from_utf8_slice(d)).ok() else { return [] }
+    // Qt allows a joiner in few places and Blood in all, so here it has no place. The form with "xn--" always works.
+    if name.contains("\u{200c}") || name.contains("\u{200d}") { return [] }
+    let options = std.url.IdnaOptions { verify_dns_length: true, use_std3_ascii_rules: true, check_hyphens: true }
+    std.bytes.of_str((try std.url.domain_to_ascii_with(name, options)).ok() ?? "")
+}
+
+/// `NormalizeWebProxyHost`: the host in small letters, or nothing if it is none. Other letters than a to z are written as
+/// `QUrl::toAce` writes them.
+pub fn normalize_web_host(value: [u8]) -> Vec<u8> {
+    let d = without_spaces(value)
+    if d.is_empty() || d[d.len() - 1] == '.' || d.any({ c => c is ':' | '/' | '?' | '#' | '@' }) { return [] }
+    let r = to_ascii_host(d)
+    if r.len() > 253 || !r.contains('.') { return [] }
+    let start: u64 = 0
+    for i in 0..r.len() + 1 {
+        if i < r.len() && r[i] != '.' {
+            if !is_letter(r[i]) && !is_digit(r[i]) && r[i] != '-' { return [] }
+            continue
+        }
+        if i == start || i - start > 63 || r[start] == '-' || r[i - 1] == '-' { return [] }
+        if i == r.len() && is_numeric_label(r[start..i]) { return [] }
+        start = i + 1
+    }
+    if parse_ip4(r).is_some() { [] } else { r }
+}
+
+/// `QIPAddressUtils::parseIp4`: one to four numbers, and the last one fills what is left. A number may be decimal,
+/// `0x` hexadecimal, `0b` binary, or octal with a `0` in front. Spaces and a `+` may stand before it.
+pub fn parse_ip4(d: [u8]) -> Option<u32> {
+    let address: u64 = 0
+    let at: u64 = 0
+    for dots in 0..4 {
+        while at < d.len() && is_space(d[at]) { at += 1 }
+        if at < d.len() && d[at] == '+' { at += 1 }
+        let base: u64 = 10
+        if at < d.len() && d[at] == '0' {
+            base = if at + 1 < d.len() { match lower(d[at + 1]) { 'x' => 16, 'b' => 2, _ => 8 } } else { 8 }
+            if base != 8 { at += 2 }
+        }
+        let start = at
+        let x: u64 = 0
+        while at < d.len() && is_hex_digit(d[at]) && hex_value(d[at]).to_u64() < base {
+            x = x * base + hex_value(d[at]).to_u64()
+            if x > 0xffffffff { return .None }
+            at += 1
+        }
+        if at == start { return .None }
+        if at < d.len() && d[at] != '.' { return .None }
+        if at < d.len() || dots == 3 {
+            if x > 0xff { return .None }
+            address = address << 8
+        } else {
+            if x > 0xffffffff >> (8 * dots) { return .None }
+            address = if dots == 0 { 0 } else { address << (32 - 8 * dots) }
+        }
+        address += x
+        if at == d.len() { return .Some(address.to_u32()) }
+        if dots == 3 { return .None }
+        at += 1
+    }
+    .None
+}
+
+/// `LastLabelIsNumeric`: such a host is an address.
+fn is_numeric_label(d: [u8]) -> bool {
+    if d.len() >= 2 && d[0] == '0' && d[1] == 'x' { return d[2..d.len()].all({ c => is_hex_digit(c) }) }
+    d.all({ c => is_digit(c) })
+}
+
+fn trim_web_path(value: [u8]) -> [u8] from { value } {
+    let d = without_spaces(value)
+    let from: u64 = if !d.is_empty() && d[0] == '/' { 1 } else { 0 }
+    let end = if d.len() > from && d[d.len() - 1] == '/' { d.len() - 1 } else { d.len() }
+    d[from..end]
+}
+
+/// `NormalizeWebProxyBasePath`: parts of letters, digits, `-` and `_` with a `/` between them, or nothing.
+pub fn normalize_web_path(value: [u8]) -> Vec<u8> {
+    let d = trim_web_path(value)
+    if d.is_empty() || d.len() > 128 { return [] }
+    let starts = true
+    for c in d {
+        if c == '/' {
+            if starts { return [] }
+            starts = true
+            continue
+        }
+        if !is_letter(c) && !is_digit(c) && !(c is '-' | '_' && !starts) { return [] }
+        starts = false
+    }
+    if starts { [] } else { d.to_vec() }
+}
+
+pub fn ProxyData.web_address(p: ProxyData) -> Vec<u8> {
+    if p.kind != .Web || p.user.is_empty() { return p.host.clone() }
+    let r = p.host.clone()
+    r.push('/')
+    r.push_bytes(p.user)
+    r
+}
+
+/// The address may be one that was copied from a browser. A bad one leaves the host empty.
+pub fn ProxyData.set_web_address(mut p: ProxyData, value: [u8]) requires p.kind == .Web {
+    let d = without_spaces(value)
+    let scheme = std.bytes.of_str("https://")
+    if d.len() >= scheme.len() && d[0..scheme.len()].to_vec().map({ c => lower(c) }) == scheme { d = d[scheme.len()..d.len()] }
+    let slash = d.find_index({ c => c == '/' })
+    p.host = normalize_web_host(d[0..slash ?? d.len()])
+    let path = match slash { .Some(i) => d[i + 1..d.len()], .None => d[0..0] }
+    p.user = normalize_web_path(path)
+    if p.host.is_empty() || (p.user.is_empty() && !trim_web_path(path).is_empty()) {
+        p.host = []
+        p.user = []
+    }
+}
+
+/// `EncodeWebProxyLinkSecret`: with a path the secret gets a mark that older programs refuse.
+pub fn ProxyData.link_secret(p: ProxyData) -> Vec<u8> requires p.kind == .Web {
+    let secret = p.secret()
+    if p.user.is_empty() || secret.is_empty() { return p.password.clone() }
+    let marked: Vec<u8> = [WEB_PROXY_LINK_SECRET_MARKER]
+    marked.push_bytes(secret)
+    to_base64(marked)
+}
+
+/// `DecodeWebProxyLinkSecret`: nothing if there is a path and no mark.
+pub fn from_link_secret(value: [u8], has_path: bool) -> Vec<u8> {
+    let d = from_base64_strict(value)
+    if d.len() >= 17 && d[0] == WEB_PROXY_LINK_SECRET_MARKER { return std.bytes.of_str(std.enc.hex_str(d[1..d.len()])) }
+    if has_path { [] } else { value.to_vec() }
+}
+
+/// Of a valid host or path, which has no other letters.
+fn ascii_text(d: [u8]) -> str { (try std.text.from_utf8_slice(d)).ok() ?? "" }
+
+/// `WebProxyBridgePath`
+fn ProxyData.bridge_path(p: ProxyData) -> str requires p.kind == .Web { if p.user.is_empty() { "/" } else { "/${ascii_text(p.user)}/" } }
+
+/// `WebProxyBridgeCapability`: shows the page that we know the secret, and does not tell it.
+fn ProxyData.bridge_capability(p: ProxyData) -> str needs { native.crypto.Sys } requires p.kind == .Web {
+    let context = if p.user.is_empty() { "tdesktop-web-proxy-bridge-v1\n${ascii_text(p.host)}" } else { "tdesktop-web-proxy-bridge-v2\n${ascii_text(p.host)}\n${ascii_text(p.user)}" }
+    std.enc.base64_str(native.crypto.hmac_sha256(p.secret(), std.bytes.of_str(context)), .UrlNoPad)
+}
+
+/// `WebProxyBridgeUrl`: the page that carries the connections.
+fn ProxyData.bridge_url(p: ProxyData) -> str needs { native.crypto.Sys } requires p.kind == .Web {
+    "https://${ascii_text(p.host)}${p.bridge_path()}?bridge=${p.bridge_capability()}"
+}

@@ -1,0 +1,88 @@
+/// A chat that a person drags out of the list onto a folder, to add it there, or out of an open folder onto the one with all
+/// chats, to take it out: `InnerWidget::performDrag`, `SetupFilterDragAndDrop`.
+/// Still to come: onto a field to write in, and out of the program, which takes a drag of the system.
+namespace chatlist
+
+/// The pointer is in the window. `to`: the folder that takes the chat now.
+@derive(Copy) struct Lift { peer: data.PeerId, x: f32, y: f32, is_on: bool = false, to: Option<i32> = .None }
+
+/// `kStartDragToFilterThresholdX`, `kStartDragToFilterThresholdY`: a pinned chat goes up and down among the others first.
+const AWAY: f32 = 30.0
+const AWAY_PINNED: f32 = 75.0
+
+/// Where the folders are in the window. What is scrolled away lies outside.
+fn folders_place(s: State, a: app.State, at: app.At) -> ui.Rect {
+    if s.is_at_side { return ui.Rect { x: left(a) - shell.COLUMN, y: shell.head(a.out), w: shell.COLUMN, h: cells_room(a.shell.size(.Main, a.out).h, a.out) } }
+    ui.Rect { x: left(a), y: shell.list_head(a) + sessions.bar_height(a, at), w: a.shell.side_size(a.out).w, h: STRIP }
+}
+fn is_within(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+fn State.folder_at(s: State, place: ui.Rect, x: f32, y: f32) -> Option<i32> {
+    if !is_within(place, x, y) { return .None }
+    let by = s.slid + if s.is_at_side { y - place.y } else { x - place.x }
+    for i in 0..s.tabs.len() { if by < s.left_of(i) + s.tabs[i].span { return .Some(s.tabs[i].id) } }
+    .None
+}
+/// Something else stands in the place of the chats.
+fn hides_rows(a: app.State, at: app.At) -> bool { a.search.is_shown() || a.topics.of is .Some(_) || a.hides_list(at) }
+fn seen_folder(a: app.State, at: app.At, x: f32, y: f32) -> Option<i32> {
+    let s: view State = a.chatlist
+    if s.tabs.is_empty() || (if s.is_at_side { !shell.has_column(a, at) } else { hides_rows(a, at) }) { return .None }
+    s.folder_at(folders_place(s, a, at), x, y)
+}
+/// The folder at this place of the main window, if this chat can be dropped on it.
+pub fn folder_for(a: app.State, at: app.At, x: f32, y: f32, peer: data.PeerId) -> Option<i32> {
+    let id = seen_folder(a, at, x, y)?
+    if a.chatlist.takes(a.data(at), peer, id, a.out.date) { .Some(id) } else { .None }
+}
+/// After `takes`. Onto all chats: out of the open folder.
+pub fn State.put_on(mut s: State, mut d: data.Store, peer: data.PeerId, id: i32, pack: lng.Pack, mut out: app.Out) {
+    if id == 0 { s.put(mut d, peer, s.folder, false, pack, mut out) } else { s.put(mut d, peer, id, true, pack, mut out) }
+}
+/// The folder at this place of the main window that would bring another list.
+pub fn folder_over(a: app.State, at: app.At, x: f32, y: f32) -> Option<i32> {
+    let s: view State = a.chatlist
+    let id = seen_folder(a, at, x, y)?
+    let is_behind = hides_rows(a, at)
+    let is_locked = s.place_of(id) is .Some(i) && s.tabs[i].is_locked
+    if is_locked || (id == s.folder && !s.is_archive && !is_behind) { .None } else { .Some(id) }
+}
+/// `hasAction`: whether something would happen if the chat was dropped on this folder.
+fn State.takes(s: State, d: data.Store, peer: data.PeerId, id: i32, now: i32) -> bool {
+    if id == 0 { return s.folder != 0 && d.can_leave_folder(peer, s.folder, now) }
+    !d.is_in_folder(peer, id, now) && !d.is_folder_full(peer, id, true)
+}
+
+fn State.lifted(mut s: State, mut d: data.Store, peer: data.PeerId, e: ui.DragEvent, place: ui.Rect, pack: lng.Pack, mut out: app.Out) {
+    if e.kind == .Start { return s.lift = .Some(Lift { peer, x: e.x, y: e.y }) }
+    let .Some(was) = std.mem.replace(mut s.lift, .None) else { return }
+    if e.kind == .Cancel || was.peer != peer { return }
+    let is_pinned = match std.slice.find_index(s.rows(d), { r => r.peer == peer }) { .Some(i) => s.rows(d)[i].is_pinned(), .None => false }
+    let is_on = was.is_on || e.dx.abs() >= AWAY || e.dy.abs() >= if is_pinned { AWAY_PINNED } else { AWAY }
+    let to: Option<i32> = if is_on { s.folder_at(place, e.x, e.y) } else { .None }
+    if to is .Some(id) && !s.takes(d, peer, id, out.date) { to = .None }
+    if e.kind == .Move {
+        // `unfreezeShownList`
+        if is_on && !was.is_on { s.held = [] }
+        s.lift = .Some(Lift { peer, x: e.x, y: e.y, is_on, to })
+        return
+    }
+    // The library takes the click away from whoever hears of the drag.
+    if !is_on { return if is_within(e.rect, e.x, e.y) { out.effects.push(.Say(.Chatlist(out.at, .Chosen(peer)))) } }
+    if to is .Some(id) { s.put_on(mut d, peer, id, pack, mut out) }
+}
+fn State.has_lift(s: State) -> bool { s.lift is .Some(l) && l.is_on }
+
+/// The face at the pointer. It stays in the window.
+fn draw_lift(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let .Some(l) = s.lift else { return }
+    if !l.is_on { return }
+    v.stack("lift", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        // Before anything else that Escape does.
+        v.key(.Escape, ui.Mods {}, .Chatlist(at, .Unlifted))
+        let (x, y) = (std.num.clamp(l.x + 8.0, 0.0, v.width() - FACE), std.num.clamp(l.y + 8.0, 0.0, v.height() - FACE))
+        v.col("place", ui.Box { pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            v.decorative()
+            v.row("sign", ui.Box { w: .Fixed(FACE), h: .Fixed(FACE), style: v.style(ui.Style { opacity: 0.7 }) }) { mut v => face(a, at, l.peer, a.data(at).name(l.peer), mut v, mut seen) }
+        }
+    }
+}

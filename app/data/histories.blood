@@ -1,0 +1,267 @@
+/// The requests about one chat, which must not overtake each other (`data/data_histories.cpp`): a page of messages waits for a
+/// deletion, and the entry of the chat list waits for everything that changes it.
+namespace data
+
+@derive(Copy, Eq)
+enum Kind {
+    /// Messages before this one, or the newest for 0.
+    Older(i64)
+    /// Messages behind this one.
+    Newer(i64)
+    /// Messages on both sides of this one, and the message itself.
+    Around(i64)
+    Read
+    Delete
+    Send
+}
+fn Kind.is_page(k: Kind) -> bool { match k { .Older(_) | .Newer(_) | .Around(_) => true, _ => false } }
+
+@derive(Copy) struct Sent { ticket: u64, kind: Kind }
+
+/// `kMessagesPerPageFirst`, `kMessagesPerPage`
+const FIRST_PAGE: i32 = 30
+const PAGE: i32 = 50
+/// `kReadRequestTimeout`
+const READ_AFTER: u64 = 3000
+
+// -- Pages
+
+/// Asks for the page before the oldest message of a range, unless that is on its way or there is nothing before it. `at` is
+/// in that range; it is the newest one if none is named.
+pub fn Store.load_older(mut d: Store, peer: PeerId, mut out: app.Out, at: i64 = END) {
+    let (peer, at) = d.source(peer, at)
+    let i = d.ensure(peer)
+    let r = if at == END { d.chats.items[i].last() } else { d.chats.items[i].range_at(at) }
+    if r is .Some(r) { if r.from == 0 { return d.load_before(peer, mut out) } }
+    let k = Kind.Older(match r { .Some(r) => match d.chats.items[i].loaded(r) { .Some(l) => l.from, .None => r.from }, .None => 0 })
+    if !d.chats.items[i].is_loading({ x => x == k }) { d.ask_page(i, k, mut out) }
+}
+
+/// The same behind a range. There is only something to load after a gap.
+pub fn Store.load_newer(mut d: Store, peer: PeerId, mut out: app.Out, at: i64 = END) {
+    let room = peer
+    let (peer, at) = d.source(peer, at)
+    let i = d.ensure(peer)
+    let .Some(r) = if at == END { d.chats.items[i].last() } else { d.chats.items[i].range_at(at) } else { return }
+    if r.till == END && room != peer { return d.load_behind(room, mut out) }
+    if r.till == END || d.chats.items[i].is_loading({ x => x == .Newer(r.till) }) { return }
+    d.ask_page(i, .Newer(r.till), mut out)
+}
+
+fn Chat.is_loading(c: Chat, f: |Kind| -> bool) -> bool { c.sent.find_index({ s => f(s.kind) }).is_some() || c.held.find_index({ k => f(k) }).is_some() }
+
+fn Store.ask_page(mut d: Store, i: u64, k: Kind, mut out: app.Out) {
+    let peer = d.chats.items[i].id
+    if d.chats.items[i].is_deleting() { return d.chats.items[i].held.push(k) }
+    let q = tl.rpc.messages.GetHistory { peer: d.input(peer), offset_id: 0, offset_date: 0, add_offset: 0, limit: PAGE, max_id: 0, min_id: 0, hash: 0 }
+    let ticket = match k {
+        // The first page of a group behind its old one: from 1 on.
+        .Newer(0) => out.ask(tl.rpc.messages.GetHistory { offset_id: 2, add_offset: 1 - PAGE, ..q }) { f => .Data(.Newer(f, peer, 0)) },
+        .Newer(after) => out.ask(tl.rpc.messages.GetHistory { offset_id: after.to_i32() + 1, add_offset: 0 - PAGE, ..q }) { f => .Data(.Newer(f, peer, after)) },
+        .Older(before) => out.ask(tl.rpc.messages.GetHistory { offset_id: before.to_i32(), limit: if before == 0 { FIRST_PAGE } else { PAGE }, ..q }) { f => .Data(.Older(f, peer, before)) },
+        .Around(id) => out.ask(tl.rpc.messages.GetHistory { offset_id: id.to_i32(), add_offset: 0 - PAGE / 2, ..q }) { f => .Data(.Around(f, peer, id)) },
+        _ => return,
+    }
+    d.sent(i, ticket, k, mut out)
+}
+
+// -- The queue
+
+/// `postponeHistoryRequest`, `postponeEntryRequest`
+fn Chat.is_deleting(c: Chat) -> bool { c.sent.find_index({ s => s.kind == .Delete }).is_some() }
+fn Chat.is_changing(c: Chat) -> bool { c.sent.find_index({ s => !s.kind.is_page() }).is_some() }
+
+/// `Histories::sendRequest`
+fn Store.sent(mut d: Store, i: u64, ticket: u64, kind: Kind, mut out: app.Out) {
+    d.chats.items[i].sent.push(Sent { ticket, kind })
+    // The entry that is on its way may be old when it comes.
+    if !kind.is_page() && d.asked.contains(d.chats.items[i].id) { d.chats.items[i].wants_entry = true }
+    if kind != .Delete { return }
+    d.owe(ticket, out)
+    for s in std.mem.replace(mut d.chats.items[i].sent, []) {
+        if s.kind.is_page() {
+            d.chats.items[i].held.push(s.kind)
+            out.cancel(s.ticket)
+        } else { d.chats.items[i].sent.push(s) }
+    }
+}
+
+/// `finishSentRequest`
+fn Store.finish(mut d: Store, peer: PeerId, ticket: u64, mut out: app.Out) {
+    let i = d.ensure(peer)
+    d.chats.items[i].sent.retain({ s => s.ticket != ticket })
+    if !d.chats.items[i].is_deleting() { for k in std.mem.replace(mut d.chats.items[i].held, []) { d.ask_page(i, k, mut out) } }
+    if d.chats.items[i].wants_entry && !d.chats.items[i].is_changing() {
+        d.chats.items[i].wants_entry = false
+        d.asked.retain({ p => p != peer })
+        d.refresh(peer)
+    }
+}
+
+// -- The entry of the chat list
+
+/// `requestDialogEntry`: asks for the newest message and the counters of a chat, once behind all that happens now.
+pub fn Store.refresh(mut d: Store, peer: PeerId) { if !d.asked.contains(peer) && !d.wanted.contains(peer) { d.wanted.push(peer) } }
+
+/// `showHistory`: another chat is shown, and the list may not have it. Its messages alone do not bring it there. Once the server has
+/// answered, the place is known and nobody asks again.
+pub fn Store.want_entry(mut d: Store, peer: PeerId) { if match d.chats.get(peer) { .Some(c) => c.place == .Unknown, .None => true } { d.refresh(peer) } }
+
+/// `sendDialogRequests`. The app calls it at the end of `on` and `take`.
+pub fn Store.flush(mut d: Store, mut out: app.Out) {
+    d.end_messages(mut out)
+    d.ask_pages(mut out)
+    d.ask_archive(mut out)
+    d.note_reactions(out.now)
+    if d.folders.wants_more { d.load_more(mut out) }
+    d.fill_shelves(out.date)
+    d.close_polls(mut out)
+    d.report_deliveries(mut out)
+    d.ask_entries(mut out)
+    d.check_send_as(mut out)
+    d.settle_top(mut out)
+    d.ask_pins(mut out)
+    d.ask_topics(mut out)
+    d.check_saved(mut out)
+    d.ask_emoji(mut out)
+    d.check_adverts()
+}
+fn Store.ask_entries(mut d: Store, mut out: app.Out) {
+    if d.wanted.is_empty() { return }
+    let now = Vec.new<PeerId>()
+    for peer in std.mem.replace(mut d.wanted, []) {
+        d.asked.push(peer)
+        let i = d.ensure(peer)
+        if d.chats.items[i].is_changing() { d.chats.items[i].wants_entry = true } else { now.push(peer) }
+    }
+    if now.is_empty() { return }
+    let peers = [tl.InputDialogPeer.InputDialogPeer(tl.d.InputDialogPeer { peer: d.input(p) }) for p in now]
+    let _ = out.ask(tl.rpc.messages.GetPeerDialogs { peers: move peers }) { f => .Data(.Entries(f, now.clone())) }
+}
+
+/// `dialogEntryApplied`
+fn Store.entry_done(mut d: Store, peer: PeerId) {
+    let i = d.ensure(peer)
+    if d.chats.items[i].wants_entry { return }
+    d.asked.retain({ p => p != peer })
+    d.wanted.retain({ p => p != peer })
+    if peer == NOTIFICATIONS { d.tell() }
+    if d.chats.items[i].is_read_done && d.chats.items[i].sent_read != 0 {
+        d.grow_read(i, d.chats.items[i].sent_read)
+        d.chats.items[i].sent_read = 0
+    }
+}
+
+// -- Reading
+
+/// The last message that was read, also if the server has still to hear of it.
+pub fn Store.read_to(d: Store, peer: PeerId) -> i64 { match d.chats.get(peer) { .Some(c) => std.num.max(c.read_till, std.num.max(c.will_read, c.sent_read)), .None => 0 } }
+
+/// `Histories::readInboxTill`: the person has seen everything up to this message.
+pub fn Store.read(mut d: Store, peer: PeerId, till: i64, mut out: app.Out) {
+    let (peer, till) = d.source(peer, till)
+    d.unmark(peer, mut out)
+    let i = d.ensure(peer)
+    d.read_till(i, till, mut out)
+    if d.chats.items[i].unread > 0 && d.chats.items[i].newest() == till { d.set_unread(i, d.chats.items[i].untold()) }
+}
+fn Store.read_till(mut d: Store, i: u64, till: i64, mut out: app.Out) {
+    let peer = d.chats.items[i].id
+    let c = d.chats.items[i]
+    if c.read_till >= till || c.sent_read >= till || c.will_read >= till { return }
+    let left = c.left(till)
+    // Nothing unread was read.
+    let is_same = left is .Some(n) && n == c.unread
+    let is_waiting = c.read_at != 0
+    if is_same {
+        d.grow_read(i, till)
+        return
+    }
+    d.chats.items[i].will_read = till
+    if !d.reading.contains(peer) { d.reading.push(peer) }
+    let is_whole = left is .Some(n) && n != 0
+    if !is_whole { d.chats.items[i].read_at = 0 } else if !is_waiting { d.chats.items[i].read_at = out.now + READ_AFTER * MS }
+    // Without the number the entry of the list will say it.
+    if left is .Some(n) {
+        d.grow_read(i, till)
+        d.set_unread(i, n)
+        d.news.push(.Read { peer })
+    }
+    d.send_reads(mut out)
+}
+
+/// Messages of others with these ids.
+fn Chat.incoming(c: Chat, from: i64, till: i64) -> i32 {
+    if till < from { return 0 }
+    let n: i32 = 0
+    for m in c.messages.view_of()[c.seek(from)..c.seek(till + 1)] { if m.flags & OUT == 0 { n += 1 } }
+    n
+}
+/// `countStillUnreadLocal`: how many stay unread behind this message, if that can be known.
+fn Chat.left(c: Chat, till: i64) -> Option<i32> {
+    if !c.is_known { return .None }
+    let here = c.range_at(till)
+    let .Some(r) = (match here { .Some(r) => c.loaded(r), .None => Option<Range>.None }) else { return .None }
+    if r.from <= c.read_till + 1 && r.till >= till { return .Some(std.num.max(c.unread - c.incoming(c.read_till + 1, till), 0)) }
+    if here is .Some(r) { if r.till != END { return .None } }
+    if r.from > till { return .None }
+    .Some(c.incoming(till + 1, END))
+}
+
+/// `sendReadRequests`
+fn Store.send_reads(mut d: Store, mut out: app.Out) {
+    let next: u64 = 0
+    for peer in std.mem.replace(mut d.reading, []) {
+        let i = d.ensure(peer)
+        let (till, at) = (d.chats.items[i].will_read, d.chats.items[i].read_at)
+        if at > out.now {
+            d.reading.push(peer)
+            if next == 0 || at < next { next = at }
+            continue
+        }
+        d.chats.items[i].will_read = 0
+        d.chats.items[i].read_at = 0
+        d.chats.items[i].sent_read = till
+        d.chats.items[i].is_read_done = false
+        let max_id = till.to_i32()
+        let ticket = if peer.is_channel() {
+            out.ask(tl.rpc.channels.ReadHistory { channel: d.input_channel(peer), max_id }) { f => .Data(.ReadChannel(f, peer, till)) }
+        } else {
+            out.ask(tl.rpc.messages.ReadHistory { peer: d.input(peer), max_id }) { f => .Data(.Read(f, peer, till)) }
+        }
+        d.sent(i, ticket, .Read, mut out)
+    }
+    if next != 0 { out.later("read", (next - out.now + MS - 1) / MS, .Data(out.at, .Read)) }
+}
+
+/// The server has heard of it, or refused.
+fn Store.read_done(mut d: Store, peer: PeerId, till: i64, ticket: u64, mut out: app.Out) {
+    let i = d.ensure(peer)
+    if d.chats.items[i].sent_read == till {
+        d.chats.items[i].is_read_done = true
+        // `unreadCountRefreshNeeded`
+        if !d.chats.items[i].is_known || till > d.chats.items[i].read_till { d.refresh(peer) } else { d.chats.items[i].sent_read = 0 }
+    }
+    d.recount_topics(peer, till)
+    d.send_reads(mut out)
+    d.finish(peer, ticket, mut out)
+}
+
+// -- Deleting
+
+/// `Histories::deleteMessages`: deletes them here at once and asks the server to do the same, `for_all` or only for us.
+fn Store.delete(mut d: Store, peer: PeerId, ids: Vec<i32>, for_all: bool, mut out: app.Out) {
+    if ids.is_empty() { return }
+    let i = d.ensure(peer)
+    let ticket = if peer.is_channel() {
+        out.ask(tl.rpc.channels.DeleteMessages { channel: d.input_channel(peer), id: ids.clone() }) { f => .Data(.Deleted(f, peer)) }
+    } else {
+        out.ask(tl.rpc.messages.DeleteMessages { flags: if for_all { tl.rpc.messages.DeleteMessages.REVOKE } else { 0 }, id: ids.clone() }) { f => .Data(.Deleted(f, peer)) }
+    }
+    d.sent(i, ticket, .Delete, mut out)
+    d.owe(ticket, out)
+    for id in ids {
+        if !peer.is_channel() { let _ = d.owners.remove(id) }
+        d.drop_message(peer, id.to_i64())
+    }
+}

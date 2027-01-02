@@ -1,0 +1,308 @@
+namespace data
+
+const NO_READ: u32 = tl.d.DialogFilter.EXCLUDE_READ
+const NO_MUTED: u32 = tl.d.DialogFilter.EXCLUDE_MUTED
+const NO_ARCHIVED: u32 = tl.d.DialogFilter.EXCLUDE_ARCHIVED
+
+fn input_of(id: i64) -> tl.InputPeer { .InputPeerUser(tl.d.InputPeerUser { user_id: id, access_hash: id * 7 }) }
+fn titled(text: str) -> tl.TextWithEntities { tl.TextWithEntities { text: tl.Str.of(text), entities: [] } }
+fn filter(id: i32, rules: u32, pinned: Vec<i64> = [], always: Vec<i64> = [], never: Vec<i64> = []) -> tl.DialogFilter {
+    .DialogFilter(tl.d.DialogFilter { flags: rules, id, title: titled("Folder $id"), emoticon: .Some(tl.Str.of("")), pinned_peers: [input_of(p) for p in pinned], include_peers: [input_of(p) for p in always], exclude_peers: [input_of(p) for p in never] })
+}
+fn known_as(filters: Vec<tl.DialogFilter>) -> tl.messages.DialogFilters { tl.messages.DialogFilters { filters: filters.clone() } }
+/// `n` chats and these folders.
+fn with_folders(n: i64, filters: Vec<tl.DialogFilter>) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(n)
+    hear(mut d, .UpdateDialogFilters)
+    let _ = d.answer { _q: tl.rpc.messages.GetDialogFilters => known_as(filters) }
+    d
+}
+fn folder_ids(d: app.Drive) -> Vec<i32> { [f.id for f in d.s.accounts[0].data.folders.all] }
+/// From the top.
+fn shown_in(d: app.Drive, id: i32) -> Vec<u64> {
+    let xs = [r.peer.raw for r in d.s.accounts[0].data.folder_rows(id)]
+    xs.reverse()
+    xs
+}
+fn changed(id: i32, f: Option<tl.DialogFilter>) -> tl.Update { .UpdateDialogFilter(tl.d.UpdateDialogFilter { id, filter: match f { .Some(x) => tl.Opt.of(x.clone()), .None => .None } }) }
+fn ordered(order: Vec<i32>) -> tl.Update { .UpdateDialogFilterOrder(tl.d.UpdateDialogFilterOrder { order: order.clone() }) }
+/// How many chats it names: in it, out of it, and pinned.
+fn of(d: app.Drive, id: i32) -> (u64, u64, u64) { match d.s.accounts[0].data.folder(id) { .Some(f) => (f.always.len(), f.never.len(), f.pinned.len()), .None => (9, 9, 9) } }
+fn asked_of(p: tl.InputDialogPeer) -> (i64, i64) {
+    if p is .InputDialogPeer(x) { if x.peer is .InputPeerUser(u) { return (u.user_id, u.access_hash) } }
+    (0, 0)
+}
+fn put(mut d: app.Drive, peer: i64, id: i32, is_on: bool) {
+    act(mut d) { mut s, mut out => s.put_in_folder(PeerId.user(peer), id, is_on, "done", mut out) }
+}
+fn asks_folders(d: app.Drive) -> bool { d.asked<tl.rpc.messages.GetDialogFilters>().is_some() }
+
+test "the folders come in the order of the server, and the one of all chats is always there" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.open()
+    assert d.answer { _q: tl.rpc.updates.GetState => app.fake.state() }
+    assert d.answer { _q: tl.rpc.messages.GetDialogs => app.fake.dialogs(3) }
+    assert folder_ids(d) == [0] && !d.s.accounts[0].data.folders.is_loaded
+    assert d.answer { _q: tl.rpc.messages.GetDialogFilters => known_as([filter(5, 0, [], [1]), .DialogFilterDefault, filter(2, 0, [], [2])]) }
+    assert folder_ids(d) == [5, 0, 2] && d.s.accounts[0].data.folders.is_loaded
+    // Another device made them anew.
+    hear(mut d, .UpdateDialogFilters)
+    assert d.answer { _q: tl.rpc.messages.GetDialogFilters => known_as([filter(2, 0, [], [3]), filter(7, 0, [], [1])]) }
+    assert folder_ids(d) == [0, 2, 7] && shown_in(d, 2) == [3] && shown_in(d, 5).is_empty()
+    // One changes, one goes, one comes.
+    hear(mut d, changed(2, .Some(filter(2, 0, [], [1, 2]))))
+    hear(mut d, changed(7, .None))
+    hear(mut d, changed(9, .Some(filter(9, 0, [], [3]))))
+    assert folder_ids(d) == [0, 2, 9] && shown_in(d, 2) == [1, 2] && shown_in(d, 9) == [3] && !asks_folders(d)
+    hear(mut d, ordered([9, 0, 2]))
+    assert folder_ids(d) == [9, 0, 2] && !asks_folders(d)
+    // An order of folders that we do not know: all are asked for again.
+    hear(mut d, ordered([9, 0, 4]))
+    assert folder_ids(d) == [9, 0, 2] && asks_folders(d)
+    assert d.refuse<tl.rpc.messages.GetDialogFilters>(500, "X")
+    let wrong: Vec<Vec<i32>> = [[9, 9, 2], [0, 2]]
+    for o in wrong {
+        hear(mut d, ordered(o))
+        assert folder_ids(d) == [9, 0, 2] && d.refuse<tl.rpc.messages.GetDialogFilters>(500, "X")
+    }
+} }
+
+test "folders that were refused are asked for when the start is repeated" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.open()
+    assert d.answer { _q: tl.rpc.updates.GetState => app.fake.state() }
+    assert d.refuse<tl.rpc.messages.GetDialogFilters>(500, "X") && !asks_folders(d)
+    act(mut d) { mut s, mut out => s.repeat_start(mut out) }
+    assert d.answer { _q: tl.rpc.messages.GetDialogFilters => known_as([]) }
+    act(mut d) { mut s, mut out => s.repeat_start(mut out) }
+    assert !asks_folders(d)
+} }
+
+test "which chat is in which folder" {
+    let f = Folder { id: 2, rules: tl.d.DialogFilter.GROUPS | tl.d.DialogFilter.CONTACTS }
+    let p = PeerId.user(1)
+    assert f.takes(p, tl.d.DialogFilter.GROUPS) && f.takes(p, tl.d.DialogFilter.CONTACTS | IN_ARCHIVE) && !f.takes(p, tl.d.DialogFilter.BOTS | LOUD | NEW)
+    let quiet = Folder { id: 2, rules: FOLDER_KINDS | NO_MUTED }
+    // A muted chat that names us, but not from the archive.
+    assert quiet.takes(p, 1 | LOUD) && !quiet.takes(p, 1 | NEW) && quiet.takes(p, 1 | NAMED) && !quiet.takes(p, 1 | NAMED | IN_ARCHIVE) && quiet.takes(p, 1 | LOUD | IN_ARCHIVE)
+    let unread = Folder { id: 2, rules: FOLDER_KINDS | NO_READ }
+    assert !unread.takes(p, 1 | LOUD) && unread.takes(p, 1 | NEW) && unread.takes(p, 1 | NAMED)
+    let here = Folder { id: 2, rules: FOLDER_KINDS | NO_ARCHIVED, always: [PeerId.user(2)], never: [PeerId.user(3)] }
+    assert here.takes(p, 1) && !here.takes(p, 1 | IN_ARCHIVE) && here.takes(PeerId.user(2), 1 | IN_ARCHIVE) && !here.takes(PeerId.user(3), 1)
+}
+
+test "a folder without the read chats keeps the one that is open" { provide { parts.text.Shaper.Fixed } {
+    let d = with_folders(7, [filter(2, FOLDER_KINDS | NO_READ)])
+    assert shown_in(d, 2) == [1, 4, 7]
+    act(mut d) { mut s, mut out => s.watch(PeerId.user(4), mut out) }
+    act(mut d) { mut s, mut out => s.watch(PeerId.user(5), mut out) }
+    for p in [1i64, 4, 5] { act(mut d) { mut s, mut out => s.read_all(PeerId.user(p), mut out) } }
+    d.say(.Woke)
+    assert shown_in(d, 2) == [4, 7]
+    act(mut d) { mut s, mut out => s.unwatch(PeerId.user(4), mut out) }
+    d.say(.Woke)
+    assert shown_in(d, 2) == [7]
+} }
+
+test "chats of a folder that are further down come before the next page" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.open()
+    assert d.answer { _q: tl.rpc.updates.GetState => app.fake.state() }
+    assert d.answer { _q: tl.rpc.messages.GetDialogFilters => known_as([filter(2, 0, [300], [2, 301]), filter(3, FOLDER_KINDS, [], [], [302])]) }
+    // Not before a hundred chats are here.
+    assert d.answer { _q: tl.rpc.messages.GetDialogs => app.fake.dialogs_slice(1, 20) }
+    assert d.asked<tl.rpc.messages.GetPeerDialogs>().is_none() && shown_in(d, 2) == [2]
+    assert d.answer { _q: tl.rpc.messages.GetDialogs => app.fake.dialogs_slice(21, 100) }
+    assert d.asked<tl.rpc.messages.GetDialogs>().is_none()
+    assert d.answer { q: tl.rpc.messages.GetPeerDialogs =>
+        // With the key that came with the folder, for nobody has told us of them.
+        assert [asked_of(p) for p in q.peers] == [(301, 2107), (300, 2100)]
+        // One of them does not exist any more.
+        tl.messages.PeerDialogs { dialogs: [app.fake.dialog(300, 700, 0)], messages: [app.fake.message(300, 700, "x")], chats: [], users: [app.fake.user(300, "Far")], state: app.fake.state() }
+    }
+    assert shown_in(d, 2) == [300, 2] && d.s.accounts[0].data.name(PeerId.user(300)) == "Far"
+    // Nobody asks twice, and the list goes on.
+    assert d.asked<tl.rpc.messages.GetPeerDialogs>().is_none()
+    assert d.answer { q: tl.rpc.messages.GetDialogs =>
+        assert q.folder_id == .Some(0) && q.limit == 500
+        app.fake.dialogs(0)
+    }
+    assert d.asked<tl.rpc.messages.GetDialogs>().is_none()
+    // A refusal is no reason to stop, either.
+    hear(mut d, changed(4, .Some(filter(4, 0, [], [400]))))
+    assert d.refuse<tl.rpc.messages.GetPeerDialogs>(400, "X") && d.asked<tl.rpc.messages.GetPeerDialogs>().is_none()
+} }
+
+test "what goes out is what came in" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    d.s.accounts[0].data.me = PeerId.user(3)
+    let bold: tl.MessageEntity = .MessageEntityBold(tl.d.MessageEntityBold { offset: 0, length: 4 })
+    let title = tl.TextWithEntities { text: tl.Str.of("Work & more"), entities: [bold] }
+    let a: tl.DialogFilter = .DialogFilter(tl.d.DialogFilter { flags: 0x3805 | tl.d.DialogFilter.TITLE_NOANIMATE, id: 4, title: title.clone(), emoticon: .Some(tl.Str.of("💼")), color: .Some(3)
+        pinned_peers: [input_of(1)], include_peers: [.InputPeerSelf, .InputPeerChat(tl.d.InputPeerChat { chat_id: 8 })], exclude_peers: [.InputPeerChannel(tl.d.InputPeerChannel { channel_id: 9, access_hash: 77 })] })
+    let b: tl.DialogFilter = .DialogFilterChatlist(tl.d.DialogFilterChatlist { flags: 0, id: 5, title: move title, emoticon: .Some(tl.Str.of("")), pinned_peers: [], include_peers: [input_of(2)] })
+    for f in [a, b] {
+        let x = d.s.accounts[0].data.folder_of(f)
+        let (was, now) = (tl.Out.new(), tl.Out.new())
+        f.write(mut was)
+        folder_tl(d.s.accounts[0].data, x).write(mut now)
+        assert was.b.view_of() == now.b.view_of()
+    }
+} }
+
+test "a chat is put into a folder and taken out, and named only where the rules do not say it" { provide { parts.text.Shaper.Fixed } {
+    let d = with_folders(5, [filter(2, 0, [], [1, 2]), filter(3, tl.d.DialogFilter.NON_CONTACTS, [2], [], [4])])
+    assert shown_in(d, 3) == [2, 1, 3, 5]
+    put(mut d, 3, 2, true)
+    d.say(.Woke)
+    assert shown_in(d, 2) == [1, 2, 3] && of(d, 2) == (3, 0, 0)
+    assert d.answer { q: tl.rpc.messages.UpdateDialogFilter =>
+        assert q.id == 2 && q.filter.get() is .Some(f) && f is .DialogFilter(x) && x.include_peers.len() == 3 && x.include_peers[2] is .InputPeerUser(u) && u.user_id == 3
+        true
+    }
+    assert d.s.notes.all.any({ n => n.note.text == "done" })
+    // The rules have it already.
+    put(mut d, 4, 3, true)
+    d.say(.Woke)
+    assert shown_in(d, 3) == [2, 1, 3, 4, 5] && of(d, 3) == (1, 0, 1)
+    // Out again, with its pin, and the rules must not bring it back.
+    put(mut d, 2, 3, false)
+    d.say(.Woke)
+    assert shown_in(d, 3) == [1, 3, 4, 5] && of(d, 3) == (0, 1, 0)
+    // The first of the two is refused, but somebody has changed the folder since.
+    assert d.refuse<tl.rpc.messages.UpdateDialogFilter>(400, "X") && of(d, 3) == (0, 1, 0)
+    assert d.answer { _q: tl.rpc.messages.UpdateDialogFilter => false }
+    assert of(d, 3) == (1, 0, 1) && shown_in(d, 3) == [2, 1, 3, 4, 5]
+} }
+
+test "folders are made, changed, put in order and removed" { provide { parts.text.Shaper.Fixed } {
+    let d = with_folders(3, [filter(2, 0, [], [1]), filter(4, 0, [], [2])])
+    d.s.out.at = app.At {}.of_account()
+    let new = Folder { id: 0, title: parts.text.plain("New"), always: [PeerId.user(3)] }
+    assert d.s.accounts[0].data.add_folder(new, mut d.s.out) && folder_ids(d) == [0, 2, 4]
+    assert d.answer { q: tl.rpc.messages.UpdateDialogFilter =>
+        assert q.id == 3
+        true
+    }
+    assert d.answer { _q: tl.rpc.messages.GetDialogFilters => known_as([.DialogFilterDefault, filter(2, 0, [], [1]), filter(4, 0, [], [2]), filter(3, 0, [], [3])]) }
+    assert folder_ids(d) == [0, 2, 4, 3] && shown_in(d, 3) == [3]
+    act(mut d) { mut s, mut out => s.order_folders([3, 0, 2, 4], mut out) }
+    act(mut d) { mut s, mut out => s.order_folders([3, 2, 0, 4], mut out) }
+    // The second takes the place of the first.
+    assert d.answer { q: tl.rpc.messages.UpdateDialogFiltersOrder =>
+        assert q.order == [3, 2, 0, 4]
+        true
+    }
+    assert folder_ids(d) == [3, 2, 0, 4] && d.asked<tl.rpc.messages.UpdateDialogFiltersOrder>().is_none()
+    d.s.accounts[0].data.remove_folder(2, [], d.s.pack, mut d.s.out)
+    assert folder_ids(d) == [3, 0, 4]
+    assert d.answer { q: tl.rpc.messages.UpdateDialogFilter =>
+        assert q.id == 2 && q.filter.get().is_none()
+        false
+    }
+    // The server did not do it.
+    assert d.answer { _q: tl.rpc.messages.GetDialogFilters => known_as([filter(3, 0, [], [3]), filter(2, 0, [], [1]), .DialogFilterDefault, filter(4, 0, [], [2])]) }
+    assert folder_ids(d) == [3, 2, 0, 4]
+    // There may be ten.
+    for i in 5u64..12 { hear(mut d, changed(i.to_i32(), .Some(filter(i.to_i32(), 0, [], [1])))) }
+    d.s.out.at = app.At {}.of_account()
+    assert folder_ids(d).len() == 11 && !d.s.accounts[0].data.add_folder(new, mut d.s.out)
+} }
+
+test "a folder has pins of its own, and room for a hundred chats" { provide { parts.text.Shaper.Fixed } {
+    let d = with_folders(5, [filter(2, tl.d.DialogFilter.NON_CONTACTS, [], [5]), filter(3, 0, [], [i.to_i64() for i in 1000u64..1100])])
+    let _ = d.refuse<tl.rpc.messages.GetPeerDialogs>(400, "X")
+    d.s.out.at = app.At {}.of_account()
+    assert d.s.accounts[0].data.pin(PeerId.user(3), true, mut d.s.out)
+    for p in [5i64, 4] { assert d.s.accounts[0].data.pin_in_folder(PeerId.user(p), 2, true, mut d.s.out) }
+    d.say(.Woke)
+    // The pin of the whole list says nothing here.
+    assert shown_in(d, 0) == [3, 1, 2, 4, 5] && shown_in(d, 2) == [4, 5, 1, 2, 3]
+    d.s.out.at = app.At {}.of_account()
+    assert d.s.accounts[0].data.pin_in_folder(PeerId.user(5), 2, false, mut d.s.out)
+    d.say(.Woke)
+    assert shown_in(d, 2) == [4, 1, 2, 3, 5]
+    // A pinned chat has to be named, and here are a hundred.
+    d.s.out.at = app.At {}.of_account()
+    let s = d.s.accounts[0].data
+    assert s.is_folder_full(PeerId.user(1), 3, true) && !s.is_folder_full(PeerId.user(1000), 3, true) && !s.is_folder_full(PeerId.user(1), 3, false)
+    assert !d.s.accounts[0].data.pin_in_folder(PeerId.user(1), 3, true, mut d.s.out)
+} }
+
+test "the last chat stays in a folder without rules" { provide { parts.text.Shaper.Fixed } {
+    let d = with_folders(3, [filter(2, 0, [], [1]), filter(3, FOLDER_KINDS, [], [1]), filter(4, 0, [], [1, 2])])
+    let s = d.s.accounts[0].data
+    let p = PeerId.user(1)
+    assert !s.can_leave_folder(p, 2, 0) && s.can_leave_folder(p, 3, 0) && s.can_leave_folder(p, 4, 0) && !s.can_leave_folder(PeerId.user(3), 4, 0) && !s.can_leave_folder(p, 0, 0)
+} }
+
+/// The lists as they would be if they were made now.
+fn made_anew(d: app.Drive, id: i32) -> Vec<u64> {
+    let s = d.s.accounts[0].data
+    let all: Vec<Row> = []
+    let .Some(f) = s.folder(id) else { return [] }
+    for i in 0..s.chats.items.len() {
+        let c = s.chats.items[i]
+        if c.sort == 0 || !s.is_in_folder(c.id, id, d.s.out.date) { continue }
+        all.push(Row { sort: match f.pinned.find_index({ p => p == c.id }) { .Some(k) => std.i64.MAX - k.to_i64(), .None => s.date_sort(i) }, peer: c.id })
+    }
+    all.sort_by { a, b => if a.sort != b.sort { b.sort.cmp(a.sort) } else { b.peer.raw.cmp(a.peer.raw) } }
+    [r.peer.raw for r in all]
+}
+
+/// What waits there, chat by chat.
+fn counted(d: app.Drive, id: i32) -> Badges {
+    let s = d.s.accounts[0].data
+    let (all, loud) = (0i32, 0i32)
+    for r in s.folder_rows(id) {
+        let b = s.badges(r.peer, d.s.out.date)
+        if r.peer == ARCHIVE || !b.is_unread { continue }
+        all += 1
+        if !b.is_muted { loud += 1 }
+    }
+    Badges { count: all, is_unread: all > 0, is_muted: loud == 0 }
+}
+
+test "the lists of the folders are right whatever happens" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let r = std.rand.seeded(seed)
+    let d = with_folders(12, [filter(2, FOLDER_KINDS | NO_READ), filter(3, FOLDER_KINDS | NO_MUTED | NO_ARCHIVED, [2]), filter(4, 0, [], [1, 2, 3])])
+    let last = 2000i32
+    for _ in 0..60 {
+        let who = r.below(12).to_i64() + 1
+        let peer = PeerId.user(who)
+        match r.below(10) {
+            0 | 1 => {
+                last += 1
+                d.take(.Updates { account: 0, updates: app.fake.update(who, last, last - 1999, "new") })
+            },
+            2 => act(mut d) { mut s, mut out => s.read_all(peer, mut out) },
+            3 => hear(mut d, mute(one(who), if r.below(2) == 0 { .Some(std.i32.MAX) } else { .Some(0) })),
+            4 => hear(mut d, into([who], r.below(2).to_i32())),
+            5 => {
+                let is_on = r.below(2) == 0
+                act(mut d) { mut s, mut out => s.mark(peer, is_on, mut out) }
+            },
+            6 => {
+                let some = [r.below(12).to_i64() + 1 for _ in 0..3]
+                hear(mut d, changed(3, .Some(filter(3, r.below(32).to_u32() | r.below(8).to_u32() << 11, [who], some, [r.below(12).to_i64() + 1]))))
+            },
+            7 => put(mut d, who, 2 + r.below(3).to_i32(), r.below(2) == 0),
+            8 => {
+                let is_on = r.below(2) == 0
+                act(mut d) { mut s, mut out => { let _ = s.pin(peer, is_on, mut out) } }
+            },
+            _ => if r.below(2) == 0 { act(mut d) { mut s, mut out => s.watch(peer, mut out) } } else { act(mut d) { mut s, mut out => s.unwatch(peer, mut out) } },
+        }
+        d.say(.Woke)
+        for id in [0i32, 2, 3, 4] {
+            if id != 0 { assert shown_in(d, id) == made_anew(d, id) }
+            assert d.s.accounts[0].data.folder_waits(id) == counted(d, id)
+        }
+    }
+} }
+
+test "a chat whose last message was deleted keeps its place, also in a folder" { provide { parts.text.Shaper.Fixed } {
+    let d = with_folders(5, [filter(2, FOLDER_KINDS)])
+    hear(mut d, .UpdateDeleteMessages(tl.d.UpdateDeleteMessages { messages: [998], pts: 2, pts_count: 1 }))
+    assert d.s.accounts[0].data.chat(PeerId.user(3)) is .Some(c) && c.newest_at().is_none()
+    assert shown_in(d, 0) == [1, 2, 3, 4, 5] && shown_in(d, 2) == [1, 2, 3, 4, 5]
+    hear(mut d, into([3], 1))
+    assert shown_in(d, 0) == [ARCHIVE.raw, 1, 2, 4, 5] && [r.peer.raw for r in d.s.accounts[0].data.archive] == [3] && shown_in(d, 2) == [1, 2, 3, 4, 5]
+} }

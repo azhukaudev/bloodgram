@@ -1,0 +1,751 @@
+/// The pointer in the list of messages: selecting a text or whole messages, and what a click does.
+namespace chat
+
+/// `is_back`: the end that Shift and an arrow move is `from`.
+enum Picked { None, Text { id: i64, from: u64, to: u64, is_back: bool, words: str }, Rows(Vec<i64>) }
+
+/// The button is down.
+struct Held {
+    id: i64
+    point: message.Point
+    x: f32
+    y: f32
+    /// Of the press in its row.
+    row_y: f32
+    /// The bytes that the press itself takes.
+    from: u64
+    to: u64
+    unit: parts.text.Unit
+    is_text: bool
+    has_moved: bool = false
+    /// The messages that were selected at the press.
+    before: Vec<i64>
+    has_cmd: bool
+    /// The button of a bot that was pressed. The bot may change it before the person lets go.
+    button: Option<tl.KeyboardInlineButton> = .None
+    /// What the pointer takes along when it moves away, in place of selecting.
+    load: Vec<i64> = []
+}
+
+/// A place in the list.
+@derive(Copy) struct Spot { x: f32 = 0.0, y: f32 = 0.0 }
+
+/// What a person has opened in a message.
+/// `has_voted`: in its poll, and the server has not said yet that it counts.
+struct Opened { id: i64, how: message.Opened = message.Opened {}, has_voted: bool = false }
+
+pub enum Touch {
+    Down { x: f32, y: f32, clicks: u32, mods: ui.Mods }
+    Move { x: f32, y: f32 }
+    /// The last two are in the window.
+    Up { x: f32, y: f32, at_x: f32 = 0.0, at_y: f32 = 0.0 }
+    /// The window lost the pointer in between.
+    Lost
+    /// While the button is held: the list has moved, or moves on because the pointer is above or below it.
+    Edge
+    /// `id`: the message whose corner has buttons, or 0. `x` and `y`: where the list is in the window.
+    Over { cursor: ui.PointerCursor, id: i64, x: f32, y: f32, hint: Hint = Hint {}, over: Option<Spot> = .None }
+    /// The pointer has been there long enough.
+    Corner
+    Hint
+    /// Shift and an arrow.
+    Extend { right: bool, unit: ui.CaretUnit }
+    Copy
+    Clear
+    /// The menu of what is there. `at_x` and `at_y` are the same place in the window.
+    Menu { x: f32, y: f32, at_x: f32, at_y: f32, has_cmd: bool }
+    /// A message or its album, beside those that are selected. `peer`: of the message, if that is not the chat itself.
+    Select { peer: Option<data.PeerId> = .None, id: i64, is_part: bool }
+    /// And all between it and the nearest one that is selected.
+    SelectTo { peer: Option<data.PeerId> = .None, id: i64 }
+    /// Asks where the selected messages go.
+    Forward
+    /// Asks before the selected messages are deleted.
+    Delete
+    /// The menu or its question is gone.
+    Back
+}
+
+/// `MaxSelectedItems`
+const MOST: u64 = 100
+/// The button is down on words, but the hand only trembles.
+const START: f32 = 4.0
+/// `startDragDistance`: everything else is still clicked when the hand slips less than this.
+const SLIP: f32 = 10.0
+/// `kScrollStep` of `ScrollArea`
+const EDGE: u64 = 15
+
+fn State.touch(mut s: State, d: data.Store, pack: lng.Pack, t: Touch, mut out: app.Out) {
+    // Whatever else a person does than pointing takes the words away, before a menu or a box covers them.
+    match t { .Over { .. } | .Hint | .Corner | .Move { .. } | .Up { .. } => {}, _ => s.drop_hint(mut out) }
+    match t {
+        .Down { x, y, clicks, mods } => {
+            s.last = Spot { x, y }
+            s.press(d, x, y, clicks, mods)
+            if !(s.held is .Some(h) && h.point is .Corner(_)) { s.corner = reactions.Corner {} }
+            if clicks > 1 && s.is_free() { return s.twice(d, clicks, mut out) }
+            // Only the main window has a list to drop something on.
+            if out.at.window == 0 { s.lift(d) }
+        },
+        .Move { x, y } => {
+            s.last = Spot { x, y }
+            if s.held is .Some(h) && !h.load.is_empty() {
+                if (x - h.x) * (x - h.x) + (y - h.y) * (y - h.y) < carry.FAR * carry.FAR { return }
+                out.effects.push(.Say(.Carry(out.at, .Taken { from: s.from(d, h.load[0]), ids: [real(x) for x in h.load] })))
+                return s.held = .None
+            }
+            s.pull(d)
+            if s.edge() != 0.0 { out.later("edge", EDGE, .Chat(out.at, .Touch(.Edge))) }
+        },
+        .Up { x, y, at_x, at_y } => {
+            s.last = Spot { x, y }
+            out.never("edge")
+            s.release(d, pack, Spot { x: at_x, y: at_y }, mut out)
+        },
+        .Lost => {
+            s.held = .None
+            out.never("edge")
+        },
+        .Edge => {
+            s.pull(d)
+            let by = s.edge()
+            if by != 0.0 {
+                s.move_by(by, mut out)
+                out.later("edge", EDGE, .Chat(out.at, .Touch(.Edge)))
+            }
+        },
+        .Over { cursor, id, x, y, hint, over } => {
+            s.over = over
+            s.cursor = cursor
+            if !s.hint.is_same(hint) {
+                s.hint = hint
+                if hint.id == 0 { out.never("hint") } else { out.later("hint", reactions.HINT_DELAY, .Chat(out.at, .Touch(.Hint))) }
+            }
+            if id != s.corner.id {
+                s.corner = reactions.Corner { id, x, y }
+                if id == 0 { out.never("corner") } else { out.later("corner", reactions.CORNER_DELAY, .Chat(out.at, .Touch(.Corner))) }
+            }
+        },
+        .Hint => s.hint.is_shown = s.hint.id != 0 && s.held.is_none(),
+        .Corner => if s.held.is_none() && !(s.picked is .Rows(_)) && s.row(s.corner.id).is_some() {
+            s.corner.all = reactions.buttons(d, s.from(d, s.corner.id), real(s.corner.id), out)
+            if s.shows.is_list() { s.corner.all.retain({ b => match b { .Reply => false, _ => true } }) }
+        },
+        .Extend { right, unit } => s.extend(d, right, unit),
+        .Copy => s.take_copy(d, pack, mut out),
+        .Clear => s.picked = .None,
+        .Back => {},
+        .Menu { x, y, at_x, at_y, has_cmd } => if s.under(d, x, y) is .Some((.Share, i, low)) {
+            let .Some(p) = s.placed(i) else { return }
+            let r = share.place(p)
+            out.effects.push(.Say(.Share(out.at, .Opened { from: s.from(d, s.rows[i].id), id: real(s.rows[i].id), x: at_x - x + r.x + r.w / 2.0, y: at_y - low + r.y })))
+        } else if s.under(d, x, y) is .Some((.Face, i, _)) && d.message(s.peer, s.rows[i].id) is .Some(m) && message.speaker_id(m) is .Some(who) {
+            out.effects.push(.Say(.Actions(out.at, .Sender { room: data.Room { peer: s.from(d, s.rows[i].id), part: s.list_part() }, who, x: at_x, y: at_y })))
+        } else if s.under(d, x, y) is .Some((.Mark(k), i, _)) && s.said(d, i) is .Some(m) && s.placed(i) is .Some(p) && p.words(m).marks[k.to_u64()].kind == .Phone {
+            // `linkPhoneNumber`: the same as a click.
+            s.click(d, pack, i, k, false, Spot { x: at_x, y: at_y }, mut out)
+        } else if s.under(d, x, y) is .Some((.Corner(k), _, _)) && s.corner.ask(s.from(d, s.corner.id), real(s.corner.id), k, at_x, at_y, mut out) {} else if s.tagged(d, x, y, at_x, at_y) is .Some(m) { out.effects.push(.Say(.Actions(out.at, move m))) } else if s.voted(d, x, y) is .Some(m) { out.effects.push(.Say(.Actions(out.at, move m))) } else if s.ask(d, x, y, at_x, at_y) is .Some(q) { out.effects.push(.Say(.Actions(out.at, .Open(actions.Ask { has_cmd, ..q })))) },
+        .Select { peer, id, is_part } => if d.row_in(s.peer, peer ?? s.peer, id) is .Some(id) && s.row(id) is .Some(i) {
+            let ids = s.picked_ids()
+            if is_part { if !ids.contains(id) && ids.len() < MOST { ids.push(id) } } else { s.pick(d, mut ids, i, true) }
+            s.picked = rows_of(ids)
+        },
+        .SelectTo { peer, id } => if d.row_in(s.peer, peer ?? s.peer, id) is .Some(id) { s.pick_to(d, id) },
+        .Forward => {
+            let ids = s.picked_ids()
+            if !ids.is_empty() { out.forward(s.from(d, ids[0]), [real(x) for x in ids]) }
+        },
+        .Delete => {
+            let ids = s.picked_ids()
+            if !ids.is_empty() { out.effects.push(.Say(.Actions(out.at, .Delete { peer: s.from(d, ids[0]), ids: [real(x) for x in ids] }))) }
+        },
+    }
+}
+
+/// What says more after a moment: the message under the pointer, or 0, and the part of it.
+@derive(Copy) pub struct Hint { id: i64 = 0, at: message.Point = .Away, is_shown: bool = false }
+fn Hint.is_same(a: Hint, b: Hint) -> bool { a.id == b.id && a.at == b.at }
+fn State.drop_hint(mut s: State, mut out: app.Out) {
+    s.hint = Hint {}
+    out.never("hint")
+}
+fn State.hint_of(s: State, a: app.State, account: u64, x: f32, y: f32) -> Hint {
+    let d: view data.Store = a.accounts[account].data
+    let Option.Some((at, i, low)) = s.under(d, x, y) else { return Hint {} }
+    let (.Some(p), .Some(m)) = (s.placed(i), d.message(s.peer, s.rows[i].id)) else { return Hint {} }
+    let from = s.from(d, s.rows[i].id)
+    // Of a file only the button says something.
+    let says = if at is .File { p.on_button(x, low) && a.player.ends(account, from, m) } else { !p.tip(d, a.pack, from, m, at).is_empty() }
+    if says { Hint { id: s.rows[i].id, at } } else { Hint {} }
+}
+
+/// `ShowWhoReactedMenu`: the pointer is on a reaction, and one can see who gave it.
+fn State.voted(s: State, d: data.Store, x: f32, y: f32) -> Option<actions.Msg> {
+    let .Some((.Reaction(k), i, _)) = s.under(d, x, y) else { return .None }
+    // The reactions of an album are those of its first part.
+    let id = d.album(s.peer, s.rows[i].id).get_cloned(0) ?? s.rows[i].id
+    let what = s.placed(i)?.reactions.chips[k.to_u64()].what.clone()
+    let peer = s.from(d, id)
+    if what is .ReactionPaid || !(d.message(s.peer, id) is .Some(m) && (actions.can_view(d, peer, m) || peer.is_user() && !d.has_tags(peer, m))) { return .None }
+    .Some(.Voters { peer, id: real(id), what })
+}
+/// `ShowTagMenu`, for one's own tag below this place.
+fn State.tagged(s: State, d: data.Store, x: f32, y: f32, at_x: f32, at_y: f32) -> Option<actions.Msg> {
+    let .Some((.Reaction(k), i, _)) = s.under(d, x, y) else { return .None }
+    let id = d.album(s.peer, s.rows[i].id).get_cloned(0) ?? s.rows[i].id
+    let what = s.placed(i)?.reactions.chips[k.to_u64()].what.clone()
+    let peer = s.from(d, id)
+    if !(d.message(s.peer, id) is .Some(m) && d.has_tags(peer, m)) { return .None }
+    .Some(.Thing { peer, id: real(id), what: .Tag(what), x: at_x, y: at_y })
+}
+fn State.picked_ids(s: State) -> Vec<i64> { match s.picked { .Rows(ids) => ids.clone(), _ => [] } }
+
+/// What `actions` has to know of the place. Beside a bubble it is the message, too.
+fn State.ask(s: State, d: data.Store, x: f32, y: f32, at_x: f32, at_y: f32) -> Option<actions.Ask> {
+    let (point, i, low) = s.under(d, x, y)?
+    let (.Some(m), .Some(p)) = (s.said(d, i), s.placed(i)) else { return .None }
+    let all = s.picked_ids()
+    let part = s.part(d, i, point)
+    let at = part ?? s.rows[i].id
+    let (peer, said) = (s.from(d, at), s.beside(i, m.id))
+    let is_over = match s.picked {
+        .None => false,
+        .Rows(ids) => ids.contains(at),
+        .Text { id, from, to, .. } => {
+            let hit = p.hit(x, low)
+            id == said && hit.run.is_some() && from <= hit.on && hit.on < to
+        },
+    }
+    let link: Option<actions.Link> = match point { .Key(k) => match p.button(k) { .Some(b) => if b.r#type is .InlineButtonTypeUrl(x) { .Some(actions.Link { kind: .Address, text: x.url.text.clone() }) } else { .None }, .None => .None }, .Mark(k) => link_of(p.words(m), k), .PageMark(k) => match p.page_mark(k) { .Some(x) => .Some(actions.Link { kind: if x.kind == .Email { .Mail } else { .Address }, text: x.data.clone() }), .None => .None }, .CheckMark(k) => match p.check_link(k) { .Some((url, _)) => .Some(actions.Link { kind: .Address, text: move url }), .None => .None }, .WhyMark(k) => match p.why_link(k) { .Some((url, _)) => .Some(actions.Link { kind: .Address, text: move url }), .None => .None }, .Card => match p.lead() { .Map(url) => .Some(actions.Link { kind: .Address, text: url.clone() }), _ => .None }, .Page => match m.sheet() { .Some(w) => .Some(actions.Link { kind: .Address, text: w.url.shown() }), .None => .None }, _ => .None }
+    // `HistoryInner::selectedQuote`: the pointer may be beside the words.
+    let quote: Option<data.ReplyTo> = match s.picked {
+        .Text { id, from, to, .. } if id == said && !m.is_service() => {
+            let (quote, offset) = message.quote_of(m.text, from, to, d.config.int("quote_length_max", 1024).to_i32())
+            .Some(data.ReplyTo { peer, id: real(id), quote, offset })
+        },
+        _ => .None,
+    }
+    .Some(actions.Ask { peer, id: real(at), part: s.list_part(), quote: move quote, is_part: part.is_some(), is_listed: s.shows == .Pins, is_secret: s.has_secret(d, if is_over && !all.is_empty() { all.clone() } else { [at] }), all: [real(x) for x in all], is_over, link: move link, can_pick: s.can_pick(d), x: at_x, y: at_y })
+}
+/// `copyToClipboardContextItemText`. A person without a name to write has nothing to copy.
+fn link_of(t: parts.text.Rich, k: u32) -> Option<actions.Link> {
+    let x: view parts.text.Mark = t.marks[k.to_u64()]
+    let text = t.text[x.from..x.to].clone()
+    if message.time_of(t, k).is_some() { return .None }
+    match x.kind {
+        // Neither has something of its own to copy.
+        .MentionName { .. } | .Phone | .Card | .Date { .. } | .Command => .None,
+        .Mention => .Some(actions.Link { kind: .Name, text: move text }),
+        .Hashtag | .Cashtag => .Some(actions.Link { kind: .Tag, text: move text }),
+        .Email => .Some(actions.Link { kind: .Mail, text: move text }),
+        .Link => .Some(actions.Link { kind: .Address, text: x.data.clone() }),
+        _ => .Some(actions.Link { kind: .Address, text: move text }),
+    }
+}
+/// What opens a menu of its own.
+fn thing_of(kind: parts.text.Kind, text: str) -> Option<actions.Thing> {
+    match kind { .Phone => .Some(.Phone(text.clone())), .Card => .Some(.Card(text.clone())), .Date { at, .. } => .Some(.Date(at)), _ => .None }
+}
+fn far(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+/// `selectItemsUpTo`: from the nearest one that is selected.
+fn State.pick_to(mut s: State, d: data.Store, id: i64) {
+    let ids = s.picked_ids()
+    let .Some(end) = s.row(id) else { return }
+    let near: Option<u64> = .None
+    for x in ids { if s.row(x) is .Some(i) { if match near { .Some(n) => far(i, end) < far(n, end), .None => true } { near = .Some(i) } } }
+    let .Some(start) = near else { return }
+    for n in 0..=far(start, end) { s.pick(d, mut ids, if end > start { start + n } else { start - n }, true) }
+    s.picked = rows_of(ids)
+}
+
+/// The row at `y` of the list and its top, or the nearest one.
+fn State.row_at(s: State, y: f32) -> Option<(u64, f32)> {
+    let top = s.top
+    let last: Option<(u64, f32)> = .None
+    for i in s.first..s.end {
+        if s.rows[i].under != 0 { continue }
+        last = .Some((i, top))
+        if y < top + s.rows[i].h { return last }
+        top += s.rows[i].h
+    }
+    last
+}
+/// The message whose picture is there, or 0. What lies on the picture does not count.
+fn State.piece_at(s: State, at: Option<Spot>) -> i64 {
+    let .Some(at) = at else { return 0 }
+    let .Some((i, top)) = s.row_at(at.y) else { return 0 }
+    match s.placed(i) { .Some(p) => p.piece_at(at.x, at.y - top - s.rows[i].lead.height()), .None => 0 }
+}
+/// The message whose words stand in this row.
+fn State.said(s: State, d: data.Store, i: u64) -> Option<view data.Message> from { d } { match s.placed(i) { .Some(p) => d.message(s.peer, s.beside(i, p.says)), .None => .None } }
+/// What is there, the row, and the height in the message.
+fn State.under(s: State, d: data.Store, x: f32, y: f32) -> Option<(message.Point, u64, f32)> {
+    let (i, top) = s.row_at(y)?
+    let low = y - top - s.rows[i].lead.height()
+    let (.Some(m), .Some(p)) = (s.said(d, i), s.placed(i)) else { return .None }
+    if s.corner_at(d, i) is .Some(r) { if s.corner.under(r, x, low) is .Some(k) { return .Some((.Corner(k), i, low)) } }
+    // While messages are selected there is no such button.
+    if s.shares(d, i) && share.is_at(p, x, low) { return .Some((.Share, i, low)) }
+    if s.leads(d, i).is_some() && holds(s.original_at(p), x, low) { return .Some((.Original, i, low)) }
+    .Some((p.under(m, x, low, s.shows_spoilers(s.beside(i, m.id))), i, low))
+}
+/// The circle of the video message that plays, if it is in this list.
+fn State.ring_at(s: State, a: app.State, at: app.At) -> Option<ui.Rect> {
+    let (peer, id) = a.player.ring(at.account)?
+    let i = s.row(a.data(at).row_in(s.peer, peer, id)?)?
+    let r = s.placed(i)?.circle()?
+    .Some(ui.Rect { y: s.top_of(i) + s.rows[i].lead.height() + r.y, ..r })
+}
+/// Where the buttons at its corner are, against the message.
+fn State.corner_at(s: State, d: data.Store, i: u64) -> Option<ui.Rect> {
+    if s.corner.all.is_empty() || s.rows[i].id != s.corner.id || s.picked is .Rows(_) { return .None }
+    .Some(s.corner.place(s.placed(i)?, if s.shares(d, i) || s.leads(d, i).is_some() { share.SIZE + share.GAP } else { 0.0 }, s.size.w))
+}
+/// The message whose corner gets buttons, or 0: they come when the pointer is on the bubble, and stay while it is in the row.
+fn State.corner_of(s: State, d: data.Store, x: f32, y: f32) -> i64 {
+    if s.held.is_some() || s.picked is .Rows(_) { return 0 }
+    let .Some((i, top)) = s.row_at(y) else { return 0 }
+    let id = s.rows[i].id
+    if y < top || y >= top + s.rows[i].h { return 0 }
+    if id == s.corner.id && !s.corner.all.is_empty() { return id }
+    match s.under(d, x, y) { .Some((.Away, _, _)) | .Some((.Face, _, _)) | .Some((.Share, _, _)) | .Some((.Original, _, _)) | .None => 0, _ => id }
+}
+/// The button that sends it on stands beside it.
+fn State.shares(s: State, d: data.Store, i: u64) -> bool {
+    if s.picked is .Rows(_) { return false }
+    match d.message(s.peer, s.rows[i].id) { .Some(m) => share.offers(d, s.from(d, s.rows[i].id), m), .None => false }
+}
+/// `PointState::GroupPart`: the message under the pointer, if that is one picture or one file of an album.
+fn State.part(s: State, d: data.Store, i: u64, at: message.Point) -> Option<i64> {
+    if at == .File { return if d.album(s.peer, s.rows[i].id).len() > 1 { .Some(s.rows[i].id) } else { .None } }
+    match s.placed(i) { .Some(p) => match p.part_at(at) { .Some(id) => .Some(s.beside(i, id)), .None => .None }, .None => .None }
+}
+/// The message whose file is on its way, if the pointer is on its picture or file. In the group before nothing is.
+fn State.going_at(s: State, d: data.Store, i: u64, at: message.Point) -> Option<i64> {
+    let id = match at { .File => s.rows[i].id, .Photo(k) => s.placed(i)?.pieces[k.to_u64()].id, _ => return .None }
+    if d.is_uploading(s.peer, id) { .Some(id) } else { .None }
+}
+fn State.cursor_at(s: State, d: data.Store, x: f32, y: f32) -> ui.PointerCursor {
+    let .Some((at, i, _)) = s.under(d, x, y) else { return .Default }
+    if at is .Text { .Text } else if s.is_door(d, i, at) { .Pointer } else { .Default }
+}
+/// A click there does something.
+fn State.is_door(s: State, d: data.Store, i: u64, at: message.Point) -> bool {
+    if s.going_at(d, i, at).is_some() { return true }
+    match at {
+        .Away | .Bubble | .Text | .Time | .Views | .Part(_) => false,
+        .File => match s.placed(i) { .Some(p) => p.is_file() || pack_at(d, s.peer, s.rows[i].id).is_some(), .None => false },
+        .Key(k) => match s.placed(i) { .Some(p) => p.button_works(k), .None => false },
+        .Choice(_) => match s.votes_at(d, i) { .Some(v) => v.can || v.is_barred, .None => false },
+        .Spoiler | .Photo(_) | .Page | .Film | .PageMark(_) | .Check | .CheckHint | .CheckMark(_) | .Talk | .Ballot | .WhyMark(_) | .Card | .CardAdd | .Name | .Face | .Badge | .Source | .Answer | .Mark(_) | .Fold(_) | .Code(_) | .Reaction(_) | .Share | .Original | .Corner(_) => true,
+    }
+}
+
+/// The pack that the sticker of this message is from.
+fn pack_at(d: data.Store, peer: data.PeerId, id: i64) -> Option<tl.d.InputStickerSetID> {
+    let .Some(m) = d.message(peer, id) else { return .None }
+    data.pack_of(transfer.sticker_file(m)?)
+}
+
+fn State.press(mut s: State, d: data.Store, x: f32, y: f32, clicks: u32, mods: ui.Mods) {
+    s.held = .None
+    s.clicked = 0
+    let .Some((point, i, low)) = s.under(d, x, y) else { return }
+    let id = s.rows[i].id
+    let (.Some(m), .Some(p)) = (s.said(d, i), s.placed(i)) else { return }
+    let text = p.words(m).text.clone()
+    let before: Vec<i64> = match s.picked { .Rows(ids) => ids.clone(), _ => [] }
+    let is_text = before.is_empty() && point != .Away && point != .Face && point != .Share && point != .Original && !(point is .Corner(_)) && !is_below(point) && !text.is_empty()
+    let button: Option<tl.KeyboardInlineButton> = match point { .Key(k) => p.button(k), _ => .None }
+    let hit = p.hit(x, low)
+    // `MouseTextSelectType`: with Option whole words are taken, and letters when it begins on a link, which does nothing then.
+    let on_link = point is .Mark(_)
+    let unit = if mods.opt && clicks < 2 && !on_link { parts.text.Unit.Word } else { parts.text.Unit.of_clicks(clicks) }
+    let (from, to) = parts.text.around(text, if unit == .Letter { hit.at } else { hit.on }, unit)
+    if before.is_empty() { s.picked = if is_text && clicks > 1 && from < to { text_of(s.beside(i, m.id), from, to, false, text) } else { .None } }
+    let point = if mods.opt && on_link { message.Point.Text } else { point }
+    s.held = .Some(Held { id, point, x, y, row_y: low + s.rows[i].lead.height(), from, to, unit, is_text, before, has_cmd: mods.cmd, button: move button })
+}
+/// No words that can be selected.
+fn is_below(at: message.Point) -> bool { match at { .Key(_) | .Check | .CheckHint | .CheckMark(_) | .Talk | .Choice(_) | .Ballot | .WhyMark(_) | .Card | .CardAdd => true, _ => false } }
+/// `allowTextSelectionByHandler`: from everything else a pull selects nothing (`PrepareDrag`). The picture of a sender stands where
+/// whole messages are selected, so here it does not stop that.
+fn selects_from(at: message.Point) -> bool { match at { .Away | .Face | .Bubble | .Text | .Time | .Views | .Fold(_) => true, _ => false } }
+/// The button of a bot that is held, as long as letting go would press it (`ClickHandler::showAsPressed`).
+fn State.held_key(s: State, d: data.Store, id: i64) -> Option<u32> {
+    let h = s.held.clone()?
+    let .Key(k) = h.point else { return .None }
+    if h.id != id || h.has_moved || !h.before.is_empty() { return .None }
+    let (point, i, _) = s.under(d, s.last.x, s.last.y)?
+    if point == h.point && s.rows[i].id == id { .Some(k) } else { .None }
+}
+/// The press is on nothing that does something by itself, and no message is selected.
+fn State.is_free(s: State) -> bool { match s.held { .Some(h) => h.before.is_empty() && match h.point { .Away | .Bubble | .Time | .Views => true, _ => false }, .None => false } }
+/// A double click on a message, or beside it. There are no words there to select, and letting go does no more.
+fn State.twice(mut s: State, d: data.Store, clicks: u32, mut out: app.Out) {
+    let .Some(h) = move std.mem.replace(mut s.held, .None) else { return }
+    s.picked = .None
+    if clicks % 2 == 0 { out.effects.push(.Say(.Actions(out.at, .Twice { peer: s.from(d, h.id), id: real(h.id), is_listed: s.shows.is_list() }))) }
+}
+fn text_of(id: i64, from: u64, to: u64, is_back: bool, text: str) -> Picked { .Text { id, from, to, is_back, words: text[from..to].clone() } }
+
+/// `mouseActionStart`, `prepareDrag`: the selected messages, or the one that is held by its time, its picture or its file.
+fn State.lift(mut s: State, d: data.Store) {
+    let .Some(h) = s.held.clone() else { return }
+    let .Some(i) = s.row(h.id) else { return }
+    if h.point == .Away { return }
+    let load: Vec<i64> = if !h.before.is_empty() { if h.before.contains(s.part(d, i, h.point) ?? h.id) { h.before.clone() } else { [] } } else { match h.point {
+        .Time | .Views => d.album(s.peer, h.id),
+        .Photo(k) => match s.placed(i) { .Some(p) => [s.beside(i, p.pieces[k.to_u64()].id)], .None => [] },
+        .File => [h.id],
+        _ => [],
+    } }
+    if load.is_empty() || s.has_secret(d, load) || !load.all({ id => d.can_forward(s.from(d, id), real(id)) }) { return }
+    s.held = .Some(Held { load, ..h })
+}
+
+/// The pointer has moved, or the list below it.
+fn State.pull(mut s: State, d: data.Store) {
+    let .Some(h) = s.held.clone() else { return }
+    if !h.load.is_empty() { return }
+    let (x, y) = (s.last.x, s.last.y)
+    if !h.has_moved {
+        let is_near = if !h.is_text || (h.point != .Text && h.point != .Bubble) { std.f32.abs(x - h.x) + std.f32.abs(y - h.y) < SLIP } else { (x - h.x) * (x - h.x) + (y - h.y) * (y - h.y) < START * START }
+        if is_near { return }
+        s.held = .Some(Held { has_moved: true, ..h.clone() })
+    }
+    if h.before.is_empty() && !selects_from(h.point) { return }
+    let .Some((i, top)) = s.row_at(y) else { return }
+    let id = s.rows[i].id
+    if id == h.id && h.is_text {
+        let (.Some(m), .Some(p)) = (s.said(d, i), s.placed(i)) else { return }
+        let text = p.words(m).text.clone()
+        if h.to > text.len() { return }
+        let (a, b) = parts.text.around(text, p.hit(x, y - top - s.rows[i].lead.height()).at, h.unit)
+        let (from, to) = (std.num.min(a, h.from), std.num.max(b, h.to))
+        s.picked = if from < to { text_of(s.beside(i, m.id), from, to, a < h.from, text) } else { .None }
+        return
+    }
+    if !s.can_pick(d) { return }
+    let .Some(start) = s.home(h.id) else { return }
+    let down = i > start || (i == start && y >= h.y)
+    let ids = h.before.clone()
+    let adds = !ids.contains(h.id)
+    // From the message where it began, so that the ones beyond the limit are the last.
+    for n in 0..=(if down { i - start } else { start - i }) {
+        let k = if down { start + n } else { start - n }
+        // The first and the last message count once the pointer has gone some way into them.
+        if k == start && k != i { if if down { h.row_y >= s.rows[k].h - START } else { h.row_y < START } { continue } }
+        if k == i && k != start { if if down { y - top < START } else { y - top >= s.rows[k].h - START } { continue } }
+        s.pick(d, mut ids, k, adds)
+    }
+    s.picked = rows_of(ids)
+}
+
+fn rows_of(move ids: Vec<i64>) -> Picked { if ids.is_empty() { .None } else { .Rows(move ids) } }
+
+/// `changeSelectionAsGroup`: an album goes as a whole.
+fn State.pick(s: State, d: data.Store, mut ids: Vec<i64>, i: u64, adds: bool) {
+    let .Some(m) = d.message(s.peer, s.rows[i].id) else { return }
+    // `listIsItemGoodForSelection`
+    if m.is_service() || (data.is_plan(m.id) && m.is_local()) { return }
+    // Requests name one chat, so messages of both groups are not selected together.
+    if adds && !ids.is_empty() && data.is_old(ids[0]) != data.is_old(s.rows[i].id) { return }
+    let part = [x for x in d.album(s.peer, s.rows[i].id) if s.row(x).is_some()]
+    let more = [x for x in part if !ids.contains(x)]
+    if !adds { ids.retain({ x => !part.contains(x) }) } else if ids.len() + more.len() <= MOST { for x in more { ids.push(x) } }
+}
+
+/// `hasSelectRestriction`: without a copy there is only deleting to select messages for.
+fn State.can_pick(s: State, d: data.Store) -> bool {
+    let a = d.about(s.peer)
+    !a.has_no_forwards || a.can_delete
+}
+
+/// How far the list goes on now: `ScrollArea` with `kMaxScrollEdge`.
+fn State.edge(s: State) -> f32 {
+    let .Some(h) = s.held else { return 0.0 }
+    if !h.has_moved { return 0.0 }
+    let y = s.last.y
+    if y < 0.0 { return std.num.max(y * 3.0 / 20.0 - 1.0, -37.0) }
+    if y > s.size.h { return std.num.min((y - s.size.h) * 3.0 / 20.0 + 1.0, 37.0) }
+    0.0
+}
+
+/// `there`: the place in the window, for what opens a menu.
+fn State.release(mut s: State, d: data.Store, pack: lng.Pack, there: Spot, mut out: app.Out) {
+    let .Some(h) = move std.mem.replace(mut s.held, .None) else { return }
+    if h.has_moved { return }
+    let (x, y) = (s.last.x, s.last.y)
+    let .Some((point, i, low)) = s.under(d, x, y) else { return }
+    let id = s.rows[i].id
+    if id != h.id { return }
+    let same = point == h.point
+    let says = match s.said(d, i) { .Some(m) => s.beside(i, m.id), .None => id }
+    let is_beside = point == .File && (match s.placed(i) { .Some(p) => p.is_file() && !p.on_button(x, low), .None => false })
+    if same && h.before.is_empty() && !is_beside && s.going_at(d, i, point) is .Some(up) { return out.effects.push(.Say(.Actions(out.at, .Stop { peer: s.peer, id: up }))) }
+    // A link opens also while messages are selected.
+    if same { match point {
+        .Mark(k) => return s.click(d, pack, i, k, h.has_cmd, there, mut out),
+        .PageMark(k) => {
+            let url = match s.placed(i) { .Some(p) => match p.page_mark(k) { .Some(x) => x.data.clone(), .None => return }, .None => return }
+            s.clicked = id
+            return out.open(links.Click { url: move url, from: .Message { peer: s.from(d, id), id: real(id) }, has_cmd: h.has_cmd })
+        },
+        .CheckMark(_) | .WhyMark(_) => {
+            let .Some(p) = s.placed(i) else { return }
+            let found: Option<(str, bool)> = match point { .CheckMark(k) => p.check_link(k), .WhyMark(k) => p.why_link(k), _ => .None }
+            let .Some((url, is_hidden)) = found else { return }
+            s.clicked = id
+            return out.open(links.Click { url, is_hidden, from: .Message { peer: s.from(d, id), id: real(id) }, has_cmd: h.has_cmd })
+        },
+        // `AboutFactcheckClickHandler`, `kFactcheckAboutDuration`
+        .CheckHint => if s.placed(i) is .Some(p) { return out.note_with(app.Note { text: p.check_about(pack), ms: 5000 }) },
+        .Check => if h.before.is_empty() {
+            s.rows[i].h = 0.0
+            return s.reveal(id) { mut o => o.how.has_check = !o.how.has_check }
+        },
+        .Key(_) => if h.before.is_empty() { return if h.button is .Some(b) { out.effects.push(.Say(.Actions(out.at, .Press { peer: s.from(d, id), id: real(id), button: b.clone() }))) } },
+        .Choice(k) => if h.before.is_empty() { return s.vote(d, pack, i, k, mut out) },
+        .Ballot => if h.before.is_empty() { return s.end_vote(d, i, mut out) },
+        .Card => if h.before.is_empty() { return s.open_card(d, pack, i, there, mut out) },
+        .CardAdd => if h.before.is_empty() { return s.add_person(d, i, mut out) },
+        .Talk => if h.before.is_empty() { return data.Store.open_comments(s.from(d, id), real(id), mut out) },
+        .Page => if h.before.is_empty() { return s.open_page(d, i, h.has_cmd, mut out) },
+        .Film => if h.before.is_empty() { if d.message(s.peer, id) is .Some(m) { return transfer.press(s.from(d, id), m, mut out) } },
+        .Share => return out.effects.push(.Say(.Share(out.at, .Pressed { from: s.from(d, id), id: real(id), has_cmd: h.has_cmd }))),
+        .Corner(k) => {
+            if s.corner_at(d, i) is .Some(r) { s.corner.click(d, s.from(d, id), real(id), k, r, y - low, mut out) }
+            return s.corner = reactions.Corner {}
+        },
+        .Name | .Face => if d.message(s.peer, id) is .Some(m) { return match message.speaker_id(m) { .Some(who) => page(who, mut out), .None => out.note(lng.forwarded_imported.now(pack)) } },
+        .Badge => if d.message(s.peer, id) is .Some(m) { return out.effects.push(.Say(.Actions(out.at, .Badge { peer: s.from(d, id), id: m.id }))) },
+        .Original => return s.go_to(d, pack, i, s.leads(d, i), mut out),
+        .Source => return s.go_to(d, pack, i, match d.message(s.peer, id) { .Some(m) => message.origin(d, m), .None => .None }, mut out),
+        .Answer => return s.follow(d, pack, i, mut out),
+        // `elementStartInteraction` is still to come: the other side would see it, too.
+        .Text => if h.before.is_empty() && s.placed(i) is .Some(p) && p.alone.is_some() { return out.effects.push(.MoveAgain { account: out.at.account, message: (s.from(d, says), real(says)) }) },
+        .Spoiler => if h.before.is_empty() { return s.reveal(says) { mut o => o.how.has_spoilers = true } },
+        .Photo(k) => if h.before.is_empty() { if s.placed(i) is .Some(p) { if d.message(s.peer, s.beside(i, p.pieces[k.to_u64()].id)) is .Some(m) {
+            // `createSpoilerLink`. There each picture of an album is uncovered alone.
+            if m.is_hidden() && !m.is_fleeting() && !s.uncovers(id) { return s.reveal(id) { mut o => o.how.has_pictures = true } }
+            return transfer.press(s.from(d, id), m, mut out)
+        } } },
+        .File => if h.before.is_empty() { if pack_at(d, s.peer, id) is .Some(x) { return out.effects.push(.Say(.Packs(out.at, .Opened(.InputStickerSetID(x))))) } else if d.message(s.peer, id) is .Some(m) && s.placed(i) is .Some(p) { return if !player.press(if data.is_old(id) { data.Room.whole(s.from(d, id)) } else { s.room() }, m, p.on_corner(x, low), mut out) { transfer.press_paper(s.from(d, id), m, p.on_button(x, low), mut out) } } },
+        .Reaction(k) => if h.before.is_empty() {
+            if d.message(s.peer, id) is .Some(m) && s.placed(i) is .Some(p) { reactions.click(d, pack, s.from(d, id), m, p.reactions.chips[k.to_u64()], mut out) }
+            return
+        },
+        .Fold(k) => if h.before.is_empty() {
+            s.rows[i].h = 0.0
+            return s.reveal(says) { mut o => if o.how.quotes.contains(k) { o.how.quotes.retain({ q => q != k }) } else { o.how.quotes.push(k) } }
+        },
+        .Code(k) => if h.before.is_empty() { if s.picked is .None { return s.copy_code(d, pack, i, k, mut out) } },
+        _ => {},
+    } }
+    if h.before.is_empty() && !(same && (point == .Time || point == .Views)) { return }
+    let ids = h.before.clone()
+    // A click on a part of an album takes only this one.
+    if s.part(d, i, point) is .Some(part) {
+        if !ids.is_empty() && data.is_old(ids[0]) != data.is_old(part) { return }
+        if ids.contains(part) { ids.retain({ x => x != part }) } else if s.can_pick(d) && ids.len() < MOST { ids.push(part) }
+        s.picked = rows_of(ids)
+        return
+    }
+    // `isSelectedAsGroup`: an album is selected when all of it is.
+    let adds = d.album(s.peer, id).any({ x => !ids.contains(x) })
+    if adds && !s.can_pick(d) { return }
+    // A click on a note of the service ends it.
+    if d.message(s.peer, id) is .Some(m) { if m.is_service() { ids.clear() } }
+    s.pick(d, mut ids, i, adds)
+    s.picked = rows_of(ids)
+}
+
+/// A link, or somebody's name.
+fn State.click(mut s: State, d: data.Store, pack: lng.Pack, i: u64, k: u32, has_cmd: bool, there: Spot, mut out: app.Out) {
+    let (.Some(m), .Some(p)) = (s.said(d, i), s.placed(i)) else { return }
+    let t: view parts.text.Rich = p.words(m)
+    let x: view parts.text.Mark = t.marks[k.to_u64()]
+    let text = t.text[x.from..x.to].clone()
+    // `OpenMediaTimestamp`
+    if message.time_of(t, k) is .Some(to) { return transfer.press(s.from(d, s.beside(i, m.id)), m, mut out, .Some(to)) }
+    let (url, is_hidden) = match x.kind {
+        .MentionName { user } => {
+            let peer = data.PeerId.user(user)
+            // A note of the service leads where a name does. In a text the server may name somebody of whom we know nothing else.
+            if m.is_service() { profile.visit(d, pack, s.from(d, s.rows[i].id), peer, mut out) } else if d.knows(peer) { page(peer, mut out) }
+            return
+        },
+        .Hashtag | .Cashtag => return out.effects.push(.Say(.Chat(out.at, .Seek { tag: move text }))),
+        .Phone | .Card | .Date { .. } => {
+            if thing_of(x.kind, text) is .Some(what) { out.effects.push(.Say(.Actions(out.at, .Thing { peer: s.from(d, s.rows[i].id), id: m.id, what, x: there.x, y: there.y }))) }
+            return
+        },
+        // `BotCommandClickHandler`
+        .Command => return out.effects.push(.Say(.Compose(out.at, .Command { text: move text, by: author_of(m) }))),
+        // `TonAddressClickHandler`: the wallet is still to come.
+        .Ton => return links.refuse(pack, mut out),
+        .Mention => ("tg://resolve?domain=${text[1..]}", false),
+        .Link => (x.data.clone(), x.data != text),
+        _ => (text.clone(), false),
+    }
+    let is_mention = x.kind == .Mention
+    s.clicked = s.beside(i, m.id)
+    out.open(links.Click { url, is_hidden, from: .Message { peer: s.from(d, s.clicked), id: m.id }, has_cmd, is_mention })
+}
+
+/// `HistoryItem::fromOriginal`
+fn author_of(m: data.Message) -> data.PeerId { match m.fwd() { .Some(f) => match f.from_id { .Some(id) => data.PeerId.of(id), .None => m.from }, .None => m.from } }
+
+/// The address stands in the words.
+fn shows_url(m: data.Message, url: str) -> bool { m.text.marks.any({ x => x.kind == .Url && data.bare_url(m.text.text[x.from..x.to].clone()) == data.bare_url(url) }) }
+/// `previewOfHiddenUrl`: a person who does not see the address in the text is asked first.
+fn State.open_page(mut s: State, d: data.Store, i: u64, has_cmd: bool, mut out: app.Out) {
+    let .Some(m) = d.message(s.peer, s.rows[i].id) else { return }
+    let .Some(w) = m.sheet() else { return }
+    let url = w.url.shown()
+    if url.is_empty() { return }
+    let is_seen = shows_url(m, url)
+    s.clicked = s.rows[i].id
+    out.open(links.Click { url, is_hidden: !is_seen, from: .Message { peer: s.from(d, s.clicked), id: m.id }, has_cmd })
+}
+
+fn page(peer: data.PeerId, mut out: app.Out) { out.effects.push(.Profile { at: out.at, room: data.Room.whole(peer) }) }
+
+/// To the message that this one answers.
+fn State.follow(mut s: State, d: data.Store, pack: lng.Pack, i: u64, mut out: app.Out) {
+    let (.Some(m), .Some(p)) = (d.message(s.peer, s.rows[i].id), s.placed(i)) else { return }
+    if p.has_more() {
+        s.rows[i].h = 0.0
+        return s.reveal(s.rows[i].id) { mut o => o.how.has_answer = true }
+    }
+    s.go_to(d, pack, i, message.way(d, s.from(d, s.rows[i].id), m), mut out)
+}
+fn State.go_to(mut s: State, d: data.Store, pack: lng.Pack, i: u64, to: Option<message.Way>, mut out: app.Out) {
+    let .Some(to) = to else { return }
+    match to {
+        .Message { peer, id, quote, quote_at } => {
+            s.clicked = if d.row_in(s.peer, peer, id).is_some() { s.rows[i].id } else { 0 }
+            out.effects.push(.Show { at: out.at, peer, spot: app.Spot { message: id, part: d.part_for(s.room(), peer, id), quote: quote.clone(), quote_at }, way: .Jump })
+        },
+        .Page(peer) => page(peer, mut out),
+        .Visit(peer) => profile.visit(d, pack, s.from(d, s.rows[i].id), peer, mut out),
+        .Closed(why) => out.note(why.now(pack)),
+    }
+}
+
+fn State.copy_code(s: State, d: data.Store, pack: lng.Pack, i: u64, k: u32, mut out: app.Out) {
+    let (.Some(m), .Some(p)) = (s.said(d, i), s.placed(i)) else { return }
+    if s.refuses(d, pack, [s.rows[i].id], mut out) { return }
+    let t: view parts.text.Rich = p.words(m)
+    let x: view parts.text.Mark = t.marks[k.to_u64()]
+    out.effects.push(.Copy { at: out.at, what: mac.Copied { text: t.text[x.from..x.to].clone() } })
+    out.note(if x.kind == .Pre { lng.code_copied.now(pack) } else { lng.text_copied.now(pack) })
+}
+
+/// `copySelectedText`
+fn State.take_copy(s: State, d: data.Store, pack: lng.Pack, mut out: app.Out) {
+    let ids: Vec<i64> = match s.picked { .None => [], .Text { id, .. } => [id], .Rows(ids) => ids.clone() }
+    s.copy_out(d, pack, ids, s.selected(d, pack, out.date), mut out)
+}
+/// Whole messages, whether they are selected or not.
+fn State.copy_rows(s: State, d: data.Store, pack: lng.Pack, ids: Vec<i64>, mut out: app.Out) { s.copy_out(d, pack, ids, s.words_of(d, pack, ids), mut out) }
+fn State.copy_out(s: State, d: data.Store, pack: lng.Pack, ids: Vec<i64>, t: parts.text.Rich, mut out: app.Out) {
+    if s.refuses(d, pack, ids, mut out) { return }
+    if t.text.is_empty() { return }
+    let what = parts.text.copied(t, d.me.raw.to_i64(), { id => d.hash_of(data.PeerId.user(id)) })
+    out.effects.push(.Copy { at: out.at, what })
+}
+fn State.selected(s: State, d: data.Store, pack: lng.Pack, now: i32) -> parts.text.Rich {
+    match s.picked {
+        .None => parts.text.Rich {},
+        .Text { id, from, to, .. } => {
+            let .Some(m) = d.message(s.peer, id) else { return parts.text.Rich {} }
+            // Far from the window a note is not laid out, but its words are there.
+            if m.is_service() { message.service_here(d, pack, s.from(d, id), m, now).slice(from, to) } else { m.text.slice(from, to) }
+        },
+        .Rows(ids) => s.words_of(d, pack, ids),
+    }
+}
+fn State.words_of(s: State, d: data.Store, pack: lng.Pack, ids: Vec<i64>) -> parts.text.Rich {
+    let sorted = ids.clone()
+    sorted.sort()
+    if sorted.is_empty() { parts.text.Rich {} } else { copied(d, pack, s.from(d, sorted[0]), [real(x) for x in sorted]) }
+}
+
+/// `showCopyRestriction`
+fn State.refuses(s: State, d: data.Store, pack: lng.Pack, ids: Vec<i64>, mut out: app.Out) -> bool {
+    if !s.has_secret(d, ids) { return false }
+    out.note(match d.about(s.peer).kind { .Channel => lng.error_nocopy_channel, .Person | .Bot => lng.error_nocopy_user, _ => lng.error_nocopy_group }.now(pack))
+    true
+}
+/// `hasCopyRestriction`: something here must not leave the chat.
+fn State.has_secret(s: State, d: data.Store, ids: Vec<i64>) -> bool {
+    if d.about(s.peer).has_no_forwards { return true }
+    for id in ids { if d.about(s.from(d, id)).has_no_forwards { return true } }
+    for id in ids { if d.message(s.peer, id) is .Some(m) { if m.is_no_forwards() { return true } } }
+    false
+}
+
+/// `KeyboardTextSelection::extend`
+fn State.extend(mut s: State, d: data.Store, right: bool, unit: ui.CaretUnit) {
+    let .Text { id, from, to, is_back, .. } = s.picked else { return }
+    let .Some(i) = s.home(id) else { return }
+    let (.Some(m), .Some(p)) = (d.message(s.peer, id), s.placed(i)) else { return }
+    let text = p.words(m).text.clone()
+    let still = if is_back { to } else { from }
+    let moved = ui.edit_step(text, 0, text.len(), if is_back { from } else { to }, right, unit)
+    s.picked = text_of(id, std.num.min(still, moved), std.num.max(still, moved), moved < still, text)
+}
+
+fn State.shows_spoilers(s: State, id: i64) -> bool { match s.opened.find_index({ o => o.id == id }) { .Some(k) => s.opened[k].how.has_spoilers, .None => false } }
+/// The photos and videos of this row are shown, also those under a spoiler.
+fn State.uncovers(s: State, id: i64) -> bool { match s.opened.find_index({ o => o.id == id }) { .Some(k) => s.opened[k].how.has_pictures, .None => false } }
+fn State.reveal(mut s: State, id: i64, change: |mut Opened| -> ()) {
+    let k = s.opened.find_index({ o => o.id == id }) ?? s.opened.len()
+    if k == s.opened.len() { s.opened.push(Opened { id }) }
+    change(mut s.opened[k])
+}
+
+fn renumbered(ids: Vec<i64>, was: i64, id: i64) -> Vec<i64> { [if x == was { id } else { x } for x in ids] }
+
+/// The server has given one of ours its number. Whatever a person has done with it goes on.
+fn State.renumber(mut s: State, was: i64, id: i64) {
+    if s.at is .Some((at, within)) && at == was { s.at = .Some((id, within)) }
+    if s.marked == was { s.marked = id }
+    if s.clicked == was { s.clicked = id }
+    if s.hint.id == was { s.hint.id = id }
+    if s.corner.id == was { s.corner.id = id }
+    if s.keys.id == was { s.keys.id = id }
+    if s.keys.origin == was { s.keys.origin = id }
+    s.returns = renumbered(s.returns, was, id)
+    for k in 0..s.ads.all.len() { if s.ads.all[k].after == was { s.ads.all[k].after = id } }
+    for k in 0..s.opened.len() { if s.opened[k].id == was { s.opened[k].id = id } }
+    if s.held.clone() is .Some(h) { s.held = .Some(Held { id: if h.id == was { id } else { h.id }, before: renumbered(h.before, was, id), load: renumbered(h.load, was, id), ..h.clone() }) }
+    match s.picked.clone() {
+        .None => {},
+        .Rows(ids) => s.picked = .Rows(renumbered(ids, was, id)),
+        .Text { id: at, from, to, is_back, words } => if at == was { s.picked = .Text { id, from, to, is_back, words } },
+    }
+}
+
+/// A message changed or is gone.
+fn State.forget(mut s: State, d: data.Store, id: i64) {
+    // Another reaction may lie under the button now.
+    if s.held is .Some(h) && h.id == id && h.point is .Reaction(_) { s.held = .None }
+    let is_gone = !d.shows(s.peer, id)
+    if s.marked == id { s.lit = .None }
+    for i in 0..s.opened.len() { if s.opened[i].id == id { s.opened[i].how.quotes = [] } }
+    if is_gone {
+        s.opened.retain({ o => o.id != id })
+        if s.held.clone() is .Some(h) { s.held = if h.id == id { .None } else { .Some(Held { before: [x for x in h.before if x != id], ..h.clone() }) } }
+    }
+    match s.picked {
+        .None => {},
+        .Rows(ids) => if is_gone { s.picked = rows_of([x for x in ids if x != id]) },
+        .Text { id: at, from, to, words, .. } => if at == id {
+            let same = match d.message(s.peer, id) { .Some(m) => to <= m.text.text.len() && m.text.text.is_char_boundary(from) && m.text.text.is_char_boundary(to) && m.text.text[from..to] == words, .None => false }
+            if !same { s.picked = .None }
+        },
+    }
+}

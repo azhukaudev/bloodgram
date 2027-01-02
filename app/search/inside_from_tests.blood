@@ -1,0 +1,243 @@
+namespace search
+
+const CLUB: data.PeerId = data.PeerId.channel(77)
+fn member(id: i64, name: str) -> tl.User { .User(tl.d.User { id, access_hash: .Some(id * 7), first_name: .Some(tl.Str.of(name)), last_name: .Some(tl.Str.of("Lee")) }) }
+fn in_club(id: i32, from: i64) -> tl.Message { .Message(tl.d.Message { id, from_id: .Some(app.fake.peer(from)), peer_id: .PeerChannel(tl.d.PeerChannel { channel_id: 77 }), date: 1_700_000_000 + id, message: tl.Str.of("Message $id about an apple") }) }
+/// A large group is open, and the search in it.
+fn in_group(shows: bool = true) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(2)
+    d.s.accounts[0].data.add_people([member(11, "Ann"), member(12, "Ben"), member(13, "Wolfeschlegelsteinhausenbergerdorff")], [app.fake.group(77, "Club")])
+    d.say(.Chatlist(at(), .Chosen(CLUB)))
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    assert d.answer { _q: tl.rpc.channels.GetFullChannel => tl.messages.ChatFull { chats: [], users: [], full_chat: .ChannelFull(tl.d.ChannelFull {
+        flags: if shows { tl.d.ChannelFull.CAN_VIEW_PARTICIPANTS } else { tl.d.ChannelFull.PARTICIPANTS_HIDDEN }, id: 77, about: tl.Str.of(""), read_inbox_max_id: 0, read_outbox_max_id: 0, unread_count: 0, chat_photo: .PhotoEmpty(tl.d.PhotoEmpty { id: 0 }), notify_settings: tl.PeerNotifySettings {}, bot_info: [], pts: 1 }) } }
+    // One that hides its members has not heard of its admins yet.
+    if shows { assert d.no_admins() }
+    let all: Vec<tl.Message> = [in_club(100 - i, 11 + (i % 3).to_i64()) for i in 0i32..60]
+    let _ = d.answer { _q: tl.rpc.messages.GetHistory => tl.messages.Messages.ChannelMessages(tl.d.messages.ChannelMessages { pts: 1, count: 60, messages: all.clone(), topics: [], chats: [], users: [] }) }
+    say(mut d, .Open { room: data.Room.whole(CLUB) })
+    d
+}
+fn people(ids: Vec<i64>) -> tl.channels.ChannelParticipants {
+    .ChannelParticipants(tl.d.channels.ChannelParticipants { count: 9, chats: [], users: [member(x, "Ann$x") for x in ids if x > 13], participants: [.ChannelParticipant(tl.d.ChannelParticipant { user_id: id, date: 1 }) for id in ids] })
+}
+/// All members of the group: a small page, and an empty one behind it.
+fn tell_recent(mut d: app.Drive) -> bool needs { parts.text.Shaper } { page_of(mut d, 0, 16, [11, 12, 13]) && page_of(mut d, 3, 200, []) }
+fn page_of(mut d: app.Drive, offset: i32, limit: i32, ids: Vec<i64>) -> bool needs { parts.text.Shaper } { d.answer { q: tl.rpc.channels.GetParticipants =>
+    assert q.filter is .ChannelParticipantsRecent && q.offset == offset && q.limit == limit
+    people(ids)
+} }
+/// The request for messages: whose, which words and from where on.
+fn wants_of(d: app.Drive) -> str {
+    let .Some((_, q)) = d.asked<tl.rpc.messages.Search>() else { return "nothing" }
+    let who = match q.from_id.get() { .Some(.InputPeerUser(x)) => "user${x.user_id}", .Some(.InputPeerChannel(x)) => "channel${x.channel_id}", .Some(.InputPeerSelf) => "me", .Some(_) => "?", .None => "all" }
+    assert q.saved_peer_id.get() is .None && q.limit == 50
+    "$who '${q.q.shown()}' ${q.offset_id}"
+}
+fn give_club(mut d: app.Drive, ids: Vec<i32>) -> bool needs { parts.text.Shaper } {
+    d.answer { _q: tl.rpc.messages.Search => tl.messages.Messages.ChannelMessages(tl.d.messages.ChannelMessages { pts: 1, count: ids.len().to_i32(), messages: [in_club(id, 12) for id in ids], topics: [], chats: [], users: [] }) }
+}
+fn pick(mut d: app.Drive, peer: data.PeerId) needs { parts.text.Shaper } { d.say(.Choose(at(), .Pressed(.Chat(peer)))) }
+fn seek_name(mut d: app.Drive, text: str) needs { parts.text.Shaper } {
+    d.say(.Choose(at(), .Typed { text: text.clone() }))
+    assert d.asked<tl.rpc.channels.GetParticipants>() is .None && d.asked<tl.rpc.contacts.Search>() is .None
+    d.wait(900)
+}
+/// The next page of the members with this name.
+fn wants_members(d: app.Drive) -> str {
+    let .Some((_, q)) = d.asked<tl.rpc.channels.GetParticipants>() else { return "nothing" }
+    assert q.limit == 200 && q.hash == 0 && q.channel is .InputChannel(c) && c.channel_id == 77
+    if q.filter is .ChannelParticipantsSearch(f) { "${f.q.shown()} ${q.offset}" } else { "recent" }
+}
+fn head() -> ui.Id { app.root().child("chat").child("head") }
+
+test "the messages of one person" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = in_group()
+    defer d.close()
+    d.save(.Main, "from_button")
+    assert d.press(.Main, head().child("people")) && tell_recent(mut d)
+    std.test.assert_eq("members", choose.rows(d), "Club|Ann Lee|Ben Lee|Wolfeschlegelsteinhausenbergerdorff Lee")
+    d.save(.Main, "from_list")
+    pick(mut d, data.PeerId.user(12))
+    assert !choose.is_open(d) && wants_of(d) == "nothing"
+    d.wait(DELAY)
+    // No word is needed.
+    std.test.assert_eq("Ben", wants_of(d), "user12 '' 0")
+    assert give_club(mut d, [99, 96, 93]) && shows(d) == "1 of 3, 99"
+    d.save(.Main, "from")
+    d.light()
+    d.save(.Main, "from_light")
+    // The field has the keyboard.
+    d.typed(.Main, "a")
+    d.wait(DELAY)
+    std.test.assert_eq("a word more", wants_of(d), "user12 'a' 0")
+    assert give_club(mut d, [96]) && shows(d) == "1 of 1, 96"
+    // What is known is shown at once.
+    d.key(.Main, 127)
+    assert wants_of(d) == "nothing" && shows(d) == "1 of 3, 99"
+    // Backspace takes the person, and then the search.
+    d.key(.Main, 127)
+    assert d.s.search.inside[0].s.from is .None && shows(d) == "1 of ?, 99"
+    d.wait(DELAY)
+    assert wants_of(d) == "nothing"
+    d.key(.Main, 127)
+    assert shows(d) == "no search"
+} }
+
+test "somebody else, and nobody" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = in_group()
+    defer d.close()
+    d.typed(.Main, "an")
+    d.wait(DELAY)
+    assert wants_of(d) == "all 'an' 0" && give_club(mut d, [98, 97])
+    let chip = head().child("from")
+    say(mut d, .From(.Some(data.PeerId.user(13))))
+    d.wait(DELAY)
+    assert wants_of(d) == "user13 'an' 0" && give_club(mut d, [95]) && shows(d) == "1 of 1, 95"
+    d.save(.Main, "from_long")
+    let _ = d.r.with_window(.Main) { mut sh => let _ = sh.post_event(ui.engine.EV_RESIZE, 0, 600 * 16, 480 * 16) }
+    d.save(.Main, "from_narrow")
+    assert d.press(.Main, chip) && choose.is_open(d)
+    pick(mut d, data.PeerId.user(11))
+    d.wait(DELAY)
+    assert wants_of(d) == "user11 'an' 0" && give_club(mut d, []) && shows(d) == "1 of 0, 95"
+    assert d.press(.Main, chip.child("off")) && !choose.is_open(d)
+    assert d.s.search.inside[0].s.from is .None && wants_of(d) == "nothing" && shows(d) == "1 of 2, 98"
+} }
+
+test "typing from: opens the list" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = in_group()
+    defer d.close()
+    d.typed(.Main, "from:")
+    assert choose.is_open(d) && tell_recent(mut d)
+    // Without an answer the words stay, and one goes on typing.
+    d.key(.Main, 27)
+    assert !choose.is_open(d) && d.s.search.inside[0].s.query == "from:"
+    d.typed(.Main, "x")
+    d.key(.Main, 127)
+    assert d.s.search.inside[0].s.query == "from:" && !choose.is_open(d)
+    d.key(.Main, 127)
+    d.typed(.Main, ":")
+    assert choose.is_open(d)
+    // The group itself stands for its admins without a name.
+    pick(mut d, CLUB)
+    assert d.s.search.inside[0].s.query == ""
+    d.wait(DELAY)
+    std.test.assert_eq("the group", wants_of(d), "channel77 '' 0")
+    // Nobody can be chosen in the chat with one person.
+    let other = talking()
+    say_open(mut other)
+    seek(mut other, "from:")
+    assert !choose.is_open(other) && wants(other) == "from: from 0"
+} }
+
+test "a name is looked for in the group, then everywhere" { provide { parts.text.Shaper.Fixed } {
+    let d = in_group()
+    say(mut d, .People)
+    assert tell_recent(mut d)
+    seek_name(mut d, "ann")
+    std.test.assert_eq("first page", wants_members(d), "ann 0")
+    assert choose.rows(d) == "Ann Lee" && d.asked<tl.rpc.contacts.Search>() is .None
+    let many: Vec<i64> = [1000 + i for i in 0i64..200]
+    assert d.answer { _q: tl.rpc.channels.GetParticipants => people(many) }
+    // The next page waits until somebody comes near the end.
+    assert wants_members(d) == "nothing" && d.s.choose.boxes[0].s.rows.len() == 201
+    d.say(.Choose(at(), .Scrolled { by: 8000.0 }))
+    std.test.assert_eq("second page", wants_members(d), "ann 200")
+    assert d.answer { _q: tl.rpc.channels.GetParticipants => people([11, 2000]) }
+    d.say(.Choose(at(), .Scrolled { by: 9000.0 }))
+    // That was all of them.
+    assert wants_members(d) == "nothing" && d.s.choose.boxes[0].s.rows.len() == 202
+    assert d.answer { q: tl.rpc.contacts.Search =>
+        assert q.q.shown() == "ann" && q.limit == 5
+        tl.contacts.Found { my_results: [], results: [app.fake.peer(3000), .PeerChannel(tl.d.PeerChannel { channel_id: 78 })], chats: [app.fake.group(78, "Anns")], users: [member(3000, "Annabel")] }
+    }
+    assert d.s.choose.boxes[0].s.rows.len() == 203 && d.s.choose.boxes[0].s.rows[202] == choose.Item.Chat(data.PeerId.user(3000))
+    // It comes to rest.
+    d.s.out.effects = []
+    d.say(.Choose(at(), .Scrolled { by: 10.0 }))
+    assert d.s.out.effects.is_empty()
+} }
+
+test "an error does not ask for ever" { provide { parts.text.Shaper.Fixed } {
+    let d = in_group()
+    say(mut d, .People)
+    assert tell_recent(mut d)
+    seek_name(mut d, "person")
+    assert d.refuse<tl.rpc.channels.GetParticipants>(400, "CHAT_ADMIN_REQUIRED") && wants_members(d) == "nothing"
+    // Chats and contacts with this name.
+    assert choose.rows(d) == "Person 1|Person 2" && d.refuse<tl.rpc.contacts.Search>(400, "QUERY_TOO_SHORT")
+    d.s.out.effects = []
+    d.say(.Choose(at(), .Scrolled { by: 10.0 }))
+    assert d.s.out.effects.is_empty() && choose.rows(d) == "Person 1|Person 2"
+} }
+
+test "a small group knows its members" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    d.s.accounts[0].data.add_people([member(11, "Ann"), member(12, "Ben")], [.Chat(tl.d.Chat { id: 79, title: tl.Str.of("Family"), photo: .ChatPhotoEmpty, participants_count: 2, date: 1, version: 1 })])
+    let family = data.PeerId { raw: 1 << 48 | 79 }
+    d.say(.Chatlist(at(), .Chosen(family)))
+    say(mut d, .Open { room: data.Room.whole(family) })
+    say(mut d, .People)
+    let all = [tl.ChatParticipant.ChatParticipant(tl.d.ChatParticipant { user_id: i, inviter_id: 1, date: 1 }) for i in [11i64, 12]]
+    assert d.answer { _q: tl.rpc.messages.GetFullChat => tl.messages.ChatFull { chats: [], users: [], full_chat: .ChatFull(tl.d.ChatFull { id: 79, about: tl.Str.of(""), notify_settings: tl.PeerNotifySettings {}
+        participants: .ChatParticipants(tl.d.ChatParticipants { chat_id: 79, participants: all.clone(), version: 1 }) }) } }
+    assert choose.rows(d) == "Ann Lee|Ben Lee"
+    seek_name(mut d, "be")
+    assert choose.rows(d) == "Ben Lee" && d.asked<tl.rpc.channels.GetParticipants>() is .None && d.asked<tl.rpc.contacts.Search>() is .Some(_)
+    pick(mut d, data.PeerId.user(12))
+    d.wait(DELAY)
+    assert wants_of(d) == "user12 '' 0"
+} }
+
+test "all members come while one goes down the list" { provide { parts.text.Shaper.Fixed } {
+    let d = in_group()
+    say(mut d, .People)
+    // The group itself is there at once.
+    assert choose.rows(d) == "Club"
+    assert page_of(mut d, 0, 16, [100 + i for i in 0i64..16])
+    assert page_of(mut d, 16, 200, [200 + i for i in 0i64..200])
+    assert row_count(d) == 217 && wants_page(d) == "nothing"
+    d.say(.Choose(at(), .Scrolled { by: 9000.0 }))
+    assert wants_page(d) == "216"
+    // An error waits for the person to move.
+    assert d.refuse<tl.rpc.channels.GetParticipants>(400, "CHANNEL_INVALID") && wants_page(d) == "nothing"
+    d.say(.Choose(at(), .Scrolled { by: -60.0 }))
+    assert wants_page(d) == "216"
+    // Somebody whom the list has already, and one more.
+    assert page_of(mut d, 216, 200, [200, 500]) && row_count(d) == 218
+    d.say(.Choose(at(), .Scrolled { by: 9000.0 }))
+    assert page_of(mut d, 218, 200, []) && row_count(d) == 218
+    d.s.out.effects = []
+    d.say(.Choose(at(), .Scrolled { by: -10.0 }))
+    d.say(.Choose(at(), .Scrolled { by: 10.0 }))
+    assert d.s.out.effects.is_empty() && wants_page(d) == "nothing"
+    // Typing looks through all of them.
+    d.say(.Choose(at(), .Typed { text: "ann500" }))
+    std.test.assert_eq("found", choose.rows(d), "Ann500 Lee")
+} }
+fn row_count(d: app.Drive) -> u64 { d.s.choose.boxes[0].s.rows.len() }
+/// Where the next page of all members begins.
+fn wants_page(d: app.Drive) -> str { match d.asked<tl.rpc.channels.GetParticipants>() { .Some((_, q)) => "${q.offset}", .None => "nothing" } }
+
+test "of a group that hides its members the admins are there" { provide { parts.text.Shaper.Fixed } {
+    let d = in_group(false)
+    say(mut d, .People)
+    assert d.answer { q: tl.rpc.channels.GetParticipants =>
+        assert q.filter is .ChannelParticipantsAdmins
+        people([12])
+    }
+    std.test.assert_eq("admins", choose.rows(d), "Club|Ben Lee")
+    d.s.out.effects = []
+    d.say(.Choose(at(), .Scrolled { by: 10.0 }))
+    assert d.s.out.effects.is_empty() && wants_page(d) == "nothing"
+} }
+
+test "the photo of the person is loaded, though the head stands above the lists" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = in_group()
+    defer d.close()
+    d.s.accounts[0].data.add_people([.User(tl.d.User { id: 12, access_hash: .Some(84), first_name: .Some(tl.Str.of("Ben")), photo: tl.Opt.of(.UserProfilePhoto(tl.d.UserProfilePhoto { photo_id: 5, dc_id: 2 })) })], [])
+    say(mut d, .From(.Some(data.PeerId.user(12))))
+    for _ in 0..3 { let _ = d.turn() }
+    assert d.seen[0].1.shown.any({ p => p.side == 20 && p.what is .Face { photo, .. } && photo == 5 })
+} }

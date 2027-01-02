@@ -1,0 +1,179 @@
+/// Videos, GIFs and songs in the box, and what the server hears of them.
+namespace files
+
+const WAVES: str = "app/files/fixtures/waves.mp4"
+const AIR: str = "app/files/fixtures/air.mp4"
+const TUNE: str = "pkg/native/proof/fixtures/media/song.mp3"
+
+/// The first chat, with a film, a GIF, a song and two photos on the disk.
+fn with_films() -> app.Drive needs { ui.WindowHost, parts.text.Shaper, native.image.Sys, native.media.Sys, std.sys.Fs } fails { std.sys.IoError, native.image.Unreadable } {
+    let d = app.Drive.with_chats(3)
+    begun(mut d, [("/a.jpg", colored(900, 1200, 1)?), ("/b.jpg", colored(1200, 800, 2)?), ("/notes.txt", std.bytes.of_str("Some words"))])
+    d.add_film("/waves.mp4", WAVES)?
+    d.add_film("/air.mp4", AIR)?
+    d.add_film("/tune.mp3", TUNE)?
+    d
+}
+fn chosen(mut d: app.Drive, paths: Vec<str>) -> Tray needs { ui.WindowHost, parts.text.Shaper, native.image.Sys, std.test.Asserts } {
+    d.key(.Main, 0x6f, app.CMD)
+    assert d.choose(paths)
+    let _ = d.turn()
+    match box_of(d) { .Some(t) => t, .None => { assert false } }
+}
+
+test "a film and photos are one album, and the server hears what each is" { provide { ui.WindowHost, parts.text.Shaper.Live, native.image.Sys, native.media.Sys, std.sys.SystemEnv, std.sys.SystemFs } {
+    let d = with_films()?
+    defer d.close()
+    let t = chosen(mut d, ["/a.jpg", "/waves.mp4", "/air.mp4", "/b.jpg"])
+    assert [x.kind for x in t.items] == [Kind.Photo, .Film, .Film, .Photo] && t.title(d.s.pack) == "4 files selected"
+    assert t.ticks(d.s.accounts[0].data) == [Tick.Groups, .Files] && t.lines.len() == 1 && t.can_move()
+    d.typed(.Main, "At the sea")
+    shot(mut d, "films-album-dark")
+    d.light()
+    shot(mut d, "films-album-light")
+    // The film goes under a spoiler.
+    asks(mut d, 1)
+    assert listed(d).starts_with("Replace attachment|Hide with Spoiler|[Self-Destruct Timer]|")
+    d.say(.Files(MAIN, .Picked(1)))
+    d.key(.Main, 13)
+    d.make()
+    let all = waiting(d)
+    assert all.len() == 4 && all[0].group() != 0 && all.all({ m => m.group() == all[0].group() })
+    upload_all(mut d)
+    let seen = Vec.new<str>()
+    for n in 0..4i64 { assert d.answer { q: tl.rpc.messages.UploadMedia =>
+        match q.media {
+            .InputMediaUploadedDocument(x) => {
+                seen.push("${x.flags} ${x.mime_type.text} ${tags_of(x.attributes)}")
+                app.fake.document("video/mp4", x.attributes)
+            },
+            _ => {
+                seen.push("photo")
+                app.fake.picture(80 + n, 800, 600)
+            },
+        }
+    } }
+    let (quiet, hidden) = (tl.d.InputMediaUploadedDocument.NOSOUND_VIDEO, tl.d.InputMediaUploadedDocument.SPOILER)
+    assert seen == ["photo", "${quiet | hidden} video/mp4 waves.mp4|video 2 3000 640x360", "$quiet video/mp4 air.mp4|video 10 2000 360x480", "photo"]
+    assert d.asked<tl.rpc.messages.SendMultiMedia>() is .Some((_, q)) && q.multi_media.len() == 4 && q.multi_media[0].message.text == "At the sea"
+        && q.multi_media[1].media is .InputMediaDocument(x) && x.flags == tl.d.InputMediaDocument.SPOILER && q.multi_media[2].media is .InputMediaDocument(y) && y.flags == 0
+} }
+
+test "a short film without sound goes as a GIF, and nothing is loaded for it" { provide { ui.WindowHost, parts.text.Shaper.Live, native.image.Sys, native.media.Sys, std.sys.SystemEnv, std.sys.SystemFs } {
+    let d = with_films()?
+    defer d.close()
+    let t = chosen(mut d, ["/air.mp4"])
+    assert t.items[0].is_gif && t.title(d.s.pack) == "Send a video file" && t.lines[0].cells[0].is_photo
+    shot(mut d, "films-gif-dark")
+    d.key(.Main, 13)
+    d.make()
+    for _ in 0..3 { let _ = d.turn() }
+    shot(mut d, "films-gif-sent-dark")
+    assert waiting(d).len() == 1 && d.asked<tl.rpc.upload.GetFile>() is .None
+    upload_all(mut d)
+    assert d.asked<tl.rpc.messages.SendMedia>() is .Some((_, q)) && q.media is .InputMediaUploadedDocument(x) && x.flags == 0 && x.thumb.get() is .None && tags_of(x.attributes) == "air.mp4|video 2 2000 360x480|gif"
+} }
+
+test "a film goes as a file if the person wants it, and can destroy itself" { provide { ui.WindowHost, parts.text.Shaper.Live, native.image.Sys, native.media.Sys, std.sys.SystemEnv, std.sys.SystemFs } {
+    let d = with_films()?
+    defer d.close()
+    let t = chosen(mut d, ["/waves.mp4"])
+    shot(mut d, "films-one-dark")
+    d.say(.Files(MAIN, .Lasts { item: t.items[0].id, seconds: 10 }))
+    d.key(.Main, 13)
+    d.make()
+    upload_all(mut d)
+    assert d.answer { q: tl.rpc.messages.SendMedia =>
+        assert q.media is .InputMediaUploadedDocument(x) && x.ttl_seconds == .Some(10) && x.flags & tl.d.InputMediaUploadedDocument.FORCE_FILE == 0 && tags_of(x.attributes) == "waves.mp4|video 2 3000 640x360"
+        tl.Updates.UpdatesTooLong
+    }
+    let _ = chosen(mut d, ["/waves.mp4"])
+    d.press(.Main, panel().child("ticks").child("as files"))
+    let _ = d.turn()
+    d.key(.Main, 13)
+    d.make()
+    upload_all(mut d)
+    assert d.asked<tl.rpc.messages.SendMedia>() is .Some((_, q)) && q.media is .InputMediaUploadedDocument(x) && x.flags == tl.d.InputMediaUploadedDocument.FORCE_FILE && x.ttl_seconds is .None && tags_of(x.attributes) == "waves.mp4"
+} }
+
+test "songs stand with their title and their cover, and go together" { provide { ui.WindowHost, parts.text.Shaper.Live, native.image.Sys, native.media.Sys, std.sys.SystemEnv, std.sys.SystemFs } {
+    let d = with_films()?
+    defer d.close()
+    d.add_film("/voice.ogg", "pkg/native/proof/fixtures/media/voice.ogg")?
+    let t = chosen(mut d, ["/tune.mp3", "/voice.ogg", "/waves.mp4", "/notes.txt"])
+    assert [x.kind for x in t.items] == [Kind.Song, .Song, .Film, .File] && t.items[0].title == "Artist – Title Ёж 𝄞" && t.items[1].title.is_empty()
+    assert ranges(t.items, t.way, false) == [(0u64, 2u64, false), (2, 3, true), (3, 4, false)]
+    d.press(.Main, panel().child("ticks").child("as files"))
+    shot(mut d, "films-songs-dark")
+    d.light()
+    shot(mut d, "films-songs-light")
+    let .Some(t) = box_of(d) else { assert false }
+    assert ranges(t.items, t.way, false) == [(0u64, 2u64, false), (2, 4, false)]
+    d.key(.Main, 13)
+    d.make()
+    for _ in 0..3 { let _ = d.turn() }
+    shot(mut d, "films-songs-sent-light")
+    let all = waiting(d)
+    assert all.len() == 4 && all[0].group() == all[1].group() && all[2].group() == all[3].group() && all[0].group() != all[2].group()
+} }
+
+test "a chat that forbids videos, GIFs or music" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys, native.media.Sys, std.sys.SystemFs } {
+    let d = with_films()?
+    defer d.close()
+    let (film, gif, song) = (item_of(d, "/waves.mp4"), item_of(d, "/air.mp4"), item_of(d, "/tune.mp3"))
+    let all: Vec<Item> = [film.clone(), move gif, song.clone()]
+    let cases: Vec<(u32, Vec<bool>)> = [(tl.ChatBannedRights.SEND_VIDEOS, [true, false, false]), (tl.ChatBannedRights.SEND_GIFS, [false, true, false]), (tl.ChatBannedRights.SEND_AUDIOS, [false, false, true]), (tl.ChatBannedRights.SEND_DOCS, [false, false, false])]
+    let id: i64 = 40
+    for (forbids, is_banned) in cases {
+        let room = data.Room.whole(team(mut d, id, forbids))
+        id += 1
+        // As files it is the same.
+        for way in [true, false] { assert [ban(d.s.accounts[0].data, room, [x.clone()], .Some(way)).is_some() for x in all] == is_banned }
+    }
+    // One message at a time: a film goes with photos, but not with files.
+    let slow = data.Room.whole(team(mut d, id, 0, true))
+    assert ban(d.s.accounts[0].data, slow, [film.clone(), photo_item(1)], .Some(true)) is .None
+    assert ban(d.s.accounts[0].data, slow, [film.clone(), photo_item(1), file_item(2)], .Some(false)) == .Some(data.Ban.Slow)
+    assert ban(d.s.accounts[0].data, slow, [song.clone(), photo_item(1)], .None) == .Some(data.Ban.Slow)
+} }
+fn item_of(d: app.Drive, path: str) -> Item needs { native.image.Sys, std.test.Asserts } {
+    let all = d.files.lookup(path) ?? []
+    match move try Item.of(path, all.len(), all.slice(0, START), false, d.films.lookup(path) ?? .Nothing) { .Ok(x) => x, .Err(_) => { assert false } }
+}
+
+test "photos and films together have their own place to be dropped" { provide { ui.WindowHost, parts.text.Shaper.Live, native.image.Sys, native.media.Sys, std.sys.SystemEnv, std.sys.SystemFs } {
+    let d = with_films()?
+    defer d.close()
+    let seen: Vec<str> = ["/a.jpg", "/waves.mp4"]
+    app.drag(mut d, over(seen, 600.0, 500.0))
+    d.make()
+    assert d.s.files.areas(MAIN) == [Area.Files, .Photos] && d.s.files.sort() == .Media
+    shot(mut d, "films-drop-dark")
+    app.drag(mut d, .DragOut { host: 1 })
+    dropped_at(mut d, seen, 500.0)
+    assert box_of(d) is .Some(t) && t.way.photos && t.items[1].kind == .Film
+    app.drag(mut d, over(["/waves.mp4", "/notes.txt"], 600.0, 300.0))
+    d.make()
+    assert d.s.files.areas(MAIN) == [Area.Files]
+} }
+
+test "long titles, hours of film, stripes and broken films" { provide { ui.WindowHost, parts.text.Shaper.Live, native.image.Sys, native.media.Sys, std.sys.SystemEnv, std.sys.SystemFs } {
+    let d = with_films()?
+    defer d.close()
+    let whole = d.files.lookup("/waves.mp4") ?? []
+    let cut = whole.slice(0, whole.len() / 2)
+    d.films.insert("/cut.mp4", in_memory("/cut.mp4", cut))
+    d.files.insert("/cut.mp4", move cut)
+    let .Some(.Song(song)) = d.films.lookup("/tune.mp3") else { assert false }
+    let .Some(.Film(film)) = d.films.lookup("/waves.mp4") else { assert false }
+    let word = "Donaudampfschifffahrtsgesellschaftskapitän"
+    d.films.insert("/tune.mp3", .Song(Song { ms: 359_999_000, title: "$word $word $word", performer: "ある日の歌 🎻 $word", cover: song.cover.clone() }))
+    d.films.insert("/waves.mp4", .Film(Film { ms: 359_999_000, ..film.clone() }))
+    d.add_film("/stripe.mp4", "app/files/fixtures/stripe.mp4")?
+    let t = chosen(mut d, ["/tune.mp3", "/waves.mp4", "/stripe.mp4", "/cut.mp4"])
+    shot(mut d, "films-worst-dark")
+    d.light()
+    shot(mut d, "films-worst-light")
+    // A stripe goes as a file. Half a film is a film, as long as it opens.
+    assert [x.kind for x in t.items] == [Kind.Song, .Film, .File, .Film]
+} }

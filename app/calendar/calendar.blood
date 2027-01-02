@@ -1,0 +1,197 @@
+/// The calendar of a chat, to go to the messages of a day: `SessionController::showCalendar`. Open it with
+///
+///     .Calendar(at, .Opened { room, date, is_search })
+///
+/// With `is_pins` it goes to the pinned message nearest to the day, in the list of them.
+///
+/// Still to come: choosing days to delete.
+namespace calendar
+
+pub struct State {
+    /// At most one for each place.
+    boxes: Vec<app.Placed<Box>> = []
+}
+struct Box {
+    room: data.Room
+    month: parts.month.Month
+    day: std.time.Date
+    /// It was opened from the search in the chat, which has the keyboard afterwards.
+    is_search: bool
+    /// `setCalendarJumpHandler`: it was opened from the search in the list of pinned messages.
+    is_pins: bool
+    /// The question which message is the first one of the day, or 0.
+    ticket: u64 = 0
+    /// The question went to the group that this one was before.
+    is_before: bool = false
+    shots: Vec<Shots> = []
+}
+
+pub enum Msg {
+    /// `date`: when the message was sent that a person looks at, or 0.
+    Opened { room: data.Room, date: i32, is_search: bool, is_pins: bool = false }
+    Month(parts.month.Act)
+    Closed
+}
+pub enum Then { First(net.For<tl.messages.Messages>, i32), Shots(net.For<tl.messages.SearchResultsCalendar>, i32) }
+
+/// "Telegram was launched in August 2013 :)"
+const BEGINNING: std.time.Date = std.time.Date { year: 2013, month: 8, day: 1 }
+
+fn State.placed(s: State, at: app.At) -> Option<u64> { s.boxes.find_index({ x => x.at == at }) }
+/// The place shows something else, or its window closed.
+pub fn State.leave(mut s: State, at: app.At) { s.boxes.retain({ x => x.at != at }) }
+/// It hears no more answers.
+fn State.close(mut s: State, mut out: app.Out) {
+    let .Some(i) = s.placed(out.at) else { return }
+    if s.boxes[i].s.ticket != 0 { out.cancel(s.boxes[i].s.ticket) }
+    s.boxes[i].s.leave_shots(mut out)
+    s.leave(out.at)
+}
+/// The account is gone.
+pub fn State.forget(mut s: State, account: u64) { s.boxes.retain({ x => x.at.account != account }) }
+
+pub fn on(mut s: State, d: data.Store, p: lng.Pack, msg: Msg, mut out: app.Out) {
+    if msg is .Opened { room, date, is_search, is_pins } {
+        s.close(mut out)
+        let (from, to) = limits(d, p, room, out.date)
+        let day = std.num.clamp(if date == 0 { to } else { p.locale.moment(date.to_i64()).date }, from, to)
+        let month = parts.month.Month.of(day)
+        out.focus(out.at.win(), month.id_of(month_id(), day))
+        s.boxes.push(app.Placed { at: out.at, s: Box { room, month, day, is_search, is_pins } })
+        return s.boxes[s.boxes.len() - 1].s.want_shots(d, p, mut out)
+    }
+    let .Some(i) = s.placed(out.at) else { return }
+    let room = s.boxes[i].s.room
+    match msg {
+        .Opened { .. } => {},
+        .Month(act) => {
+            let (from, to) = limits(d, p, room, out.date)
+            match s.boxes[i].s.month.act(act, from, to) {
+                .Seen => {},
+                .Focus(day) => out.focus(out.at.win(), s.boxes[i].s.month.id_of(month_id(), day)),
+                .Holds => out.later("month", parts.month.HOLD, .Calendar(out.at, .Month(.Held))),
+                .Picked(day) => {
+                    s.boxes[i].s.day = day
+                    // `resolveJumpToHistoryTime`: first in the old group. Its pinned messages are not in the list.
+                    s.boxes[i].s.seek(d, p, room.part == .Whole && !s.boxes[i].s.is_pins && d.old_group(room.peer).is_some(), mut out)
+                },
+            }
+            s.boxes[i].s.want_shots(d, p, mut out)
+        },
+        .Closed => {
+            out.effects.push(.Say(if s.boxes[i].s.is_search { .Search(out.at, .Inside(.Focus)) } else { .Compose(out.at, .Focus) }))
+            s.close(mut out)
+        },
+    }
+}
+
+/// `minPeerDate`, `maxPeerDate`: the days that have messages, as far as we know.
+fn limits(d: data.Store, p: lng.Pack, room: data.Room, now: i32) -> (std.time.Date, std.time.Date) {
+    let (from, to) = (BEGINNING, p.locale.moment(now.to_i64()).date)
+    if room.part is .Topic(root) {
+        let .Some(t) = d.topic(room.peer, root) else { return (from, to) }
+        if t.top is .Some(id) && d.message(room.peer, id) is .Some(m) { to = p.locale.moment(m.date.to_i64()).date }
+        if t.date != 0 { from = p.locale.moment(t.date.to_i64()).date }
+        return (std.num.min(from, to), to)
+    }
+    let .Some(c) = d.chat(room.peer) else { return (from, to) }
+    if d.message(room.peer, c.top) is .Some(m) { to = p.locale.moment(m.date.to_i64()).date }
+    if d.old_group(room.peer) is .Some(old) {
+        let .Some(was) = d.chat(old) else { return (from, to) }
+        if was.known.is_empty() || was.known[0].from != 0 { return (from, to) }
+        if !was.messages.is_empty() { return (std.num.min(p.locale.moment(was.messages[0].date.to_i64()).date, to), to) }
+    }
+    // The history is here from its first message on.
+    if !c.known.is_empty() && c.known[0].from == 0 && !c.messages.is_empty() { from = p.locale.moment(c.messages[0].date.to_i64()).date }
+    (std.num.min(from, to), to)
+}
+
+/// `ApiWrap::requestMessageAfterTime`: the server gives a message that is not newer than a moment, so we take the one behind it.
+fn Box.seek(mut b: Box, d: data.Store, p: lng.Pack, is_before: bool, mut out: app.Out) {
+    if b.ticket != 0 { out.cancel(b.ticket) }
+    let before = (midnight(p, b.day) - 1).to_i32()
+    let peer = d.input(if is_before { d.old_group(b.room.peer) ?? b.room.peer } else { b.room.peer })
+    b.is_before = is_before
+    b.ticket = match b.room.part {
+        .Whole => out.ask(tl.rpc.messages.GetHistory { peer, offset_id: 0, offset_date: before, add_offset: -1, limit: 1, max_id: 0, min_id: 0, hash: 0 }) { f => .Calendar(.First(f, before)) },
+        .With(who) => out.ask(tl.rpc.messages.GetSavedHistory { peer: d.input(who), offset_id: 0, offset_date: before, add_offset: -1, limit: 1, max_id: 0, min_id: 0, hash: 0 }) { f => .Calendar(.First(f, before)) },
+        .Topic(root) => out.ask(tl.rpc.messages.GetReplies { peer, msg_id: root.to_i32(), offset_id: 0, offset_date: before, add_offset: -1, limit: 1, max_id: 0, min_id: 0, hash: 0 }) { f => .Calendar(.First(f, before)) },
+    }
+}
+
+pub fn got(mut s: State, mut d: data.Store, p: lng.Pack, then: Then, a: net.Answer, mut out: app.Out) {
+    let .Some(i) = s.placed(out.at) else { return }
+    let (room, is_search, is_pins) = (s.boxes[i].s.room, s.boxes[i].s.is_search, s.boxes[i].s.is_pins)
+    let peer = room.peer
+    let (f, before) = match then {
+        .First(f, before) => (f, before),
+        .Shots(f, till) => return s.boxes[i].s.got_shots(mut d, p, f, till, a, mut out),
+    }
+    s.boxes[i].s.ticket = 0
+    let is_before = s.boxes[i].s.is_before
+    // After an error a person can choose again. What the old group refuses says nothing about this one.
+    let .Ok(x) = try a.read(f) else { return if is_before { s.boxes[i].s.seek(d, p, false, mut out) } }
+    let all = match x {
+        .Messages(x) => {
+            d.add_topics(peer, x.topics, mut out)
+            d.keep_single(x.messages, x.users, x.chats)
+        },
+        .MessagesSlice(x) => {
+            d.add_topics(peer, x.topics, mut out)
+            d.keep_single(x.messages, x.users, x.chats)
+        },
+        .ChannelMessages(x) => {
+            d.arrived(peer, x.pts, 0, .Count, mut out)
+            d.add_topics(peer, x.topics, mut out)
+            d.keep_single(x.messages, x.users, x.chats)
+        },
+        .MessagesNotModified(_) => [],
+    }
+    // Without one the chat shows where one stopped reading (`ShowAtUnreadMsgId`).
+    let message: i64 = 0
+    for (from, id, _) in all { if d.row_in(peer, from, id) is .Some(row) { if message == 0 && d.message(peer, row) is .Some(m) && m.date >= before { message = row } } }
+    if message == 0 && is_before { return s.boxes[i].s.seek(d, p, false, mut out) }
+    s.close(mut out)
+    if is_pins { out.effects.push(.Say(.Chat(out.at, .Nearest { id: if message == 0 { data.LAST } else { message } }))) } else { out.effects.push(.Show { at: out.at, peer, spot: app.Spot { message, part: room.part, keeps_focus: is_search }, way: .Step }) }
+    if is_search { out.effects.push(.Say(.Search(out.at, .Inside(.Focus)))) }
+}
+
+/// When the message was sent that stands at the top of the chat or of the list in its place, or 0.
+pub fn date_at(a: app.State, at: app.At) -> i32 {
+    let .Some(i) = a.placed(at) else { return 0 }
+    let d = a.data(at)
+    if a.open[i].list.get_view(0) is .Some(l) { top_date(d, l) } else { top_date(d, a.open[i].s) }
+}
+fn top_date(d: data.Store, s: chat.State) -> i32 {
+    if s.first >= s.rows.len() { return 0 }
+    match d.message(s.peer, s.rows[s.first].id) { .Some(m) => m.date, .None => 0 }
+}
+
+fn month_id() -> ui.Id { ui.Id.root().child("window").child("calendar").child("center").child("middle").child("panel").child("body").child("month") }
+/// A Monday: seven days from here have all names of a week.
+const MONDAY: std.time.Date = std.time.Date { year: 2024, month: 1, day: 1 }
+/// For the names of a day.
+fn noon(p: lng.Pack, day: std.time.Date) -> i64 { p.locale.unix(std.time.DateTime { date: day, time: std.time.TimeOfDay { hour: 12, minute: 0, second: 0, nano: 0 } }) }
+
+/// Over the whole window.
+pub fn draw(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let .Some(i) = s.placed(at) else { return }
+    let b = s.boxes[i].s
+    let p = a.pack
+    let d = a.data(at)
+    let (from, to) = limits(d, p, b.room, a.out.date)
+    let now = a.out.date.to_i64()
+    let title = if b.room.peer == d.me { lng.saved_messages.now(p).to_owned() } else { d.name(b.room.peer).to_owned() }
+    ui.kit.dialog(mut v, "calendar", true, title, a.look.kit(), .Calendar(at, .Closed)) { mut v => v.row("body", ui.Box { h: .Hug, justify: .Center }) { mut v =>
+        let spec = parts.month.Spec {
+            from, to, today: p.locale.moment(now).date, chosen: [(b.day, b.day)]
+            pictured: b.pictured()
+            week_start: p.locale.week_start, weekdays: [p.day_of_week(noon(p, std.time.add_days(MONDAY, n))) for n in 0i64..7]
+            months: [p.month_full(noon(p, std.time.add_months(std.time.Date { year: p.locale.moment(now).date.year, month: 1, day: 1 }, n)), now) for n in 0i64..12]
+            title: p.month_full(noon(p, b.month.first), now), before: lng.calendar_start_tip.now(p).to_owned(), after: lng.calendar_end_tip.now(p).to_owned()
+        }
+        parts.month.month(mut v, "month", b.month, spec, a.look.kit(), { day => "${p.day_of_week_full(noon(p, day))}, ${p.day_of_month_full(noon(p, day), now)}" }, { act => .Calendar(at, .Month(act)) }, { day, mut v =>
+            if b.shot(day) is .Some(id) { if d.message(b.room.peer, id) is .Some(m) { transfer.small(a, at, b.room.peer, m, "picture", parts.month.PICTURE, mut v, mut seen) } }
+        })
+    } }
+}

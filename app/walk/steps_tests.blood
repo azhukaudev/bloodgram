@@ -1,0 +1,550 @@
+/// The steps of the walk. A step is a letter and a number: `o3` opens the third chat. One that cannot be done now does nothing, so
+/// a sequence stays one when steps are left out of it.
+namespace walk
+
+/// What a step may use. Nothing here opens a link, a file or a connection, hears the microphone or writes to the clipboard.
+layer Bench = { ui.WindowHost, parts.text.Shaper.Live, native.crypto.Sys, std.sys.Random.Live, std.sys.Threads.Live, native.image.Sys, native.rust.Sys, native.media.Sys }
+
+struct Walk {
+    d: app.Drive
+    v: Village
+    /// The window that gets the keys and the pointer.
+    at: app.Win = .Main
+    is_online: bool = true
+    /// Answers wait.
+    is_slow: bool = false
+    /// What the person takes the next time that the Mac asks for files: so many of `FILES`.
+    takes: u64 = 1
+    /// How often the program has started, and how many words were typed.
+    starts: u64 = 1
+    typed: u64 = 0
+    /// What was in a field of a chat when the person pressed Enter.
+    sent: Vec<str> = []
+    /// Words that the person selected in a field and wrote over, or took back. They are gone by right.
+    replaced: Vec<str> = []
+    /// See `trace`.
+    mark: u64 = 0, marks: Vec<u64> = []
+    /// For people: what each step did.
+    did: str = ""
+    /// Where it was, see `places`, and how often.
+    went: Map<str, u64> = Map.new<str, u64>()
+    /// Photos that a click stopped while they were loading. They stay away until the next click.
+    stopped: Vec<transfer.What> = []
+    /// What plays: how far it is, and whether it stands still.
+    sounds: Map<u64, (u64, bool)> = Map.new<u64, (u64, bool)>()
+    /// A rule that broke inside a step.
+    broken: Option<str> = .None
+}
+
+/// On the disk, for the panel of the Mac.
+const FILES: [str; 3] = ["/walk/a.jpg", "/walk/b.txt", "/walk/c.jpg"]
+
+/// The letters, as often as they are to come. `walk` adds the numbers.
+const STEPS: str = "oooooowjjjuubbbbbbbbbbbbbbbbmmmtttttttteeeexxxkkkkkkkkkkkkssssaaaacccllvrrpffgggdddnniiiizqhhhhhhhhyyyyy"
+
+fn Walk.new() -> Walk needs { Bench } {
+    let w = Walk { d: app.Drive.open(1), v: Village.new(files.jpeg(320, 240) ?? []) }
+    for x in FILES { w.d.files.insert(x.clone(), if x.ends_with(".jpg") { w.v.file.clone() } else { std.bytes.of_str("Some words") }) }
+    w.begin()
+    w
+}
+fn Walk.begin(mut w: Walk) needs { Bench } {
+    w.d.s.accounts[0].data.me = data.PeerId.user(ME)
+    w.d.s.out.seed = w.starts
+    w.at = .Main
+    w.rest()
+}
+
+/// Everything that goes on by itself, until nothing does: pictures of the page, answers and news.
+fn Walk.rest(mut w: Walk) needs { Bench } {
+    let rounds: u64 = 0
+    let leaves: Vec<u64> = []
+    loop {
+        w.turn()
+        w.weigh()
+        let has_more = w.d.s.out.effects.any({ e => e is .Cache { .. } | .Fetch { .. } | .Decode { .. } | .MoveAgain { .. } | .Files(_) | .Secret { .. } | .Unlock { .. } | .OpenFiles { .. } })
+        if w.is_online {
+            for u in move std.mem.take(mut w.v.news) {
+                w.d.take(.Updates { account: 0, updates: move u })
+                has_more = true
+            }
+            if !w.is_slow && w.reply() { has_more = true }
+        } else { w.v.news.clear() }
+        if w.sound() { has_more = true }
+        for e in w.d.s.out.effects { if e is .SignOut { account, .. } { leaves.push(account) } }
+        // As in the program: the state takes its own ones behind each message, and nobody comes for them later.
+        if w.d.s.out.effects.any({ e => e.taken_by() == .State }) { w.broken = .Some("nobody takes what the state wants of itself") }
+        w.drop_effects()
+        for account in move std.mem.take(mut leaves) {
+            w.say("the server has heard that the person logs out")
+            w.d.take(.SignedOut { account })
+            has_more = true
+        }
+        if !has_more { break }
+        rounds += 1
+        if rounds > 200 {
+            w.broken = .Some("the program never stops asking")
+            return
+        }
+    }
+    // What slides comes to its end, and what turns for ever does not.
+    for _ in 0..4 {
+        w.skip()
+        w.turn()
+        if !app.has_work(mut w.d.r) { break }
+    }
+    // The next turn gives a window the keyboard.
+    for k in 0..12 {
+        if !w.d.s.out.effects.any({ e => match e { .Focus { win, .. } => w.d.r.find_slot(win).is_some(), _ => false } }) { break }
+        if k == 11 { w.broken = .Some("a window asks for the keyboard for ever") }
+        w.turn()
+    }
+    w.visit()
+}
+/// The windows take their time from the Mac, and a slow Mac would see another page half way. So here they jump over it.
+fn Walk.skip(mut w: Walk) {
+    for i in 0..w.d.r.open_count() { if move w.d.r.take_slot(i) is .Some(slot) {
+        slot.session.sync_clock(slot.session.now_ns() + 2_000_000_000)
+        w.d.r.restore_slot(i, move slot)
+    } }
+}
+/// One round of `app.step`, in its order. Left out is what belongs to threads and to the Mac: the connection (`net.Wire`: `village`
+/// answers instead), the files of the program (`disk.Disk`, see `from_disk`), the cache on the disk (`Drive` has it in the memory),
+/// players, the recorder, the frames of stickers, and all of `app.Host`.
+fn Walk.turn(mut w: Walk) needs { Bench } {
+    w.d.s.compute()
+    w.choose()
+    w.d.make()
+    let g = app.Animator.of(parts.pictures.Studio.open(0))
+    w.d.move_pictures(mut g)
+    app.Animator.close(move g)
+    let _ = w.d.pictures()
+    let _ = w.d.turn()
+    w.d.s.part()
+}
+/// What `Drive` leaves of the cache: how much is there, and that it is emptied.
+fn Walk.weigh(mut w: Walk) needs { Bench } {
+    let asked: Vec<(u64, bool)> = []
+    for e in w.d.s.out.effects { if e is .Cache { account, wish } { match wish {
+        .Measure => asked.push((account, false)),
+        .Clear => asked.push((account, true)),
+        _ => {},
+    } } }
+    w.d.s.out.effects.retain({ e => match e { .Cache { wish, .. } => !(wish is .Measure | .Clear | .Limit(_)), _ => true } })
+    for (account, is_cleared) in asked {
+        if is_cleared { w.d.kept.clear() }
+        let bytes: u64 = 0
+        for x in w.d.kept.entries() { bytes += x.1.0.len() }
+        w.d.take(.Found(transfer.Reply { account, answer: .Size { bytes, is_cleared } }))
+    }
+}
+/// The panel of the Mac, where a person takes files, or closes it again.
+fn Walk.choose(mut w: Walk) needs { Bench } {
+    let asked: Option<app.At> = .None
+    for e in w.d.s.out.effects { if e is .OpenFiles { at, .. } { asked = .Some(at) } }
+    let .Some(at) = asked else { return }
+    w.d.s.out.effects.retain({ e => !(e is .OpenFiles { .. }) })
+    w.say("take ${w.takes} files")
+    w.d.take(.Chosen { at, paths: [x.clone() for x in FILES[0..w.takes]] })
+}
+/// Answers all requests that wait now.
+fn Walk.reply(mut w: Walk) -> bool needs { parts.text.Shaper } {
+    let all: Vec<(u64, Vec<u8>)> = []
+    for e in w.d.s.out.effects { if e is .Ask(a) && w.d.s.out.waiting.contains(a.ticket) { all.push((a.ticket, a.call.clone())) } }
+    for (ticket, call) in all {
+        w.d.s.out.effects.retain({ e => match e { .Ask(a) => a.ticket != ticket, _ => true } })
+        // The answer to one before it may have taken it back.
+        if !w.d.s.out.waiting.contains(ticket) { continue }
+        // The number of the call: `pkg/tl/gen` has its name.
+        w.say("  asks 0x${std.enc.hex_str([call[3], call[2], call[1], call[0]])}")
+        w.d.take(.Answer { ticket, answer: net.Answer.new(w.v.answer(call)) })
+    }
+    !all.is_empty()
+}
+/// In the place of the players: each file is a sound of the same length, and is there at once.
+fn Walk.sound(mut w: Walk) -> bool needs { Bench } {
+    let all: Vec<(u64, media.Call)> = []
+    for e in w.d.s.out.effects { if e is .Media { id, call } { all.push((id, call.clone())) } }
+    if all.is_empty() { return false }
+    w.d.s.out.effects.retain({ e => !(e is .Media { .. }) })
+    for (id, call) in all { match call {
+        .Open { .. } | .OpenFile { .. } | .OpenBytes { .. } => w.sounds.insert(id, (0, true)),
+        .Play(o) => if w.sounds.contains(id) {
+            w.sounds.insert(id, (o.from_ms.to_u64(), o.is_paused))
+            w.d.take(.Media { id, event: .Told(.Opened(media.About { width: 0, height: 0, duration_ms: SOUND_MS.to_i64(), has_sound: true })) })
+            w.d.take(.Media { id, event: .Told(.Waits(false)) })
+        },
+        .Pause | .Resume => if w.sounds.lookup(id) is .Some(x) { w.sounds.insert(id, (x.0, call is .Pause)) },
+        .End | .Failed => if w.sounds.remove(id) is .Some(_) { w.d.take(.Media { id, event: .Gone }) },
+        _ => {},
+    } }
+    true
+}
+/// The sounds go on for so long.
+fn Walk.play_on(mut w: Walk, ms: u64) needs { Bench } {
+    let all = [(x.0, x.1) for x in w.sounds.entries()]
+    for (id, (at, is_paused)) in all { if !is_paused {
+        let now = std.num.min(at + ms, SOUND_MS)
+        w.sounds.insert(id, (now, now == SOUND_MS))
+        w.d.take(.Media { id, event: .Told(.At { ms: now.to_i64(), till_ms: SOUND_MS.to_i64() }) })
+        if now == SOUND_MS { w.d.take(.Media { id, event: .Told(.Over) }) }
+    } }
+}
+/// What the Mac would do is not done: links, files of other programs, the microphone, the clipboard and notifications. The rest stays for `turn` and for `reply`.
+fn Walk.drop_effects(mut w: Walk) { w.d.s.out.effects.retain({ e => match e { .Ask(a) => w.d.s.out.waiting.contains(a.ticket), .Focus { .. } | .Cache { .. } | .Fetch { .. } | .Decode { .. } | .MoveAgain { .. } | .Files(_) | .Secret { .. } | .Unlock { .. } | .OpenFiles { .. } | .Media { .. } => true, _ => false } }) }
+
+/// Something on the page that can be pressed: where, and how a screen reader calls it.
+struct Spot { id: u64, x: i32, y: i32, says: str }
+fn Walk.spots(mut w: Walk, win: app.Win) -> Vec<Spot> {
+    let all: Vec<Spot> = []
+    let z = w.d.s.shell.size(win, w.d.s.out)
+    let .Some(i) = w.d.r.find_slot(win) else { return all }
+    if move w.d.r.take_slot(i) is .Some(slot) {
+        let found = ui.engine.Projected.new(4096)
+        slot.session.scene.project_controls(mut found)
+        for j in 0..found.hits.len() {
+            let h = found.hits[j]
+            let at = ui.engine.clip_to(h.clip, h.at)
+            if h.blocks || at.w < 2.0 || at.h < 2.0 { continue }
+            let (x, y) = (at.x + at.w / 2.0, at.y + at.h / 2.0)
+            if x < 0.0 || y < 0.0 || x >= z.w || y >= z.h { continue }
+            // They come from the back to the front, and what lies over it takes the click.
+            if found.hits[j + 1..].any({ o => o.at.contains(x, y) }) { continue }
+            all.push(Spot { id: h.id.bits, x: x.to_i32(), y: y.to_i32(), says: slot.session.scene.a11y.speak(h.id) })
+        }
+        w.d.r.restore_slot(i, move slot)
+    }
+    all
+}
+/// The one that belongs to a number. It stays the same when others come or go: the number and the name of each are mixed, and the
+/// smallest wins.
+fn chosen(all: Vec<Spot>, n: u64) -> Option<u64> {
+    let best: Option<(u64, u64)> = .None
+    for i in 0..all.len() {
+        let x = mix(all[i].id ^ mix(n + 1))
+        if match best { .Some(b) => x < b.0, .None => true } { best = .Some((x, i)) }
+    }
+    match best { .Some(b) => .Some(b.1), .None => .None }
+}
+@overflow(wrap) fn mix(x: u64) -> u64 {
+    let a = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+    let b = (a ^ (a >> 27)) * 0x94d049bb133111eb
+    b ^ (b >> 31)
+}
+
+/// The text in the field of the open chat, if that has the keyboard.
+fn Walk.writes(w: Walk) -> Option<str> {
+    let .Some(i) = w.d.s.chat_in(w.at) else { return .None }
+    if w.d.s.open[i].field.field.focus { .Some(w.d.s.open[i].field.field.text.text.clone()) } else { .None }
+}
+fn Walk.size(w: Walk) -> ui.Size { w.d.s.shell.size(w.at, w.d.s.out) }
+
+const KEYS: [(i32, u32, str); 26] = [(9, 0, "Tab"), (9, 2, "Shift+Tab"), (32, 0, "Space"), (127, 0, "Backspace"), (ui.engine.HOST_KEY_UP, 0, "Up"), (ui.engine.HOST_KEY_DOWN, 0, "Down"), (ui.engine.HOST_KEY_PAGE_UP, 0, "Page Up"), (ui.engine.HOST_KEY_PAGE_DOWN, 0, "Page Down")
+    (ui.engine.HOST_KEY_HOME, 0, "Home"), (ui.engine.HOST_KEY_END, 0, "End"), (102, 1, "Cmd+F"), (44, 1, "Cmd+,"), (97, 1, "Cmd+A"), (122, 1, "Cmd+Z"), (48, 1, "Cmd+0"), (ui.engine.HOST_KEY_DOWN, 4, "Opt+Down")
+    (ui.engine.HOST_KEY_LEFT, 0, "Left"), (ui.engine.HOST_KEY_RIGHT, 0, "Right"), (ui.engine.HOST_KEY_UP, 0, "Up"), (ui.engine.HOST_KEY_UP, 2, "Shift+Up"), (ui.engine.HOST_KEY_DOWN, 2, "Shift+Down"), (ENTER, 0, "Return"), (ENTER, 0, "Return"), (ENTER, app.CTRL, "Ctrl+Return"), (ENTER, app.CTRL, "Ctrl+Return"), (32, 0, "Space")]
+const ENTER: i32 = 13
+const SIZES: [(f32, f32); 5] = [(900.0, 700.0), (380.0, 480.0), (1600.0, 1000.0), (700.0, 480.0), (380.0, 1000.0)]
+const WAITS: [u64; 6] = [100, 1_000, 5_000, 31_000, 120_000, 3_600_000]
+/// Those of the server itself and `FLOOD_WAIT` do not come this far: `net.Desk` asks again.
+const ERRORS: [(i32, str); 4] = [(400, "CHAT_ID_INVALID"), (403, "CHAT_WRITE_FORBIDDEN"), (400, "PEER_ID_INVALID"), (400, "SOMETHING_NEW")]
+
+fn Walk.step(mut w: Walk, word: str) needs { Bench } {
+    let n = (try std.num.parse_u64(word[1..])).ok() ?? 0
+    let room = n % w.v.rooms.len()
+    let raw = w.v.rooms[room].peer().raw
+    let name = w.v.rooms[room].name.clone()
+    // A window may have been closed.
+    if w.d.r.find_slot(w.at) is .None { w.at = .Main }
+    match word[0..1] {
+        "o" => if w.d.press(.Main, chatlist.list_id().index(raw)) {
+            w.at = .Main
+            w.say("open $name")
+        },
+        "w" => if w.d.s.chatlist.rows(w.d.s.accounts[0].data).len() > 0 && w.d.s.open.len() < 4 {
+            w.d.say(.Chatlist(app.At {}, .Opened(data.PeerId { raw })))
+            let _ = w.d.turn()
+            for x in w.d.s.open { if x.at.window != 0 { w.at = x.at.win() } }
+            w.say("open $name in a window")
+        },
+        // Nobody can press a menu through a box.
+        "j" => if !w.tree(w.at).contains("dialog ") && !w.tree(.Main).contains("dialog ") {
+            let pages = settings.pages()
+            let i = n % (pages.len() + 3)
+            if i < pages.len() {
+                w.say("go to the settings, ${pages[i].key}")
+                w.d.say(.Settings(app.At {}, .Chosen(pages[i].key.clone())))
+            } else if i == pages.len() {
+                w.say("go to the contacts")
+                w.d.say(.Contacts(app.At {}, .Open))
+            } else {
+                let at = w.v.rooms[n / 7 % w.v.rooms.len()].peer()
+                w.say("go to the page of ${w.v.rooms[n / 7 % w.v.rooms.len()].name}")
+                w.d.s.out.effects.push(.Profile { at: app.At {}, room: data.Room.whole(at) })
+                w.d.say(.Woke)
+            }
+        },
+        "u" => if w.d.s.chat_in(w.at) is .Some(i) {
+            w.takes = n % (FILES.len() + 1)
+            let at = w.d.s.open[i].at
+            w.say("ask for files")
+            w.d.say(.Files(at, .Choose))
+        },
+        "b" => {
+            let all = w.spots(w.at)
+            if chosen(all, n) is .Some(i) {
+                w.say("press \"${all[i].says}\" at ${all[i].x}, ${all[i].y}")
+                let was = w.failed()
+                w.d.click(w.at, all[i].x, all[i].y)
+                // No answer comes in between, so it was the click.
+                for x in w.failed() { if !was.contains(x) { w.stopped.push(x) } }
+            }
+        },
+        // Anywhere: words, links, pictures and sounds of a message are not things of their own.
+        "h" => {
+            let z = w.size()
+            let (x, y) = ((z.w * ((n % 20).to_f32() + 0.5) / 20.0).to_i32(), (z.h * ((n / 20 % 50).to_f32() + 0.5) / 50.0).to_i32())
+            w.say("press at $x, $y")
+            let was = w.failed()
+            w.d.click(w.at, x, y)
+            for x in w.failed() { if !was.contains(x) { w.stopped.push(x) } }
+        },
+        // What is a long way for a walk, and a short one for a person.
+        "y" => if !w.tree(w.at).contains("dialog ") && !w.tree(.Main).contains("dialog ") { w.go_far(n) },
+        "m" => {
+            let all = w.spots(w.at)
+            if chosen(all, n) is .Some(i) {
+                w.say("ask for the menu of \"${all[i].says}\"")
+                w.d.click(w.at, all[i].x, all[i].y, app.CTRL)
+            }
+        },
+        "t" => {
+            w.typed += 1
+            let text = " w${w.starts}x${w.typed}"
+            w.say("type \"$text\"")
+            let was = w.chosen()
+            w.d.typed(w.at, text)
+            w.replaces(was)
+        },
+        "e" => {
+            w.say("Enter")
+            w.press_key(ENTER, 0)
+        },
+        "x" => {
+            w.say("Esc")
+            w.d.key(w.at, 27)
+        },
+        "k" => {
+            let (key, held, says) = KEYS[n % KEYS.len()]
+            w.say(says)
+            w.press_key(key, held)
+        },
+        "s" => {
+            let z = w.size()
+            let (x, by) = (if n % 2 == 0 { z.w * 0.15 } else { z.w * 0.7 }, [-4000i32, -300, 300, 4000][n / 2 % 4])
+            w.say("turn the wheel by $by at ${x.to_i32()}")
+            w.d.wheel(w.at, x.to_i32(), (z.h / 2.0).to_i32(), by)
+        },
+        "a" => {
+            w.say("a message comes in $name")
+            w.v.arrives(room, "News $n of ${w.v.date}")
+        },
+        "p" => {
+            w.say("the person writes to $name on a telephone")
+            w.v.arrives(room, "Elsewhere $n of ${w.v.date}", true)
+        },
+        "c" => {
+            w.say("a message in $name is changed")
+            w.v.changes(room, n / 9 % 3, "Changed $n of ${w.v.date}")
+        },
+        "l" => {
+            w.say("a message in $name is deleted")
+            w.v.loses(room, n / 9 % 3)
+        },
+        "v" => {
+            w.say("$name vanishes")
+            w.v.vanishes(room)
+        },
+        "r" => {
+            w.say("$name is read by the others")
+            w.v.is_read(room)
+        },
+        "f" => if w.is_online {
+            w.say("the connection drops")
+            w.is_online = false
+            w.d.take(.Online { account: 0, is_online: false, wait: 1000 })
+        },
+        "g" => if !w.is_online || w.is_slow { w.come_back() },
+        "d" => if !w.is_slow {
+            w.say("answers wait")
+            w.is_slow = true
+        },
+        "n" => {
+            let (code, what) = ERRORS[n % ERRORS.len()]
+            w.say("the next call fails with $what")
+            w.v.failures = [(code, what.clone())]
+        },
+        "i" => {
+            let ms = WAITS[n % WAITS.len()]
+            w.say("$ms ms pass")
+            w.pass(ms)
+        },
+        "z" => {
+            let (x, y) = SIZES[n % SIZES.len()]
+            w.say("the window is ${x.to_u64()} by ${y.to_u64()}")
+            w.d.say(.Shell(.Sized { win: w.at, w: x, h: y }))
+        },
+        "q" => w.restart(),
+        _ => {},
+    }
+    w.rest()
+}
+fn Walk.go_far(mut w: Walk, n: u64) needs { Bench } { match n % 5 {
+    0 => if w.d.s.chat_in(w.at) is .Some(i) {
+        w.say("ask for the ways to send")
+        w.d.say(.Compose(w.d.s.open[i].at, .Ways))
+    },
+    1 => if w.d.s.search.is_shown() {
+        // With words there is a button for it, and without them each of the recent chats has one.
+        let y = 90 + (n / 5 % 10).to_i32() * 48
+        w.say("ask for the menu of the search at $y")
+        if w.d.s.search.is_on() { w.d.say(.Search(app.At {}, .Offered { item: .None, x: 140.0, y: 90.0 })) } else { w.d.click(.Main, 140, y, app.CTRL) }
+    },
+    2 => if n / 5 % 2 == 0 {
+        w.say("remove the folder")
+        w.d.say(.Folders(app.At {}, .Remove(2)))
+    } else { w.own_photo(n / 10) },
+    // From there the keys of `KEYS` do the rest.
+    3 => if w.d.s.chat_in(w.at) is .Some(i) {
+        w.say("go to the messages with the keyboard")
+        w.d.say(.Compose(w.d.s.open[i].at, .Focus))
+        w.rest()
+        w.d.key(w.at, 9)
+    },
+    _ => {
+        let peer = data.PeerId.chat(11)
+        let id = data.PeerId.user((n / 5 % 4 + 1).to_i64())
+        w.say("the rights of ${id.bare()} in the small group")
+        w.d.say(.Manage(app.At {}, .Member(.Rights { peer, id })))
+    },
+} }
+/// The person's own photos in the viewer. One of them, maybe not the first, becomes the current one or is deleted.
+fn Walk.own_photo(mut w: Walk, n: u64) needs { Bench } {
+    w.d.say(.Settings(app.At {}, .Chosen("own")))
+    w.rest()
+    let me = w.store().me
+    let photo = match w.store().photo(me) { .Some(p) => p.id, .None => return }
+    w.d.s.out.effects.push(.View { at: app.At {}, what: .Portrait { peer: me, message: 0, photo } })
+    w.d.say(.Woke)
+    w.rest()
+    for _ in 0..n % 3 { w.d.key(.Main, ui.engine.HOST_KEY_RIGHT) }
+    let deed: viewer.Deed = if n / 3 % 2 == 0 { .Main } else { .Delete }
+    w.say("look at the own photo, go on by ${n % 3}, ${deed}")
+    w.d.say(.Viewer(.Bar(.Did(deed))))
+    if deed == .Delete && n / 6 % 2 == 0 {
+        w.say("and be sure")
+        w.d.say(.Viewer(.Face(.Sure)))
+    }
+}
+/// Words of a field, and which one it is.
+struct Chosen { place: str, words: Vec<str> }
+/// The field that has the keys: of a chat, or the one below files that are to go.
+fn Walk.field(w: Walk) -> Option<(str, parts.writing.State)> {
+    for x in w.d.s.files.trays { if x.at.win() == w.at && x.s.caption.focus { return .Some(("files ${x.at}", x.s.caption.clone())) } }
+    let .Some(i) = w.d.s.chat_in(w.at) else { return .None }
+    let f = w.d.s.open[i].field
+    if f.field.focus { .Some(("${w.d.s.open[i].s.room()} ${f.edit}", f.field.clone())) } else { .None }
+}
+/// The words in it that the next key can take away: those that the selection touches, or all when the key takes back what was written.
+fn Walk.chosen(w: Walk, is_undo: bool = false) -> Option<Chosen> {
+    let (place, f) = move w.field()?
+    let (from, to) = (std.num.min(f.from, f.to), std.num.max(f.from, f.to))
+    let words: Vec<str> = []
+    let at: u64 = 0
+    for x in f.text.text.replace("\n", " ").split(" ") {
+        if !x.is_empty() && (is_undo || (at < to && at + x.len() > from && from < to)) { words.push(x.clone()) }
+        at += x.len() + 1
+    }
+    .Some(Chosen { place, words })
+}
+/// What is no longer in the same field after the person wrote there is gone by right. If another one has the keys now, nobody wrote.
+fn Walk.replaces(mut w: Walk, was: Option<Chosen>) {
+    let .Some(x) = was else { return }
+    let .Some((place, f)) = move w.field() else { return }
+    if place == x.place { for y in x.words { if !f.text.text.contains(y) { w.replaced.push(y.clone()) } } }
+}
+fn Walk.press_key(mut w: Walk, key: i32, held: u32) needs { Bench } {
+    let was = w.writes()
+    let chosen = w.chosen(key == 122 && held == app.CMD)
+    w.d.key(w.at, key, held)
+    // Enter alone sends.
+    if key != ENTER || held != 0 { w.replaces(chosen) }
+    // Enter may also finish an edit, or choose from a panel.
+    if key == ENTER { if was is .Some(x) { if w.writes() == .Some("") && !x.trim().is_empty() { w.sent.push(x.trim()) } } }
+}
+/// The pictures that do not come any more.
+fn Walk.failed(w: Walk) -> Vec<transfer.What> { [x.0 for x in w.d.s.accounts[0].transfer.failed.items_view()] }
+fn Walk.say(mut w: Walk, what: str) { w.did.push("  $what\n") }
+/// Answers go on coming while time passes.
+fn Walk.pass(mut w: Walk, ms: u64) needs { Bench } {
+    let left = ms
+    while left > 0 {
+        let part = std.num.min(left, std.num.max(ms / 20, 500))
+        w.d.wait(part)
+        w.play_on(part)
+        w.d.s.out.date += (part / 1000).to_i32()
+        w.rest()
+        left -= part
+    }
+}
+/// The connection is there, and answers come.
+fn Walk.come_back(mut w: Walk) needs { Bench } {
+    w.say(if w.is_online { "answers come" } else { "the connection is back" })
+    w.is_slow = false
+    if !w.is_online {
+        w.is_online = true
+        w.d.take(.Online { account: 0, is_online: true })
+        // `mtp` begins a new session, for the old one has missed something.
+        w.d.take(.NewSession { account: 0 })
+    }
+    w.rest()
+}
+/// The program ends and starts again with what it has kept.
+fn Walk.restart(mut w: Walk) needs { Bench } {
+    w.say("the program ends and starts again")
+    // As in the original, what has not reached the server by the end is lost.
+    let sent = w.sent.clone()
+    w.d.say(.Shell(.Quit))
+    w.rest()
+    // It asks whether something may be lost, or waits for an answer.
+    w.d.say(.Ending(.Stop))
+    w.pass(5_000)
+    w.sent = [x.clone() for x in sent if w.v.has_had(x)]
+    let files = w.d.files.clone()
+    let s = app.State.new(1)
+    if from_disk(w.d.s.out.values) is .Some(x) { s.out.values = x.clone() } else { w.broken = .Some("the folder does not give back what it was given") }
+    let (now, date) = (w.d.s.out.now, w.d.s.out.date)
+    w.d.close()
+    w.d = app.Drive.of(move s)
+    w.d.files = move files
+    w.d.s.out.now = now + 1_000_000_000
+    w.d.s.out.date = date + 1
+    w.starts += 1
+    w.is_online = true
+    w.is_slow = false
+    w.v.news.clear()
+    w.sounds.clear()
+    w.begin()
+}
+/// What a folder gives back of them. It lies in the memory, and no thread writes: `disk_tests` and `life_tests` look after those.
+fn from_disk(v: disk.Values) -> Option<disk.Values> needs { Bench } { provide { std.sys.MemFs } {
+    let all: Option<disk.Values> = try {
+        std.sys.Fs.create_dir_mode("/walk", disk.PRIVATE_DIR)?
+        let (f, _) = disk.Folder.read("/walk", "")?
+        let _ = f.perform(.Login { ticket: 0, number: 1, login: disk.Login { user: ME.to_u64() }, alone: false })
+        for (name, text) in v.program.entries() { let _ = f.perform(.Value { number: .None, account: .None, name: name.clone(), text: text.clone() }) }
+        for (name, text) in (if v.accounts.is_empty() { Map.new<str, str>() } else { v.accounts[0].clone() }).entries() { let _ = f.perform(.Value { number: .Some(1), account: .Some(0), name: name.clone(), text: text.clone() }) }
+        let (_, start) = disk.Folder.read("/walk", "")?
+        move start.values
+    }
+    all
+} }

@@ -1,0 +1,220 @@
+/// Sending a text (`ApiWrap::sendMessage`). The message stands in the chat at once, under a number of ours behind `END`, and gets
+/// its real one from the server.
+/// Files: `files.blood`. Still to come: dice.
+namespace data
+
+/// The server uses the bits below this one.
+const FAILED: u32 = 0x8000_0000
+
+/// `registerMessageRandomId`: how the server names a message that it has not numbered.
+struct Sending { random: i64, peer: PeerId, id: i64, reply: Option<ReplyTo> = .None, link: Link = Link {}, part: RoomPart = .Whole }
+fn Store.on_its_way(d: Store, random: i64) -> Option<view Sending> { d.sendings.get_view(d.sendings.find_index({ x => x.random == random })?) }
+
+/// The server does not have it.
+pub fn Message.is_local(m: Message) -> bool { m.id > END && server_id(m.id) is .None }
+/// `hasFailed`: and will not get it.
+pub fn Message.has_failed(m: Message) -> bool { m.flags & FAILED != 0 }
+
+/// A text of ours that the server has refused, and with `is_lost` also one that is on its way. Files: `file_on_its_way`.
+pub fn Store.text_not_sent(d: Store, is_lost: bool) -> Option<(PeerId, i64)> {
+    for c in d.chats.items { for m in c.messages { if m.is_unsent_text(is_lost) { return .Some((c.id, m.id)) } } }
+    for peer in d.plans.places.keys_view() { for m in d.plans_of(peer) { if m.is_unsent_text(is_lost) { return .Some((peer, m.id)) } } }
+    .None
+}
+fn Message.is_unsent_text(m: Message, is_lost: bool) -> bool {
+    if m.text.text.is_empty() || !(m.has_failed() || (is_lost && m.is_local() && !m.is_told())) { return false }
+    match m.media() { .Some(x) => x is .MessageMediaWebPage(_), .None => true }
+}
+
+/// Sends what stands in the field, in as many messages as it needs, each an answer to `reply`. False if there is nothing to send,
+/// or it is not allowed. `clears`: it is what stood in the field, so the draft goes. `FromOutsideChat` is without it.
+pub fn Store.send_text(mut d: Store, room: Room, text: parts.text.Rich, link: Link, mut out: app.Out, reply: Option<ReplyTo> = .None, clears: bool = true, manner: Manner = Manner {}) -> bool {
+    let room = d.real_room(room)
+    if d.refusal_in(room) is .Some(_) || d.is_unpaid(room.peer, manner) { return false }
+    let all = parts.text.messages(text, d.text_limit())
+    // A preview that the person chose goes without words, too.
+    if all.is_empty() && link.is_named() && link.is_manual { all.push(parts.text.Rich {}) }
+    if all.is_empty() { return false }
+    d.end_hold(room.peer, mut out)
+    on_tags(.Used { of: .Sent, text: text.text.clone() }, mut out)
+    // For a plan the original does not say so.
+    if manner.at == 0 { d.read_first(room, mut out) }
+    if clears { d.clear_draft(room, mut out) }
+    for i in 0..all.len() { d.send_one(room, all[i], link.part(i, all.len()), link, reply, clears, manner, mut out) }
+    true
+}
+
+/// `sendAction`: whoever writes has read what is there.
+fn Store.read_first(mut d: Store, room: Room, mut out: app.Out) {
+    if room.part is .Topic(root) { return match d.topic_or_thread(room.peer, root) { .Some(t) => d.read_topic(room.peer, root, t.top ?? 0, mut out), .None => {} } }
+    let newest = d.chats.items[d.ensure(room.peer)].newest()
+    if newest != 0 { d.read(room.peer, newest, mut out) }
+}
+
+fn Store.entities(d: Store, text: parts.text.Rich) -> Vec<tl.MessageEntity> { parts.text.entities(text) { id => d.input_mention(id) } }
+
+/// `link`: what this message says of the preview, and `whole` what stood in the draft.
+fn Store.send_one(mut d: Store, room: Room, text: parts.text.Rich, link: Link, whole: Link, reply: Option<ReplyTo>, clears: bool, manner: Manner, mut out: app.Out) {
+    let peer = room.peer
+    let is_quiet = d.is_quiet(peer, manner, out)
+    let entities = d.entities(text)
+    let random = out.random()
+    let marks: Option<Vec<tl.MessageEntity>> = if entities.is_empty() { .None } else { .Some(move entities) }
+    let (to, reply_out, message) = (d.input(peer), d.reply_out(d.reply_in(room, reply)), tl.Str.of(text.text))
+    // One that the server would not choose itself has to be named.
+    let post: Post = if link.is_named() && (link.is_manual || text.text.is_empty()) {
+        .Linked(tl.rpc.messages.SendMedia {
+            flags: (if clears { tl.rpc.messages.SendMedia.CLEAR_DRAFT } else { 0 }) | (if link.is_above { tl.rpc.messages.SendMedia.INVERT_MEDIA } else { 0 }) | if is_quiet { tl.rpc.messages.SendMedia.SILENT } else { 0 }
+            peer: move to, reply_to: move reply_out, media: link.media(), message: move message, random_id: random, entities: move marks
+            schedule_date: manner.date(), schedule_repeat_period: manner.repeats(), effect: manner.shows(), send_as: d.input_send_as(manner), allow_paid_stars: d.pays(peer, manner, 1)
+        }, random)
+    } else {
+        .Text(tl.rpc.messages.SendMessage {
+            flags: (if clears { tl.rpc.messages.SendMessage.CLEAR_DRAFT } else { 0 }) | (if link.is_removed { tl.rpc.messages.SendMessage.NO_WEBPAGE } else { 0 }) | (if link.is_named() && link.is_above { tl.rpc.messages.SendMessage.INVERT_MEDIA } else { 0 }) | if is_quiet { tl.rpc.messages.SendMessage.SILENT } else { 0 }
+            peer: move to, reply_to: move reply_out, message: move message, random_id: random, entities: move marks
+            schedule_date: manner.date(), schedule_repeat_period: manner.repeats(), effect: manner.shows(), send_as: d.input_send_as(manner), allow_paid_stars: d.pays(peer, manner, 1)
+        }, random)
+    }
+    d.post(room, move post, mut out)
+
+    let answers: Option<ReplyTo> = match reply { .Some(r) => if r.is_sound() { .Some(r.clone()) } else { .None }, .None => .None }
+    let reply_to = d.header(room, reply)
+    let more: tl.Opt<More> = if reply_to is .None && !link.is_named() && manner.repeats() is .None && manner.shows() is .None { .None } else { tl.Opt.of(More { media: d.stands(link), reply_to: move reply_to, every: manner.repeats(), effect: manner.shows() }) }
+    let id = d.stand(peer, text, move more, manner, if link.is_named() && link.is_above { tl.d.Message.INVERT_MEDIA.to_u32() } else { 0 }, out)
+    d.sendings.push(Sending { random, peer, id, reply: move answers, link: whole.clone(), part: room.part })
+}
+/// `addNewLocalMessage`: a message of ours that the server does not have yet, in the chat or among the plans. Gives its number.
+fn Store.stand(mut d: Store, peer: PeerId, text: parts.text.Rich, move more: tl.Opt<More>, manner: Manner, extra: u32, out: app.Out) -> i64 {
+    let i = d.ensure(peer)
+    let is_post = d.about(peer).kind == .Channel
+    let id = d.local_id(manner)
+    // `NewMessageFlags`
+    let flags = (if peer == d.me { 0 } else { OUT }) | (if is_post { tl.d.Message.POST.to_u32() } else { 0 }) | (if d.is_quiet(peer, manner, out) { tl.d.Message.SILENT.to_u32() } else { 0 }) | extra
+    let m = Message { id, date: manner.date() ?? out.date, from: d.writes_as(peer, manner), flags, text: text.clone(), more: move more }
+    if is_plan(id) {
+        d.put_plan(peer, move m)
+        return id
+    }
+    d.chats.items[i].messages.push(move m)
+    d.sort_chat(i)
+    // `newItemAdded`: the first word to somebody. The server knows which list the chat goes to.
+    if d.chats.items[i].place == .Unknown { d.refresh(peer) }
+    d.news.push(.Newer { peer, from: id, till: id })
+    d.news.push(.New { peer, id })
+    id
+}
+/// A number for a message that the server does not have.
+fn Store.local_id(mut d: Store, manner: Manner) -> i64 {
+    d.last_local += 1
+    if manner.at == 0 { END + d.last_local } else { plan_id(manner.at, UNSENT | d.last_local) }
+}
+/// `silentPosts`
+pub fn Store.is_silent(d: Store, peer: PeerId) -> bool {
+    if d.chat(peer) is .Some(c) { if c.entry.notify.get() is .Some(s) { if s.silent is .Some(x) { return x } } }
+    match d.defaults.channels.settings.get() { .Some(s) => s.silent ?? false, .None => false }
+}
+
+/// `updateMessageID`: the message `random` is `id` on the server. This may come before the answer, or without one.
+fn Store.named(mut d: Store, random: i64, id: i64) {
+    let .Some(k) = d.sendings.find_index({ x => x.random == random }) else { return }
+    let .Some(x) = move d.sendings.try_remove(k) else { return }
+    if is_plan(x.id) { return d.plan_named(x.peer, x.id, id) }
+    let (i, peer) = (d.ensure(x.peer), x.peer)
+    let .Some(at) = d.chats.items[i].find(x.id) else { return }
+    let .Some(m) = move d.chats.items[i].messages.try_remove(at) else { return }
+    // It came by another way before we knew that it is ours.
+    let was_there = d.chats.items[i].find(id)
+    if was_there is .Some(k) {
+        let _ = d.chats.items[i].messages.try_remove(k)
+        d.news.push(.Gone { peer, id })
+    } else { d.top.sent.push((peer, m.date)) }
+    m.id = id
+    let mine = m.clone()
+    let _ = d.chats.items[i].put(move m)
+    if was_there is .None { d.count_answer(peer, mine, 1) }
+    if !d.chats.items[i].has_end() { d.chats.items[i].top = std.num.max(d.chats.items[i].top, id) }
+    if !peer.is_channel() { let _ = d.owners.insert(id.to_i32(), peer) }
+    d.sort_chat(i)
+    d.news.push(.Renamed { peer, was: x.id, id })
+    d.came_to_topic(peer, id)
+    d.came_to_saved(peer, id)
+    if id <= d.chats.items[i].wiped { d.drop_message(peer, id) }
+}
+
+/// The answer to `send_one`.
+fn Store.send_done(mut d: Store, f: net.For<tl.Updates>, room: Room, random: i64, a: net.Answer, mut out: app.Out) {
+    let peer = room.peer
+    match move try a.read(f) {
+        .Ok(x) => {
+            if x is .UpdateShortSentMessage(s) {
+                let is_planned = match d.on_its_way(random) { .Some(x) => is_plan(x.id), .None => false }
+                if is_planned { if d.plan_went(peer, random, s, mut out) { d.apply_sent(peer, s) } else { d.named(random, s.id.to_i64()) } } else {
+                    // The date of the server is left out, as in the original.
+                    d.named(random, s.id.to_i64())
+                    d.apply_sent(peer, s)
+                }
+            }
+            d.apply(move x, mut out)
+        },
+        .Err(e) => d.send_failed(peer, random, e.what, mut out),
+    }
+    let i = d.ensure(peer)
+    if d.chats.items[i].last_send == f.id { d.chats.items[i].last_send = 0 }
+    // `finishSavingCloudDraft`
+    d.skip_drafts(room, out)
+    d.finish(peer, f.id, mut out)
+}
+/// `applySentMessage`: what the server made of the text.
+fn Store.apply_sent(mut d: Store, peer: PeerId, s: tl.d.UpdateShortSentMessage) {
+    let .Some(i) = d.chats.find(peer) else { return }
+    let id = s.id.to_i64()
+    let .Some(k) = d.chats.items[i].find(id) else { return }
+    let text = d.chats.items[i].messages[k].text.text.clone()
+    d.chats.items[i].messages[k].text = match s.entities { .Some(e) => parts.text.received(text, e), .None => parts.text.plain(text) }
+    // The server makes the preview, or finds none.
+    let has_page = d.chats.items[i].messages[k].media() is .Some(.MessageMediaWebPage(_))
+    if s.media.is_some() || s.ttl_period.is_some() || has_page {
+        // The time begins with the date of the server.
+        let ttl: Option<i32> = match s.ttl_period { .Some(t) => if t > 0 { .Some(std.i32.saturating_add(std.i32.saturating_sub(s.date, d.chats.items[i].messages[k].date), t)) } else { .None }, .None => .None }
+        let was = match d.chats.items[i].messages[k].more.get() { .Some(x) => x.to_owned(), .None => More {} }
+        d.chats.items[i].messages[k].more = tl.Opt.of(More { media: s.media.clone(), ttl_period: ttl, ..move was })
+        let at = d.chats.items[i].messages[k].ends()
+        d.chats.items[i].note_end(at)
+        let waits = d.chats.items[i].messages[k].waits()
+        d.chats.items[i].note_page(waits)
+    }
+    d.news.push(.Changed { peer, id })
+}
+
+/// `sendMessageFail`, and behind it the `fail` of `sendMessage`.
+fn Store.send_failed(mut d: Store, peer: PeerId, random: i64, why: str, mut out: app.Out) {
+    if why != "MESSAGE_EMPTY" { d.news.push(.NotSent { peer, why: why.clone() }) }
+    d.not_taken(peer, random, why, mut out)
+}
+fn Store.not_taken(mut d: Store, peer: PeerId, random: i64, why: str, mut out: app.Out) {
+    d.must_wait(peer, why, mut out)
+    let .Some(n) = d.sendings.find_index({ x => x.random == random }) else { return }
+    let .Some(x) = move d.sendings.try_remove(n) else { return }
+    let id = x.id
+    if is_plan(id) {
+        let text = match d.plan(peer, id) { .Some(m) => m.text.clone(), .None => return }
+        d.plan_failed(peer, id, why)
+        // The original loses these words.
+        if why != "MESSAGE_EMPTY" && d.plan(peer, id) is .None { let _ = d.put_back(Room { peer, part: x.part }, text, x.reply, x.link, mut out) }
+        return
+    }
+    let i = d.ensure(peer)
+    let .Some(k) = d.chats.items[i].find(id) else { return }
+    if why == "MESSAGE_EMPTY" { return d.drop_message(peer, id) }
+    if d.put_back(Room { peer, part: x.part }, d.chats.items[i].messages[k].text.clone(), x.reply, x.link, mut out) { return d.drop_message(peer, id) }
+    d.chats.items[i].messages[k].flags |= FAILED
+    d.news.push(.Changed { peer, id })
+}
+/// The text goes back into the field, unless something else is there by now.
+fn Store.put_back(mut d: Store, room: Room, text: parts.text.Rich, reply: Option<ReplyTo>, link: Link, mut out: app.Out) -> bool {
+    if d.draft(room.field()) is .Some(_) || d.cloud_draft(room) is .Some(_) { return false }
+    let end = text.text.len()
+    d.set_draft(room.field(), Draft { text: text.clone(), from: end, to: end, reply: reply.clone(), link: link.clone() }, mut out)
+    d.news.push(.Draft { field: room.field() })
+    true
+}

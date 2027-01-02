@@ -1,0 +1,316 @@
+namespace proxies
+
+/// The proxy "now" is in use, and these stand below it.
+fn with(hosts: [str]) -> Settings {
+    let list: Vec<Proxy> = [one("now")]
+    for h in hosts { list.push(one(h)) }
+    Settings { list: move list, use: .Own, chosen: .Some(one("now")), rotates: true }
+}
+/// Two accounts, and nobody has a connection from now on.
+fn lost(x: Settings) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(1, 2)
+    d.s.out.values.set(PROXIES, 0, x, 0)
+    d.s.out.effects.clear()
+    for account in 0..2 { d.take(.Online { account, is_online: false }) }
+    d
+}
+/// The checks that `net` has begun and not ended: the account, the ticket and the host.
+fn running(d: app.Drive) -> Vec<(u64, u64, str)> {
+    let r = Vec.new<(u64, u64, str)>()
+    for e in d.s.out.effects { if e is .Proxies(w) { match w {
+        .Check { account, ticket, proxy } => r.push((account, ticket, proxy.host.clone())),
+        .Drop { ticket } => r.retain({ x => x.1 != ticket }),
+        _ => {},
+    } } }
+    r
+}
+fn hosts(d: app.Drive) -> Vec<str> { [x.2.clone() for x in running(d)] }
+/// `net` answers the oldest check of this host, and forgets it.
+fn answer(mut d: app.Drive, host: str, works: bool) needs { parts.text.Shaper, std.test.Asserts } {
+    let .Some(i) = running(d).view_of().find_index({ x => x.2 == host }) else { return std.test.fail_msg("nobody checks $host") }
+    let ticket = running(d)[i].1
+    d.s.out.effects.retain({ e => match e { .Proxies(.Check { ticket: t, .. }) => t != ticket, _ => true } })
+    d.take(.Proxies(.Checked { ticket, result: if works { .Available { ping: 5 } } else { .Unavailable } }))
+}
+fn has_timers(d: app.Drive) -> bool { d.s.out.timers.view_of().any({ t => t.at == ROTATION }) }
+fn kept(d: app.Drive) -> Settings { d.s.out.values.get(PROXIES, 0) }
+
+test "a proxy that works takes over once the time is over" { provide { parts.text.Shaper.Fixed } {
+    let d = lost(with(["dead", "good", "third"]))
+    assert hosts(d) == ["dead"]
+    d.wait(1999)
+    assert hosts(d) == ["dead"]
+    d.wait(1)
+    assert hosts(d) == ["dead", "good"]
+    answer(mut d, "dead", false)
+    answer(mut d, "good", true)
+    // The one that works is in front now.
+    assert kept(d).preferred == [one("good")] && host(d.s.out) == "now"
+    d.wait(7999)
+    assert host(d.s.out) == "now"
+    let uses = wishes(d.s.out).0
+    // Its check at the 8th second has no answer yet.
+    answer(mut d, "good", true)
+    d.wait(1)
+    assert host(d.s.out) == "good" && wishes(d.s.out).0 == uses + 1 && kept(d).use == .Own
+    // Now the others are checked, and the time begins again.
+    assert hosts(d) == ["now"]
+    answer(mut d, "now", true)
+    d.wait(9999)
+    if running(d).view_of().any({ x => x.2 == "now" }) { answer(mut d, "now", true) }
+    assert host(d.s.out) == "good"
+    d.wait(1)
+    assert host(d.s.out) == "now"
+} }
+
+test "after the time the first one that works is taken at once" { provide { parts.text.Shaper.Fixed } {
+    let d = lost(with(["a", "b"]))
+    d.wait(15_000)
+    assert host(d.s.out) == "now" && hosts(d) == ["a", "b"]
+    answer(mut d, "a", false)
+    assert host(d.s.out) == "now"
+    answer(mut d, "b", true)
+    assert host(d.s.out) == "b"
+} }
+
+test "one that has stopped working since is not taken" { provide { parts.text.Shaper.Fixed } {
+    let d = lost(with(["a"]))
+    answer(mut d, "a", true)
+    d.wait(2000)
+    answer(mut d, "a", false)
+    d.wait(6000)
+    answer(mut d, "a", false)
+    d.wait(2000)
+    assert host(d.s.out) == "now"
+    // And one that is being checked again has to pass first.
+    let d = lost(with(["a"]))
+    answer(mut d, "a", true)
+    d.wait(11_000)
+    assert host(d.s.out) == "now" && hosts(d) == ["a"]
+    answer(mut d, "a", true)
+    assert host(d.s.out) == "a"
+} }
+
+test "a check that has no answer ends after twenty seconds, and there are ten at most" { provide { parts.text.Shaper.Fixed } {
+    let d = lost(Settings { rotate_after: 60, ..with(["h$i" for i in 0..14]) })
+    d.wait(18_000)
+    let all = running(d)
+    assert all.len() == 10
+    d.wait(1999)
+    assert running(d) == all
+    d.wait(1)
+    // The oldest has gone, and the next in the row has its place.
+    assert hosts(d) == ["h$i" for i in 1..11]
+    let one_only = lost(Settings { rotate_after: 60, ..with(["a"]) })
+    let first = running(one_only)[0].1
+    one_only.wait(19_999)
+    assert running(one_only).len() == 1 && running(one_only)[0].1 == first
+    one_only.wait(1)
+    assert running(one_only).len() == 1 && running(one_only)[0].1 != first
+} }
+
+test "the one that works is checked again first, and is not good any more when it falls silent" { provide { parts.text.Shaper.Fixed } {
+    let d = lost(with(["a", "b", "c"]))
+    d.wait(2000)
+    answer(mut d, "b", true)
+    d.wait(2000)
+    assert hosts(d) == ["a", "b"]
+    // `a` works once, and says nothing from the second second on.
+    let d = lost(with(["a", "b", "c"]))
+    answer(mut d, "a", true)
+    d.wait(7000)
+    assert hosts(d) == ["a", "b", "c"]
+    answer(mut d, "c", false)
+    d.wait(2000)
+    answer(mut d, "b", false)
+    d.wait(12_000)
+    answer(mut d, "c", false)
+    d.wait(1000)
+    // Its check has ended, and the next one has not begun.
+    assert hosts(d) == ["b", "c"]
+    d.wait(1000)
+    assert host(d.s.out) == "now"
+    d.wait(1000)
+    assert hosts(d) == ["b", "c", "a"]
+    // The place where the program works stays the same.
+    let at = app.At { account: 1, window: 7 }
+    d.s.out.at = at
+    d.s.proxies.rotate(d.s.accounts, d.s.active, mut d.s.out)
+    assert d.s.out.at == at
+} }
+
+test "it stops with a connection of any account, and leaves nothing behind" { provide { parts.text.Shaper.Fixed } {
+    let d = lost(with(["a", "b"]))
+    d.wait(3000)
+    assert hosts(d) == ["a", "b"] && has_timers(d)
+    d.take(.Online { account: 1, is_online: true })
+    assert hosts(d).is_empty() && !has_timers(d) && d.s.proxies.rotation.is_none()
+    d.wait(60_000)
+    assert hosts(d).is_empty() && host(d.s.out) == "now"
+    // A result that was on its way.
+    d.take(.Proxies(.Checked { ticket: 3, result: .Available { ping: 1 } }))
+    assert kept(d).preferred.is_empty()
+    d.take(.Online { account: 1, is_online: false })
+    assert hosts(d) == ["a"] && has_timers(d)
+} }
+
+test "it needs a proxy that is in use, another one, and the wish of the person" { provide { parts.text.Shaper.Fixed } {
+    for i in 0..5 {
+        let x = with(["a"])
+        match i {
+            0 => x.rotates = false,
+            1 => x.use = .Nothing,
+            2 => x.use = .System,
+            3 => x.chosen = .None,
+            _ => x.list = [one("now")],
+        }
+        let d = lost(x)
+        d.wait(30_000)
+        assert hosts(d).is_empty() && !has_timers(d)
+    }
+    // Nobody is signed in.
+    let d = app.Drive.signed_out()
+    d.s.out.values.set(PROXIES, 0, Settings { list: [one("now"), one("a")], use: .Own, chosen: .Some(one("now")), rotates: true }, 0)
+    d.take(.Online { account: 0, is_online: false })
+    d.wait(30_000)
+    assert hosts(d).is_empty() && !has_timers(d)
+} }
+
+test "a page is not checked and never taken, but it can be left" { provide { parts.text.Shaper.Fixed } {
+    let page = Proxy { kind: .Web, host: "page", port: 443 }
+    let d = lost(Settings { list: [page.clone(), one("a")], chosen: .Some(page.clone()), ..with([]) })
+    assert hosts(d) == ["a"]
+    answer(mut d, "a", true)
+    d.wait(9000)
+    answer(mut d, "a", true)
+    d.wait(3000)
+    assert host(d.s.out) == "a"
+    // Now only the page is left, and nobody knows whether it works.
+    d.wait(60_000)
+    assert hosts(d).is_empty() && host(d.s.out) == "a"
+} }
+
+test "the active account checks, or the first one that has somebody" { provide { parts.text.Shaper.Fixed } {
+    let d = lost(with(["a"]))
+    assert running(d)[0].0 == d.s.active
+    d.say(.Account { index: 1 })
+    d.wait(2000)
+    answer(mut d, "a", false)
+    d.wait(2000)
+    assert running(d)[0].0 == 1
+    // Its checks end with it, and the time begins again.
+    d.take(.SignedOut { account: 1 })
+    assert running(d).len() == 1 && running(d)[0].0 == 0
+    answer(mut d, "a", true)
+    d.wait(9999)
+    if !running(d).is_empty() { answer(mut d, "a", true) }
+    assert host(d.s.out) == "now"
+    d.wait(1)
+    assert host(d.s.out) == "a"
+    // It goes on while the person adds an account.
+    let _ = d.s.add_account()
+    d.say(.Account { index: 2 })
+    assert running(d).len() == 1 && running(d)[0].0 == 0
+} }
+
+test "any change of the settings begins it anew" { provide { parts.text.Shaper.Fixed } {
+    let d = lost(with(["a", "b"]))
+    d.wait(9000)
+    d.say(.Proxies(app.At {}, .Opened))
+    d.say(.Proxies(app.At {}, .After(0)))
+    if d.s.proxies.rotation is .Some(r) { assert r.switch_at == d.s.out.now + 5_000_000_000 && r.probes.len() == 1 && r.probes[0].proxy == one("a") } else { assert false }
+    d.say(.Proxies(app.At {}, .Rotates(false)))
+    assert !has_timers(d) && d.s.proxies.rotation.is_none()
+    d.say(.Proxies(app.At {}, .Rotates(true)))
+    assert has_timers(d)
+    // The page may close.
+    d.say(.Proxies(app.At {}, .Closed))
+    assert has_timers(d) && hosts(d) == ["a"]
+    answer(mut d, "a", true)
+    d.wait(4999)
+    if !running(d).is_empty() { answer(mut d, "a", true) }
+    d.wait(1)
+    assert host(d.s.out) == "a"
+} }
+
+test "those that worked last come first, also after a restart, and go with the list" {
+    let x = Settings { list: [one("a"), one("b"), one("c"), one("d")], chosen: .Some(one("a")), use: .Own }
+    assert [p.host.clone() for p in x.order()] == ["b", "c", "d"]
+    assert x.promote(one("d")) && !x.promote(one("d")) && x.promote(one("c")) && x.promote(one("d")) && x.promote(one("a"))
+    let y = (try std.json.decode<Settings>(std.json.encode(x))).ok() ?? Settings {}
+    assert [p.host.clone() for p in y.order()] == ["d", "c", "b"]
+    let out = app.Out {}
+    out.values.set(PROXIES, 0, x, 0)
+    let s = State {}
+    s.on(.Opened, mut out)
+    s.pick("d", .Delete, mut out)
+    assert out.values.get(PROXIES, 0).preferred == [one("a"), one("c")]
+    s.pick("c", .Edit, mut out)
+    s.fill(.Socks5, "z", "1080", "u", "p")
+    s.on(.Save, mut out)
+    assert out.values.get(PROXIES, 0).preferred == [one("a"), one("z")]
+    s.pick("d", .Restore, mut out)
+    assert out.values.get(PROXIES, 0).preferred == [one("a"), one("z")]
+}
+
+test "a time from the disk is one of the five" {
+    for (n, i) in [(0u64, 0u64), (5, 0), (7, 0), (8, 1), (10, 1), (13, 2), (22, 2), (23, 3), (45, 3), (46, 4), (std.u64.MAX, 4)] { assert Settings { rotate_after: n }.wait() == i }
+}
+
+/// Whatever happens: no check is forgotten, no timer is left, and only one that has passed takes over.
+test "any order of events leaves the rotation whole" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let r = std.rand.seeded(seed)
+    let names = ["a", "b", "c", "d"]
+    let x = with(names)
+    x.list.push(Proxy { kind: .Web, host: "page", port: 443 })
+    let d = lost(x)
+    let passed = Vec.new<str>()
+    for _ in 0..200 {
+        let before = host(d.s.out)
+        let is_mine = false
+        match r.below(9) {
+            0 | 1 | 2 => d.wait(r.below(4000)),
+            3 | 4 | 5 => if !running(d).is_empty() {
+                let h = running(d)[r.below(running(d).len())].2.clone()
+                let works = r.below(2) == 0
+                if works { passed.push(h.clone()) }
+                answer(mut d, h, works)
+            },
+            6 => d.take(.Online { account: r.below(2), is_online: r.below(3) == 0 }),
+            7 => {
+                is_mine = true
+                d.s.proxies.choose(.Some(one(names[r.below(4)])), .Own, mut d.s.out)
+                d.say(.Woke)
+            },
+            _ => d.say(.Proxies(app.At {}, .Rotates(r.below(4) != 0))),
+        }
+        let x = kept(d)
+        let is_lost = !d.s.accounts[0].is_online && !d.s.accounts[1].is_online
+        assert d.s.proxies.rotation.is_some() == (is_lost && x.rotates) && has_timers(d) == d.s.proxies.rotation.is_some()
+        let tickets: Vec<u64> = []
+        if d.s.proxies.rotation is .Some(p) { tickets = [y.ticket for y in p.probes] }
+        assert [y.1 for y in running(d)] == tickets
+        for p in x.preferred { assert passed.contains(p.host) }
+        if !is_mine && host(d.s.out) != before { assert passed.contains(host(d.s.out)) && x.rotates && is_lost }
+        for i in 0..tickets.len() { assert running(d)[i].2 != host(d.s.out) && running(d)[i].2 != "page" }
+    }
+} }
+
+test "the switch and its time are on the page once there are two proxies" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = screen([one("h$i.example") for i in 0..12], .System, .None)
+    defer d.close()
+    let _ = d.turn()
+    assert !kept(d).rotates
+    d.say(.Proxies(app.At {}, .Scrolled { by: 9000.0 }))
+    assert d.press(.Main, parts_id().child("rotates").child("action")) && kept(d).rotates
+    assert d.press(.Main, parts_id().child("after").child("items").child("30 s")) && kept(d).rotate_after == 30
+    d.say(.Proxies(app.At {}, .Scrolled { by: 9000.0 }))
+    let far = match d.s.proxies.page { .Some(p) => p.scroll, .None => 0.0 }
+    // The list is higher without the times, so its end is nearer.
+    assert d.press(.Main, parts_id().child("rotates").child("action")) && !kept(d).rotates
+    assert match d.s.proxies.page { .Some(p) => p.scroll < far && p.scroll == p.end(d.s.out), .None => false }
+    let c = screen([one("a.example")], .Own, .Some(one("a.example")))
+    defer c.close()
+    let _ = c.turn()
+    assert !c.press(.Main, parts_id().child("rotates").child("action"))
+} }

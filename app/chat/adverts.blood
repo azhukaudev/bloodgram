@@ -1,0 +1,118 @@
+/// The official adverts in the list of a channel: where they stand, and what a person does with them. An advert is no row, because it is no
+/// message: it belongs to the row of the message above it.
+namespace chat
+
+/// An advert in the list. `after`: the message above it.
+struct Stood { id: i64, after: i64 }
+struct Ads {
+    all: Vec<Stood> = []
+    /// `injectedCount`: also of those that are gone.
+    count: u64 = 0
+    /// `_sponsoredMessagesStateKnown`: the server has given some since the chat was opened.
+    is_known: bool = false
+}
+
+fn State.has_adverts(s: State) -> bool { s.shows == .History && s.part == .Whole && s.peer.is_channel() }
+
+/// They came or went.
+fn State.heard_adverts(mut s: State, d: data.Store) {
+    if !s.has_adverts() { return }
+    if d.adverts(s.peer) is .Some(_) { s.ads.is_known = true } else { s.ads.count = 0 }
+    let old = s.ads.all.clone()
+    s.ads.all = [Stood { id: x.id, after: x.after } for x in old if d.advert(s.peer, x.id).is_some()]
+    for x in old { if d.advert(s.peer, x.id).is_none() { s.relax_at(x.after) } }
+}
+fn State.relax_at(mut s: State, after: i64) { if s.row_above(after) is .Some(i) { s.rows[i].h = 0.0 } }
+
+/// The row that shows an advert behind this message. The message may be gone, or a part of an album.
+fn State.row_above(s: State, after: i64) -> Option<u64> {
+    let .Some(r) = s.range else { return .None }
+    if after < r.from || (after > r.till && r.till != data.END) || s.rows.is_empty() { return .None }
+    let i = s.seek(after)
+    if i == s.rows.len() || s.rows[i].id != after {
+        if i == 0 { return .None }
+        i -= 1
+    }
+    if s.rows[i].under == 0 { .Some(i) } else { s.row(s.rows[i].under) }
+}
+
+/// The first one that does not stand here yet: they come in the order of the server.
+fn State.next_advert(s: State, list: data.AdvertList) -> Option<i64> {
+    for x in list.all { if !s.ads.all.any({ y => y.id == x.message.id }) { return .Some(x.message.id) } }
+    .None
+}
+fn State.put_advert(mut s: State, id: i64, after: i64) {
+    s.ads.all.push(Stood { id, after })
+    s.ads.count += 1
+    s.relax_at(after)
+}
+
+/// `SponsoredMessages::inject`: so many messages and two windows lie between two of them, and before the first one from where the person
+/// has begun to read.
+fn State.inject_adverts(mut s: State, d: data.Store) {
+    if !s.has_adverts() || s.goal is .Some(_) || s.rows.is_empty() { return }
+    let .Some(list) = d.adverts(s.peer) else { return }
+    if list.every == 0 { return }
+    while s.next_advert(list) is .Some(id) {
+        let from = if s.ads.all.is_empty() { if s.row(s.gone_to).is_some() { s.gone_to } else { s.bar } } else { s.ads.all[s.ads.all.len() - 1].after }
+        let .Some(i) = s.row(from) else { return }
+        let (n, h): (u64, f32) = (0, 0.0)
+        while n < list.every || h < 2.0 * s.size.h {
+            i += 1
+            if i == s.rows.len() { break }
+            n += 1
+            h += s.rows[i].height()
+        }
+        // Whoever has less to read sees one behind it.
+        if i == s.rows.len() {
+            if s.ads.count > 0 { return }
+            i -= 1
+        }
+        s.put_advert(id, s.rows[i].id)
+    }
+}
+/// `ElasticScroll::requestBottomContent`: whoever scrolls on at the end sees the next one there. The list stays where it is.
+fn State.append_advert(mut s: State, d: data.Store) {
+    if !s.has_adverts() || s.goal is .Some(_) || s.at is .Some(_) || s.first >= s.rows.len() || !(s.range is .Some(r) && r.till == data.END) { return }
+    let .Some(list) = d.adverts(s.peer) else { return }
+    if list.every != 0 { return }
+    let .Some(id) = s.next_advert(list) else { return }
+    s.at = .Some((s.rows[s.first].id, 0.0 - s.top))
+    s.put_advert(id, s.rows[s.rows.len() - 1].id)
+}
+
+/// `loadMessagesDown`: near the end the server is asked again, once the last ones are over.
+fn State.scroll(mut s: State, mut d: data.Store, by: f32, mut out: app.Out) {
+    if by > 0.0 {
+        s.append_advert(d)
+        if s.has_adverts() && s.ads.is_known && s.range is .Some(r) && r.till == data.END && s.below(AHEAD * s.size.h) <= AHEAD * s.size.h { d.ask_adverts(s.peer, mut out) }
+    }
+    s.move_by(by, mut out)
+}
+
+fn State.adverts_at(s: State, i: u64) -> Vec<i64> { [x.id for x in s.ads.all if s.row_above(x.after) == .Some(i)] }
+/// Of row `i`. Their places are found again whenever that of their message is.
+fn State.place_adverts(s: State, d: data.Store, pack: lng.Pack, i: u64) -> Vec<(i64, message.PlacedAdvert)> needs { parts.text.Shaper } {
+    let out = Vec.new<(i64, message.PlacedAdvert)>()
+    if s.ads.all.is_empty() { return out }
+    for id in s.adverts_at(i) { if d.advert(s.peer, id) is .Some(x) { out.push((id, message.place_advert(pack, s.host, s.size.w, x))) } }
+    out
+}
+fn Row.adverts_h(r: Row) -> f32 {
+    let h: f32 = 0.0
+    for i in 0..r.adverts.len() { h += r.adverts[i].1.h }
+    h
+}
+
+fn draw_adverts(r: Row, a: app.State, at: app.At, peer: data.PeerId, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    for i in 0..r.adverts.len() { if a.data(at).advert(peer, r.adverts[i].0) is .Some(x) {
+        v.stack("advert$i", ui.Box { h: .Fixed(r.adverts[i].1.h) }) { mut v => message.draw_advert(r.adverts[i].1, x, a, at, mut v, mut seen) }
+    } }
+}
+
+/// `SponsoredData::link`, `mediaLink`
+fn State.open_advert(s: State, d: data.Store, id: i64, on_media: bool, mut out: app.Out) {
+    let .Some(x) = d.advert(s.peer, id) else { return }
+    d.clicked_advert(s.peer, id, on_media, mut out)
+    out.open(links.Click { url: x.url.clone() })
+}

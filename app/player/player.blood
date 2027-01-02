@@ -1,0 +1,414 @@
+/// What plays in the program: one song, voice or video message at a time, wherever its chat is. `Media::Player::Instance`.
+namespace player
+
+pub struct State {
+    pub voice: Option<Track> = .None
+    /// The song that stands still until the voice messages are over: `pauseSongForVoice`.
+    behind: Option<Track> = .None
+    /// It played when they began: `resumeOnVoiceEnd`.
+    comes_back: bool = false
+    /// `MusicListenTracker`
+    count: Option<Count> = .None
+    /// The next one has begun by itself: `switchToNextNotifier`.
+    step: Option<Step> = .None
+    /// A video with sound plays in the viewer.
+    is_watching: bool = false
+    /// The box under the bar with the speed is open.
+    is_open: bool = false
+    /// The speed that the slider has, until it stands still.
+    wish: Option<f64> = .None
+    press: Option<Press> = .None
+    /// What had the keyboard before a click in the bar.
+    keys: ui.Id = ui.Id.none()
+    /// Something in the bar has just been clicked.
+    is_used: bool = false
+}
+/// The speed button is held: `SpeedController`.
+@derive(Copy) struct Press {
+    /// Where the pointer was last, in the window.
+    x: f32
+    /// The speed meanwhile. None: it is not held for long enough.
+    boost: Option<f64> = .None
+    /// What the player was told last, and when.
+    told: f64 = BOOST
+    since: u64 = 0
+}
+@derive(Copy) pub struct Step { pub account: u64, pub peer: data.PeerId, pub from: i64, pub to: i64 }
+
+/// Times are in milliseconds.
+@derive(Copy) pub struct Track {
+    pub account: u64
+    /// Where it was started. The next one comes from there, too: `PlaylistContext`.
+    pub room: data.Room
+    pub id: i64
+    kind: transfer.Kind
+    document: i64
+    /// `transfer.play_sound`
+    player: u64
+    at: i64 = 0
+    length: i64
+    /// It vanishes when it ends, whatever ends it.
+    is_once: bool = false
+    is_paused: bool = false
+    is_waiting: bool = false
+    /// It waits for so long that the person hears of it.
+    is_slow: bool = false
+    /// Somebody holds the waveform or the ring at this time.
+    held: Option<i64> = .None
+    /// It is told that somebody has listened to it.
+    is_heard: bool = false
+    /// `changeablePlaybackSpeed`: of a song only a long one, by the word of its sender.
+    has_pace: bool = true
+}
+/// `kMinLengthForChangeablePlaybackSpeed`
+const LONG_SONG_MS: i64 = 1_200_000
+
+@derive(Copy) pub enum Msg {
+    /// Plays a message, stands still, goes on. One that vanishes does not stand still: it ends.
+    Toggled { room: data.Room, id: i64 }
+    /// The small button of a song: it saves the file, or stops that.
+    Corner { room: data.Room, id: i64 }
+    /// `pauseTimedOut`
+    Rested
+    /// The waveform is held at this part of it, from 0 to 1.
+    Slid { to: f32 }
+    Released
+    /// The press on the waveform was taken away.
+    Dropped
+    Slow
+    /// The bar: `Media::Player::Widget`.
+    Bar(BarMsg)
+}
+
+/// `songVolume`, for all that plays here
+/// `loud`: what comes back after a time without sound, `rememberedSongVolume`.
+@derive(Copy, std.Json) struct Loudness { volume: f64 = 0.9, loud: f64 = 0.9 }
+const LOUDNESS: disk.Kept<Loudness> = disk.Kept { name: "song_volume", of: .Program, first: Loudness {} }
+/// `voicePlaybackSpeed`: the speed that is not 1, and whether it is on. `kSpedUpDefault`
+@derive(Copy, std.Json) struct Pace { speed: f64 = 1.7, is_on: bool = false }
+const PACE: disk.Kept<Pace> = disk.Kept { name: "voice_speed", of: .Program, first: Pace {} }
+/// `audioPlaybackSpeed`
+const SONG_PACE: disk.Kept<Pace> = disk.Kept { name: "audio_speed", of: .Program, first: Pace {} }
+fn Track.pace(t: Track, out: app.Out) -> Pace { if t.kind == .Song { out.kept(SONG_PACE) } else { out.kept(PACE) } }
+/// `LookupPlaybackSpeed`
+fn Track.speed(t: Track, out: app.Out) -> f64 { let p = t.pace(out); if p.is_on && t.has_pace { p.speed } else { 1.0 } }
+fn Track.options(t: Track, out: app.Out, from_ms: i64 = 0) -> media.Options {
+    let side = if t.kind == .Round { PIXELS } else { 0 }
+    media.Options { from_ms, volume: out.kept(LOUDNESS).volume, speed: t.speed(out), width: side, height: side }
+}
+/// `kWaitingShowDelay`
+const SLOW_MS: u64 = 500
+
+fn Track.plays(t: Track) -> bool { !t.is_paused && t.held.is_none() }
+fn Track.is_at(t: Track, account: u64, peer: data.PeerId, id: i64) -> bool { t.account == account && t.room.peer == peer && t.id == id }
+fn Track.say(t: Track, move call: media.Call, mut out: app.Out) { out.effects.push(.Media { id: t.player, call: move call }) }
+/// `waitingChange`
+fn Track.wait(mut t: Track, on: bool, mut out: app.Out) {
+    if on && !t.is_waiting { out.later("voice-slow", SLOW_MS, .Player(out.at, .Slow)) }
+    if !on { t.is_slow = false }
+    t.is_waiting = on
+}
+
+/// Somebody hears something, so the Mac does not sleep: `updatePowerSaveBlocker`.
+pub fn State.is_playing(s: State) -> bool { match s.voice { .Some(t) => t.plays(), .None => false } }
+/// It has a picture, so the display does not sleep either.
+pub fn State.is_film(s: State) -> bool { match s.voice { .Some(t) => t.kind == .Round, .None => false } }
+/// What plays, if it is this message.
+fn State.track(s: State, account: u64, peer: data.PeerId, id: i64) -> Option<Track> {
+    if s.voice is .Some(t) { if t.is_at(account, peer, id) { return .Some(t) } }
+    match s.behind { .Some(t) if t.is_at(account, peer, id) => .Some(t), _ => .None }
+}
+pub fn State.has(s: State, player: u64) -> bool { s.voice is .Some(t) && t.player == player || s.behind is .Some(b) && b.player == player }
+/// Where the next one has begun, once.
+pub fn State.take_step(mut s: State) -> Option<Step> { std.mem.replace(mut s.step, .None) }
+
+pub fn on(mut s: State, mut accounts: Vec<app.Account>, pack: lng.Pack, m: Msg, mut out: app.Out) {
+    match m {
+        .Toggled { room, id } => {
+            let account = out.at.account
+            if s.voice is .Some(x) { if x.is_at(account, room.peer, id) {
+                let t = x
+                if t.is_once {
+                    stop(mut s, mut accounts, mut out)
+                    return s.come_back(mut out)
+                }
+                return s.rest(!t.is_paused, mut out)
+            } }
+            if s.behind is .Some(x) { if x.is_at(account, room.peer, id) {
+                s.comes_back = true
+                stop(mut s, mut accounts, mut out)
+                return s.come_back(mut out)
+            } }
+            play(mut s, mut accounts, account, room, id, mut out)
+            if s.voice is .Some(t) { if t.is_once { out.note(warning(accounts[account].data, pack, room.peer, id)) } }
+        },
+        .Corner { room, id } => {
+            let a = out.at.account
+            let .Some(m) = accounts[a].data.message(room.peer, id) else { return }
+            let .Some(x) = transfer.sound_in(m) else { return }
+            // It has no small button then, so the large one is there.
+            if accounts[a].data.is_guarded(room.peer, m) { return on(mut s, mut accounts, pack, .Toggled { room, id }, mut out) }
+            match accounts[a].transfer.saved(x.document) {
+                .None => save(mut accounts[a], room.peer, id, mut out),
+                .Loading { .. } => accounts[a].transfer.cancel(x.document, mut out),
+                .There { .. } => on(mut s, mut accounts, pack, .Toggled { room, id }, mut out),
+            }
+        },
+        .Rested => if s.count is .Some(c) { if c.since.is_none() { s.tell_count(mut accounts, mut out) } },
+        .Slid { to } => if s.voice is .Some(x) { if !x.is_once {
+            let t = x
+            // `startSeeking`
+            if t.held.is_none() && !t.is_paused { t.say(.Pause, mut out) }
+            t.held = .Some((std.num.clamp(to, 0.0f32, 1.0).to_f64() * t.length.to_f64()).to_i64())
+            s.voice = .Some(t)
+        } },
+        // Without a length there is no place to go to.
+        .Released => if s.voice is .Some(t) { if t.held is .Some(at) { if t.length > 0 { s.jump(at, mut out) } else { on(mut s, mut accounts, pack, .Dropped, mut out) } } },
+        // `cancelSeeking`
+        .Dropped => if s.voice is .Some(x) { if x.held.is_some() {
+            let t = x
+            t.held = .None
+            if !t.is_paused { t.say(.Resume, mut out) }
+            s.voice = .Some(t)
+        } },
+        .Slow => if s.voice is .Some(x) {
+            let t = x
+            t.is_slow = t.is_waiting
+            s.voice = .Some(t)
+        },
+        .Bar(m) => on_bar(mut s, mut accounts, m, mut out),
+    }
+}
+/// Plays the last or the next one of its chat, but none that vanishes.
+fn go_by(mut s: State, mut accounts: Vec<app.Account>, by: i64, mut out: app.Out) {
+    let .Some(t) = s.voice else { return }
+    if t.near(accounts[t.account].data, by) is .Some(to) { play(mut s, mut accounts, t.account, t.room, to, mut out) }
+}
+/// `previousAvailable`, `nextAvailable`
+fn Track.near(t: Track, d: data.Store, by: i64) -> Option<i64> {
+    if t.is_once { return .None }
+    let id = d.sound_near(t.room, t.id, by, t.list())?
+    if d.message(t.room.peer, id) is .Some(m) && t.is_like(m) { .Some(id) } else { .None }
+}
+fn Track.list(t: Track) -> data.SharedKind { if t.kind == .Song { .Song } else { .Voice } }
+/// Whether both are songs, or none is.
+fn Track.is_like(t: Track, m: data.Message) -> bool { if t.kind == .Song { transfer.has_song(m) } else { transfer.has_voice(m) || transfer.has_round(m) } }
+/// What `ShowTTLMediaLayerWidget` says above it.
+fn warning(d: data.Store, pack: lng.Pack, peer: data.PeerId, id: i64) -> str {
+    let (is_out, is_round) = match d.message(peer, id) { .Some(m) => (m.is_out(), transfer.has_round(m)), .None => (false, false) }
+    let user = d.short_name(peer).to_owned()
+    // The original shows the name in bold.
+    if is_out { (if is_round { lng.TtlRoundTooltipOut { user }.now(pack) } else { lng.TtlVoiceTooltipOut { user }.now(pack) }).replace("**", "") } else { (if is_round { lng.ttl_round_tooltip_in } else { lng.ttl_voice_tooltip_in }).now(pack).to_owned() }
+}
+
+fn begin(mut a: app.Account, peer: data.PeerId, id: i64, o: media.Options, mut out: app.Out) -> Option<u64> { a.transfer.play_sound(a.data, peer, id, o, mut out) }
+fn save(mut a: app.Account, peer: data.PeerId, id: i64, mut out: app.Out) { a.transfer.save(a.data, peer, id, mut out, out.at.win()) }
+/// `Instance::play`. Nothing plays if the message has nothing to play any more. A song goes on after a voice message, and ends one.
+fn play(mut s: State, mut accounts: Vec<app.Account>, account: u64, room: data.Room, id: i64, mut out: app.Out) {
+    let sound: Option<transfer.Sound> = match accounts[account].data.message(room.peer, id) { .Some(m) => transfer.sound_in(m), .None => .None }
+    let is_song = sound is .Some(x) && x.kind == .Song
+    if s.voice is .Some(x) && x.kind == .Song && sound.is_some() && !is_song {
+        let t = x
+        s.comes_back = t.plays()
+        if t.plays() { t.say(.Pause, mut out) }
+        t.is_paused = true
+        t.held = .None
+        s.voice = .None
+        s.press = .None
+        s.behind = .Some(t)
+    } else { stop(mut s, mut accounts, mut out) }
+    if is_song { s.drop_behind(mut accounts, mut out) }
+    let here = out.at
+    out.at = app.At { account, ..here }
+    if sound is .Some(v) {
+        let t = Track { account, room, id, kind: v.kind, document: v.document, player: 0, length: v.duration_ms, is_once: v.is_once, has_pace: v.kind != .Song || v.duration_ms >= LONG_SONG_MS }
+        if begin(mut accounts[account], room.peer, id, t.options(out), mut out) is .Some(player) {
+            t.player = player
+            // `IsViewOnceRound`: one that can be watched once counts when its first picture is there.
+            t.is_heard = !(v.is_once && v.kind == .Round)
+            t.wait(true, mut out)
+            s.voice = .Some(t)
+            if t.is_heard && !is_song { accounts[account].data.mark_played(v.document, mut out) }
+        }
+    }
+    out.at = here
+    s.come_back(mut out)
+}
+/// `resumeSongAfterVoice`, if nothing else plays.
+fn State.come_back(mut s: State, mut out: app.Out) {
+    if s.voice.is_some() { return }
+    let .Some(x) = s.behind else { return }
+    let t = x
+    if s.comes_back && !s.is_watching {
+        t.is_paused = false
+        t.say(.Resume, mut out)
+    }
+    s.behind = .None
+    s.comes_back = false
+    s.voice = .Some(t)
+}
+fn State.drop_behind(mut s: State, mut accounts: Vec<app.Account>, mut out: app.Out) {
+    if s.behind is .Some(t) { quit(t, mut accounts, mut out) }
+    s.behind = .None
+    s.comes_back = false
+}
+fn quit(t: Track, mut accounts: Vec<app.Account>, mut out: app.Out) {
+    let here = out.at
+    out.at = app.At { account: t.account, ..here }
+    accounts[t.account].transfer.stop_video(t.player, mut out)
+    out.at = here
+}
+/// Ends it. One that vanishes is gone then, but not from the chat of the person who has sent it: `TTLVoiceStops`.
+fn stop(mut s: State, mut accounts: Vec<app.Account>, mut out: app.Out) {
+    let .Some(t) = s.voice else { return }
+    end(mut s, mut accounts, mut out)
+    if t.is_once && accounts[t.account].data.message(t.room.peer, t.id) is .Some(m) { if !m.is_out() { accounts[t.account].data.vanish(t.room.peer, t.id) } }
+}
+/// Only the player.
+fn end(mut s: State, mut accounts: Vec<app.Account>, mut out: app.Out) {
+    let .Some(t) = s.voice else { return }
+    quit(t, mut accounts, mut out)
+    s.voice = .None
+    // `reloadFromLookup`
+    s.press = .None
+}
+
+/// What the player says: `handleStreamingUpdate`, `handleStreamingError`.
+pub fn told(mut s: State, mut accounts: Vec<app.Account>, player: u64, e: media.Event, mut out: app.Out) {
+    if s.behind is .Some(x) { if x.player == player {
+        let b = x
+        match e {
+            .Told(.Opened(a)) => if a.duration_ms > 0 { b.length = a.duration_ms },
+            .Told(.At { ms, .. }) => b.at = std.num.min(ms, b.length),
+            .Told(.Waits(on)) => b.is_waiting = on,
+            .Told(.Broken) | .Trouble(_) => return s.drop_behind(mut accounts, mut out),
+            _ => {},
+        }
+        return s.behind = .Some(b)
+    } }
+    let .Some(t) = s.voice else { return }
+    out.at = app.At { account: t.account }
+    match e {
+        .Told(.Opened(a)) => if a.duration_ms > 0 { t.length = a.duration_ms },
+        .Told(.At { ms, .. }) => {
+            t.at = std.num.min(ms, t.length)
+            if !t.is_heard {
+                t.is_heard = true
+                if accounts[t.account].data.message(t.room.peer, t.id) is .Some(m) && transfer.sound_in(m) is .Some(x) { accounts[t.account].data.mark_played(x.document, mut out) }
+            }
+        },
+        .Told(.Waits(on)) => t.wait(on, mut out),
+        .Told(.Over) => return finish(mut s, mut accounts, mut out),
+        // `NotStreamable`, `OpenFailed`: the person gets the file. Nobody has heard one that vanishes, so it stays.
+        .Told(.Broken) | .Trouble(_) => {
+            end(mut s, mut accounts, mut out)
+            if !(e is .Trouble(.LoadFailed)) {
+                // Another program gets a song that is saved already. If its file has gone, it is saved again.
+                if t.kind == .Song { out.effects.push(.PressFile { at: out.at, peer: t.room.peer, message: t.id, on_button: false }) } else { save(mut accounts[t.account], t.room.peer, t.id, mut out) }
+            }
+            return s.come_back(mut out)
+        },
+        .Told(.Shown(_)) | .Wish(_) | .Gone => {},
+    }
+    s.voice = .Some(t)
+}
+/// `moveInPlaylist`: the next song begins, or the next voice or video message, but none that vanishes.
+fn finish(mut s: State, mut accounts: Vec<app.Account>, mut out: app.Out) {
+    let .Some(t) = s.voice else { return }
+    if t.near(accounts[t.account].data, 1) is .Some(to) {
+        stop(mut s, mut accounts, mut out)
+        play(mut s, mut accounts, t.account, t.room, to, mut out)
+        // Nobody follows the songs of a chat.
+        if s.voice is .Some(x) && x.id == to && x.kind != .Song { s.step = .Some(Step { account: t.account, peer: t.room.peer, from: t.id, to }) }
+        return
+    }
+    stop(mut s, mut accounts, mut out)
+    s.come_back(mut out)
+}
+
+/// Once in every turn.
+pub fn follow(mut s: State, mut accounts: Vec<app.Account>, is_watching: bool, mut out: app.Out) {
+    // `playbackPauseMusic`: when a video begins, or goes on.
+    if is_watching && !s.is_watching { if s.voice is .Some(x) { if x.plays() && !x.is_once {
+        let t = x
+        t.is_paused = true
+        t.say(.Pause, mut out)
+        s.voice = .Some(t)
+    } } }
+    s.is_watching = is_watching
+    if s.behind is .Some(t) { if !t.is_there(accounts) { s.drop_behind(mut accounts, mut out) } }
+    // Somebody has deleted it, or changed it.
+    if s.voice is .Some(t) { if !t.is_there(accounts) {
+        end(mut s, mut accounts, mut out)
+        s.come_back(mut out)
+    } }
+    s.keep_count(mut accounts, mut out)
+    let .Some(t) = s.voice else {
+        s.is_open = false
+        s.wish = .None
+        return
+    }
+    // `validatePlaylist`
+    if !t.is_once {
+        let here = out.at
+        out.at = app.At { account: t.account }.of_account()
+        accounts[t.account].data.look_in(t.room, t.id, mut out, false, t.list())
+        out.at = here
+    }
+}
+fn Track.is_there(t: Track, accounts: Vec<app.Account>) -> bool { accounts[t.account].data.message(t.room.peer, t.id) is .Some(m) && t.is_like(m) }
+/// The account is going, and its data with it.
+pub fn forget(mut s: State, mut accounts: Vec<app.Account>, account: u64, mut out: app.Out) {
+    if s.count is .Some(c) { if c.account == account { s.count = .None } }
+    if s.behind is .Some(t) { if t.account == account { s.drop_behind(mut accounts, mut out) } }
+    if s.voice is .Some(t) { if t.account == account {
+        end(mut s, mut accounts, mut out)
+        s.come_back(mut out)
+    } }
+}
+
+// -- How long somebody listens to a song, which the server wants to know: `MusicListenTracker`
+
+struct Count { account: u64, peer: data.PeerId, message: i64, file: tl.d.InputDocument
+    /// Nanoseconds before the last pause.
+    sum: u64 = 0
+    /// None: it stands still.
+    since: Option<u64> = .None
+}
+/// `kReportDurationSecondsMin`
+const LEAST_HEARD: u64 = 3
+const REST_MS: u64 = 60_000
+const SECOND: u64 = 1_000_000_000
+
+/// Sees what has changed in this turn: `update`.
+fn State.keep_count(mut s: State, mut accounts: Vec<app.Account>, mut out: app.Out) {
+    let song: Option<Track> = match s.voice { .Some(t) if t.kind == .Song => .Some(t), _ => s.behind }
+    if s.count is .Some(c) { if !(song is .Some(t) && t.account == c.account && t.document == c.file.id) { s.tell_count(mut accounts, mut out) } }
+    let .Some(t) = song else { return }
+    let here = out.at
+    out.at = app.At { account: t.account }.of_account()
+    if s.count is .None {
+        if t.plays() && accounts[t.account].data.message(t.room.peer, t.id) is .Some(m) && transfer.input_song(m) is .Some(file) { s.count = .Some(Count { account: t.account, peer: t.room.peer, message: t.id, file, since: .Some(out.now) }) }
+    } else if s.count is .Some(x) {
+        if t.plays() != x.since.is_some() {
+            let c = x.clone()
+            if x.since is .Some(at) {
+                c.sum += out.now - at
+                out.later("song-rests", REST_MS, .Player(out.at, .Rested))
+            } else { out.never("song-rests") }
+            c.since = if t.plays() { .Some(out.now) } else { .None }
+            s.count = .Some(c)
+        }
+    }
+    out.at = here
+}
+/// `finalize`, `report`
+fn State.tell_count(mut s: State, mut accounts: Vec<app.Account>, mut out: app.Out) {
+    let .Some(c) = move std.mem.replace(mut s.count, .None) else { return }
+    let seconds = (c.sum + (match c.since { .Some(at) => out.now - at, .None => 0 })) / SECOND
+    let here = out.at
+    out.at = app.At { account: c.account }.of_account()
+    out.never("song-rests")
+    if seconds >= LEAST_HEARD { accounts[c.account].transfer.report_song(c.peer, c.message, c.file.clone(), std.num.min(seconds, 0x7fff_ffff).to_i32(), mut out) }
+    out.at = here
+}

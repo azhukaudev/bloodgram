@@ -1,0 +1,342 @@
+/// The proxy of type "Web", replayed from fixtures/web_proxy.cpp.
+namespace mtp
+
+/// A page as the recorder counts them: only those that could open. `waiting` is the write without an answer, or 0.
+struct FakePage { number: u64, url: str, waiting: u64 = 0 }
+
+/// `clients`: what the system has not taken yet, of each client of our server.
+struct WebWorld { w: WebProxy, pages: Vec<FakePage> = [], is_broken: bool = false, last_stream: u64 = 0, said: Vec<str> = [], is_refused: bool = false, last_port: u16 = 40000, clients: Vec<u64> = [] }
+
+fn short_hash(d: [u8]) -> str needs { native.crypto.Sys } { "${d.len()}:${std.enc.hex_str(native.crypto.sha1(d)[0..4])}" }
+
+/// `Filled`: four bytes are the number itself.
+fn filled(size: u64, seed: u64) -> Vec<u8> {
+    if size == 4 { return window_payload(seed.to_u32()) }
+    let r = Vec.with_capacity<u8>(size)
+    for i in 0..size { r.push(((seed + i * 7) & 255).to_u8()) }
+    r
+}
+
+fn numbered_stream(id: u64) -> StreamName { StreamName { account: 1, place: 0, wire: id } }
+
+fn WebWorld.settle(mut x: WebWorld) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    let receive = "window.TelegramWebProxy?.receive("
+    while !x.w.ops.is_empty() {
+        for op in std.mem.replace(mut x.w.ops, Vec.new<WebProxyOp>()) {
+            match op {
+                .Open { page, url, script } => if x.is_broken { x.w.not_opened(page) } else {
+                    x.pages.push(FakePage { number: page, url: url.clone() })
+                    x.said.push("open ${x.pages.len()} $url ${short_hash(std.bytes.of_str(script))}")
+                },
+                .Run { page, script } => {
+                    let i = x.pages.find_index({ p => p.number == page }) ?? 0
+                    if !script.starts_with(receive) { x.said.push("run ${i + 1} $script"); continue }
+                    let inner = script[receive.len()..script.len() - 2].clone()
+                    let parts = inner.split(",'")
+                    x.pages[i].waiting = (try std.num.parse_u64(parts[0])).ok() ?? 0
+                    x.said.push("write ${i + 1} ${parts[0]} ${if parts[1].len() > 64 { short_hash(std.bytes.of_str(parts[1])) } else { parts[1].clone() }}")
+                },
+                .Close { page } => x.said.push("gone ${(x.pages.find_index({ p => p.number == page }) ?? 0) + 1}"),
+                .Stream { name, news } => x.said.push(match news {
+                    .Connected => "connected ${name.wire}",
+                    .Data { data } => "data ${name.wire} ${short_hash(data)}",
+                    .Disconnected => "disconnected ${name.wire}",
+                    .Failed => "failed ${name.wire}",
+                    .NoPage => {
+                        if x.w.are_pages_off { x.last_stream -= 1 }
+                        "none"
+                    },
+                }),
+                .Local { what } => x.local(what),
+                .Browse { url } => x.said.push("browse $url"),
+                .State { proxy, state, carrier } => {
+                    let text = match state { .Idle => "idle", .NeedsBrowser => "browser", .Connecting => "connecting", .Connected => "connected", .Failed => "failed" }
+                    x.said.push("state ${ascii_text(proxy.web_address())} $text ${if carrier.is_empty() { "-" } else { carrier.clone() }}")
+                },
+            }
+        }
+    }
+}
+
+/// `to 5 ...`, as `FakeSocket::write` has it.
+fn shown_write(d: [u8]) -> str needs { native.crypto.Sys } {
+    if d.len() > 5 && d[0..5] == std.bytes.of_str("HTTP/") {
+        let end = (find_header_end(d) ?? 0) + 4
+        return "${text_of(d[0..end]).replace("\r\n", "|")} ${short_hash(d[end..d.len()])}"
+    }
+    if d[0] == 0x81 {
+        let end = std.bytes.find_byte_opt(d, '{') ?? 0
+        return "${std.enc.hex_str(d[0..end])} ${text_of(d[end..d.len()])}"
+    }
+    if d.len() > 64 { short_hash(d) } else { std.enc.hex_str(d) }
+}
+
+fn WebWorld.local(mut x: WebWorld, what: LocalAsk) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    match what {
+        .Listen { server } => {
+            x.said.push("listen")
+            if x.is_refused { return x.w.local(.NotListening { server }) }
+            x.last_port += 1
+            x.w.local(.Listening { server, port: x.last_port })
+        },
+        .StopListening => x.said.push("stop"),
+        .Write { client, data } => {
+            x.said.push("to $client ${shown_write(data)}")
+            x.clients[client - 1] += data.len()
+        },
+        .Drop { client } => {
+            x.said.push("drop $client")
+            x.clients[client - 1] = 0
+        },
+    }
+}
+
+/// The payload of `ws`.
+fn socket_payload(kind: str, text: str) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    if kind == "text" { return std.bytes.of_str(text) }
+    if kind == "fill" { return Vec.filled(number(text)?, ' ') }
+    let d = Vec.new<u8>()
+    for part in text.split(",") { d.push_bytes(raw_frame(part)?) }
+    d
+}
+
+/// `Shaped`: how a browser packs it, also in wrong ways.
+fn shaped(payload: [u8], first: u8, form: u64, mask: u32) -> Vec<u8> {
+    let masked: u8 = if form == 1 { 0 } else { 0x80 }
+    let r = std.bytes.Bytes.new()
+    r.push_byte(first)
+    let size = payload.len()
+    if form >= 3 || size > 0xffff {
+        r.push_byte(masked | 127)
+        r.push_u64_be(if form == 4 { size ^ std.u64.MAX } else { size })
+    } else if form == 2 || size > 125 {
+        r.push_byte(masked | 126)
+        r.push_u16_be(size.to_u16())
+    } else {
+        r.push_byte(masked | size.to_u8())
+    }
+    let key = if masked == 0 { [0u8, 0, 0, 0].to_vec() } else { window_payload(mask) }
+    if masked != 0 { r.push_bytes(key) }
+    for i in 0..size { r.push_byte(payload[i] ^ key[i % 4]) }
+    std.bytes.Bytes.into_vec(move r)
+}
+
+fn WebWorld.come(mut x: WebWorld, client: u64, d: [u8], cut: u64) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    let at = std.num.min(cut, d.len())
+    for part in [d[0..at].to_vec(), d[at..d.len()].to_vec()] {
+        if part.is_empty() { continue }
+        x.w.local(.Came { client, data: part.clone() })
+        x.settle()
+    }
+}
+
+fn WebWorld.say(mut x: WebWorld, page: u64, text: str, from: str) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    if page == 0 || page > x.pages.len() { return }
+    let p = x.pages[page - 1].clone()
+    x.w.said(p.number, text, match from { "=" => p.url, "-" => "", other => other.clone() })
+    x.settle()
+}
+
+fn WebWorld.open(mut x: WebWorld) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    x.last_stream += 1
+    x.w.ask(numbered_stream(x.last_stream), .Open)
+    x.settle()
+}
+
+fn WebWorld.answer_writes(mut x: WebWorld, page: u64, times: u64) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    for _ in 0..times {
+        if page == 0 || page > x.pages.len() { return }
+        let sequence = std.mem.replace(mut x.pages[page - 1].waiting, 0)
+        if sequence == 0 { return }
+        x.say(page, "a$sequence", "=")
+    }
+}
+
+/// `TYPE:STREAM:SIZE:SEED`, also with sizes that nobody may send.
+fn raw_frame(s: str) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let n = s.split(":")
+    let r: Vec<u8> = [number(n[0])?.to_u8()]
+    r.push_bytes(window_payload(number(n[1])?.to_u32())[1..4])
+    r.push_bytes(window_payload(number(n[2])?.to_u32()))
+    r.push_bytes(filled(number(n[2])?, number(n[3])?))
+    r
+}
+
+/// Gives the number of cases.
+fn replay_web(lines: [str]) -> u64 needs { std.test.Asserts, native.crypto.Sys } fails { std.Malformed, std.Overflow } {
+    let count: u64 = 0
+    let at: u64 = 0
+    if lines[0].starts_with("script ") {
+        assert lines[0][7..] == show(std.bytes.of_str(BRIDGE_SCRIPT))
+        at = 1
+    }
+    while at < lines.len() {
+        let f = lines[at].split(" ")
+        assert f[0] == "case"
+        count += 1
+        at += 1
+        let draws = script(number(f[3])?, [])
+        defer { Shared.release_mutex(move draws) }
+        let clock = Shared.new_mutex(clock_at(100000))
+        defer { Shared.release_mutex(move clock) }
+        provide { Replay(draws.share()), ScriptClock(clock.share()) } {
+            let x = WebWorld { w: WebProxy.new() }
+            while at < lines.len() && !lines[at].starts_with("case ") {
+                let from = at
+                let g = lines[at].split(" ")
+                assert g[0] == ">"
+                at += 1
+                let expected = expected_lines(lines, mut at)
+                match g[1] {
+                    "use" => x.w.use_proxy(ProxyData { kind: .Web, host: std.bytes.of_str(g[2]), port: 443, user: std.bytes.of_str(if g[3] == "-" { "" } else { g[3] }), password: std.bytes.of_str(g[4]) }),
+                    "browser" => x.w.open_browser(ProxyData { kind: .Web, host: std.bytes.of_str(g[2]), port: 443, user: std.bytes.of_str(if g[3] == "-" { "" } else { g[3] }), password: std.bytes.of_str(g[4]) }),
+                    "refuse" => x.is_refused = g[2] == "1",
+                    "toggle" => {
+                        let are_off = x.w.toggle_pages()
+                        x.settle()
+                        x.said.push(if are_off { "off 1" } else { "off 0" })
+                    },
+                    "join" => {
+                        x.clients.push(0)
+                        x.w.local(.Joined { client: x.clients.len() })
+                    },
+                    "http" => {
+                        let text = lines[from]["> http ${g[2]} ${g[3]} ".len()..].clone()
+                        x.come(number(g[2])?, std.bytes.of_str(text.replace("|", "\r\n").replace("^", "\n")), number(g[3])?)
+                    },
+                    "blob" => x.come(number(g[2])?, Vec.filled<u8>(number(g[3])?, 'a'), 0),
+                    "ws" => {
+                        let text = lines[from]["> ws ${g[2]} ${g[3]} ${g[4]} ${g[5]} ${g[6]} ${g[7]} ".len()..].clone()
+                        let d = shaped(socket_payload(g[7], text)?, number(g[4])?.to_u8(), number(g[5])?, number(g[6])?.to_u32())
+                        x.come(number(g[2])?, d, number(g[3])?)
+                    },
+                    "drain" => for _ in 0..number(g[4])? {
+                        let client = number(g[2])?
+                        if client == 0 || client > x.clients.len() || x.clients[client - 1] == 0 { break }
+                        let bytes = std.num.min(number(g[3])?, x.clients[client - 1])
+                        x.clients[client - 1] -= bytes
+                        x.w.local(.Written { client, bytes })
+                        x.settle()
+                    },
+                    "leave" => {
+                        x.w.local(.Left { client: number(g[2])? })
+                        if number(g[2])? > 0 && number(g[2])? <= x.clients.len() { x.clients[number(g[2])? - 1] = 0 }
+                    },
+                    "off" => x.w.use_proxy(ProxyData {}),
+                    "broken" => x.is_broken = g[2] == "1",
+                    "wait" => run_until(clock, now() + number(g[2])?.to_i64(), { =>
+                        x.w.run_timers()
+                        x.settle()
+                        x.w.next_timer()
+                    }),
+                    "open" => x.open(),
+                    "send" => x.w.ask(numbered_stream(number(g[2])?), .Send { data: filled(number(g[3])?, number(g[4])?) }),
+                    "grant" => x.w.ask(numbered_stream(number(g[2])?), .Grant { amount: number(g[3])?.to_u32() }),
+                    "check" => {
+                        x.last_stream += 1
+                        let proxy = ProxyData { kind: .Web, host: std.bytes.of_str(g[2]), port: 443, user: std.bytes.of_str(if g[3] == "-" { "" } else { g[3] }), password: std.bytes.of_str(g[4]) }
+                        x.w.ask(numbered_stream(x.last_stream), .Check { proxy })
+                    },
+                    "close" => x.w.ask(numbered_stream(number(g[2])?), .Close),
+                    "say" => x.say(number(g[2])?, lines[from]["> say ${g[2]} ${g[3]} ".len()..], g[3]),
+                    "long" => {
+                        let d: Vec<u8> = Vec.filled(number(g[3])?, ' ')
+                        d[0] = 'c'
+                        d[1] = '{'
+                        d[2] = '}'
+                        x.say(number(g[2])?, text_of(d), "=")
+                    },
+                    "frames" => {
+                        let d = Vec.new<u8>()
+                        for part in g[3].split(",") { d.push_bytes(raw_frame(part)?) }
+                        x.say(number(g[2])?, "b${std.enc.base64_str(d, .Standard)}", "=")
+                    },
+                    "repeat" => {
+                        let d = Vec.new<u8>()
+                        let one = raw_frame(g[3])?
+                        for _ in 0..number(g[4])? { d.push_bytes(one) }
+                        x.say(number(g[2])?, "b${std.enc.base64_str(d, .Standard)}", "=")
+                    },
+                    "ack" => x.answer_writes(number(g[2])?, number(g[3])?),
+                    "churn" => for _ in 0..number(g[3])? {
+                        x.open()
+                        x.answer_writes(number(g[2])?, 9)
+                        x.w.ask(numbered_stream(x.last_stream), .Close)
+                        x.settle()
+                        x.answer_writes(number(g[2])?, 9)
+                    },
+                    _ => {
+                        assert g[1] == "loaded"
+                        let page = number(g[2])?
+                        if g[3] == "0" && page > 0 && page <= x.pages.len() { x.w.failed(x.pages[page - 1].number) }
+                    },
+                }
+                x.settle()
+                let said = std.mem.replace(mut x.said, Vec.new<str>())
+                let label = "${f[2]} ${f[3]}, line ${from + 1}: ${lines[from]}"
+                if said.len() > 12 && expected.len() == 1 {
+                    let all = "${std.text.join(said, "\n")}\n"
+                    same("$label\n${said[0]}\n${said[1]}", "lines ${said.len()} ${short_hash(std.bytes.of_str(all))}", expected[0])
+                } else {
+                    same(label, std.text.join(said, "\n"), std.text.join(expected, "\n"))
+                }
+            }
+            assert x.w.streams.len() > 0 || x.w.pending_bytes == 0
+        }
+    }
+    count
+}
+
+test "web proxy: as the original carries streams" {
+    provide { std.sys.SystemFs, native.crypto.Sys } { assert replay_web(std.sys.Fs.read_text("pkg/mtp/fixtures/web_proxy.txt")?.lines())? == 366 }
+}
+
+test "web proxy: random pages and streams" {
+    provide { std.sys.SystemFs, native.crypto.Sys } { assert replay_web(std.sys.Fs.read_text("pkg/mtp/fixtures/web_proxy_random.txt")?.lines())? > 0 }
+}
+
+/// What our server has to do now.
+fn WebWorld.asks(mut x: WebWorld) -> Vec<str> {
+    let r = Vec.new<str>()
+    for op in std.mem.replace(mut x.w.ops, Vec.new<WebProxyOp>()) {
+        match op {
+            .Local { what } => r.push(match what { .Listen { server } => "listen $server", .StopListening => "stop", .Drop { client } => "drop $client", .Write { client, .. } => "to $client" }),
+            .Browse { url } => r.push(url[0..23].clone()),
+            _ => {},
+        }
+    }
+    r
+}
+
+test "web proxy: what our server tells too late" {
+    let draws = script(1, [])
+    defer { Shared.release_mutex(move draws) }
+    let clock = Shared.new_mutex(clock_at(100000))
+    defer { Shared.release_mutex(move clock) }
+    provide { Replay(draws.share()), ScriptClock(clock.share()), native.crypto.Sys } {
+        let proxy = ProxyData { kind: .Web, host: std.bytes.of_str("web.example"), port: 443, password: std.bytes.of_str("000102030405060708090a0b0c0d0e0f") }
+        let x = WebWorld { w: WebProxy.new() }
+        x.w.use_proxy(proxy)
+        x.w.open_browser(proxy)
+        x.w.open_browser(proxy)
+        assert x.asks() == ["listen 1"]
+        // The proxy goes off before the server is there, and comes back.
+        x.w.use_proxy(ProxyData {})
+        assert x.asks() == ["stop"]
+        x.w.local(.Listening { server: 1, port: 41111 })
+        x.w.local(.Joined { client: 2 })
+        x.w.local(.Came { client: 2, data: std.bytes.of_str("GET / HTTP/1.1\r\nHost: 127.0.0.1:41111\r\n\r\n") })
+        x.w.local(.Written { client: 2, bytes: 5 })
+        x.w.local(.Left { client: 2 })
+        assert x.asks() == ["drop 2"]
+        x.w.use_proxy(proxy)
+        x.w.open_browser(proxy)
+        x.w.local(.Listening { server: 1, port: 41111 })
+        x.w.local(.NotListening { server: 1 })
+        assert x.asks() == ["listen 2"]
+        x.w.local(.Listening { server: 2, port: 42222 })
+        assert x.asks() == ["http://127.0.0.1:42222/"[0..23].clone()]
+        x.w.close()
+        assert x.asks() == ["stop"]
+    }
+}

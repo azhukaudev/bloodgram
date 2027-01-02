@@ -1,0 +1,363 @@
+/// The list above the field while one types: hashtags that were used before, and people of the group after "@"
+/// (`FieldAutocomplete`), the commands of a bot after "/", and emoji for a word (`SuggestionsController`). Who the people are is in `data/who.blood`, which emoji
+/// a word means in `app/keywords`.
+/// Still to come: inline bots after "@", and custom emoji.
+///
+/// There is one list for all of them. While it is open the field gives it the arrows, Enter, Tab and Escape (`State.suggesting`).
+/// The first one is lit at once, so Enter takes it. Whoever wants to send goes past the end with an arrow, or presses Escape.
+/// Only of the emoji for a first word without a colon none is lit: there Enter sends.
+namespace compose
+
+@derive(Eq) pub enum Hint { Tag(str), Person(data.PeerId), Emoji(emoji.One), Command(data.Command) }
+/// What stands before the caret: from its sign on, up to the caret.
+@derive(Eq) struct Sought { from: u64, to: u64, word: str }
+struct Hints {
+    sought: Option<Sought> = .None
+    all: Vec<Hint> = []
+    /// The one that Enter takes. None: the pointer is on the list, or an arrow went past its end.
+    lit: Option<u64> = .None
+    /// Closed with Escape, until something else stands before the caret.
+    is_shut: bool = false
+    scroll: f32 = 0.0
+    height: f32 = 0.0
+    /// The words that find a person, while somebody is looked for.
+    names: Map<data.PeerId, Vec<str>> = Map.new<data.PeerId, Vec<str>>()
+    /// What the people in `all` come from.
+    by: Option<data.MentionsBy> = .None
+    /// The rows that can be seen, from this one on.
+    first: u64 = 0
+    rows: Vec<HintRow> = []
+    /// So many stand in one row.
+    across: u64 = 1
+    /// The text has changed, and since then the caret has not moved on its own: `_textChangeAfterKeyPress`. Emoji need it.
+    is_typed: bool = false
+    /// `_showExactTimer`
+    waits: bool = false
+    /// `State.turn` of the words that the emoji are from.
+    turn: u64 = 0
+}
+/// One line, cut to its place. `words`: the name and the username before that.
+struct HintRow { hint: Hint, host: u64, width: f32, words: (str, str), name: parts.text.Short, username: parts.text.Short }
+
+const HINT: f32 = 32.0
+/// So many rows at most. Half of one says that there are more.
+const HINTS: f32 = 4.5
+const HINT_PAD: f32 = 4.0
+const HINT_FACE: f32 = 24.0
+/// The cross at the end of a row, with the space around it.
+const HINT_CROSS: f32 = 40.0
+/// What stays free above the list, with the head of the chat.
+const ABOVE: f32 = 56.0
+/// `ParseMentionHashtagBotCommandQuery`
+const MOST_LETTERS: u64 = 64
+/// `GetSuggestionMaxLength`: the longest code of an emoji, with its colons.
+const LONGEST_CODE: u64 = 55
+/// `kShowExactDelay`
+const WORD_MS: u64 = 300
+
+/// `ParseMentionHashtagBotCommandQuery`: nothing while words are selected or an input method composes one.
+fn sought(f: parts.writing.State) -> Option<Sought> {
+    let (start, word) = f.word()?
+    let all: Vec<(u64, std.text.Char)> = []
+    let i: u64 = 0
+    while i < word.len() {
+        let x = std.text.decode_char(word, i)
+        all.push((i, x.c))
+        i += x.len
+    }
+    let n = all.len()
+    let k = n
+    // `mentionInCommand`: the bot that a command is for stands behind it.
+    let has_bot = false
+    while k > 0 && n - k <= if has_bot { 2 * MOST_LETTERS } else { MOST_LETTERS } {
+        let (at, c) = all[k - 1]
+        if c == '/' { return if k == 1 && start == 0 { .Some(Sought { from: 0, to: f.to, word: move word }) } else { .None } }
+        if c == '@' && !has_bot && k > 1 && is_letter(all[k - 2].1) {
+            has_bot = true
+            k -= 1
+            continue
+        }
+        if c == '#' || c == '@' {
+            if has_bot { return .None }
+            let is_one = (k == 1 || !is_letter(all[k - 2].1)) && (c == '#' || k == n || std.text.is_alphanumeric(all[k].1))
+            return if is_one { .Some(Sought { from: start + at, to: f.to, word: word[at..word.len()].clone() }) } else { .None }
+        }
+        if !is_letter(c) { return .None }
+        k -= 1
+    }
+    .None
+}
+/// `getEmojiQuery`: what stands behind a colon, or the word that is all that was written. `most`: how long that word can be.
+fn sought_emoji(f: parts.writing.State, most: u64) -> Option<Sought> {
+    let (start, line) = f.before()?
+    // Nothing goes on over an emoji.
+    let begin: u64 = 0
+    for x in emoji.find_all(line) { begin = x.to }
+    let all: Vec<(u64, std.text.Char)> = []
+    let i = begin
+    while i < line.len() {
+        let x = std.text.decode_char(line, i)
+        all.push((i, x.c))
+        i += x.len
+    }
+    let (n, k, size) = (all.len(), all.len(), 0u64)
+    while k > 0 {
+        let (at, c) = all[k - 1]
+        if c == ':' {
+            if k > 1 && (std.text.is_alphanumeric(all[k - 2].1) || all[k - 2].1 == ':') { return .None }
+            if k == n || std.text.is_whitespace(all[k].1) { return .None }
+            return .Some(Sought { from: start + at, to: f.to, word: line[at..line.len()].clone() })
+        }
+        let code: u32 = c
+        size += if code >= 0x10000 { 2 } else { 1 }
+        if size > LONGEST_CODE && size > most { return .None }
+        k -= 1
+    }
+    if start + begin != 0 || n == 0 || f.to != f.text.text.len() || std.text.is_whitespace(all[0].1) || size > most { return .None }
+    .Some(Sought { from: 0, to: f.to, word: move line })
+}
+/// `getRowsByQuery`: of `:D` and `:-` only what is exactly that.
+fn emoji_for(words: keywords.State, x: str, out: app.Out) -> Vec<Hint> {
+    let is_code = x.byte(0) == ':'
+    let is_short = is_code && keywords.units(x) <= 2 && std.text.lower(x) != x
+    [.Emoji(e) for e in panel.mine(words, if is_code { x[1..x.len()].clone() } else { x.clone() }, !is_code || is_short, out)]
+}
+fn is_letter(c: std.text.Char) -> bool { std.text.is_alphanumeric(c) || c == '_' }
+
+/// `updateFiltered`: those that begin like this and go on. Accents and capital letters do not matter.
+fn State.hints_for(mut s: State, x: Sought, d: data.Store, now: i32, account: u64, out: app.Out) -> Vec<Hint> {
+    let begins = bare(x.word[1..x.word.len()])
+    if x.word.byte(0) == '/' {
+        let begins = std.text.lower(x.word[1..x.word.len()])
+        return [.Command(c.clone()) for c in d.commands_in(s.peer) if std.text.lower(s.command_of(d, c)[1..]).starts_with(begins)]
+    }
+    if x.word.byte(0) == '@' { return [.Person(id) for id in d.mentions(s.peer, now) if begins.is_empty() || s.fits(d, id, begins)] }
+    [.Tag(t.clone()) for t in data.tags(out, account, .Sent) if begins.is_empty() || (bare(t) != begins && bare(t).starts_with(begins))]
+}
+/// `insertUsername`: where several bots may be it says for which one it is.
+fn State.command_of(s: State, d: data.Store, c: data.Command) -> str {
+    let name = if d.may_have_bots(s.peer) { d.username(c.bot) } else { "" }
+    if name.is_empty() { "/${c.word}" } else { "/${c.word}@$name" }
+}
+fn bare(t: str) -> str { std.text.lower(search.plain(t)) }
+/// `filterNotPassedByName`: a word of the name begins like this, or the username does. Whoever is written in full is not offered.
+fn State.fits(mut s: State, d: data.Store, id: data.PeerId, begins: str) -> bool {
+    let username = std.text.lower(d.username(id))
+    if username == begins { return false }
+    if username.starts_with(begins) { return true }
+    if !s.hints.names.contains(id) { s.hints.names.insert(id, search.index([d.name(id).to_owned(), d.username(id)])) }
+    match s.hints.names.get_view(id) { .Some(all) => all.any({ w => w.starts_with(begins) }), .None => false }
+}
+/// Who is in the group has to be known for it: `updateFiltered`, for each letter behind an "@".
+fn State.look_for(mut s: State, mut d: data.Store, is_new: bool, mut out: app.Out) {
+    if sought(s.field) is .Some(x) { if x.word.byte(0) == '@' { d.look_members(s.peer, mut out) } else if x.word.byte(0) == '/' { d.look_bots(s.peer, mut out) } }
+    s.hints.is_typed = is_new
+    if !is_new || s.field.to == 0 { return }
+    out.effects.push(.Say(.Keywords(out.at, .Typed)))
+    // A word that goes on is not covered. Once the emoji are there they stay.
+    s.hints.waits = s.hints.all.is_empty()
+    if s.hints.waits { out.later("word", WORD_MS, .Compose(out.at, .Waited)) } else { out.never("word") }
+}
+
+/// After the field has its size. `room`: how high the list can be.
+fn State.suggest(mut s: State, d: data.Store, now: i32, host: u64, account: u64, words: keywords.State, out: app.Out, room: f32) needs { parts.text.Shaper } {
+    let x = sought(s.field)
+    if x is .None && s.hints.is_typed { if sought_emoji(s.field, words.longest()) is .Some(e) { if e.word.byte(0) == ':' || !s.hints.waits { x = .Some(e) } } }
+    let is_emoji = x is .Some(q) && q.word.byte(0) != '#' && q.word.byte(0) != '@' && q.word.byte(0) != '/'
+    let was_empty = s.hints.all.is_empty() || s.hints.sought != x
+    if s.hints.sought != x { s.hints = Hints { sought: x.clone(), names: if x is .Some(_) { std.mem.take(mut s.hints.names) } else { Map.new<data.PeerId, Vec<str>>() }, is_typed: s.hints.is_typed, waits: s.hints.waits, turn: std.u64.MAX } }
+    let by: Option<data.MentionsBy> = if x is .Some(q) && q.word.byte(0) == '@' { .Some(d.mentions_by(s.peer)) } else { .None }
+    // Each turn comes here, and a group can have thousands of people and of messages to look through.
+    if by is .None || s.hints.by != by {
+        s.hints.all = match x { .Some(x) => if s.hints.is_shut { [] } else if is_emoji { if s.hints.turn == words.turn { std.mem.take(mut s.hints.all) } else { emoji_for(words, x.word, out) } } else { s.hints_for(x, d, now, account, out) }, .None => [] }
+    }
+    s.hints.by = by
+    s.hints.turn = words.turn
+    let n = s.hints.all.len()
+    // `clearSel`, `selectFirstResult`
+    if was_empty && n > 0 && (!is_emoji || x is .Some(q) && q.word.byte(0) == ':') { s.hints.lit = .Some(0) }
+    if s.hints.lit is .Some(i) && i >= n { s.hints.lit = .None }
+    s.hints.across = if is_emoji { std.num.max(((s.field.size.w - 2.0 * HINT_PAD) / HINT).to_u64(), 1) } else { 1 }
+    s.field.is_across = is_emoji
+    let rows = (n + s.hints.across - 1) / s.hints.across
+    s.hints.height = std.num.min(std.num.min(rows.to_f32(), HINTS) * HINT, std.num.max(room, HINT))
+    s.hints.scroll = std.num.clamp(s.hints.scroll, 0.0, std.num.max(rows.to_f32() * HINT - s.hints.height, 0.0))
+    s.field.suggesting = n > 0
+    s.hints.first = (s.hints.scroll / HINT).to_u64()
+    if is_emoji { return s.hints.rows.clear() }
+    let width = s.field.size.w
+    let end = std.num.min(n, s.hints.first + (s.hints.height / HINT).to_u64() + 2)
+    for i in s.hints.first..end {
+        let k = i - s.hints.first
+        let x = s.hints.all[i].clone()
+        let words = match x { .Tag(tag) => ("#$tag", ""), .Person(id) => (d.name(id).to_owned(), if d.username(id).is_empty() { "" } else { "@${d.username(id)}" }), .Command(c) => ("/${c.word}", c.says.replace("\n", " ")), .Emoji(_) => continue }
+        if s.hints.rows.get_view(k) is .Some(r) { if r.hint == x && r.host == host && r.width == width && r.words == words { continue } }
+        let room = std.num.max(width - 2.0 * HINT_PAD - 2.0 * GAP - match x { .Tag(_) => HINT_CROSS - GAP, .Person(_) => HINT_FACE + GAP, .Command(_) => if s.peer.is_user() { 0.0 } else { HINT_FACE + GAP }, .Emoji(_) => 0.0 }, 0.0)
+        // A long name leaves something for the username.
+        let name = parts.text.short(host, parts.text.plain(words.0), 13.0, if words.1.is_empty() { room } else { (room - GAP) * 0.6 })
+        let username = parts.text.short(host, parts.text.plain(words.1), 13.0, std.num.max(room - GAP - name.laid.w, 0.0))
+        let row = HintRow { hint: move x, host, width, words: move words, name: move name, username: move username }
+        if k < s.hints.rows.len() { s.hints.rows[k] = move row } else { s.hints.rows.push(move row) }
+    }
+    s.hints.rows.truncate(end - s.hints.first)
+}
+/// The list is for what stands in the field now.
+fn State.has_hints(s: State) -> bool { !s.hints.all.is_empty() && s.asks_for() is .Some(_) }
+/// What the list is for, if that is still there.
+fn State.asks_for(s: State) -> Option<Sought> {
+    let q = s.hints.sought.clone()?
+    let (start, line) = s.field.before()?
+    if s.field.to == q.to && q.from >= start && line[q.from - start..line.len()] == q.word { .Some(q) } else { .None }
+}
+
+/// A key that the field gave away.
+fn State.hint_key(mut s: State, mut d: data.Store, pack: lng.Pack, key: ui.KeyIn, mut out: app.Out) {
+    if s.has_hints() { match key {
+        .Up | .Left | .Down | .Right => if s.hints.across == 1 || s.hints.lit is .Some(_) || key is .Down | .Right { return s.light(key) },
+        .Escape => return s.shut(),
+        // Also when nothing is lit, and then it is the first one.
+        .Tab => return s.take_hint(mut d, pack, s.hints.all[s.hints.lit ?? 0].clone(), mut out, false, true),
+        _ => if s.hints.lit is .Some(i) { return s.take_hint(mut d, pack, s.hints.all[i].clone(), mut out) },
+    } }
+    // Then the key is for the field.
+    s.field.suggesting = false
+    s.type_in(mut d, pack, .Key { key, mods: ui.Mods {} }, mut out)
+}
+/// `moveSel`: behind the last one nothing is lit, and then it begins again.
+/// Emoji stand in rows: from the last one it goes on with the first, and from the first one out.
+fn State.light(mut s: State, key: ui.KeyIn) {
+    let (n, across) = (s.hints.all.len(), s.hints.across)
+    if n == 0 { return }
+    let is_down = key is .Down | .Right
+    s.hints.lit = if s.field.is_across { match s.hints.lit {
+        .None => .Some(0),
+        .Some(i) => match key {
+            .Right => .Some((i + 1) % n),
+            .Down => .Some(if i + across < n { i + across } else if i / across < (n - 1) / across { n - 1 } else { i % across }),
+            _ => { let by = if key is .Up { across } else { 1 }; if i >= by { .Some(i - by) } else { .None } },
+        },
+    } } else { match s.hints.lit {
+        .None => .Some(if is_down { 0 } else { n - 1 }),
+        .Some(i) => if is_down { if i + 1 < n { .Some(i + 1) } else { .None } } else if i > 0 { .Some(i - 1) } else { .None },
+    } }
+    let .Some(i) = s.hints.lit else { return }
+    let top = (i / across).to_f32() * HINT
+    s.hints.scroll = std.num.clamp(s.hints.scroll, top + HINT - s.hints.height, top)
+}
+fn State.shut(mut s: State) {
+    s.hints.is_shut = true
+    s.hints.all = []
+    s.field.suggesting = false
+}
+/// `InputField::insertTag`: in place of what was typed, with a space behind it.
+/// Of a person their username, or their name if they have none or it was asked for (`mentionChosen`).
+/// A command goes out at once, but not with Tab, and not where there is nothing to send yet (`botCommandChosen`).
+fn State.take_hint(mut s: State, mut d: data.Store, pack: lng.Pack, x: Hint, mut out: app.Out, by_name: bool = false, by_tab: bool = false) {
+    let .Some(q) = s.asks_for() else { return }
+    if x is .Command(c) {
+        let text = s.command_of(d, c)
+        if by_tab || s.edit != 0 || s.desk == .Plans { return s.put_tag(mut d, q, parts.text.plain("$text "), mut out) }
+        if !s.send_command(mut d, pack, text, c.bot, mut out) { return }
+        // What stood behind the caret stays.
+        s.field.replace(q.from, q.to, parts.text.Rich {})
+        s.wrote(mut d, mut out)
+        return s.focus(d, mut out)
+    }
+    if x is .Emoji(e) {
+        s.field.turn(q.from, q.to, e.text())
+        // `core/ui_integration.cpp`
+        panel.count(e, mut out)
+        s.hints.is_typed = false
+        s.wrote(mut d, mut out)
+        return s.focus(d, mut out)
+    }
+    s.put_tag(mut d, q, match x { .Tag(tag) => parts.text.plain("#$tag "), .Person(id) => named(d, id, by_name), .Emoji(_) | .Command(_) => return }, mut out)
+}
+fn State.put_tag(mut s: State, mut d: data.Store, q: Sought, with: parts.text.Rich, mut out: app.Out) {
+    let t = s.field.text.text
+    s.field.replace(q.from, if q.to < t.len() && t.byte(q.to) == ' ' { q.to + 1 } else { q.to }, with)
+    s.wrote(mut d, mut out)
+    s.focus(d, mut out)
+}
+fn named(d: data.Store, id: data.PeerId, by_name: bool) -> parts.text.Rich {
+    let (username, name) = (d.username(id), d.short_name(id).to_owned())
+    if !username.is_empty() && !by_name { return parts.text.plain("@$username ") }
+    let t = parts.text.plain("$name ")
+    t.mark(0, name.len(), .MentionName { user: id.bare() })
+    t
+}
+/// `FillSenderUserpicMenu`: also where nothing has been typed for it.
+fn State.mention(mut s: State, mut d: data.Store, id: data.PeerId, mut out: app.Out) {
+    if s.refusal(d) is .Some(_) { return }
+    s.put_tag(mut d, sought(s.field) ?? Sought { from: std.num.min(s.field.from, s.field.to), to: std.num.max(s.field.from, s.field.to), word: "" }, named(d, id, false), mut out)
+}
+
+/// Over the whole window, above the field.
+fn State.draw_hints(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let n = s.hints.all.len()
+    if n == 0 { return }
+    let t = a.look.colors()
+    let height = s.hints.height + 2.0 * HINT_PAD
+    let left = a.chat_end(at) - a.chat_size(at).w + s.start(a.data(at))
+    let place = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left, top: std.num.max(v.height() - s.height - height, 0.0), right: 0.0, bottom: 0.0 } })
+    let card = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), radius: 8.0, pad: ui.Insets.all(HINT_PAD), shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.2 })
+    v.stack("hints", ui.Box { w: .Fill, h: .Fill, style: place }) { mut v =>
+        let width = if s.field.is_across { std.num.min(n, s.hints.across).to_f32() * HINT + 2.0 * HINT_PAD } else { s.field.size.w }
+        v.col("card", ui.Box { w: .Fixed(width), h: .Fixed(height), style: card }) { mut v =>
+            seen.within(v)
+            if s.field.is_across { s.draw_emoji(a, at, mut v) } else {
+            let (first, end) = (s.hints.first, s.hints.first + s.hints.rows.len())
+            let pad = ui.Insets { left: GAP, top: 0.0, right: 0.0, bottom: 0.0 }
+            let plain = v.style(ui.Style { pad, radius: 6.0, hover_bg: if s.hints.lit is .None { .Some(t.border) } else { .None } })
+            let lit = v.style(ui.Style { pad, radius: 6.0, bg: .Some(t.border) })
+            v.list("rows", ui.Box { h: .Fixed(s.hints.height) }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * HINT - s.hints.scroll, sticky: .None, count: n }) { mut v =>
+                for i in first..end {
+                    let r = s.hints.rows[i - first]
+                    let x = r.hint
+                    v.row(match x { .Tag(tag) => tag.clone(), .Person(id) => "p${id.raw}", .Command(c) => "c${c.bot.raw} ${c.word}", .Emoji(_) => "" }, ui.Box { h: .Fixed(HINT), align: .Center, gap: GAP, style: if s.hints.lit == .Some(i) { lit } else { plain } }) { mut v =>
+                        v.row("to", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: GAP }) { mut v =>
+                            // Before the words: later it would be for the last of them only. What `on_input_masked` hears is the other way around, behind its box.
+                            v.on_click(.Compose(at, .Take(x.clone())))
+                            v.describe_label("${r.words.0} ${r.words.1}".trim())
+                            if x is .Person(id) { transfer.face(a, at, id, "face", HINT_FACE, mut v, mut seen) }
+                            if x is .Command(c) && !s.peer.is_user() { transfer.face(a, at, c.bot, "face", HINT_FACE, mut v, mut seen) }
+                            r.name.draw(mut v, "name", a.look.ink())
+                            if !r.username.text.text.is_empty() { r.username.draw(mut v, "username", parts.text.Ink { text: t.muted, ..a.look.ink() }) }
+                        }
+                        if x is .Person(id) { v.on_input_masked(ui.InputMask.of(.Down)) { move e => match e.kind { .Down { button: .Left, .. } => if e.mods.cmd { .Send(.Compose(at, .Name(id))) } else { .Pass }, _ => .Pass } } }
+                        if x is .Tag(_) { ui.kit.icon_button(mut v, "drop", lng.box_remove.now(a.pack), "xmark", .Sm, .Ghost, a.look.kit(), .Compose(at, .Drop(x.clone()))) }
+                    }
+                    v.on_input_masked(ui.InputMask.of(.Move)) { move _e => if s.hints.lit is .None { .Pass } else { .Send(.Compose(at, .Pointed)) } }
+                }
+            } }
+            v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind { .Wheel { dy, .. } => .Send(.Compose(at, .Rolled { by: dy })), _ => .Pass } }
+        }
+    }
+    // Before all else in the chat, also when something else has the keyboard.
+    v.key(.Escape, ui.Mods {}, .Compose(at, .Shut))
+}
+/// Without words: a row says enough.
+fn State.draw_emoji(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let (t, n, across) = (a.look.colors(), s.hints.all.len(), s.hints.across)
+    let rows = (n + across - 1) / across
+    let (first, end) = (s.hints.first, std.num.min(rows, s.hints.first + (s.hints.height / HINT).to_u64() + 2))
+    let plain = v.style(ui.Style { radius: 6.0, hover_bg: if s.hints.lit is .None { .Some(t.border) } else { .None } })
+    let lit = v.style(ui.Style { radius: 6.0, bg: .Some(t.border) })
+    let face = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_REGULAR) })
+    v.list("rows", ui.Box { h: .Fixed(s.hints.height) }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * HINT - s.hints.scroll, sticky: .None, count: rows }) { mut v =>
+        for r in first..end {
+            v.row_ix(r, ui.Box { h: .Fixed(HINT) }) { mut v =>
+                for i in r * across..std.num.min(n, (r + 1) * across) {
+                    let x = s.hints.all[i].clone()
+                    let text = match x { .Emoji(e) => e.text(), _ => "" }
+                    v.row_ix(i, ui.Box { w: .Fixed(HINT), h: .Fixed(HINT), align: .Center, justify: .Center, style: if s.hints.lit == .Some(i) { lit } else { plain } }) { mut v =>
+                        v.on_click(.Compose(at, .Take(x.clone())))
+                        v.describe_label(text)
+                        v.text("face", text, face)
+                    }
+                    v.on_input_masked(ui.InputMask.of(.Move)) { move _e => if s.hints.lit is .None { .Pass } else { .Send(.Compose(at, .Pointed)) } }
+                }
+            }
+        }
+    }
+}

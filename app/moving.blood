@@ -1,0 +1,112 @@
+/// What moves in the windows: custom emoji and stickers now, GIFs without sound later. `transfer` brings the files and
+/// `parts.pictures.Movers` makes the frames. A window says in `draw` what it needs (`Seen.mover`), and once in each turn the loop
+/// lets all of them go on.
+namespace app
+
+/// One moving picture of a window. What it is stands in `p.what`: a kind that moves is a case of `transfer.What`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Mover { pub p: transfer.Picture
+    /// All of it in this colour, as 0x1rrggbb, or 0: its own. For what has the colour of the text.
+    pub ink: u32 = 0
+    /// Only the first frame: whoever made the text wants no motion in it.
+    pub is_still: bool = false
+    /// The skin of the hands: `native.rust.Skin` by its number.
+    pub tone: u64 = 0
+    /// For the emoji that stands alone in a message: it moves once each time the chat is opened, and after a click. Else 0.
+    pub since: u64 = 0
+}
+
+const SKINS: [native.rust.Skin; 6] = [.None, .Color1, .Color2, .Color3, .Color4, .Color5]
+fn Mover.play(m: Mover) -> parts.pictures.Play { if m.since != 0 { .Once } else { .Always } }
+
+/// Frames of the moving pictures of one window, in bytes: a dozen stickers.
+const MOST_MOVING: u64 = 32 << 20
+/// Threads that make them, for all windows.
+const DRAWERS: u64 = 2
+
+/// The program has one, beside its windows.
+pub linear struct Animator { studio: parts.pictures.Studio, all: Vec<Booth> }
+linear struct Booth { win: Win, movers: parts.pictures.Movers<Mover> }
+
+pub fn Animator.open() -> Animator needs { std.sys.Threads, native.rust.Sys, native.media.Sys } { Animator.of(parts.pictures.Studio.open(DRAWERS)) }
+fn Animator.of(move studio: parts.pictures.Studio) -> Animator { Animator { studio: move studio, all: Vec.new_linear<Booth>() } }
+pub fn Animator.close(move g: Animator) needs { native.rust.Sys, native.media.Sys } {
+    let Animator { studio, all } = move g
+    Vec.drain_with(move all, { move x => Booth.close(move x) })
+    studio.close()
+}
+fn Booth.close(move x: Booth) needs { native.rust.Sys, native.media.Sys } {
+    let Booth { movers, .. } = move x
+    movers.close()
+}
+fn Animator.find(g: Animator, w: Win) -> Option<u64> {
+    for i in 0..g.all.len_linear() { if g.all[i].win == w { return .Some(i) } }
+    .None
+}
+
+/// A `.tgs` or a `.webm`. Anything else is a picture that stands still, and a reader gets it: `Out.errands`.
+fn does_move(file: [u8]) -> bool { file.len > 4 && ((file[0] == 0x1f && file[1] == 0x8b) || (file[0] == 0x1a && file[1] == 0x45 && file[2] == 0xdf && file[3] == 0xa3)) }
+
+/// The files that move, for the windows that show them.
+fn Animator.take(mut g: Animator, move news: Vec<Motion>, mut seen: Vec<(Win, Seen)>) {
+    for x in move news { match move x {
+        .Begin(j) => for i in 0..seen.len() { for m in seen[i].1.movers.clone() { if m.p.account == j.account && m.p.what == j.what && !seen[i].1.moving.contains(m) {
+            let k = g.booth(seen[i].0)
+            g.all[k].movers.add(m, j.file.clone(), m.p.pixels(), m.play(), SKINS[m.tone], m.ink)
+            // From now on it is here, though it has no frame yet.
+            seen[i].1.moving.insert(m, parts.pictures.Moving { image: ui.ImageId.none(), width: 0, height: 0, is_broken: false })
+        } } },
+        .Again { account, message } => for i in 0..seen.len() { if g.find(seen[i].0) is .Some(k) { for m in seen[i].1.movers { if m.since != 0 && m.p.account == account && m.p.what.home() is .Some(h) && h == message { g.all[k].movers.again(m) } } } },
+    } }
+}
+fn Animator.booth(mut g: Animator, w: Win) -> u64 {
+    if g.find(w) is .Some(i) { return i }
+    g.all.push_linear(Booth { win: w, movers: parts.pictures.Movers.new<Mover>(g.studio, MOST_MOVING) })
+    g.all.len_linear() - 1
+}
+
+/// Shows the frames whose time has come. Returns when it has to be called again, or 0.
+fn Animator.turn(mut g: Animator, mut r: ui.app.Runner<Win, Msg>, mut s: State, mut seen: Vec<(Win, Seen)>) -> u64 needs { ui.WindowHost, native.rust.Sys, native.media.Sys, parts.text.Shaper } {
+    let kept = Vec.new_linear<Booth>()
+    for x in move std.mem.replace(mut g.all, Vec.new_linear<Booth>()) { if seen.any({ y => y.0 == x.win }) { kept.push_linear(move x) } else { Booth.close(move x) } }
+    for x in move kept { g.all.push_linear(move x) }
+    let due: u64 = 0
+    let now = s.out.now
+    for i in 0..seen.len() {
+        let w = seen[i].0
+        let .Some(k) = g.find(w) else { continue }
+        let keys = seen[i].1.movers.clone()
+        for m in keys { g.all[k].movers.play(m, if seen[i].1.may_move(m) && !s.out.is_calm && !m.is_still { m.play() } else { .Still }) }
+        let had = g.all[k].movers.len()
+        let t = parts.pictures.Turned { has_changed: false, again_ns: .None }
+        let _ = r.with_window(w) { mut sh => t = g.all[k].movers.turn(mut sh, keys, now) }
+        if t.again_ns is .Some(x) { due = sooner(due, x) }
+        if !t.has_changed && had == g.all[k].movers.len() { continue }
+        let (broken, is_same) = seen[i].1.follow(g.all[k].movers)
+        for m in broken { take(mut s, .Spoiled { account: m.p.account, what: m.p.what, stage: .Whole }) }
+        if is_same { repaint(mut r, w) } else { r.invalidate(w) }
+    }
+    due
+}
+/// What `draw` needs of them. Returns those that have just turned out to be no picture, and whether `draw` would say the same as before:
+/// a new frame has the number of the last one.
+fn Seen.follow(mut s: Seen, movers: parts.pictures.Movers<Mover>) -> (Vec<Mover>, bool) {
+    let (broken, is_same): (Vec<Mover>, bool) = ([], true)
+    let now = Map.new<Mover, parts.pictures.Moving>()
+    s.moving.for_each { m, was => if movers.get(m) is .Some(x) {
+        if x.is_broken && !was.is_broken { broken.push(m) }
+        if x.image != was.image || x.width != was.width || x.height != was.height || x.is_broken != was.is_broken { is_same = false }
+        now.insert(m, x)
+    } else { is_same = false } }
+    s.moving = move now
+    (move broken, is_same)
+}
+
+/// There is something to show for it.
+pub fn Seen.has(s: Seen, m: Mover) -> bool { s.pictures.get(m.p).is_some() || (match s.moving.get_view(m) { .Some(x) => x.image != ui.ImageId.none(), .None => false }) }
+/// The open box is this one. What is there of it: a frame, or a picture that does not move. With `is_known` its file can be loaded;
+/// it becomes true when the account hears of the document.
+pub fn Seen.mover<M>(mut s: Seen, v: ui.View<M>, m: Mover, is_known: bool) -> (Option<parts.pictures.Moving>, Option<parts.pictures.Shown>) {
+    s.mark(v, .Mover { m, is_known })
+    (s.moving.get_cloned(m), s.pictures.get(m.p))
+}

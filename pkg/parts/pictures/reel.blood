@@ -1,0 +1,218 @@
+/// One moving sticker or emoji on a worker: the open file and the frame that was made last.
+namespace parts.pictures
+
+/// `Lottie::kMaxFileSize`
+const MOST_FILE: u64 = 2097152
+/// `kMaxGzipFileSize`
+const MOST_JSON: u64 = 5242880
+/// `Lottie::kMaxFramesCount`
+const MOST_FRAMES: u32 = 210
+/// `kMaxArea` of `FFmpeg::FrameGenerator`
+const MOST_AREA: i64 = 8294400
+/// `AV_PIX_FMT_RGBA`
+const RGBA: i32 = 26
+/// A file that asks for less gets this, or it would keep the program busy.
+const SHORTEST_NS: u64 = 16666667
+const LONGEST_NS: u64 = 10000000000
+
+@derive(Copy)
+struct Filmed {
+    source: native.media.Source
+    input: native.media.Input
+    decoder: native.media.Decoder
+    scaler: native.media.Scaler
+    stream: i32
+    time_base: native.media.Ratio
+    /// Decoded already: only it says whether the frame before it is the last.
+    ahead: Option<native.media.Frame>
+}
+
+@derive(Copy)
+enum Film { Drawn(native.rust.Lottie), Filmed(Filmed) }
+
+/// It travels: the window has it while a frame waits to be shown, a worker while it makes the next one.
+struct Reel {
+    film: Film
+    side: u32
+    /// The colour of everything in it as 0x1rrggbb, or 0.
+    ink: u32
+    /// Of a drawn one, before they become `rgba`.
+    words: Vec<u32>
+    rgba: Vec<u8>
+    width: u32
+    height: u32
+    /// Of the frame in `rgba`.
+    index: u32
+    is_last: bool
+    stay_ns: u64
+}
+
+/// Reads a `.tgs` or a `.webm` and makes the first frame, `side` pixels large. A video keeps its own size, unless that
+/// is more than twice as much.
+fn Reel.open(file: [u8], side: u32, skin: native.rust.Skin, ink: u32 = 0) -> Option<Reel> needs { native.rust.Sys, native.media.Sys } {
+    let is_drawn = file.len > 2 && file[0] == 0x1f && file[1] == 0x8b
+    let .Some(film) = (if is_drawn { open_drawn(file, skin) } else { open_filmed(file) }) else { return .None }
+    let r = Reel { film, side, ink, words: [], rgba: [], width: 0, height: 0, index: 0, is_last: false, stay_ns: 0 }
+    if !r.next(true) {
+        r.free()
+        return .None
+    }
+    .Some(move r)
+}
+
+fn open_drawn(file: [u8], skin: native.rust.Skin) -> Option<Film> needs { native.rust.Sys } {
+    if file.len > MOST_FILE { return .None }
+    let .Ok(json) = try std.compress.gzip.decompress(file, MOST_JSON) else { return .None }
+    let .Ok(l) = try native.rust.Lottie.new(json, skin, []) else { return .None }
+    if l.frames == 0 || frames_of(l) > MOST_FRAMES || !(l.rate > 0.0 && l.rate <= 60.0) {
+        l.free()
+        return .None
+    }
+    .Some(.Drawn(l))
+}
+
+/// `FrameGenerator`: 60 frames in a second become 30.
+fn step_of(l: native.rust.Lottie) -> u32 { if l.rate == 60.0 { 2 } else { 1 } }
+
+fn frames_of(l: native.rust.Lottie) -> u32 { (l.frames - 1) / step_of(l) + 1 }
+
+fn open_filmed(file: [u8]) -> Option<Film> needs { native.media.Sys } {
+    let source = native.media.Source.bytes(file)
+    let .Ok(input) = try native.media.Input.open(source, native.media.OpenOptions { plain: false, ignore_edit_list: false, seekable: true }) else {
+        source.free()
+        return .None
+    }
+    if (try input.find_info()).is_ok() && input.best(native.media.VIDEO) is .Some(stream) {
+        if input.stream(stream) is .Some(info) {
+            let options = native.media.DecoderOptions { hw: false, threads: .None, max_area: MOST_AREA }
+            if (try native.media.Decoder.new(input, stream, options)) is .Ok(decoder) {
+                return .Some(.Filmed(Filmed { source, input, decoder, scaler: native.media.Scaler.new(), stream, time_base: info.time_base, ahead: .None }))
+            }
+        }
+    }
+    input.free()
+    source.free()
+    .None
+}
+
+/// Makes the next frame, after the last one the first again. False: the file is broken.
+fn Reel.next(mut r: Reel, from_start: bool) -> bool needs { native.rust.Sys, native.media.Sys } {
+    r.index = if from_start || r.is_last { 0 } else { r.index + 1 }
+    let ok = match r.film {
+        .Drawn(l) => r.draw(l),
+        .Filmed(f) => {
+            let film = f
+            let ok = r.play(mut film)
+            r.film = .Filmed(film)
+            ok
+        },
+    }
+    if ok && r.ink != 0 { dye(mut r.rgba, r.ink) }
+    ok
+}
+/// Only how much there is of each pixel stays: `Ui::Text::CustomEmoji::Context::textColor`.
+fn dye(mut rgba: [u8], ink: u32) {
+    let (r, g, b) = ((ink >> 16 & 255).to_u8(), (ink >> 8 & 255).to_u8(), (ink & 255).to_u8())
+    for i in 0..rgba.len / 4 {
+        rgba[i * 4] = r
+        rgba[i * 4 + 1] = g
+        rgba[i * 4 + 2] = b
+    }
+}
+
+fn Reel.draw(mut r: Reel, l: native.rust.Lottie) -> bool needs { native.rust.Sys } {
+    let n = r.side.to_u64() * r.side.to_u64()
+    if r.words.len() != n { r.words = Vec.filled(n, 0u32) }
+    if r.rgba.len() != n * 4 { r.rgba = Vec.filled(n * 4, 0u8) }
+    if !l.render((r.index * step_of(l)).to_f32(), r.side, r.side, mut r.words) { return false }
+    straight(r.words, mut r.rgba)
+    r.width = r.side
+    r.height = r.side
+    r.is_last = r.index + 1 >= frames_of(l)
+    r.stay_ns = std.num.clamp((1000000000.0f64 * step_of(l).to_f64() / l.rate.to_f64()).to_u64(), SHORTEST_NS, LONGEST_NS)
+    true
+}
+
+fn Reel.play(mut r: Reel, mut f: Filmed) -> bool needs { native.media.Sys } {
+    if r.index == 0 && !r.rgba.is_empty() {
+        if f.ahead is .Some(a) { a.free() }
+        f.ahead = .None
+        if (try f.input.rewind(f.stream)).is_err() { return false }
+        f.decoder.flush()
+    }
+    let next = if f.ahead.is_some() { f.ahead } else { f.decode() }
+    let .Some(now) = next else { return false }
+    f.ahead = f.decode()
+    r.is_last = f.ahead.is_none()
+    let ticks = if f.ahead is .Some(a) && a.info.pts > now.info.pts && now.info.pts >= 0 { a.info.pts - now.info.pts } else { now.info.duration }
+    let ns = native.media.rescale(std.num.max(ticks, 0), f.time_base.num.to_i64() * 1000000000, f.time_base.den.to_i64(), .Down)
+    r.stay_ns = std.num.clamp(ns, SHORTEST_NS.to_i64(), LONGEST_NS.to_i64()).to_u64()
+    let w = now.info.width.to_u32()
+    let h = now.info.height.to_u32()
+    if r.side * 2 < std.num.max(w, h) {
+        let most = std.num.max(w, h)
+        w = std.num.max(w * r.side / most, 1)
+        h = std.num.max(h * r.side / most, 1)
+    }
+    let made = try f.scaler.run(now, w.to_i32(), h.to_i32(), RGBA)
+    now.free()
+    let .Ok(p) = made else { return false }
+    let row = w.to_u64() * 4
+    if r.rgba.len() != row * h.to_u64() { r.rgba = Vec.filled(row * h.to_u64(), 0u8) }
+    let ok = p.copy_plane(0, row, mut r.rgba)
+    p.free()
+    r.width = w
+    r.height = h
+    ok
+}
+
+/// `.None` at the end, also at the end of what is not broken.
+fn Filmed.decode(f: Filmed) -> Option<native.media.Frame> needs { native.media.Sys } {
+    loop {
+        match try f.decoder.receive() {
+            .Ok(x) => return .Some(x),
+            .Err(e) => if e.code != native.media.AGAIN { return .None },
+        }
+        match try f.input.read() {
+            .Ok(p) => {
+                let sent = p.info.stream != f.stream || (try f.decoder.send(p)).is_ok()
+                p.free()
+                if !sent { return .None }
+            },
+            .Err(_) => if (try f.decoder.finish()).is_err() { return .None },
+        }
+    }
+}
+
+fn Reel.free(r: Reel) needs { native.rust.Sys, native.media.Sys } {
+    match r.film {
+        .Drawn(l) => l.free(),
+        .Filmed(f) => {
+            if f.ahead is .Some(a) { a.free() }
+            f.scaler.free()
+            f.decoder.free()
+            f.input.free()
+            f.source.free()
+        },
+    }
+}
+
+/// Premultiplied 0xAARRGGBB words as the straight RGBA that `ui` wants.
+fn straight(words: [u32], mut out: [u8]) {
+    for i in 0..words.len {
+        let p = words[i]
+        let a = p >> 24
+        let r = p >> 16 & 255
+        let g = p >> 8 & 255
+        let b = p & 255
+        if a != 255 && a != 0 {
+            r = std.num.min((r * 255 + a / 2) / a, 255)
+            g = std.num.min((g * 255 + a / 2) / a, 255)
+            b = std.num.min((b * 255 + a / 2) / a, 255)
+        }
+        out[i * 4] = r.to_u8()
+        out[i * 4 + 1] = g.to_u8()
+        out[i * 4 + 2] = b.to_u8()
+        out[i * 4 + 3] = a.to_u8()
+    }
+}

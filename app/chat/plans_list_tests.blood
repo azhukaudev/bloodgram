@@ -1,0 +1,523 @@
+namespace chat
+
+/// By the clock of the server, in the tests: tomorrow, and the day after.
+const SOON: i32 = 1_700_090_000
+const LATER: i32 = 1_700_180_000
+
+/// A message to Eve that goes out later. `id` is the number that the server gives it among the plans.
+fn planned(id: i32, date: i32, text: str) -> tl.d.Message {
+    tl.d.Message { flags: tl.d.Message.OUT, id, from_id: .Some(app.fake.peer(9)), peer_id: app.fake.peer(5), date, message: tl.Str.of(text) }
+}
+fn planned_shot(id: i32, date: i32, album: i64) -> tl.d.Message { tl.d.Message { media: tl.Opt.of(app.fake.picture(id.to_i64(), 1280, 853)), grouped_id: if album == 0 { .None } else { .Some(album) }, ..planned(id, date, "") } }
+fn all_plans(all: Vec<tl.d.Message>) -> tl.messages.Messages { .Messages(tl.d.messages.Messages { messages: [.Message(m.clone()) for m in all], topics: [], chats: [], users: [] }) }
+/// What the server calls it, and its time.
+fn plan(id: i32, date: i32) -> i64 { date.to_i64() << 32 | id.to_i64() }
+
+/// The chat with Eve, with the messages 1 to 40, and the server has these plans for it.
+fn with_later(all: Vec<tl.d.Message>) -> app.Drive needs { parts.text.Shaper } {
+    let d = with_eve([line(i.to_i32(), "Message $i") for i in 1..41])
+    assert d.answer { q: tl.rpc.messages.GetScheduledHistory =>
+        assert q.peer is .InputPeerUser(u) && u.user_id == 5
+        all_plans(all)
+    }
+    d
+}
+fn opens_plans(mut d: app.Drive) needs { parts.text.Shaper } { d.say(.Chat(at(), .Plans {})) }
+fn later(d: app.Drive) -> view State from { d } { d.s.open[0].list[0] }
+fn store(d: app.Drive) -> view data.Store from { d } { d.s.accounts[0].data }
+fn chosen(d: app.Drive) -> Vec<i64> {
+    let ids: Vec<i64> = match later(d).picked { .Rows(ids) => ids.clone(), _ => [] }
+    ids.sort()
+    ids
+}
+/// In the words of a plan, or in the middle of its picture.
+fn in_plan(d: app.Drive, id: i64) -> (f32, f32) {
+    let s = later(d)
+    let i = s.home(id) ?? 0
+    let assert .Some(p) = s.placed(i)
+    let top = row_top(s, i) + s.rows[i].lead.height()
+    if p.pieces.find_index({ x => x.id == id }) is .Some(k) {
+        let r = p.pieces[k].at
+        return (r.x + r.w / 2.0, top + r.y + r.h / 2.0)
+    }
+    let c = p.text.caret(1).1
+    (p.text_x + c.x + 0.5, top + p.text_y + c.y + c.h / 2.0)
+}
+fn menu_of(mut d: app.Drive, id: i64) -> Vec<actions.Deed> needs { parts.text.Shaper } {
+    open_menu(mut d, in_plan(d, id))
+    match d.s.actions.menu { .Some(m) => m.all.clone(), .None => [] }
+}
+fn does(mut d: app.Drive, id: i64, x: actions.Deed) needs { parts.text.Shaper } {
+    let all = menu_of(mut d, id)
+    let assert .Some(i) = all.find_index({ y => y == x })
+    d.say(.Actions(at(), .Picked(i)))
+}
+fn type_in(mut d: app.Drive, text: str) needs { parts.text.Shaper } { d.say(.Compose(at(), .Field(.Text { text: text.clone() }))) }
+fn typed_now(d: app.Drive) -> str { d.s.open[0].field.field.text.text.clone() }
+fn goes_now(ids: Vec<i32>, peer: tl.Peer) -> tl.Update { .UpdateDeleteScheduledMessages(tl.d.UpdateDeleteScheduledMessages { peer, messages: ids.clone() }) }
+fn comes(m: tl.d.Message) -> tl.Update { .UpdateNewScheduledMessage(tl.d.UpdateNewScheduledMessage { message: .Message(m.clone()) }) }
+fn packed(all: Vec<tl.Update>) -> tl.Updates { .Updates(tl.d.Updates { updates: all.clone(), users: [], chats: [], date: 1_700_003_000, seq: 0 }) }
+
+/// What was asked of the server since the last look: its name, the numbers of the messages in it, and the time. Everything else that
+/// was asked is "?".
+fn asks_of(mut d: app.Drive) -> Vec<str> {
+    let all: Vec<str> = []
+    let n: u64 = 0
+    for e in d.s.out.effects { if e is .Ask(_) { n += 1 } }
+    loop {
+        if move d.asked<tl.rpc.messages.SendScheduledMessages>() is .Some((t, q)) {
+            all.push("send ${q.id}")
+            d.done(t)
+        } else if move d.asked<tl.rpc.messages.DeleteScheduledMessages>() is .Some((t, q)) {
+            all.push("delete ${q.id}")
+            d.done(t)
+        } else if move d.asked<tl.rpc.messages.EditMessage>() is .Some((t, q)) {
+            all.push("edit ${q.id} ${match q.message { .Some(x) => x.shown(), .None => "-" }} ${q.schedule_date ?? 0} ${q.schedule_repeat_period ?? 0}")
+            d.done(t)
+        } else if move d.asked<tl.rpc.messages.GetEmojiKeywordsLanguages>() is .Some((t, _)) {
+            // Typing asks for the words of emoji, which has nothing to do with plans.
+            n -= 1
+            d.done(t)
+        } else { break }
+    }
+    for _ in all.len()..n { all.push("?") }
+    all
+}
+fn asks_time(d: app.Drive) -> bool { !d.s.schedule.boxes.is_empty() }
+/// Nothing that was asked before counts.
+fn forget_asks(mut d: app.Drive) { d.s.out.effects.retain({ e => match e { .Ask(_) => false, _ => true } }) }
+
+/// All that a plan must not touch.
+fn untouched(d: app.Drive) -> str {
+    let assert .Some(c) = store(d).chat(EVE)
+    "${c.messages.len()} ${c.known} ${c.newest()} ${c.unread} ${c.read_till} ${c.sort} ${[r.peer.raw for r in store(d).order]} ${store(d).shared.items.len()} ${store(d).delivering.len()} ${d.s.notes.all.len()}"
+}
+
+test "the button of the field shows what goes out later, and the chat keeps its place behind it" { provide { parts.text.Shaper.Fixed } {
+    let d = with_later([planned(7, LATER, "later"), planned(3, SOON, "soon"), planned(9, data.UNTIL_ONLINE, "online")])
+    d.say(.Chat(at(), .Scrolled { by: -600.0 }))
+    let was = where_is(d)
+    assert d.s.open[0].field.has_plans(store(d))
+    opens_plans(mut d)
+    assert listed(d) == .Some([plan(3, SOON), plan(7, LATER), plan(9, data.UNTIL_ONLINE)])
+    // It has a day above each.
+    assert [day_words(d.s, m) for m in store(d).plans_of(EVE)] == ["Scheduled for November 15", "Scheduled for November 17", "Scheduled until online"]
+    // There is no second way in.
+    assert !d.s.open[0].field.has_plans(store(d))
+    d.say(.Chat(at(), .Unlist))
+    assert listed(d) is .None && where_is(d) == was
+    // Without plans there is no button.
+    hears(mut d, goes_now([3, 7, 9], app.fake.peer(5)))
+    assert !d.s.open[0].field.has_plans(store(d))
+} }
+
+test "a message with a time is shown in the list, and a new one of another device too" { provide { parts.text.Shaper.Fixed } {
+    let d = with_later([planned(i, SOON + i, "plan $i") for i in 10i32..60])
+    type_in(mut d, "at noon")
+    d.say(.Compose(at(), .Later(data.Manner { at: SOON + 30, quiet: .Some(false) })))
+    let assert .Some(ids) = listed(d)
+    assert ids.len() == 51
+    // It stands behind the one with the same time, and it is the one that is shown.
+    let mine = ids[21]
+    assert store(d).message(EVE, mine) is .Some(m) && m.text.text == "at noon" && later(d).marked == mine
+    assert later(d).row(mine) is .Some(i) && i >= later(d).first && i < later(d).end
+    // The server names it. Whoever looks at it goes on looking at it.
+    let y = row_top(later(d), later(d).row(mine) ?? 0)
+    assert d.answer { q: tl.rpc.messages.SendMessage =>
+        assert q.schedule_date == .Some(SOON + 30) && q.flags & tl.rpc.messages.SendMessage.CLEAR_DRAFT != 0
+        packed([.UpdateMessageID(tl.d.UpdateMessageID { id: 77, random_id: q.random_id }), comes(planned(77, SOON + 30, "at noon"))])
+    }
+    let named = plan(77, SOON + 30)
+    assert later(d).row(named) == .Some(21) && std.f32.abs(row_top(later(d), 21) - y) < 0.1 && listed(d) is .Some(all) && all.len() == 51
+    // A new one from elsewhere is shown.
+    d.say(.Chat(at(), .First))
+    hears(mut d, comes(planned(80, LATER, "from the phone")))
+    assert later(d).row(plan(80, LATER)) is .Some(i) && i >= later(d).first && i < later(d).end
+} }
+
+test "the server makes a plan of a message, and the list opens at it" { provide { parts.text.Shaper.Fixed } {
+    let d = with_later([])
+    type_in(mut d, "now")
+    d.say(.Compose(at(), .Send))
+    assert d.answer { q: tl.rpc.messages.SendMessage =>
+        assert q.schedule_date is .None
+        packed([.UpdateMessageID(tl.d.UpdateMessageID { id: 4, random_id: q.random_id }), comes(planned(4, SOON, "now"))])
+    }
+    assert listed(d) == .Some([plan(4, SOON)]) && later(d).marked == plan(4, SOON) && feed(d).rows.len() == 40
+} }
+
+test "the field of the list has words and a change of its own" { provide { parts.text.Shaper.Fixed } {
+    let d = with_later([tl.d.Message { schedule_repeat_period: .Some(86_400), ..planned(7, SOON, "plan") }])
+    type_in(mut d, "for now")
+    opens_plans(mut d)
+    assert typed_now(d) == ""
+    type_in(mut d, "for later")
+    d.say(.Chat(at(), .Unlist))
+    assert typed_now(d) == "for now"
+    opens_plans(mut d)
+    assert typed_now(d) == "for later"
+    // Up changes the last one, and the words come back after it.
+    d.say(.Compose(at(), .Edit { id: plan(7, SOON) }))
+    assert typed_now(d) == "plan" && store(d).edited(data.Room.whole(EVE).plans()) == plan(7, SOON) && store(d).edited(data.Room.whole(EVE).field()) == 0
+    type_in(mut d, "!")
+    d.say(.Chat(at(), .Unlist))
+    assert typed_now(d) == "for now"
+    opens_plans(mut d)
+    assert typed_now(d) == "plan!"
+    // Its time changes, and so does its id. The change goes on.
+    hears(mut d, comes(tl.d.Message { schedule_repeat_period: .Some(86_400), ..planned(7, LATER, "plan") }))
+    assert typed_now(d) == "plan!" && d.s.open[0].field.edit == plan(7, LATER)
+    forget_asks(mut d)
+    d.say(.Compose(at(), .Send))
+    assert asks_of(mut d) == ["edit 7 plan! $LATER 86400"]
+    // The program starts again: both are there.
+    let after = data.Store { me: store(d).me }
+    after.load_drafts(d.s.out)
+    assert after.draft(data.Room.whole(EVE).field()) is .Some(a) && a.text.text == "for now" && after.draft(data.Room.whole(EVE).plans()) is .Some(b) && b.text.text == "for later" && after.edit_draft(data.Room.whole(EVE).plans()) is .Some(c) && c.text.text == "plan!"
+    // The plan goes out while it is changed.
+    hears(mut d, goes_now([7], app.fake.peer(5)))
+    assert typed_now(d) == "for later" && listed(d) == .Some([])
+} }
+
+test "what is sent from the list asks for its time first" { provide { parts.text.Shaper.Fixed } {
+    let d = with_later([planned(7, SOON, "plan")])
+    type_in(mut d, "chat")
+    opens_plans(mut d)
+    d.say(.Compose(at(), .Send))
+    assert !asks_time(d)
+    type_in(mut d, "words")
+    d.say(.Compose(at(), .Send))
+    assert asks_time(d) && d.asked<tl.rpc.messages.SendMessage>() is .None && typed_now(d) == "words"
+    d.say(.Schedule(at(), .Done { has_cmd: false }))
+    assert typed_now(d) == "" && listed(d) is .Some(all) && all.len() == 2
+    // The chat has its words still, here and on the server.
+    assert d.asked<tl.rpc.messages.SendMessage>() is .Some((_, q)) && q.schedule_date.is_some() && q.flags & tl.rpc.messages.SendMessage.CLEAR_DRAFT == 0 && q.message.shown() == "words"
+    d.say(.Chat(at(), .Unlist))
+    assert typed_now(d) == "chat"
+} }
+
+test "the list takes files, as the chat does" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = with_later([planned(7, SOON, "plan")])
+    defer d.close()
+    let button = app.root().child("chat").child("write").child("left").child("attach")
+    assert d.middle(.Main, button).is_some()
+    opens_plans(mut d)
+    assert d.press(.Main, button)
+    d.key(.Main, 27)
+    d.key(.Main, 0x6f, app.CMD)
+    assert d.s.out.effects.any({ e => e is .OpenFiles { .. } })
+    d.take(.Chosen { at: at(), paths: ["/a.txt"] })
+    assert d.s.out.effects.any({ e => e is .Files(_) })
+    d.s.out.effects.clear()
+    d.take(.Taken { at: at(), what: mac.Copied { files: ["/a.txt"] }, is_plain: false })
+    assert d.s.out.effects.any({ e => e is .Files(_) })
+} }
+
+test "the field of the list suggests hashtags" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = with_later([planned(7, SOON, "plan")])
+    defer d.close()
+    d.say(.Data(at(), .Tags(.Used { of: .Sent, text: "#news" })))
+    opens_plans(mut d)
+    type_in(mut d, "#ne")
+    // It can be seen, and Enter is for it and not for the message.
+    assert d.middle(.Main, ui.Id.root().child("window").child("hints").child("card").child("rows").child("news")).is_some()
+    d.key(.Main, 13)
+    assert typed_now(d) == "#news " && !asks_time(d)
+} }
+
+/// The messages 7 and 8 of the chat are others than the plans 7 and 8.
+test "every row of the menu of a plan names it as the server does" { provide { parts.text.Shaper.Fixed } {
+    let all: Vec<tl.d.Message> = [planned(7, SOON, "seven https://example.com"), planned(8, LATER, "eight")]
+    for is_selected in [false, true] {
+        let d = with_later(all)
+        opens_plans(mut d)
+        let id = plan(7, SOON)
+        if is_selected { for x in [id, plan(8, LATER)] { touch_it(mut d, .Select { id: x, is_part: false }) } }
+        let rows = menu_of(mut d, id)
+        let want: Vec<actions.Deed> = if is_selected { [.SendNowPicked, .MovePicked, .Line, .CopyPicked { is_text: false }, .Line, .Unselect, .Line, .DeletePicked] }
+            else { [.SendNow, .Move, .Edit, .Line, .CopyText, .Line, .Select, .Line, .Delete] }
+        assert rows == want
+        for i in 0..rows.len() {
+            if rows[i] == .Line { continue }
+            let d = with_later(all)
+            opens_plans(mut d)
+            if is_selected { for x in [id, plan(8, LATER)] { touch_it(mut d, .Select { id: x, is_part: false }) } }
+            let _ = menu_of(mut d, id)
+            forget_asks(mut d)
+            d.say(.Actions(at(), .Picked(i)))
+            // Nothing goes to the server before the question or the box is answered.
+            assert asks_of(mut d).is_empty()
+            if d.s.actions.question is .Some(_) { d.say(.Actions(at(), .Yes)) }
+            if asks_time(d) { d.say(.Schedule(at(), .Done { has_cmd: false })) }
+            if rows[i] == .Edit {
+                type_in(mut d, "!")
+                d.say(.Compose(at(), .Send))
+            }
+            let asked = asks_of(mut d)
+            let web = "seven https://example.com"
+            let expected: Vec<str> = match rows[i] {
+                .SendNow => ["send [7]"], .SendNowPicked => ["send [7, 8]"],
+                .Delete => ["delete [7]"], .DeletePicked => ["delete [7, 8]"],
+                .Edit => ["edit 7 $web! $SOON 0"],
+                // The box begins with the time that the first one has, without its seconds.
+                .Move => ["edit 7 $web ${SOON - SOON % 60} 0"],
+                .MovePicked => ["edit 7 $web ${SOON - SOON % 60} 0", "edit 8 eight ${SOON - SOON % 60 + 1} 0"],
+                _ => [],
+            }
+            std.test.assert_eq("${rows[i]}", asked, expected)
+            // After sending a selection the chat is seen again.
+            assert listed(d).is_none() == (rows[i] == .SendNowPicked)
+            assert store(d).message(EVE, 7).is_some() && store(d).message(EVE, 8).is_some()
+        }
+    }
+} }
+
+test "only what the server has can be sent now, moved or selected" { provide { parts.text.Shaper.Fixed } {
+    let d = with_later([planned(7, SOON, "seven")])
+    type_in(mut d, "mine")
+    d.say(.Compose(at(), .Later(data.Manner { at: LATER, quiet: .Some(false) })))
+    let assert .Some(ids) = listed(d)
+    // It is only ours, so it can go again.
+    assert menu_of(mut d, ids[1]) == [.CopyText, .Line, .Delete]
+    d.say(.Actions(at(), .Away))
+    touch_it(mut d, .Select { id: ids[1], is_part: false })
+    assert chosen(d).is_empty()
+    // The same when the server refuses it. It is deleted without asking the server.
+    assert d.refuse<tl.rpc.messages.SendMessage>(400, "CHAT_WRITE_FORBIDDEN")
+    assert menu_of(mut d, ids[1]) == [.CopyText, .Line, .Delete]
+    d.say(.Actions(at(), .Away))
+    forget_asks(mut d)
+    does(mut d, ids[1], .Delete)
+    d.say(.Actions(at(), .Yes))
+    assert listed(d) == .Some([plan(7, SOON)]) && asks_of(mut d).is_empty()
+} }
+
+test "another time for a plan" { provide { parts.text.Shaper.Fixed } {
+    let d = with_later([planned(9, data.UNTIL_ONLINE, "online"), tl.d.Message { schedule_repeat_period: .Some(604_800), ..planned(7, SOON, "weekly") }])
+    opens_plans(mut d)
+    forget_asks(mut d)
+    // How often it goes out stays as it is.
+    does(mut d, plan(7, SOON), .Move)
+    d.say(.Schedule(at(), .WhenOnline))
+    let asked = asks_of(mut d)
+    assert asked.len() == 1 && asked[0].starts_with("edit 7 weekly ${data.UNTIL_ONLINE} ")
+    // For one without a time the box begins ten minutes from now.
+    does(mut d, plan(9, data.UNTIL_ONLINE), .Move)
+    d.say(.Schedule(at(), .Done { has_cmd: false }))
+    let now = d.s.out.date + 600
+    assert asks_of(mut d) == ["edit 9 online ${now - now % 60} 0"]
+    // It went out while the box was open.
+    does(mut d, plan(7, SOON), .Move)
+    hears(mut d, goes_now([9], app.fake.peer(5)))
+    assert asks_time(d)
+    hears(mut d, goes_now([7], app.fake.peer(5)))
+    assert !asks_time(d)
+} }
+
+test "no words left in a change is a question to delete it" { provide { parts.text.Shaper.Fixed } {
+    let d = with_later([planned(7, SOON, "x")])
+    opens_plans(mut d)
+    d.say(.Compose(at(), .Edit { id: plan(7, SOON) }))
+    forget_asks(mut d)
+    d.say(.Compose(at(), .Field(.Key { key: .Backspace, mods: ui.Mods {} })))
+    d.say(.Compose(at(), .Send))
+    assert asks_of(mut d).is_empty() && d.s.actions.question is .Some(q) && q.ids == [plan(7, SOON)]
+    d.say(.Actions(at(), .Yes))
+    assert asks_of(mut d) == ["delete [7]"] && store(d).edited(data.Room.whole(EVE).plans()) == 0
+} }
+
+test "an album of plans is one" { provide { parts.text.Shaper.Fixed } {
+    let d = with_later([planned_shot(7, SOON, 5), planned_shot(8, SOON, 5), planned(9, LATER, "words")])
+    opens_plans(mut d)
+    let (a, b) = (plan(7, SOON), plan(8, SOON))
+    assert later(d).rows[0].album == [a, b] && later(d).rows[1].under == a
+    touch_it(mut d, .Select { id: a, is_part: false })
+    assert chosen(d) == [a, b]
+    touch_it(mut d, .Clear)
+    forget_asks(mut d)
+    // On one of the pictures it is about this one, and beside them about all.
+    for (x, want) in [(in_plan(d, a), "send [7]"), ((4.0, in_plan(d, a).1), "send [7, 8]")] {
+        open_menu(mut d, x)
+        d.say(.Actions(at(), .Picked(0)))
+        d.say(.Actions(at(), .Yes))
+        std.test.assert_eq("album", asks_of(mut d), [want.clone()])
+    }
+    assert listed(d).is_some()
+    // One request for all of it.
+    does(mut d, a, .Move)
+    d.say(.Schedule(at(), .Done { has_cmd: false }))
+    assert asks_of(mut d) == ["edit 7  ${SOON - SOON % 60} 0"]
+} }
+
+test "a plan counts for nothing" { provide { parts.text.Shaper.Fixed } {
+    let d = with_later([planned(41, SOON, "not from me"), planned_shot(42, LATER, 0)])
+    let was = untouched(d)
+    opens_plans(mut d)
+    forget_asks(mut d)
+    let (a, b) = (plan(41, SOON), plan(42, LATER))
+    d.take(.Seen { win: .Main, active: true, things: [.Read { peer: EVE, id: a }, .Read { peer: EVE, id: b }, .Reactions { peer: EVE, id: a }] })
+    hears(mut d, comes(planned(43, LATER, "one more")))
+    // Neither the pointer at its corner, nor two clicks, nor a drag do anything.
+    touch_it(mut d, .Over { cursor: .Default, id: a, x: 0.0, y: 0.0 })
+    touch_it(mut d, .Corner)
+    assert later(d).corner.all.is_empty()
+    for how in [actions.Twice.Reply, .React] {
+        d.s.out.keep(actions.TWICE, how)
+        twice(mut d, in_plan(d, a))
+    }
+    touch_it(mut d, .Clear)
+    touch_it(mut d, .Select { id: a, is_part: false })
+    push(mut d, in_plan(d, a))
+    drag(mut d, (0.0, 0.0))
+    let_go(mut d, (0.0, 0.0))
+    touch_it(mut d, .Forward)
+    d.say(.Actions(at(), .Away))
+    d.wait(20_000)
+    assert asks_of(mut d).is_empty() && untouched(d) == was && store(d).draft(data.Room.whole(EVE).field()) is .None && store(d).forwarding(data.Room.whole(EVE)) is .None
+    assert !store(d).can_forward(EVE, a) && store(d).message(EVE, a) is .Some(m) && !store(d).can_react(EVE, m) && !share.offers(store(d), EVE, m)
+    // The chat behind the list reads nothing either.
+    assert store(d).last_edit(data.Room.whole(EVE).field(), d.s.out.date) == 0
+} }
+
+/// Its number in the chat is that of another message, so neither the chat nor its photos are asked.
+test "the photo of a plan" { provide { std.sys.Clock.Live, ui.WindowHost, parts.text.Shaper.Live, native.image.Sys } {
+    let d = with_later([planned_shot(7, SOON, 0), tl.d.Message { entities: .Some([.MessageEntityUrl(tl.d.MessageEntityUrl { offset: 4, length: 19 })]), ..planned(8, LATER, "see https://example.com") }])
+    defer d.close()
+    opens_plans(mut d)
+    let _ = d.turn()
+    let n: u64 = 0
+    while (d.refuse<tl.rpc.upload.GetFile>(400, "FILE_REFERENCE_EXPIRED")) { n += 1 }
+    assert n > 0
+    assert d.answer { q: tl.rpc.messages.GetScheduledMessages =>
+        assert q.id == [7] && q.peer is .InputPeerUser(u) && u.user_id == 5
+        all_plans([planned_shot(7, SOON, 0)])
+    }
+    assert d.asked<tl.rpc.messages.GetScheduledMessages>() is .None && d.asked<tl.rpc.messages.GetMessages>() is .None
+    let id = plan(7, SOON)
+    d.s.out.effects.push(.View { at: app.At {}, what: .Photo { peer: EVE, message: id, photo: 7 } })
+    d.say(.Woke)
+    assert d.s.viewer.is_over(.Main)
+    for by in [-1i64, 1] { d.say(.Viewer(.Stepped { by })) }
+    let _ = d.turn()
+    assert d.s.viewer.shown is .Some(x) && x.what == .Message(id) && d.asked<tl.rpc.messages.Search>() is .None
+    d.say(.Viewer(.Closed))
+    let s = later(d)
+    let i = s.row(plan(8, LATER)) ?? 0
+    let assert .Some(p) = s.placed(i)
+    let c = p.text.caret(8).1
+    tap(mut d, (p.text_x + c.x + 0.5, row_top(s, i) + s.rows[i].lead.height() + p.text_y + c.y + c.h / 2.0))
+    assert links.opened(mut d) == "https://example.com/"
+} }
+
+test "the words beside the time of a plan" {
+    let p = lng.Pack.english()
+    let d = data.Store {}
+    let m = data.Message.of(.Message(tl.d.Message { schedule_repeat_period: .Some(86_400), ..planned(7, SOON, "x") }))
+    let assert .Some(m) = m
+    // It is one of the chat as long as its id is one.
+    assert !message.when(d, p, GROUP, m).says(p, 0).contains("daily")
+    m.id = plan(7, SOON)
+    assert message.when(d, p, GROUP, m).says(p, 0).starts_with("daily ")
+    m.date = data.UNTIL_ONLINE
+    assert message.when(d, p, GROUP, m).says(p, 0) == "daily"
+}
+
+/// The server, this person and another device of theirs change the plans while the list is open and closed. It always has what the
+/// store has, by time, and never a request with a number that no plan has.
+test "the list has what goes out later" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let r = std.rand.seeded(seed)
+    let there: Vec<(i32, i32)> = [(i, SOON + r.below(5000).to_i32()) for i in 1i32..=(r.below(30).to_i32() + 1)]
+    let d = with_later([planned(x.0, x.1, "plan ${x.0}") for x in there])
+    let next: i32 = 100
+    for _ in 0..120 {
+        match r.below(10) {
+            0 => {
+                next += 1
+                there.push((next, SOON + r.below(5000).to_i32()))
+                let x = there[there.len() - 1]
+                hears(mut d, comes(planned(x.0, x.1, "plan ${x.0}")))
+            },
+            1 | 2 => if !there.is_empty() {
+                let i = r.below(there.len())
+                there[i].1 = SOON + r.below(5000).to_i32()
+                hears(mut d, comes(planned(there[i].0, there[i].1, "moved ${there[i].0}")))
+            },
+            3 => if !there.is_empty() {
+                let i = r.below(there.len())
+                hears(mut d, goes_now([there[i].0], app.fake.peer(5)))
+                let _ = there.try_remove(i)
+            },
+            4 => {
+                type_in(mut d, "mine")
+                d.say(.Compose(at(), .Later(data.Manner { at: SOON + r.below(5000).to_i32(), quiet: .Some(false) })))
+            },
+            5 | 6 => {
+                next += 1
+                let n = next
+                let when: i32 = 0
+                let is_done = d.answer { q: tl.rpc.messages.SendMessage =>
+                    when = q.schedule_date ?? 0
+                    let named = tl.Update.UpdateMessageID(tl.d.UpdateMessageID { id: n, random_id: q.random_id })
+                    // The two come in any order.
+                    if r.below(2) == 0 { packed([named, comes(planned(n, when, "mine"))]) } else { packed([comes(planned(n, when, "mine")), named]) }
+                }
+                if is_done { there.push((n, when)) }
+            },
+            7 => d.say(.Chat(at(), .Scrolled { by: r.below(1600).to_f32() - 800.0 })),
+            8 => if listed(d) is .None { opens_plans(mut d) } else { d.say(.Chat(at(), .Unlist)) },
+            _ => if listed(d) is .Some(all) && !all.is_empty() {
+                let id = all[r.below(all.len())]
+                if data.server_id(id).is_some() { touch_it(mut d, .Select { id, is_part: false }) } else { touch_it(mut d, .Clear) }
+            },
+        }
+        let have = [m.id for m in store(d).plans_of(EVE)]
+        for i in 1..have.len() { assert have[i - 1] < have[i] }
+        let numbers = [plan(x.0, x.1) for x in there]
+        numbers.sort()
+        assert [id for id in have if data.server_id(id).is_some()] == numbers
+        if listed(d) is .Some(all) {
+            assert all == have
+            for id in chosen(d) { assert have.contains(id) && data.server_id(id).is_some() }
+        }
+    }
+} }
+
+test "pictures of the list of messages that go out later" { provide { std.sys.Clock.Live, ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv, native.image.Sys } {
+    let bell = tl.d.Message.OUT | tl.d.Message.SILENT
+    let d = with_later([
+        planned(1, SOON, "Bring the keys back to the office"), tl.d.Message { flags: bell, schedule_repeat_period: .Some(86_400), ..planned(2, SOON + 3600, "Good morning! ☀️") }
+        planned_shot(3, SOON + 7200, 0)
+        planned(4, LATER, "Wolfeschlegelsteinhausenbergerdorffwelchevoralternwarengewissenhaft and all the others are coming on Friday, so there has to be enough for everybody: bread, cheese, and something to drink.")
+        tl.d.Message { edit_date: .Some(1_700_002_000), ..planned(5, LATER + 60, "مرحبا بكم") }, tl.d.Message { flags: bell, ..planned(6, data.UNTIL_ONLINE, "Are you there?") }
+    ])
+    defer d.close()
+    d.save(.Main, "plans-button")
+    assert d.press(.Main, app.root().child("chat").child("write").child("plans").child("action")) && listed(d) is .Some(ids) && ids.len() == 6
+    develop(mut d)?
+    d.save(.Main, "plans-list-dark")
+    // The keyboard is in the field.
+    d.typed(.Main, "One more")
+    assert typed_now(d) == "One more"
+    d.light()
+    d.say(.Chat(at(), .Down {}))
+    d.save(.Main, "plans-list-light")
+    touch_it(mut d, .Select { id: plan(4, LATER), is_part: false })
+    d.save(.Main, "plans-list-selected")
+    d.say(.Actions(at(), .SendNow { peer: EVE, ids: [plan(4, LATER)] }))
+    d.save(.Main, "plans-list-question")
+    // Escape: the question, the selection, and then the list.
+    for _ in 0..2 { d.key(.Main, 27) }
+    assert listed(d).is_some() && later(d).picked is .None
+    open_menu(mut d, in_plan(d, plan(6, data.UNTIL_ONLINE)))
+    d.save(.Main, "plans-list-menu")
+    d.key(.Main, 27)
+    d.light(false)
+    resize(mut d, 380, 480)
+    d.save(.Main, "plans-list-narrow")
+    d.key(.Main, 27)
+    assert listed(d) is .None
+    let empty = with_later([])
+    defer empty.close()
+    opens_plans(mut empty)
+    empty.save(.Main, "plans-list-empty")
+} }

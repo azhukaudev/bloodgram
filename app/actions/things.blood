@@ -1,0 +1,110 @@
+/// The menus of what stands in a text and is no link: a phone number (`PhoneClickHandler`), the number of a bank card
+/// (`BankCardClickHandler`) and a moment (`FormattedDateClickHandler`).
+/// Still to come: a phone number among the contacts.
+namespace actions
+
+/// `Tag`: one's own on a saved message, or with the message 0 in the line of the search (`ShowTagMenu`, `ShowTagInListMenu`).
+pub enum Thing { Phone(str), Card(str), Date(i32), Tag(tl.Reaction) }
+/// What the server says of a number.
+enum Known { Nothing, Asked(u64), Failed, Nobody, Owner(data.PeerId), Bank { name: str, pages: Vec<(str, str)> } }
+
+/// `Trim`
+fn digits_of(phone: str) -> str { phone.replace("+", "").replace(" ", "").replace("-", "") }
+
+fn State.open_thing(mut s: State, d: data.Store, move ask: Ask, what: Thing, mut out: app.Out) {
+    let (all, known): (Vec<Deed>, Known) = match what {
+        // The server gets the number as it stands there.
+        .Phone(t) => ([.CopyThing, .Line, .Owner], match d.by_phone(digits_of(t)) { .Some(who) => .Owner(who), .None => .Asked(out.ask(tl.rpc.contacts.ResolvePhone { phone: tl.Str.of(t) }) { f => .Actions(.Owner(f)) }) }),
+        .Card(t) => ([.CopyThing, .Line, .Bank], .Asked(out.ask(tl.rpc.payments.GetBankCardData { number: tl.Str.of(t) }) { f => .Actions(.Bank(f)) })),
+        // Only Premium has names, and a search for them.
+        .Tag(_) => (if ask.id == 0 { [.NameTag] } else if d.about(d.me).is_premium { [.FindTag, .NameTag, .TakeTag] } else { [.TakeTag] }, .Nothing),
+        .Date(_) => (if d.can_forward(ask.peer, ask.id) { [.CopyThing, .ToCalendar, .Remind] } else { [.CopyThing, .ToCalendar] }, .Nothing),
+    }
+    s.is_found = false
+    s.menu = .Some(Menu { at: out.at, ask: move ask, all: move all, thing: .Some(what.clone()), known: move known })
+    out.focus(out.at.win(), app.menu_id())
+}
+
+/// The menu that waits for this answer, if it is still open.
+fn State.learn(mut s: State, ticket: u64, move known: Known) {
+    let .Some(m) = move std.mem.replace(mut s.menu, .None) else { return }
+    if m.known is .Asked(id) && id == ticket {
+        if known is .Bank { pages, .. } { m.all = [.CopyThing, .Line, .Bank]; for i in 0..pages.len() { m.all.push(.Pay(i)) } }
+        m.known = move known
+    }
+    s.menu = .Some(move m)
+}
+fn State.got_owner(mut s: State, mut d: data.Store, f: net.For<tl.contacts.ResolvedPeer>, a: net.Answer) {
+    s.learn(f.id, match move try a.read(f) {
+        .Ok(x) => {
+            d.add_people(x.users, x.chats)
+            let who = data.PeerId.of(x.peer)
+            if d.knows(who) { .Owner(who) } else { .Nobody }
+        },
+        .Err(e) => if e.code == 400 { .Nobody } else { .Failed },
+    })
+}
+fn State.got_bank(mut s: State, f: net.For<tl.payments.BankCardData>, a: net.Answer) {
+    s.learn(f.id, match move try a.read(f) {
+        .Ok(x) => .Bank { name: x.title.shown(), pages: [(u.name.shown(), u.url.shown()) for u in x.open_urls] },
+        .Err(_) => .Failed,
+    })
+}
+
+/// The words of a row, and whether it does something.
+fn Menu.thing_says(m: Menu, x: Deed, d: data.Store, pack: lng.Pack) -> (str, bool) {
+    match x {
+        .CopyThing => ((match m.thing { .Some(.Phone(_)) => lng.profile_copy_phone, .Some(.Card(_)) => lng.context_bank_card_copy, _ => lng.context_copy_date }).now(pack).to_owned(), true),
+        .ToCalendar => (lng.context_add_to_calendar.now(pack).to_owned(), true),
+        .Remind => (lng.context_set_reminder.now(pack).to_owned(), true),
+        .FindTag => (lng.context_filter_by_tag.now(pack).to_owned(), true),
+        .NameTag => ((if m.thing is .Some(.Tag(what)) && !d.tag_title(what).is_empty() { lng.context_tag_edit_name } else { lng.context_tag_add_name }).now(pack).to_owned(), true),
+        .TakeTag => (lng.context_remove_tag.now(pack).to_owned(), true),
+        .Pay(i) => match m.known { .Bank { pages, .. } => (pages[i].0.clone(), true), _ => ("", false) },
+        _ => match m.known {
+            .Owner(who) => (d.name(who).to_owned(), true),
+            .Bank { name, .. } => (name.clone(), false),
+            .Nobody => (lng.menu_not_contact.now(pack).to_owned(), false),
+            .Failed => (lng.attach_failed.now(pack).to_owned(), false),
+            .Asked(_) | .Nothing => (lng.contacts_loading.now(pack).to_owned(), false),
+        },
+    }
+}
+
+fn Menu.does_thing(m: Menu, x: Deed, d: data.Store, pack: lng.Pack, mut out: app.Out) {
+    let (at, peer, id) = (out.at, m.ask.peer, m.ask.id)
+    match x {
+        .CopyThing => {
+            let (text, key) = match m.thing {
+                .Some(.Phone(t)) => (t.trim().clone(), lng.text_copied),
+                .Some(.Card(t)) => (t.clone(), lng.context_bank_card_copied),
+                .Some(.Date(date)) => (message.in_full(pack, date.to_i64()), lng.date_copied),
+                _ => return,
+            }
+            out.effects.push(.Copy { at, what: mac.Copied { text } })
+            out.note(key.now(pack))
+        },
+        .Owner => if m.known is .Owner(who) { out.effects.push(.Profile { at, room: data.Room.whole(who) }) },
+        .Pay(i) => if m.known is .Bank { pages, .. } { out.open(links.Click { url: pages[i].1.clone(), from: .Message { peer, id } }) },
+        .ToCalendar => if m.thing is .Some(.Date(date)) {
+            let words = match d.message(peer, id) { .Some(m) => m.text.text.clone(), .None => "" }
+            out.effects.push(.OpenNew { at, name: "event_$date.ics", text: event(date, out.date, message.in_full(pack, date.to_i64()), words, out.random().cast_unsigned()) })
+        },
+        .Remind => if m.thing is .Some(.Date(date)) { out.remind(peer, id, date) },
+        .FindTag => if m.thing is .Some(.Tag(what)) { out.effects.push(.Say(.Chat(at, .Tagged(what.clone())))) },
+        .NameTag => if m.thing is .Some(.Tag(what)) { out.effects.push(.Say(.Search(at, .Name(what.clone())))) },
+        // It may be gone by now.
+        .TakeTag => if m.thing is .Some(.Tag(what)) && d.chosen(peer, id).any({ x => data.is_same(x, what) }) { out.effects.push(.Say(.Data(at, .React(.Toggle { peer, id, what: what.clone() })))) },
+        _ => {},
+    }
+}
+
+/// `ExportToCalendar`: an hour from this moment on, as a file of iCalendar.
+fn event(date: i32, now: i32, title: str, words: str, unique: u64) -> str {
+    let lines: Vec<str> = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Telegram Desktop//EN", "BEGIN:VEVENT", "DTSTART:${stamp(date.to_i64())}", "DTEND:${stamp(date.to_i64() + 3600)}", "DTSTAMP:${stamp(now.to_i64())}"
+        "UID:telegram-$date-$unique@telegram.org", "SUMMARY:${escaped(title)}", "DESCRIPTION:${escaped(words)}", "END:VEVENT", "END:VCALENDAR"]
+    "${std.text.join(lines, "\r\n")}\r\n"
+}
+fn escaped(t: str) -> str { t.replace("\r", "").replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n") }
+/// `yyyyMMdd'T'HHmmss'Z'`
+fn stamp(at: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: at * 1_000_000_000 }).replace("-", "").replace(":", "") }

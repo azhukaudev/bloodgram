@@ -1,0 +1,329 @@
+/// The language of the interface, which can change while the app runs (lang/lang_instance.cpp).
+namespace lng
+
+/// `Lang::Language`
+@derive(Eq, std.Json) pub struct Language {
+    pub id: str = ""
+    pub plural_id: str = ""
+    pub base_id: str = ""
+    pub name: str = ""
+    pub native_name: str = ""
+}
+
+/// `ParseLanguage`
+pub fn Language.of(l: tl.LangPackLanguage) -> Language {
+    Language {
+        id: l.lang_code.shown(), plural_id: l.plural_code.shown(), base_id: match l.base_lang_code { .Some(v) => v.shown(), .None => "" }
+        name: l.name.shown(), native_name: l.native_name.shown()
+    }
+}
+/// `DefaultLanguage`
+pub fn Language.english() -> Language { Language { id: "en", name: "English", native_name: "English" } }
+
+/// `CloudLangPackName`
+pub const CLOUD_PACK: str = "tdesktop"
+/// `CustomLanguageId`: a language file of the user.
+pub const CUSTOM: str = "#custom"
+
+/// What one language brings. A dialect has a second one below it, its base.
+priv struct Layer {
+    id: str = ""
+    version: i32 = 0
+    /// The texts as they came, also those that only a later version of the app knows.
+    values: Map<str, str> = Map.new()
+    /// The same texts by slot, without the ones that have a wrong tag.
+    good: Map<u16, str> = Map.new()
+}
+
+/// `Lang::Pack`: the language itself, or the one it builds on.
+@derive(Copy, Eq, Show) pub enum Part { Current, Base }
+
+/// `Lang::Instance`: English with the texts of a language and of its base language on top. It lives in the state.
+///
+///     state.lang.switch_to(language)            the texts are English from here on
+///     state.lang.apply_difference(part, d)      now they are those of the server
+pub struct Pack {
+    /// How numbers and dates look on this system.
+    pub locale: Locale = Locale {}
+    priv texts: Vec<str>
+    priv language: Language
+    priv own: Layer = Layer {}
+    priv base: Layer = Layer {}
+    priv rule: Rule = .R2ast
+}
+
+pub fn Pack.english() -> Pack {
+    let texts: Vec<str> = Vec.with_capacity<str>(SLOTS)
+    let all: [Entry] = ENGLISH
+    for e in all { texts.push(e.text.clone()) }
+    Pack { texts: move texts, language: Language.english(), own: Layer { id: "en" } }
+}
+
+/// `GetOriginalValue`: the English text.
+pub fn Key.original(k: Key) -> str {
+    let all: [Entry] = ENGLISH
+    all[k.i.to_u64()].text.clone()
+}
+
+/// The name of the slot in a language file.
+pub fn Key.name(k: Key) -> str {
+    let all: [Entry] = ENGLISH
+    all[k.i.to_u64()].key.clone()
+}
+
+/// `GetKeyIndex`: the slot of a name in a language file.
+pub fn Key.of(name: str) -> Option<Key> {
+    let order: [u16] = BY_KEY
+    let all: [Entry] = ENGLISH
+    let from: u64 = 0
+    let to = SLOTS
+    while from < to {
+        let mid = (from + to) / 2
+        match all[order[mid].to_u64()].key.cmp(name) {
+            .Less => { from = mid + 1 }
+            .Greater => { to = mid }
+            .Equal => { return .Some(Key { i: order[mid] }) }
+        }
+    }
+    .None
+}
+
+/// `IsTagReplaced`: whether the phrase has this tag, in any of its plural forms.
+priv fn Key.has_tag(k: Key, tag: str) -> bool {
+    let all: [Entry] = ENGLISH
+    let at = k.i.to_u64()
+    let braced = "{$tag}"
+    let hash = all[at].key.find("#") ?? return all[at].text.contains(braced)
+    if tag == "count" { return true }
+    let stem = all[at].key[..hash + 1]
+    let first = at
+    while first > 0 && all[first - 1].key.starts_with(stem) { first -= 1 }
+    for i in first..first + 6 { if all[i].text.contains(braced) { return true } }
+    false
+}
+
+/// `ValueParser`: false when a tag is not one of this phrase, comes twice or is not closed. The whole text is dropped
+/// then.
+priv fn Key.takes(k: Key, value: str) -> bool {
+    let used: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        let open = value.find_from("{", at) ?? return true
+        let close = tag_end(value, open) ?? return false
+        let tag = value[open + 1..close].clone()
+        if used.contains(tag) || !k.has_tag(tag) { return false }
+        used.push(move tag)
+        at = close + 1
+    }
+}
+
+/// `PluralCodeForCustom`: the language in the name of a file, `ru_RU` of `strings_ru_RU.strings`.
+priv fn plural_code_of_file(path: str) -> str {
+    let folders = path.split("/")
+    let name = folders[folders.len() - 1].clone()
+    // The search for `_([a-z]{2,3}_[A-Z]{2,3}|\-[a-z]{2,3})?\.`
+    for at in 0..name.len() {
+        if name.byte(at) != '_' { continue }
+        for size in code_sizes(std.bytes.of_str(name)[at + 1..]) {
+            let end = at + 1 + size
+            if end < name.len() && name.byte(end) == '.' { return name[at + 1..end].clone() }
+        }
+    }
+    "en"
+}
+
+/// How long the code at the start of `t` can be, in the order a regular expression tries them.
+priv fn code_sizes(t: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let low = run_of(t, 0, 'a', 'z')
+    if low >= 2 && low < t.len() && t[low] == '_' {
+        let up = run_of(t, low + 1, 'A', 'Z')
+        if up == 3 { out.push(low + 4) }
+        if up >= 2 { out.push(low + 3) }
+    }
+    if t.len() > 0 && t[0] == '-' {
+        let n = run_of(t, 1, 'a', 'z')
+        if n == 3 { out.push(4) }
+        if n >= 2 { out.push(3) }
+    }
+    out.push(0)
+    out
+}
+/// How many of at most three bytes from `at` on are in a range.
+priv fn run_of(t: [u8], at: u64, from: u8, to: u8) -> u64 {
+    let n: u64 = 0
+    while n < 3 && at + n < t.len() && t[at + n] >= from && t[at + n] <= to { n += 1 }
+    n
+}
+
+/// `UpdatePluralRules`: a dialect without its own rule takes that of its language, and an unknown language has one form.
+priv fn rule_of_language(id: str) -> Rule {
+    let code = std.text.ascii_lower_str(id).replace("_", "-")
+    if rule_for(code) is .Some(rule) { return rule }
+    // A `-` at the start is no parent, the next one counts.
+    let dash = code.find_from("-", if code.starts_with("-") { 1 } else { 0 }) ?? return .R1
+    rule_for(code[..dash].clone()) ?? .R1
+}
+
+/// `switchToId`: English from here on, until `apply_difference` brings the texts.
+pub fn Pack.switch_to(mut p: Pack, move l: Language) {
+    if l.id.is_empty() { l.id = "en" }
+    if l.plural_id.is_empty() { l.plural_id = if l.base_id.is_empty() { l.id.clone() } else { l.base_id.clone() } }
+    let locale = std.mem.replace(mut p.locale, Locale {})
+    let rule = rule_of_language(l.plural_id)
+    p = Pack.english()
+    p.locale = move locale
+    p.rule = rule
+    p.own.id = l.id.clone()
+    p.base.id = l.base_id.clone()
+    p.language = move l
+}
+
+/// `switchToCustomFile`: a language file of the user. It counts up to its first error, which `parse_file` gives.
+pub fn Pack.switch_to_file(mut p: Pack, path: str, raw: [u8]) {
+    p.switch_to(Language { id: CUSTOM.clone(), plural_id: plural_code_of_file(path) })
+    for one in parse_file(raw).values { p.set(.Current, one.key, one.value) }
+}
+
+priv fn Pack.layer(p: Pack, part: Part) -> view Layer from { p } { if part == .Current { p.own } else { p.base } }
+
+pub fn Pack.id(p: Pack, part: Part = .Current) -> str { p.layer(part).id.clone() }
+pub fn Pack.version(p: Pack, part: Part = .Current) -> i32 { p.layer(part).version }
+/// The language whose plural rules are in use. `Ui::Text::SetUpperLanguage` gets it too.
+pub fn Pack.plural_id(p: Pack) -> str { p.language.plural_id.clone() }
+pub fn Pack.name(p: Pack) -> str { if p.language.name.is_empty() { language_name.now(p).to_owned() } else { p.language.name.clone() } }
+pub fn Pack.native_name(p: Pack) -> str { if p.language.native_name.is_empty() { language_name.now(p).to_owned() } else { p.language.native_name.clone() } }
+/// A file of the user, which the server does not know.
+pub fn Pack.is_custom(p: Pack) -> bool { p.own.id == CUSTOM }
+/// `cloudLangCode`
+pub fn Pack.cloud_code(p: Pack, part: Part = .Current) -> str { if p.is_custom() { "en" } else { p.id(part) } }
+/// `langPackName`
+pub fn Pack.cloud_name(p: Pack) -> str { if p.is_custom() { "" } else { CLOUD_PACK.clone() } }
+/// `CloudManager::packTypeFromId`
+pub fn Pack.part_of(p: Pack, id: str) -> Option<Part> {
+    if id == p.own.id { .Some(.Current) } else if !id.is_empty() && id == p.base.id { .Some(.Base) } else { .None }
+}
+
+/// `isNonDefaultPlural`: whether the language itself or its base has a text for the plural phrase at `id`. The other
+/// phrases stay English and use the English rule.
+pub fn Pack.has_own_plural(p: Pack, id: u64) -> bool {
+    for i in id.to_u16()..id.to_u16() + 6 { if p.own.good.contains(i) || p.base.good.contains(i) { return true } }
+    false
+}
+priv fn plural_in(p: Pack, id: u64, c: Count) -> (u8, str) { plural(p.locale, if p.has_own_plural(id) { p.rule } else { .R2ast }, c) }
+
+/// `getNonDefaultValue`: the text that the language or its base has for a name, which need not be a phrase of this
+/// version. Empty when there is none.
+pub fn Pack.own_value(p: Pack, key: str) -> str {
+    if p.own.values.get_view(key) is .Some(v) { return v.to_owned() }
+    if p.base.values.get_view(key) is .Some(v) { v.to_owned() } else { "" }
+}
+/// The same for a plural phrase that only the server knows, with the number filled in: `key` is its name without the
+/// form.
+pub fn Pack.own_plural(p: Pack, key: str, count: Count) -> str {
+    let (form, number) = plural(p.locale, p.rule, count)
+    joined(p.own_value("$key${FORMS[form.to_u64()]}"), number, [])
+}
+
+/// The plural form for a number in this language, from 0 for `#zero` to 5 for `#other`.
+pub fn Pack.form_of(p: Pack, n: f64) -> u8 { plural(p.locale, p.rule, Count { n, form: .Plain }).0 }
+
+/// `applyDifference`: texts from the server for the language or its base. False when `d` is for another language or
+/// starts at a version that is not here yet. Then ask for the difference from `version(part)` again.
+pub fn Pack.apply_difference(mut p: Pack, part: Part, d: tl.LangPackDifference) -> bool {
+    if p.id(part) != d.lang_code.shown() || d.from_version > p.version(part) { return false }
+    if part == .Current { p.own.version = d.version } else { p.base.version = d.version }
+    for change in changes_of(d.strings) {
+        match change {
+            .Set(key, text) => { p.set(part, key, text) }
+            .Reset(key) => { p.reset(part, key) }
+        }
+    }
+    true
+}
+
+priv enum Change { Set(str, str), Reset(str) }
+priv const FORMS: [str; 6] = ["#zero", "#one", "#two", "#few", "#many", "#other"]
+
+/// `HandleString`
+priv fn changes_of(strings: [tl.LangPackString]) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for one in strings {
+        let key = one.key().shown()
+        match one {
+            .LangPackString(d) => { out.push(.Set(move key, d.value.shown())) }
+            .LangPackStringPluralized(d) => {
+                let texts = [d.zero_value(), d.one_value(), d.two_value(), d.few_value(), d.many_value(), .Some(d.other_value)]
+                for i in 0..6 { out.push(.Set("$key${FORMS[i]}", match texts[i] { .Some(t) => t.shown(), .None => "" })) }
+            }
+            .LangPackStringDeleted(_) => {
+                out.push(.Reset(key.clone()))
+                for form in FORMS { out.push(.Reset("$key$form")) }
+            }
+        }
+    }
+    out
+}
+
+pub struct Found { pub key: Key, pub text: str }
+
+/// `Instance::ParseStrings`: the texts of an answer that is not for the language in use, by slot.
+pub fn parse_strings(strings: [tl.LangPackString]) -> Vec<Found> {
+    let all: Map<u16, str> = Map.new()
+    for change in changes_of(strings) {
+        match change {
+            .Set(name, text) => { if Key.of(name) is .Some(k) { if k.takes(text) { all.insert(k.i, text.clone()) } } }
+            .Reset(name) => { if Key.of(name) is .Some(k) { all.remove(k.i) } }
+        }
+    }
+    let slots = all.keys_view().to_vec()
+    slots.sort()
+    [Found { key: Key { i }, text: all.lookup(i) ?? "" } for i in slots]
+}
+
+/// `applyValue`
+priv fn Pack.set(mut p: Pack, part: Part, name: str, text: str) {
+    let key = Key.of(name)
+    if part == .Current { p.own.put(name, text, key) } else { p.base.put(name, text, key) }
+    if key is .Some(k) { p.show(k) }
+}
+priv fn Layer.put(mut l: Layer, name: str, text: str, key: Option<Key>) {
+    l.values.insert(name.clone(), text.clone())
+    if key is .Some(k) { if k.takes(text) { l.good.insert(k.i, text.clone()) } }
+}
+
+/// `resetValue`
+priv fn Pack.reset(mut p: Pack, part: Part, name: str) {
+    let key = Key.of(name)
+    if part == .Current { p.own.drop_value(name, key) } else { p.base.drop_value(name, key) }
+    if key is .Some(k) { p.show(k) }
+}
+priv fn Layer.drop_value(mut l: Layer, name: str, key: Option<Key>) {
+    l.values.remove(name)
+    if key is .Some(k) { let _old = l.good.remove(k.i) }
+}
+
+/// The text of the language itself, or that of its base, or English.
+priv fn Pack.show(mut p: Pack, k: Key) {
+    p.texts[k.i.to_u64()] = p.own.good.lookup(k.i) ?? p.base.good.lookup(k.i) ?? k.original()
+}
+
+@derive(std.Json) priv struct Saved { language: Language, version: i32, base_version: i32, values: Vec<Text>, base_values: Vec<Text> }
+@derive(std.Json) priv struct Text { key: str, text: str }
+
+priv fn Layer.saved(l: Layer) -> Vec<Text> { [Text { key: k.clone(), text: l.values.lookup(k) ?? "" } for k in l.values.keys_view()] }
+
+/// The language as a text for a file. `load` reads it at the next start, so that the app need not wait for the server.
+pub fn Pack.save(p: Pack) -> str {
+    std.json.encode(Saved { language: p.language.clone(), version: p.own.version, base_version: p.base.version, values: p.own.saved(), base_values: p.base.saved() })
+}
+/// False, and nothing changes, when `text` is not from `save`.
+pub fn Pack.load(mut p: Pack, text: str) -> bool {
+    let saved = std.json.decode<Saved>(text) ?? return false
+    p.switch_to(saved.language.clone())
+    p.own.version = saved.version
+    p.base.version = saved.base_version
+    for one in saved.values { p.set(.Current, one.key, one.text) }
+    for one in saved.base_values { p.set(.Base, one.key, one.text) }
+    true
+}

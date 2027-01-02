@@ -1,0 +1,250 @@
+namespace transfer
+
+/// A key that is the same in every run.
+fn a_key(n: u64) -> disk.Key needs { native.crypto.Sys } { disk.Key.known().sub("test $n") }
+
+fn names(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { [e.name.clone() for e in std.sys.Fs.list(path)?] } else { [] }
+}
+
+/// Bytes of a file, or none.
+fn Store.bytes(mut s: Store, what: str, now: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.os.Libc, native.crypto.Sys } {
+    match move s.get(what, now) { .Some(f) => .Some(move f.bytes), .None => .None }
+}
+
+/// The time does not stand on 0, since the files get dates.
+const START: u64 = 1_790_000_000
+
+/// `Store` against a list in memory that does the same in the simplest way, with starts of the program in between.
+test "the cache keeps what was used last" (seed: u64) { provide { std.sys.Host, std.os.Libc, native.crypto.Sys } {
+    let random = std.rand.seeded(seed)
+    let dir = std.r#test.TempDir.with_prefix("redgram-cache-")?
+    defer dir.close_quiet()
+    let path = dir.join("cache") ?? ""
+    let limits = Limits { bytes: 40_000, seconds: 50_000 }
+    let s = store(path, a_key(1))
+    s.limits = limits
+    // Name, bytes and last use.
+    let model = Vec.new<(str, Vec<u8>, u64)>()
+    let now = START
+    for _ in 0..120 {
+        // Never the same second twice, so that there is only one right answer.
+        now += 1 + (if random.below(6) == 0 { random.below(20_000) } else { random.below(20) })
+        let what = "file ${random.below(30)}"
+        match random.below(5) {
+            0 | 1 => {
+                let bytes = Vec.filled<u8>(random.below(6000), random.below(256).to_u8())
+                s.put(what, bytes, true, now)?
+                model.retain({ x => x.0 != what })
+                model.push((what, move bytes, now))
+            },
+            2 | 3 => {
+                let want: Option<Vec<u8>> = .None
+                if model.find_index({ x => x.0 == what }) is .Some(i) {
+                    want = .Some(model[i].1.clone())
+                    model[i].2 = now
+                }
+                assert s.bytes(what, now) == want
+            },
+            _ => {
+                s.tidy_at = 0
+                s.tidy(now)
+                model.sort_by { a, b => a.2.cmp(b.2) }
+                // Each file has 53 bytes more on the disk.
+                let total: u64 = 0
+                for x in model { total += x.1.len() + 53 }
+                while model.len() > 0 && (model[0].2 + limits.seconds <= now || total > limits.bytes) {
+                    total -= model[0].1.len() + 53
+                    let _ = model.try_remove(0)
+                }
+                assert s.total == total && s.files.len() == model.len()
+                assert names(path)?.len() == model.len()
+            },
+        }
+    }
+    // The next start finds the same.
+    let t = store(path, a_key(1))
+    for x in model { assert t.bytes(x.0, now) == .Some(x.1.clone()) }
+    assert t.total == s.total
+} }
+
+test "a new start knows what was used last" { provide { std.sys.Host, std.os.Libc, native.crypto.Sys } {
+    let dir = std.r#test.TempDir.with_prefix("redgram-cache-")?
+    defer dir.close_quiet()
+    let path = dir.join("cache") ?? ""
+    let s = store(path, a_key(1))
+    for what in ["a", "b", "c"] { s.put(what, Vec.filled<u8>(1000, 1), true, START)? }
+    // The files have the date of today, and `get` gives them the one of the test.
+    let later = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000 + 10 * DATE_EVERY
+    assert s.bytes("a", later).is_some() && s.bytes("c", later + 10).is_some() && s.bytes("b", later + 20).is_some()
+    let t = store(path, a_key(1))
+    t.limits = Limits { bytes: 2 * 1053 }
+    t.read(later + 60)?
+    t.tidy(later + 60 + TIDY_AFTER)
+    assert t.bytes("a", later + 70).is_none() && t.bytes("b", later + 70).is_some() && t.bytes("c", later + 70).is_some()
+    // A month without use.
+    t.tidy(later + 80 + Limits {}.seconds)
+    assert t.files.len() == 0 && names(path)?.is_empty()
+} }
+
+test "a damaged file is not there, and other files are left alone" { provide { std.sys.Host, std.os.Libc, native.crypto.Sys } {
+    let dir = std.r#test.TempDir.with_prefix("redgram-cache-")?
+    defer dir.close_quiet()
+    let path = dir.join("cache") ?? ""
+    let s = store(path, a_key(1))
+    let text = std.bytes.of_str("a picture")
+    s.put("a", text, true, START)?
+    s.put("b", std.bytes.of_str("another"), false, START)?
+    let (a, b) = ("$path/${s.name_of("a")}", "$path/${s.name_of("b")}")
+    let good = std.sys.Fs.read(a)?
+    // Nothing on the disk says what it is.
+    assert !std.enc.hex_str(good).contains(std.enc.hex_str(text))
+    for i in 0..good.len() + 4 {
+        let bad = good.clone()
+        if i < good.len() { bad[i] = bad[i] ^ 1 } else if i == good.len() { bad.clear() } else if i == good.len() + 1 { bad = good.slice(0, 20) } else if i == good.len() + 2 { bad.push(0) } else { bad = std.sys.Fs.read(b)? }
+        std.sys.Fs.write(a, bad)?
+        let t = store(path, a_key(1))
+        assert t.bytes("a", START).is_none()
+        assert !std.sys.Fs.exists(a)?
+    }
+    std.sys.Fs.write(a, good)?
+    std.sys.Fs.write("$path/.DS_Store", text)?
+    std.sys.Fs.write("$a.blood-tmp-1", text)?
+    let t = store(path, a_key(1))
+    assert t.bytes("a", START) == .Some(text)
+    assert t.get("b", START) is .Some(x) && !x.is_whole
+    assert t.files.len() == 2
+    assert names(path)?.len() == 3 && std.sys.Fs.exists("$path/.DS_Store")?
+    // Another key finds nothing.
+    let u = store(path, a_key(2))
+    assert u.bytes("a", START).is_none()
+} }
+
+test "many old files go in small steps" { provide { std.sys.Host, std.os.Libc, native.crypto.Sys } {
+    let dir = std.r#test.TempDir.with_prefix("redgram-cache-")?
+    defer dir.close_quiet()
+    let s = store(dir.join("cache") ?? "", a_key(1))
+    for i in 0..CHUNK + 50 { s.put("$i", [1u8], true, START)? }
+    let late = START + Limits {}.seconds
+    assert s.files.len() == CHUNK + 50
+    s.tidy(late)
+    assert s.files.len() == 50 && s.tidy_at == late
+    s.tidy(late)
+    assert s.files.is_empty() && s.total == 0 && s.tidy_at == late + TIDY_EVERY
+} }
+
+test "parts of a video have a place and limits of their own" { provide { std.sys.Host, std.os.Libc, native.crypto.Sys } {
+    let dir = std.r#test.TempDir.with_prefix("redgram-cache-")?
+    defer dir.close_quiet()
+    let path = dir.join("cache") ?? ""
+    let s = shelves(path, a_key(1))
+    for (entry, size) in [(0u64, 700u64), (1, 0), (3, 131072)] { assert s.serve(.KeepSlice { what: "v", entry, bytes: Vec.filled(size, entry.to_u8()) }, START).is_none() }
+    s.serve(.Keep { what: "photo", bytes: [1, 2], is_whole: true }, START)
+    assert names(path)?.len() == 2 && names("$path/video")?.len() == 3
+    // After a restart the sizes come from the disk.
+    for _ in 0..2 {
+        assert s.serve(.FindSlice { player: 5, what: "v", entry: 0, sizes: 4 }, START) is .Some(.Slice { player: 5, entry: 0, bytes, sizes }) && bytes == Vec.filled(700, 0u8) && sizes == [0u64, 0, 131072, 0]
+        assert s.serve(.FindSlice { player: 5, what: "w", entry: 3, sizes: 0 }, START) is .Some(.Slice { entry: 3, bytes, sizes, .. }) && bytes.is_empty() && sizes.is_empty()
+        s = shelves(path, a_key(1))
+    }
+    // Videos push out videos, and no picture.
+    assert s.serve(.Find { task: 1, what: "photo" }, START) is .Some(.File { file: .Some(_), .. })
+    for (entry, now) in [(3u64, START), (0, START + 9)] { assert s.serve(.FindSlice { player: 5, what: "v", entry, sizes: 0 }, now).is_some() }
+    s.videos.limits.bytes = 800
+    let all: Vec<(u64, Shelves)> = []
+    all.push((0u64, move s))
+    assert tidy(mut all, START + 20).0 == TIDY_EVERY
+    assert names(path)?.len() == 2 && names("$path/video")?.len() == 1
+    assert all[0].1.videos.size_of("v 0") == 700 && all[0].1.videos.size_of("v 3") == 0
+} }
+
+test "clearing takes everything, step by step, and keeps what comes meanwhile" { provide { std.sys.Host, std.os.Libc, native.crypto.Sys } {
+    let dir = std.r#test.TempDir.with_prefix("redgram-cache-")?
+    defer dir.close_quiet()
+    // What a person has saved lies somewhere else.
+    std.sys.Fs.write(dir.join("saved.pdf") ?? "", [1u8])?
+    let path = dir.join("cache") ?? ""
+    let s = shelves(path, a_key(1))
+    for i in 0..CHUNK + 5 { s.serve(.Keep { what: "$i", bytes: [1u8], is_whole: true }, START) }
+    s.serve(.KeepSlice { what: "v", entry: 0, bytes: Vec.filled(700, 1u8) }, START)
+    let all: u64 = (CHUNK + 5) * (EXTRA + 1) + 700 + EXTRA
+    assert s.serve(.Measure, START) is .Some(.Size { bytes, is_cleared: false }) && bytes == all
+    assert s.serve(.Clear, START).is_none()
+    // Gone at once for whoever asks.
+    assert s.serve(.Find { task: 1, what: "3" }, START) is .Some(.File { file: .None, .. })
+    assert s.serve(.FindSlice { player: 1, what: "v", entry: 0, sizes: 1 }, START) is .Some(.Slice { bytes, sizes, .. }) && bytes.is_empty() && sizes == [0u64, 0][0..1]
+    // The same picture is loaded again, before its old file has gone.
+    s.serve(.Keep { what: "3", bytes: [7u8, 8], is_whole: true }, START)
+    assert s.tidy(START).is_none() && names(path)?.len() == 5 + 1
+    assert s.tidy(START) is .Some(.Size { bytes, is_cleared: true }) && bytes == EXTRA + 2
+    assert s.tidy(START).is_none()
+    assert s.serve(.Find { task: 1, what: "3" }, START) is .Some(.File { file: .Some(f), .. }) && f.bytes == [7u8, 8]
+    assert names("$path/video")?.is_empty() && std.sys.Fs.exists(dir.join("saved.pdf") ?? "")?
+} }
+
+test "new limits hold after a moment, and nothing gets too old without one" { provide { std.sys.Host, std.os.Libc, native.crypto.Sys } {
+    let dir = std.r#test.TempDir.with_prefix("redgram-cache-")?
+    defer dir.close_quiet()
+    let s = shelves(dir.join("cache") ?? "", a_key(1))
+    for i in 0..3 { s.serve(.Keep { what: "$i", bytes: Vec.filled(1000, 1u8), is_whole: true }, START + i) }
+    let years = START + 100_000_000
+    s.serve(.Limit(Room { seconds: 0 }), years)
+    s.tidy(years + TIDY_AFTER)
+    assert s.files.files.len() == 3
+    s.serve(.Limit(Room { files: 2200, seconds: 0 }), years + 10)
+    s.tidy(years + 11)
+    assert s.files.files.len() == 3
+    s.tidy(years + 10 + TIDY_AFTER)
+    assert s.files.files.len() == 2 && s.files.get("0", years + 20).is_none()
+    s.serve(.Limit(Room {}), years + 30)
+    s.tidy(years + 30 + TIDY_AFTER)
+    assert s.files.files.is_empty()
+} }
+
+/// Waits for one answer.
+fn reply(c: Cache, wake: i32) -> Reply needs { net.Pipes } {
+    let bell: [u8; 1] = [0]
+    assert net.Pipes.read(wake, mut bell, 1) == 1
+    c.take() ?? Reply { account: 99, answer: .File { task: 0, file: .None } }
+}
+
+test "a thread keeps files for two accounts until they sign out" { provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, native.crypto.Sys, net.Pipes, net.Bell } {
+    let ends: [i32; 2] = [0, 0]
+    assert net.Pipes.pipe(mut ends) == 0
+    let dir = std.r#test.TempDir.with_prefix("redgram-cache-")?
+    defer dir.close_quiet()
+    let zero = dir.join("0") ?? ""
+    let c = Cache.start(ends[1].to_u64())
+    for a in 0..2 { open_folder(mut c, a, dir.join("$a") ?? "", a_key(a), Room {}) }
+    c.ask(0, .Keep { what: "x", bytes: [1u8, 2, 3], is_whole: true })
+    for a in 0..3 { c.ask(a, .Find { task: 7 + a, what: "x" }) }
+    for a in 0..3 {
+        let r = reply(c, ends[0])
+        assert r.account == a
+        assert match r.answer {
+            .File { task, file: .Some(f) } => task == 7 && a == 0 && f.is_whole && f.bytes == [1u8, 2, 3],
+            .File { task, file: .None } => task == 7 + a && a > 0,
+            _ => false,
+        }
+    }
+    c.ask(0, .KeepSlice { what: "v", entry: 0, bytes: [4u8, 5] })
+    for a in 0..3 { c.ask(a, .FindSlice { player: a, what: "v", entry: 0, sizes: 2 }) }
+    for a in 0..3 {
+        let r = reply(c, ends[0])
+        assert r.account == a && r.answer is .Slice { player, entry: 0, bytes, sizes } && player == a && sizes == [0u64, 0] && bytes == (if a == 0 { [4u8, 5] } else { [] })
+    }
+    // The answer about a cleared cache comes when it is empty.
+    for a in 0..3 { c.ask(a, .Clear) }
+    for _ in 0..3 { assert reply(c, ends[0]).answer is .Size { bytes: 0, is_cleared: true } }
+    // Nothing comes back into a folder that was closed.
+    for i in 0..50 { c.ask(0, .Keep { what: "$i", bytes: Vec.filled<u8>(1000, 1), is_whole: true }) }
+    close_folder(mut c, 0)
+    assert (try std.sys.Fs.remove_tree(zero)).is_ok()
+    c.ask(0, .Find { task: 1, what: "x" })
+    assert reply(c, ends[0]).answer is .File { file: .None, .. }
+    assert !(std.sys.Fs.exists(zero) ?? true)
+    // Closing does not wait for the work that is left.
+    for i in 0..2000 { c.ask(1, .Keep { what: "$i", bytes: Vec.filled<u8>(1000, 1), is_whole: true }) }
+    c.stop()
+    assert names(dir.join("1") ?? "")?.len() < 1500
+} }

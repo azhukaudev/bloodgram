@@ -1,0 +1,179 @@
+/// The clipboard, and what is dragged into a window and out of it.
+namespace mac
+
+/// A mark in a text, as the field of Telegram Desktop keeps it: `at` and `len` in UTF-16 units. `id` is `**`, `__`, `^^`,
+/// `~~`, `||`, a backtick, three of them and a language, `>`, `>^`, a link, `mention://..` or `custom-emoji://..`; several
+/// for one place are joined with a backslash.
+@derive(Eq, Show)
+pub struct Tag { at: u32, len: u32, id: str }
+
+/// A text with its marks, for Bloodgram and Telegram Desktop.
+@derive(Eq, Show)
+pub struct Marked { text: str, tags: Vec<Tag> }
+
+/// Everything one copy holds. To paste, take the first of these that is there: `files`, `picture`, `marked`, `html` if its
+/// text is that of `text`, `text`.
+@derive(Eq, Show)
+pub struct Copied {
+    /// For other programs. The original writes the address of a link behind its text, in brackets.
+    text: str = ""
+    /// Pasted from a program that gives RTF only, it is made from that.
+    html: str = ""
+    marked: Option<Marked> = .None
+    /// The bytes of a picture file. A JPEG goes over as it is, all others as PNG. Never there beside `files`.
+    picture: Vec<u8> = []
+    /// Paths
+    files: Vec<str> = []
+    /// Messages dragged to another chat: a word that only the program that began the drag knows. With another one in it,
+    /// nothing here is for us.
+    forward: str = ""
+    /// The address of a link whose text is something else, for example the title of its page.
+    link: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct Kinds { text: bool = false, picture: bool = false, files: bool = false, forward: bool = false }
+
+/// There was nothing in it, or the picture is none, or macOS refused.
+@derive(Copy, Show)
+pub struct NotCopied {}
+
+/// `ui` knows no such window.
+@derive(Copy, Show)
+pub struct NoWindow {}
+
+/// The button of the mouse was not down any more, or there was nothing to drag.
+@derive(Copy, Show)
+pub struct NoDrag {}
+
+/// Which pasteboard `copy` and `pasted` work with.
+pub service Clipboard { priv fn board() -> str }
+/// That of the person.
+pub layer Clipboard.Live: Clipboard { fn board() -> str { "" } }
+/// For tests: what `Clipboard.Own` has is given back to macOS.
+pub service OwnClipboard { fn end() }
+/// For tests: a real pasteboard that no other program looks at, so the clipboard of the person stays as it is. The same name is the
+/// same pasteboard, and it lives until `OwnClipboard.end`.
+pub layer Clipboard.Own(name: str): Clipboard, OwnClipboard needs { Sys } {
+    fn board() -> str { "bloodgram.test.$name" }
+    fn end() { Sys.c_board_end(std.bytes.of_str("bloodgram.test.$name")) }
+}
+
+pub fn copy(c: Copied) needs { Sys, Clipboard } fails { NotCopied } { copy_to(Clipboard.board(), c)? }
+pub fn pasted() -> Copied needs { Sys, Clipboard } { paste_from(Clipboard.board()) }
+/// What a paste would bring, without reading it.
+pub fn clipboard() -> Kinds needs { Sys } { kinds_of(Sys.c_kinds([])) }
+
+/// From now on `Event.DragIn`, `DragMove`, `DragOut` and `Drop` come from this window. `host` is `Runner.window_handle`.
+/// Again for the same window: nothing happens.
+pub fn accept_drops(host: u64) needs { Sys } fails { NoWindow } {
+    if Sys.c_drop_on(host) < 0 { fail NoWindow {} }
+}
+
+/// Whether the pointer promises to take it, until something else comes in. At first it does.
+pub fn answer_drag(host: u64, take: bool) needs { Sys } { Sys.c_drop_answer(host, if take { 1 } else { 0 }) }
+
+/// Starts a drag, while the button is down. `shown` is a picture that follows the pointer, at two pixels a point; without
+/// one, files show their icons. `Event.DragDone` tells the end.
+pub fn drag(host: u64, c: Copied, shown: [u8] = []) needs { Sys } fails { NoDrag } {
+    if Sys.c_drag(host, pack_copied(c), shown) < 0 { fail NoDrag {} }
+}
+
+/// `board` is a pasteboard for tests, and "" the clipboard.
+priv fn copy_to(board: str, c: Copied) needs { Sys } fails { NotCopied } {
+    if Sys.c_copy(std.bytes.of_str(board), pack_copied(c)) < 0 { fail NotCopied {} }
+}
+priv fn paste_from(board: str) -> Copied needs { Sys } { unpack_copied(body(Sys.c_paste(std.bytes.of_str(board)))) }
+
+priv fn kinds_of(bits: u32) -> Kinds {
+    Kinds { text: bits & 1 != 0, picture: bits & 2 != 0, files: bits & 4 != 0, forward: bits & 8 != 0 }
+}
+
+// ---- pairs of a kind and its bytes, see door/clip.m ----
+
+priv fn put_pair(mut out: std.bytes.Bytes, kind: str, b: [u8]) {
+    put(mut out, std.bytes.of_str(kind))
+    put(mut out, b)
+}
+
+priv fn pack_copied(c: Copied) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if !c.text.is_empty() { put_pair(mut out, "text", std.bytes.of_str(c.text)) }
+    if !c.link.is_empty() { put_pair(mut out, "link", std.bytes.of_str(c.link)) }
+    if !c.html.is_empty() { put_pair(mut out, "html", std.bytes.of_str(c.html)) }
+    // The original leaves both out for a text without marks.
+    if c.marked is .Some(m) && !m.tags.is_empty() {
+        put_pair(mut out, "field-text", std.bytes.of_str(m.text))
+        put_pair(mut out, "field-tags", write_tags(m.tags))
+    }
+    if !c.picture.is_empty() { put_pair(mut out, "picture", c.picture) }
+    for f in c.files { put_pair(mut out, "file", std.bytes.of_str(f)) }
+    if !c.forward.is_empty() { put_pair(mut out, "forward", std.bytes.of_str(c.forward)) }
+    out
+}
+
+priv fn unpack_copied(b: [u8]) -> Copied {
+    let c = Copied {}
+    let field: Option<str> = .None
+    let tags: Vec<u8> = []
+    let all = parts(b)
+    let i: u64 = 0
+    while i + 1 < all.len() {
+        let value = all[i + 1]
+        match std.text.from_utf8_slice(all[i]) ?? "" {
+            "text" => c.text = std.text.from_utf8_slice(value) ?? ""
+            "link" => c.link = std.text.from_utf8_slice(value) ?? ""
+            "html" => c.html = std.text.from_utf8_slice(value) ?? ""
+            "picture" => c.picture = value.to_vec()
+            "file" => c.files.push(std.text.from_utf8_slice(value) ?? "")
+            "forward" => c.forward = std.text.from_utf8_slice(value) ?? ""
+            // Another program wrote these two, so they can hold anything.
+            "field-text" => field = (try std.text.from_utf8_slice(value)).ok()
+            "field-tags" => tags = value.to_vec()
+            _ => {}
+        }
+        i += 2
+    }
+    if move field is .Some(text) {
+        let read = read_tags(tags, std.utf16.utf8_to_utf16(text).len())
+        c.marked = .Some(Marked { text: move text, tags: move read })
+    }
+    c
+}
+
+// ---- the tags as QDataStream writes them ----
+
+priv fn write_tags(tags: [Tag]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(tags.len.to_u32())
+    for t in tags {
+        let id = std.utf16.utf8_to_utf16(t.id)
+        out.push_u32_be(t.at)
+        out.push_u32_be(t.len)
+        out.push_u32_be(id.len().to_u32() * 2)
+        for u in id { out.push_u16_be(u) }
+    }
+    out
+}
+
+/// `units` is the length of the text. As in the original, the first tag that is wrong ends the list.
+priv fn read_tags(b: [u8], units: u64) -> Vec<Tag> {
+    let out: Vec<Tag> = []
+    if b.len < 4 { return out }
+    let count = std.bytes.load_u32_be(b, 0).to_u64()
+    if count > units { return out }
+    let i: u64 = 4
+    for _ in 0..count {
+        if b.len - i < 12 { break }
+        let (at, len, size) = (std.bytes.load_u32_be(b, i), std.bytes.load_u32_be(b, i + 4), std.bytes.load_u32_be(b, i + 8).to_u64())
+        i += 12
+        // A string that is not there has the size -1.
+        let size = if size == 0xffff_ffff { 0 } else { size }
+        if len == 0 || at.to_u64() + len.to_u64() > units || size % 2 != 0 || size > b.len - i { break }
+        let id: Vec<u16> = []
+        for k in 0 .. size / 2 { id.push(b[i + 2 * k].to_u16() << 8 | b[i + 2 * k + 1].to_u16()) }
+        i += size
+        out.push(Tag { at, len, id: std.utf16.utf16_to_utf8_lossy(id) })
+    }
+    out
+}

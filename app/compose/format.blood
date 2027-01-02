@@ -1,0 +1,253 @@
+/// The styles of a text: the menu of the field (`InputField::contextMenuEventInner`), the same rows for the menu bar, and the boxes for
+/// a link and for the language of a block of code (`EditLinkBox`, `EditCodeLanguageBox`). `schedule` has the one for a date.
+namespace compose
+
+@derive(Copy, Eq, Show) enum Tool { Cut, Copy, Paste, All, Line, Formats, Bold, Italic, Underline, Strike, Quote, Code, Spoiler, Link, Date, Clear }
+const TOOLS: [Tool; 7] = [.Cut, .Copy, .Paste, .Line, .Formats, .Line, .All]
+/// `addMarkdownActions`. They come in place of the menu.
+const FORMATS: [Tool; 12] = [.Bold, .Italic, .Underline, .Strike, .Quote, .Code, .Spoiler, .Line, .Link, .Date, .Line, .Clear]
+/// `Manager::buildEditMenu`
+const IN_BAR: [Tool; 7] = [.Bold, .Italic, .Underline, .Strike, .Quote, .Code, .Clear]
+
+/// `x` and `y` are in the field.
+struct Tools { x: f32, y: f32, all: Vec<Tool>, state: ui.kit.MenuState = ui.kit.MenuState { open: true } }
+
+struct LinkCard {
+    /// What the link is about, with its styles, and how the line of the box shows it.
+    words: parts.text.Rich
+    line: str
+    text: ui.TextField = ui.TextField {}
+    url: ui.TextField = ui.TextField {}
+    is_new: bool
+    /// The clipboard may have an address.
+    waits: bool = false
+    has_no_text: bool = false
+    has_no_url: bool = false
+}
+/// `at`: where the block of code begins.
+struct CodeCard { at: u64, name: ui.TextField = ui.TextField {}, is_wrong: bool = false }
+
+enum CardAct {
+    Words(ui.FieldChange)
+    Address(ui.FieldChange)
+    Language(ui.FieldChange)
+    /// Enter in the first line.
+    Next
+    Done
+    Closed
+}
+
+/// `kCodeLanguageLimit`
+const LANGUAGE: u64 = 32
+
+/// The key that does the same in the field, with Cmd, and whether Shift is held.
+fn Tool.key(t: Tool) -> (str, bool) {
+    match t {
+        .Cut => ("x", false), .Copy => ("c", false), .Paste => ("v", false), .All => ("a", false),
+        .Bold => ("b", false), .Italic => ("i", false), .Underline => ("u", false), .Link => ("k", false),
+        .Strike => ("x", true), .Quote => (".", true), .Code => ("m", true), .Spoiler => ("p", true), .Date => ("d", true), .Clear => ("n", true),
+        .Line | .Formats => ("", false),
+    }
+}
+fn Tool.label(t: Tool, pack: lng.Pack, has_link: bool = false) -> view str from { pack } {
+    (match t {
+        .Cut => lng.mac_menu_cut, .Copy => lng.mac_menu_copy, .Paste => lng.mac_menu_paste, .All => lng.mac_menu_select_all,
+        .Formats | .Line => lng.menu_formatting,
+        .Bold => lng.menu_formatting_bold, .Italic => lng.menu_formatting_italic, .Underline => lng.menu_formatting_underline,
+        .Strike => lng.menu_formatting_strike_out, .Quote => lng.menu_formatting_blockquote, .Code => lng.menu_formatting_monospace,
+        .Spoiler => lng.menu_formatting_spoiler, .Clear => lng.menu_formatting_clear,
+        .Date => lng.menu_formatting_date,
+        .Link => if has_link { lng.menu_formatting_link_edit } else { lng.menu_formatting_link_create },
+    }).now(pack)
+}
+
+/// In the menu bar.
+fn Tool.row(t: Tool, pack: lng.Pack, id: u64, on: bool) -> mac.Row {
+    let (key, shift) = t.key()
+    .Item { id, title: t.label(pack).to_owned(), key, mods: ui.Mods { cmd: true, shift }, on }
+}
+
+// -- The menu
+
+fn State.open_tools(mut s: State, x: f32, y: f32, all: [Tool], mut out: app.Out) {
+    s.tools = .Some(Tools { x, y, all: all.to_vec() })
+    out.focus(out.at.win(), app.menu_id())
+}
+fn State.can(s: State, t: Tool) -> bool {
+    let has_some = s.field.from != s.field.to
+    match t {
+        .Paste | .Formats | .Link | .Line => true,
+        .All => !s.field.text.text.is_empty(),
+        .Clear => has_some && s.field.has_marks(),
+        .Date => has_some || s.field.moment() != 0,
+        _ => has_some,
+    }
+}
+fn State.tool_rows(s: State, pack: lng.Pack, all: Vec<Tool>) -> Vec<ui.kit.MenuEntry> {
+    [if t == .Line { ui.kit.MenuEntry.Separator } else {
+        let (key, has_shift) = t.key()
+        .Action { id: "", label: t.label(pack, !s.field.address().is_empty() || s.field.moment() != 0).to_owned(), disabled: !s.can(t), shortcut: if key.is_empty() { "" } else { "${if has_shift { "⇧" } else { "" }}⌘${std.text.ascii_upper_str(key)}" } }
+    } for t in all]
+}
+fn State.use_tool(mut s: State, mut d: data.Store, pack: lng.Pack, was: Tools, t: Tool, mut out: app.Out) {
+    if t == .Formats { return s.open_tools(was.x, was.y, FORMATS, mut out) }
+    s.focus(d, mut out)
+    if t != .Line && s.can(t) { s.press_key(mut d, pack, t, mut out) }
+}
+/// Also from the menu bar.
+fn State.press_key(mut s: State, mut d: data.Store, pack: lng.Pack, t: Tool, mut out: app.Out) {
+    let (key, shift) = t.key()
+    if !key.is_empty() { s.type_in(mut d, pack, .Key { key: .Char { ch: key.byte(0).to_u32() }, mods: ui.Mods { cmd: true, shift } }, mut out) }
+}
+
+// -- The boxes
+
+/// Something lies over the field and has the keyboard.
+fn State.has_card(s: State) -> bool { s.tools is .Some(_) || s.link_card is .Some(_) || s.code_card is .Some(_) }
+
+fn card_id(key: str) -> ui.Id { ui.Id.root().child("window").child(key).child("center").child("middle").child("panel").child("lines") }
+
+fn State.open_link(mut s: State, move words: parts.text.Rich, address: str, mut out: app.Out) {
+    let c = LinkCard { line: "", is_new: address.is_empty(), waits: address.is_empty(), words: move words }
+    c.text.set(c.words.text)
+    c.line = c.text.value.clone()
+    c.url.set(address)
+    c.url.select_all()
+    out.focus(out.at.win(), card_id("link").child(if c.line.is_empty() { "text" } else { "url" }))
+    if c.waits { out.effects.push(.Take { at: out.at, is_plain: true }) }
+    s.link_card = .Some(move c)
+}
+/// The answer to `Take` is for the box, not for the text.
+pub fn State.wants_address(s: State) -> bool { match s.link_card { .Some(c) => c.waits, .None => false } }
+/// `kLinkProtocols`: what was copied is the address when it looks like one.
+pub fn State.offer_address(mut s: State, text: str) {
+    if move std.mem.take(mut s.link_card) is .Some(was) {
+        let c = move was
+        c.waits = false
+        let t = text.trim()
+        if c.url.value.is_empty() && ["http://", "https://", "tonsite://"].any({ x => t.starts_with(x) }) {
+            c.url.set(t)
+            c.url.select_all()
+        }
+        s.link_card = .Some(move c)
+    }
+}
+fn State.open_code(mut s: State, at: u64, name: str, mut out: app.Out) {
+    let c = CodeCard { at }
+    c.name.set(name.trim())
+    c.name.select_all()
+    s.code_card = .Some(move c)
+    out.focus(out.at.win(), card_id("code").child("name"))
+}
+
+fn State.on_card(mut s: State, mut d: data.Store, move act: CardAct, mut out: app.Out) {
+    if act is .Closed {
+        s.link_card = .None
+        s.code_card = .None
+        return s.focus(d, mut out)
+    }
+    if move std.mem.take(mut s.code_card) is .Some(was) {
+        let c = move was
+        match act {
+            .Language(x) => {
+                c.is_wrong = false
+                parts.fields.type_within(mut c.name, x, LANGUAGE)
+            },
+            .Done => {
+                let name = c.name.value.trim()
+                if is_language(name) {
+                    s.field.language(c.at, name)
+                    s.wrote(mut d, mut out)
+                    return s.focus(d, mut out)
+                }
+                c.is_wrong = true
+                out.focus(out.at.win(), card_id("code").child("name"))
+            },
+            _ => {},
+        }
+        s.code_card = .Some(move c)
+        return
+    }
+    if move std.mem.take(mut s.link_card) is .Some(was) {
+        let c = move was
+        match act {
+            .Words(x) => {
+                c.has_no_text = false
+                let _ = c.text.apply_change(x)
+            },
+            .Address(x) => {
+                c.has_no_url = false
+                let _ = c.url.apply_change(x)
+            },
+            .Next => out.focus(out.at.win(), card_id("link").child("url")),
+            .Done => {
+                let address = parse.typed_address(c.url.value)
+                c.has_no_text = c.text.value.is_empty()
+                c.has_no_url = address is .None
+                if !c.has_no_text { if address is .Some(url) {
+                    s.field.link(c.words_now(), url)
+                    s.wrote(mut d, mut out)
+                    return s.focus(d, mut out)
+                } }
+                out.focus(out.at.win(), card_id("link").child(if c.has_no_text { "text" } else { "url" }))
+            },
+            _ => {},
+        }
+        s.link_card = .Some(move c)
+    }
+}
+fn is_language(name: str) -> bool { name.len() <= LANGUAGE && std.bytes.of_str(name).all({ c => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' }) }
+
+/// The words as they are now. What was not touched keeps its styles.
+fn LinkCard.words_now(c: LinkCard) -> parts.text.Rich {
+    let (was, now) = (c.words.text.clone(), c.text.value.clone())
+    if now == c.line { return c.words.clone() }
+    // The line has a space in place of a new line.
+    if was != c.line { return parts.text.plain(now) }
+    let most = std.num.min(was.len(), now.len())
+    let from: u64 = 0
+    while from < most && was.byte(from) == now.byte(from) { from += 1 }
+    from = was.floor_char_boundary(from)
+    let same: u64 = 0
+    while same < most - from && was.byte(was.len() - 1 - same) == now.byte(now.len() - 1 - same) { same += 1 }
+    while !was.is_char_boundary(was.len() - same) || !now.is_char_boundary(now.len() - same) { same -= 1 }
+    let out = c.words.clone()
+    out.splice(from, was.len() - same, parts.text.plain(now[from..now.len() - same].clone()), true)
+    out
+}
+
+fn State.draw_cards(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let p = a.pack
+    let (kit, bad) = (a.look.kit(), a.look.tint(.Danger))
+    let no = app.Msg.Compose(at, .Card(.Closed))
+    if s.tools is .Some(m) {
+        let (x, y) = (a.chat_end(at) - a.chat_size(at).w + s.start(a.data(at)) + m.x, v.height() - s.board.height - EDGE.bottom - s.field.size.h + m.y)
+        app.draw_menu(mut v, x, y, m.state, a.out.slide, s.tool_rows(p, m.all), kit, .Compose(at, .Away), { is_down => .Compose(at, .Reached { is_down }) }, { i => .Compose(at, .Picked(i)) })
+    }
+    if s.link_card is .Some(c) {
+        ui.kit.dialog(mut v, "link", true, (if c.is_new { lng.formatting_link_create_title } else { lng.formatting_link_edit_title }).now(p), kit, no.clone()) { mut v =>
+            v.col("lines", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+                parts.fields.field(mut v, "text", lng.formatting_link_text.now(p), c.text, kit, if c.has_no_text { .Some(bad) } else { .None }) { move x => .Compose(at, .Card(.Words(move x))) }
+                v.on_key(.Enter, ui.Mods {}, .Compose(at, .Card(.Next)))
+                parts.fields.field(mut v, "url", lng.formatting_link_url.now(p), c.url, kit, if c.has_no_url { .Some(bad) } else { .None }) { move x => .Compose(at, .Card(.Address(move x))) }
+                v.on_key(.Enter, ui.Mods {}, .Compose(at, .Card(.Done)))
+            }
+            card_buttons(mut v, a, at, if c.is_new { lng.formatting_link_create } else { lng.settings_save })
+        }
+    }
+    if s.code_card is .Some(c) {
+        ui.kit.dialog(mut v, "code", true, lng.formatting_code_title.now(p), kit, no.clone()) { mut v =>
+            v.col("lines", ui.Box { h: .Hug }) { mut v =>
+                parts.fields.field(mut v, "name", lng.formatting_code_auto.now(p), c.name, kit, if c.is_wrong { .Some(bad) } else { .None }) { move x => .Compose(at, .Card(.Language(move x))) }
+                v.on_key(.Enter, ui.Mods {}, .Compose(at, .Card(.Done)))
+            }
+            card_buttons(mut v, a, at, lng.settings_save)
+        }
+    }
+}
+fn card_buttons(mut v: ui.View<app.Msg>, a: app.State, at: app.At, yes: lng.Key) {
+    v.row("buttons", ui.Box { justify: .End, gap: GAP }) { mut v =>
+        ui.kit.button(mut v, "no", lng.cancel.now(a.pack), ui.kit.ButtonStyle {}, a.look.kit(), .Compose(at, .Card(.Closed)))
+        ui.kit.button(mut v, "yes", yes.now(a.pack), ui.kit.ButtonStyle { kind: .Primary }, a.look.kit(), .Compose(at, .Card(.Done)))
+    }
+}

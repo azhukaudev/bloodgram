@@ -1,0 +1,134 @@
+namespace compose
+
+const TEAM: data.PeerId = data.PeerId { raw: 1 << 48 | 60 }
+fn member(id: i64, first: str, last: str, username: str, seen: i32) -> tl.User {
+    .User(tl.d.User { id, access_hash: .Some(id * 7), first_name: .Some(tl.Str.of(first)), last_name: .Some(tl.Str.of(last)), username: if username.is_empty() { .None } else { .Some(tl.Str.of(username)) }
+        status: tl.Opt.of(tl.UserStatus.UserStatusOffline(tl.d.UserStatusOffline { was_online: seen })) })
+}
+/// A small group of these people, open. The first one was online last.
+fn in_team(people: Vec<(str, str, str)>) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(2)
+    let team: tl.Chat = .Chat(tl.d.Chat { id: 60, title: tl.Str.of("Team"), photo: .ChatPhotoEmpty, participants_count: people.len().to_i32(), date: 1, version: 1 })
+    let users: Vec<tl.User> = []
+    for i in 0..people.len() {
+        let (first, last, username) = people[i]
+        users.push(member(i.to_i64() + 11, first, last, username, 1_700_001_000 - i.to_i32()))
+    }
+    d.s.accounts[0].data.add_people(users, [team.clone()])
+    d.say(.Chatlist(at(), .Chosen(TEAM)))
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    let _ = d.answer { _q: tl.rpc.messages.GetHistory => tl.messages.Messages.Messages(tl.d.messages.Messages { messages: [], topics: [], chats: [], users: [] }) }
+    assert d.answer { _q: tl.rpc.messages.GetFullChat => tl.messages.ChatFull { chats: [team.clone()], users: users.clone(), full_chat: .ChatFull(tl.d.ChatFull { id: 60, about: tl.Str.of(""), notify_settings: tl.PeerNotifySettings {}
+        participants: .ChatParticipants(tl.d.ChatParticipants { chat_id: 60, version: 1, participants: [.ChatParticipant(tl.d.ChatParticipant { user_id: i.to_i64() + 11, inviter_id: 11, date: 1 }) for i in 0..people.len()] }) }) } }
+    d
+}
+fn five() -> app.Drive needs { parts.text.Shaper } { in_team([("Ann", "Lee", "annlee"), ("Борис", "Попов", ""), ("Émile", "Zola", "naturalist"), ("Lea", "", "lea"), ("Bo", "Anders", "bo_a")]) }
+
+test "what stands before the caret asks for people" {
+    let all = [("@", 1u64, "@"), ("@ann", 4, "@ann"), ("hi @a_1", 7, "@a_1"), ("(@x", 3, "@x"), ("@5", 2, "@5"), ("@бо", 5, "@бо")]
+    for (text, to, word) in all { std.test.assert_eq(text, asked_for(text, to), word) }
+    for (text, to) in [("me@home", 7u64), ("_@x", 3), ("@_x", 3), ("@a.b", 4), ("@a ", 3)] { std.test.assert_eq(text, asked_for(text, to), "-") }
+}
+
+test "people of the group are found by each word of their name, and by their username" { provide { parts.text.Shaper.Fixed } {
+    let d = five()
+    write(mut d, "@")
+    assert listed(d) == ">Ann Борис Émile Lea Bo"
+    for (typed, found) in [("@an", ">Ann Bo"), ("@LE", ">Ann Lea"), ("@em", ">Émile"), ("@natu", ">Émile"), ("@поп", ">Борис"), ("@bor", ">Борис"), ("@bo_", ">Bo"), ("@lea", ""), ("@x", "")] {
+        d.s.open[0].field.field.set(parts.text.plain(typed))
+        d.say(.Woke)
+        std.test.assert_eq(typed, listed(d), found)
+    }
+    // Nobody has written anything yet, and nobody was asked.
+    assert d.asked<tl.rpc.messages.GetFullChat>() is .None && d.asked<tl.rpc.channels.GetParticipants>() is .None
+} }
+
+test "a person is named by their username, and without one by their name" { provide { parts.text.Shaper.Fixed } {
+    let d = five()
+    write(mut d, "Ask @an")
+    key(mut d, .Enter)
+    assert text(d) == "Ask @annlee " && listed(d) == "" && here(d).field.text.marks.is_empty()
+    write(mut d, "or @bor")
+    key(mut d, .Tab)
+    assert text(d) == "Ask @annlee or Борис "
+    let marks = here(d).field.text.marks.clone()
+    assert marks.len() == 1 && marks[0].kind == .MentionName { user: 12 } && here(d).field.text.text[marks[0].from..marks[0].to] == "Борис"
+    // With Cmd it is the name of everybody.
+    write(mut d, "@")
+    d.say(.Compose(at(), .Name(data.PeerId.user(11))))
+    assert text(d) == "Ask @annlee or Борис Ann "
+    enter(mut d)
+    let .Some((_, q)) = d.asked<tl.rpc.messages.SendMessage>() else { assert false; return }
+    let .Some(sent) = q.entities else { assert false; return }
+    assert sent.len() == 2 && sent[0] is .InputMessageEntityMentionName(m) && m.length == 5 && m.user_id is .InputUser(u) && u.user_id == 12 && u.access_hash == 84
+} }
+
+test "a click takes a person, and with Cmd by their name" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = five()
+    defer d.close()
+    let _ = d.turn()
+    d.typed(.Main, "@")
+    let ann = in_card().child("p11").child("to")
+    assert d.press(.Main, ann)
+    assert text(d) == "@annlee " && here(d).field.focus
+    d.typed(.Main, "@")
+    let .Some((x, y)) = d.middle(.Main, ann) else { return assert false }
+    d.click(.Main, x, y, 1)
+    assert text(d) == "@annlee Ann " && here(d).field.focus
+} }
+
+test "who is in a large group is asked while a name is typed, not before" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(2)
+    d.s.accounts[0].data.add_people([member(11, "Ann", "", "annlee", 1_700_001_000)], [app.fake.group(77, "Club")])
+    d.say(.Chatlist(at(), .Chosen(data.PeerId.channel(77))))
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    assert d.answer { _q: tl.rpc.channels.GetFullChannel => tl.messages.ChatFull { chats: [], users: [], full_chat: .ChannelFull(tl.d.ChannelFull {
+        flags: tl.d.ChannelFull.CAN_VIEW_PARTICIPANTS, id: 77, about: tl.Str.of(""), read_inbox_max_id: 0, read_outbox_max_id: 0, unread_count: 0, chat_photo: .PhotoEmpty(tl.d.PhotoEmpty { id: 0 }), notify_settings: tl.PeerNotifySettings {}, bot_info: [], pts: 1 }) } }
+    assert d.no_admins()
+    write(mut d, "Hello #x ")
+    assert d.asked<tl.rpc.channels.GetParticipants>() is .None
+    write(mut d, "@")
+    write(mut d, "a")
+    assert listed(d) == ""
+    assert d.answer { q: tl.rpc.channels.GetParticipants =>
+        assert q.filter is .ChannelParticipantsRecent
+        tl.channels.ChannelParticipants.ChannelParticipants(tl.d.channels.ChannelParticipants { count: 1, chats: [], users: [], participants: [.ChannelParticipant(tl.d.ChannelParticipant { user_id: 11, date: 1 })] })
+    }
+    assert listed(d) == ">Ann" && d.asked<tl.rpc.channels.GetParticipants>() is .None
+    write(mut d, "n")
+    assert listed(d) == ">Ann" && d.asked<tl.rpc.channels.GetParticipants>() is .None
+} }
+
+fn told(mut d: app.Drive, u: tl.Update) needs { parts.text.Shaper } { d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: u.clone(), date: 1 }) }) }
+test "the list stays while nobody types, until somebody comes or goes" { provide { parts.text.Shaper.Fixed } {
+    let d = five()
+    write(mut d, "@")
+    assert listed(d) == ">Ann Борис Émile Lea Bo"
+    told(mut d, .UpdateNewMessage(tl.d.UpdateNewMessage { message: .Message(tl.d.Message { id: 5, from_id: .Some(app.fake.peer(14)), peer_id: .PeerChat(tl.d.PeerChat { chat_id: 60 }), date: 1_700_000_500, message: tl.Str.of("Hello") }), pts: 2, pts_count: 1 }))
+    assert d.s.accounts[0].data.message(TEAM, 5) is .Some(_) && listed(d) == ">Ann Борис Émile Lea Bo"
+    told(mut d, .UpdateChatParticipantDelete(tl.d.UpdateChatParticipantDelete { chat_id: 60, user_id: 12, version: 2 }))
+    assert listed(d) == ">Lea Ann Émile Bo"
+    key(mut d, .Down)
+    assert listed(d) == "Lea >Ann Émile Bo"
+    write(mut d, "a")
+    assert listed(d) == ">Ann Bo"
+} }
+
+test "how the list of people looks" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = in_team([("Ann", "Lee", "annlee"), ("Борис", "Попов", ""), ("محمد", "", "mohammed"), ("Wolfeschlegelsteinhausenbergerdorff", "von und zu Hohenlohe-Langenburg", "wolfeschlegelstein_hausenberger"), ("Bo", "Anders", "bo_a"), ("X", "", "")])
+    defer d.close()
+    let _ = d.turn()
+    d.typed(.Main, "Who is here? @")
+    assert here(d).hints.all.len() == 6
+    d.key(.Main, ui.engine.HOST_KEY_DOWN)
+    d.save(.Main, "people")
+    d.light()
+    d.save(.Main, "people-light")
+    d.key(.Main, ui.engine.HOST_KEY_DOWN)
+    d.key(.Main, ui.engine.HOST_KEY_DOWN)
+    let _ = d.r.with_window(.Main) { mut sh => let _ = sh.post_event(ui.engine.EV_RESIZE, 0, 380 * 16, 480 * 16) }
+    for _ in 0..3 { let _ = d.turn() }
+    d.save(.Main, "people-small")
+    d.key(.Main, 13)
+    assert text(d) == "Who is here? @wolfeschlegelstein_hausenberger "
+} }

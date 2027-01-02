@@ -1,0 +1,895 @@
+/// Files from the server, for one account (to it: `upload.blood`): `DownloadMtprotoTask` with `mtpFileLoader` and `LoaderMtproto`. A file is read
+/// from start to end. Of a video somebody names the parts, see `parts.video.Reader`.
+namespace transfer
+
+pub enum Place {
+    File(tl.InputFileLocation)
+    Web(tl.InputWebFileLocation)
+}
+
+/// What happened to a file. After `Loaded` and `Failed` it is forgotten.
+pub enum Event {
+    Loaded { task: u64, bytes: Vec<u8> }
+    Failed { task: u64 }
+    /// A part of a video.
+    Part { task: u64, offset: u64, bytes: Vec<u8> }
+    /// The server does not give the parts of a video. It is still there.
+    Stuck { task: u64 }
+    /// `SpeedEstimate`. `is_rough` if too little came to know it.
+    Speed { task: u64, bytes_per_second: u64, is_rough: bool }
+    /// The reference of the file ran out. Ask for the message again, then call `State.refreshed`.
+    Expired { task: u64, ticket: u64 }
+}
+
+pub enum Then {
+    File { task: u64, f: net.For<tl.upload.File> }
+    Web { task: u64, f: net.For<tl.upload.WebFile> }
+    Cdn { task: u64, f: net.For<tl.upload.CdnFile> }
+    /// The CDN did not have the part and gets it now.
+    Again { task: u64, f: net.For<Vec<tl.FileHash>> }
+    Hashes { task: u64, f: net.For<Vec<tl.FileHash>> }
+    /// The message of a file, for its new reference.
+    Renewed { peer: data.PeerId, message: i64, f: net.For<tl.messages.Messages> }
+    /// The set of an emoji, for the same.
+    RenewedSet { set: i64, f: net.For<tl.messages.StickerSet> }
+    RenewedGifs { message: i64, f: net.For<tl.messages.SavedGifs> }
+    RenewedPortrait(PortraitThen)
+    /// Of a file that is sent.
+    Part(net.For<bool>)
+    /// `messages.reportMusicListen`
+    Listened(net.For<bool>)
+}
+
+/// Only time does these.
+pub enum Msg {
+    Idle
+    Speed { task: u64 }
+    /// For files that are sent: go on, and close the connections.
+    Parts
+    Stop
+    /// The video in a chat still waits.
+    Slow { player: u64 }
+    /// Shows a saved photo in Finder.
+    Reveal { path: str }
+    /// To the page where the person chooses the folder for downloads.
+    Folder
+    Do(Chore)
+}
+
+/// `kCheckStatsInterval`, `kInitialStatsWait`
+const SPEED_MS: u64 = 1000
+const SPEED_FIRST_MS: u64 = 5000
+
+/// `RequestData`. `amount` is what the session had to answer then, `renewals` which reference of the file went with it.
+@derive(Copy) struct Sent { ticket: u64, offset: u64, session: u64, amount: u64 = 0, at: u64 = 0, renewals: u64 = 0, is_delayed: bool = false }
+
+/// A part from a CDN for which the right hash is not known yet.
+struct Unchecked { offset: u64, session: u64, bytes: Vec<u8>, hash: [u8; 32] }
+
+@derive(Eq) struct Cdn { dc: i32, token: Vec<u8>, key: Vec<u8>, iv: Vec<u8> }
+
+struct PartHash { offset: u64, hash: Vec<u8> }
+
+/// A part from a CDN as it came. The loop opens it, because `take` reaches no crypto.
+pub struct Locked { pub task: u64, offset: u64, key: Vec<u8>, iv: Vec<u8>, bytes: Vec<u8> }
+pub struct Unlocked { pub task: u64, offset: u64, bytes: Vec<u8>, hash: [u8; 32] }
+
+/// `mtpFileLoader`
+struct Whole {
+    /// The server did not say it when it is 0.
+    size: u64 = 0
+    /// Only so much is wanted.
+    load: u64 = 0
+    next: u64 = 0
+    /// Bytes that are still holes.
+    skipped: i64 = 0
+    is_last: bool = false
+    /// Up to here something came.
+    have: u64 = 0
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// If this is not 0, the bytes go into this file of `Errand` and are not kept here.
+    file: u64 = 0
+}
+
+@derive(Copy) struct Took { offset: u64, start: u64, end: u64 = 0 }
+
+/// `LoaderMtproto`
+struct Parts {
+    priority: i32 = 0
+    wanted: parts.video.Queue = parts.video.Queue {}
+    /// The priorities of what was asked for.
+    sent: Vec<(u64, i32)> = []
+    took: Vec<Took> = []
+    first: u64 = 0
+    has_timer: bool = false
+}
+
+struct Task {
+    id: u64
+    dc: i32
+    place: Place
+    /// How many times it got a new reference.
+    renewals: u64 = 0
+    is_video: bool
+    /// The name in the cache, or nothing if it is not kept there.
+    cache: str = ""
+    sent: Vec<Sent> = []
+    /// In order.
+    resend: Vec<u64> = []
+    cdn: Option<Cdn> = .None
+    hashes: Vec<PartHash> = []
+    /// Offset and session of parts that the loop unlocks.
+    locked: Vec<(u64, u64)> = []
+    /// By offset.
+    unchecked: Vec<Unchecked> = []
+    /// The request for more hashes, one of `sent`.
+    hashing: u64 = 0
+    whole: Whole = Whole {}
+    parts: Parts = Parts {}
+}
+
+/// What the original does behind the present event, `crl::on_main`.
+@derive(Copy) enum Late { TimedOut { dc: i32, session: u64 }, Hashes { task: u64 }, Parts }
+
+pub struct State {
+    centers: Vec<Center> = []
+    tasks: Vec<Task> = []
+    last: u64 = 0
+    late: Vec<Late> = []
+    events: Vec<Event> = []
+    is_idling: bool = false
+    /// Pictures on their way.
+    coming: Vec<Coming> = []
+    /// Not loading by itself: it failed, somebody stopped it, or the rules are against it.
+    failed: Set<(What, parts.pictures.Stage)> = Set.new<(What, parts.pictures.Stage)>()
+    /// Files of the person that windows show, by a number of ours: `own_photo`.
+    owned: Map<i64, Lying> = Map.new<i64, Lying>()
+    /// What the viewer shows.
+    wanted: Option<What> = .None
+    /// What it may show next.
+    next: Vec<What> = []
+    renewals: Vec<Renewal> = []
+    set_renewals: Vec<SetRenewal> = []
+    reports: Vec<Report> = []
+    /// References of photos that are newer than those in their messages, and those of documents.
+    fresh: Map<i64, Vec<u8>> = Map.new<i64, Vec<u8>>()
+    fresh_files: Map<i64, Vec<u8>> = Map.new<i64, Vec<u8>>()
+    /// The videos that play.
+    streams: Vec<Stream> = []
+    /// What players wish of the cache while another one still writes there: player, entry, sizes.
+    held: Vec<(u64, u64, u64)> = []
+    /// Those that play in a chat.
+    clips: Vec<Playing> = []
+    /// The GIF that a person has started, by its chat and message.
+    started: Option<(data.PeerId, i64)> = .None
+    /// Documents that cannot play in a chat.
+    unfit: Set<i64> = Set.new<i64>()
+    up: Uploads = Uploads {}
+    down: Downloads = Downloads {}
+    grabs: Vec<Grab> = []
+    /// What waits for a place: `places.blood`.
+    asked: Option<Asked> = .None
+    /// For the person: the window, and where the photo is if it was saved.
+    grabbed: Vec<(app.Win, Grabbed)> = []
+}
+
+// What others may do. What only videos need is `priv`: `videos.blood` calls it.
+
+/// Loads a file into memory. `size` is 0 if nobody knows it. With `load` below `size` only the start of it. A file with a
+/// name for `cache` comes from there if it can, and is kept there. With `file` it goes to the disk and not into memory.
+pub fn State.load(mut s: State, dc: i32, move place: Place, size: u64, load: u64, cache: str, mut out: app.Out, file: u64 = 0) -> u64 {
+    s.last += 1
+    s.tasks.push(Task { id: s.last, dc, place: move place, is_video: false, cache: cache.clone(), whole: Whole { size, load, file } })
+    if cache.is_empty() { s.enqueue(s.last, 0, mut out) } else { out.effects.push(.Cache { account: out.at.account, wish: .Find { task: s.last, what: cache.clone() } }) }
+    s.settle(mut out)
+    s.last
+}
+
+/// `localLoaded`: what the cache had, or none.
+pub fn State.found(mut s: State, task: u64, move file: Option<Found>, mut out: app.Out) {
+    let .Some(i) = s.find(task) else { return }
+    if s.coming.find_index({ x => x.task == task }) is .Some(k) {
+        s.coming[k].is_quiet = false
+        // `LoadFromLocalOnly`
+        if !s.coming[k].is_auto && match file { .Some(f) => !f.is_whole, .None => true } {
+            s.events.push(.Failed { task })
+            return s.drop_task(task, mut out)
+        }
+    }
+    if move file is .Some(f) {
+        if f.is_whole || f.bytes.len() >= s.tasks[i].whole.load {
+            s.events.push(.Loaded { task, bytes: move f.bytes })
+            return s.drop_task(task, mut out)
+        }
+        // `startLoadingWithPartial`
+        let use = f.bytes.len() / PART * PART
+        s.tasks[i].whole.next = use
+        s.tasks[i].whole.put(0, f.bytes[0..use])
+    }
+    s.enqueue(task, 0, mut out)
+    s.settle(mut out)
+}
+
+/// `size` in bytes. Nothing is loaded before `want`.
+priv fn open(mut s: State, dc: i32, move place: Place) -> u64 {
+    s.last += 1
+    s.tasks.push(Task { id: s.last, dc, place: move place, is_video: true })
+    s.last
+}
+
+/// Forgets a file or a video and what was asked for it.
+priv fn close(mut s: State, task: u64, mut out: app.Out) {
+    s.drop_task(task, mut out)
+    s.settle(mut out)
+}
+
+priv fn want(mut s: State, task: u64, offsets: [u64], mut out: app.Out) {
+    for offset in offsets { if s.find(task) is .Some(i) {
+        if s.tasks[i].has_sent(offset) {
+            let priority = s.tasks[i].parts.wanted.priority
+            s.tasks[i].parts.sent.retain({ x => x.0 != offset })
+            s.tasks[i].parts.sent.push((offset, priority))
+        } else if s.tasks[i].parts.wanted.add(offset) { s.enqueue(task, s.tasks[i].parts.priority, mut out) }
+    } }
+    s.settle(mut out)
+}
+
+/// `cancelForOffset`
+priv fn unwant(mut s: State, task: u64, offset: u64, mut out: app.Out) {
+    let .Some(i) = s.find(task) else { return }
+    s.tasks[i].parts.sent.retain({ x => x.0 != offset })
+    if s.tasks[i].has_sent(offset) {
+        if s.tasks[i].sent.find_index({ x => x.offset == offset }) is .Some(k) { s.cancel_request(i, s.tasks[i].sent[k].ticket, mut out) }
+        s.tasks[i].locked.retain({ x => x.0 != offset })
+        s.tasks[i].unchecked.retain({ x => x.offset != offset })
+        s.tasks[i].resend.retain({ x => x != offset })
+        if s.tasks[i].parts.wanted.is_empty() { s.send_next(s.tasks[i].dc, mut out) } else { s.enqueue(task, s.tasks[i].parts.priority, mut out) }
+    } else { let _ = s.tasks[i].parts.wanted.remove(offset) }
+    s.settle(mut out)
+}
+
+/// What is wanted from now on comes before what was wanted until now.
+priv fn first(mut s: State, task: u64) { if s.find(task) is .Some(i) { s.tasks[i].parts.wanted.reset() } }
+
+/// Videos with a higher priority come before other files.
+priv fn set_priority(mut s: State, task: u64, priority: i32, mut out: app.Out) {
+    let .Some(i) = s.find(task) else { return }
+    if s.tasks[i].parts.priority == priority { return }
+    s.tasks[i].parts.priority = priority
+    if s.tasks[i].has_work() { s.enqueue(task, priority, mut out) } else { s.dequeue(task, s.tasks[i].dc, mut out) }
+    s.settle(mut out)
+}
+
+priv fn stop(mut s: State, task: u64, mut out: app.Out) {
+    let .Some(i) = s.find(task) else { return }
+    s.cancel_all(i, mut out)
+    s.tasks[i].parts.wanted = parts.video.Queue { priority: s.tasks[i].parts.wanted.priority }
+    s.tasks[i].parts.sent.clear()
+    s.dequeue(task, s.tasks[i].dc, mut out)
+    s.settle(mut out)
+}
+
+/// `tryRemoveFromQueue`
+priv fn rest(mut s: State, task: u64, mut out: app.Out) {
+    if s.find(task) is .Some(i) { if !s.tasks[i].has_work() { s.dequeue(task, s.tasks[i].dc, mut out) } }
+    s.settle(mut out)
+}
+
+/// The answer to `Event.Expired`: the new reference, or none if there is no newer one.
+pub fn State.refreshed(mut s: State, task: u64, ticket: u64, reference: [u8], mut out: app.Out) {
+    let .Some(i) = s.find(task) else { return }
+    if s.tasks[i].place.renew(reference) { s.tasks[i].renewals += 1 }
+    if s.tasks[i].sent.find_index({ x => x.ticket == ticket }) is .Some(k) {
+        // Another request may have brought the new one already.
+        if s.tasks[i].sent[k].renewals == s.tasks[i].renewals { s.fail_request(task, ticket, mut out) } else {
+            let x = s.finish(i, ticket, false, mut out)
+            s.ask(i, x.offset, x.session, mut out)
+        }
+    }
+    s.settle(mut out)
+}
+
+/// `restartsByTimeout`: `dc` with its shift.
+pub fn State.restarted(mut s: State, dc: i32, mut out: app.Out) {
+    if mtp.is_download_dc_id(dc) { s.timed_out(mtp.bare_dc_id(dc), (mtp.dc_id_shift(dc) - mtp.BASE_DOWNLOAD_DC_SHIFT).to_u64(), mut out) }
+    s.settle(mut out)
+}
+
+/// `floodDelayedRequests`: the server wants this request later, so it says nothing about the connection.
+pub fn State.delayed(mut s: State, ticket: u64) {
+    for i in 0..s.tasks.len() { for k in 0..s.tasks[i].sent.len() { if s.tasks[i].sent[k].ticket == ticket { s.tasks[i].sent[k].is_delayed = true } } }
+    for k in 0..s.up.parts.len() { if s.up.parts[k].ticket == ticket { s.up.parts[k].is_delayed = true } }
+}
+
+/// From 0 to 1.
+pub fn State.progress(s: State, task: u64) -> f32 { match s.find(task) { .Some(i) => part_of(s.ready(task), s.tasks[i].whole.load), .None => 0.0 } }
+fn part_of(ready: u64, total: u64) -> f32 { if total == 0 { 0.0 } else { std.num.clamp(ready.to_f32() / total.to_f32(), 0.0f32, 1.0) } }
+/// The bytes that came.
+fn State.ready(s: State, task: u64) -> u64 { match s.find(task) { .Some(i) => std.num.max(s.tasks[i].whole.have.to_i64() - s.tasks[i].whole.skipped, 0).to_u64(), .None => 0 } }
+
+pub fn State.take_events(mut s: State) -> Vec<Event> { std.mem.take(mut s.events) }
+
+pub fn on(mut s: State, msg: Msg, mut out: app.Out) {
+    match msg {
+        .Idle => s.close_idle(mut out),
+        .Speed { task } => s.check_speed(task, now_ms(out)),
+        // A timer that was stopped comes nevertheless.
+        .Parts => if std.mem.replace(mut s.up.has_next, false) { s.send_parts(mut out) },
+        .Stop => if std.mem.replace(mut s.up.has_stop, false) { s.stop_sessions(mut out) },
+        .Slow { player } => if s.clip_at(player) is .Some(i) { s.clips[i].is_slow = s.clips[i].is_waiting },
+        .Reveal { path } => out.effects.push(.Reveal { path: path.clone() }),
+        .Folder => {
+            let main = app.At { account: out.at.account }
+            out.effects.push(.Say(.Settings(main, .Opened)))
+            out.effects.push(.Say(.Settings(main, .Chosen("storage"))))
+        },
+        .Do(_) => {},
+    }
+    s.settle(mut out)
+}
+
+pub fn got(mut s: State, then: Then, a: net.Answer, mut out: app.Out) {
+    match then {
+        .File { task, f } => {
+            let x = a.read(f) catch { e => return s.failed(task, f.id, e, .File, mut out) }
+            let .Some(i) = s.find(task) else { return }
+            let dc = s.tasks[i].dc
+            let sent = s.finish(i, f.id, true, mut out)
+            match x {
+                .File(x) => { let _ = s.came(task, sent.offset, x.bytes, mut out) },
+                .FileCdnRedirect(x) => {
+                    s.tasks[i].add_hashes(x.file_hashes, x.encryption_key, x.encryption_iv)
+                    s.change_cdn(i, sent, .Some(Cdn { dc: x.dc_id, token: x.file_token.clone(), key: x.encryption_key.clone(), iv: x.encryption_iv.clone() }), mut out)
+                },
+            }
+            s.send_next(dc, mut out)
+        },
+        .Web { task, f } => {
+            let x = a.read(f) catch { e => return s.failed(task, f.id, e, .Web, mut out) }
+            let .Some(i) = s.find(task) else { return }
+            let dc = s.tasks[i].dc
+            let sent = s.finish(i, f.id, true, mut out)
+            // `setWebFileSizeHook`
+            let size = x.size.to_u64()
+            if s.tasks[i].whole.size == 0 || s.tasks[i].whole.size == size {
+                s.tasks[i].whole.size = size
+                s.tasks[i].whole.load = size
+                let _ = s.came(task, sent.offset, x.bytes, mut out)
+            } else { s.fail_task(i, mut out) }
+            s.send_next(dc, mut out)
+        },
+        .Cdn { task, f } => {
+            let x = a.read(f) catch { e => return s.failed(task, f.id, e, .Cdn, mut out) }
+            let .Some(i) = s.find(task) else { return }
+            match x {
+                .CdnFileReuploadNeeded(x) => {
+                    let sent = s.finish(i, f.id, false, mut out)
+                    let token = match s.tasks[i].cdn { .Some(c) => c.token.clone(), .None => Vec.new<u8>() }
+                    let ticket = out.ask_dc(mtp.download_dc_id(s.tasks[i].dc, sent.session.to_i32()), tl.rpc.upload.ReuploadCdnFile { file_token: token, request_token: x.request_token.clone() }) { f => .Transfer(.Again { task, f }) }
+                    s.place(i, ticket, sent, mut out)
+                },
+                .CdnFile(x) => {
+                    let sent = s.finish(i, f.id, true, mut out)
+                    let .Some(c) = s.tasks[i].cdn else { return }
+                    out.effects.push(.Unlock { account: out.at.account, locked: Locked { task, offset: sent.offset, key: c.key.clone(), iv: c.iv.clone(), bytes: x.bytes.clone() } })
+                    s.tasks[i].locked.push((sent.offset, sent.session))
+                    // `unlocked` is the other half of this event.
+                    return
+                },
+            }
+        },
+        .Renewed { peer, message, f } => s.renewed(peer, message, (move try a.read(f)).ok(), mut out),
+        .RenewedGifs { message, f } => s.renewed_gifs(message, (move try a.read(f)).ok(), mut out),
+        .RenewedPortrait(t) => s.renewed_portrait(t, a, mut out),
+        .RenewedSet { set, f } => s.renewed_set(set, (move try a.read(f)).ok(), mut out),
+        .Again { task, f } => {
+            let x = a.read(f) catch { e => return s.failed(task, f.id, e, .Cdn, mut out) }
+            let .Some(i) = s.find(task) else { return }
+            let sent = s.finish(i, f.id, false, mut out)
+            s.tasks[i].put_hashes(x)
+            s.ask(i, sent.offset, sent.session, mut out)
+        },
+        .Hashes { task, f } => {
+            let x = a.read(f) catch { e => return s.failed(task, f.id, e, .Cdn, mut out) }
+            let .Some(i) = s.find(task) else { return }
+            let dc = s.tasks[i].dc
+            let sent = s.finish(i, f.id, false, mut out)
+            s.tasks[i].put_hashes(x)
+            s.check_again(task, sent, mut out)
+            s.send_next(dc, mut out)
+        },
+        .Part(f) => s.part_done(f.id, (try a.read(f)).ok() ?? false, mut out),
+        .Listened(f) => s.reported(f.id, (move try a.read(f)).err()),
+    }
+    s.settle(mut out)
+}
+
+// Requests.
+
+@derive(Copy, Eq) enum Way { File, Web, Cdn }
+
+fn now_ms(out: app.Out) -> u64 { out.now / 1_000_000 }
+
+fn State.find(s: State, task: u64) -> Option<u64> { s.tasks.find_index({ t => t.id == task }) }
+
+/// The place of a data centre in `centers`.
+fn State.center(mut s: State, dc: i32) -> u64 {
+    if s.centers.find_index({ c => c.dc == dc }) is .Some(i) { return i }
+    s.centers.push(Center { dc })
+    s.centers.len() - 1
+}
+
+/// Does what had to wait for the end of the event.
+fn State.settle(mut s: State, mut out: app.Out) {
+    while move s.late.try_remove(0) is .Some(x) {
+        match x {
+            .TimedOut { dc, session } => s.timed_out(dc, session, mut out),
+            .Hashes { task } => if s.find(task) is .Some(i) { s.ask_hashes(i, mut out) },
+            .Parts => s.send_parts(mut out),
+        }
+    }
+}
+
+fn State.enqueue(mut s: State, task: u64, priority: i32, mut out: app.Out) {
+    let .Some(i) = s.find(task) else { return }
+    let dc = s.tasks[i].dc
+    let c = s.center(dc)
+    s.centers[c].enqueue(task, priority)
+    s.send_next(dc, mut out)
+}
+
+fn State.dequeue(mut s: State, task: u64, dc: i32, mut out: app.Out) {
+    let c = s.center(dc)
+    s.centers[c].queue.retain({ q => q.task != task })
+    s.send_next(dc, mut out)
+}
+
+/// `checkSendNext`
+fn State.send_next(mut s: State, dc: i32, mut out: app.Out) {
+    let c = s.center(dc)
+    while s.centers[c].free_session() is .Some(session) {
+        let .Some(i) = s.next_task(c) else { return }
+        let offset: u64 = 0
+        if move s.tasks[i].resend.try_remove(0) is .Some(x) { offset = x } else { offset = s.tasks[i].take_next(now_ms(out)) }
+        s.ask(i, offset, session, mut out)
+    }
+}
+
+/// `nextTask`: while something is on its way, nothing goes past a video that plays.
+fn State.next_task(s: State, c: u64) -> Option<u64> {
+    let first: Option<i32> = .None
+    for q in s.centers[c].queue {
+        if first is .Some(p) { if p != q.priority && p > 0 && s.centers[c].requested > 0 { return .None } } else { first = .Some(q.priority) }
+        if s.find(q.task) is .Some(i) { if s.tasks[i].is_ready() { return .Some(i) } }
+    }
+    .None
+}
+
+/// `sendRequest` with `placeSentRequest`
+fn State.ask(mut s: State, i: u64, offset: u64, session: u64, mut out: app.Out) {
+    let task = s.tasks[i].id
+    let limit = PART.to_i32()
+    let dc = mtp.download_dc_id(match s.tasks[i].cdn { .Some(c) => c.dc, .None => s.tasks[i].dc }, session.to_i32())
+    let ticket: u64 = 0
+    if s.tasks[i].cdn is .Some(c) {
+        ticket = out.ask_dc(dc, tl.rpc.upload.GetCdnFile { file_token: c.token.clone(), offset: offset.to_i64(), limit }) { f => .Transfer(.Cdn { task, f }) }
+    } else {
+        match s.tasks[i].place {
+            .File(x) => ticket = out.ask_dc(dc, tl.rpc.upload.GetFile { flags: tl.rpc.upload.GetFile.CDN_SUPPORTED, location: x.clone(), offset: offset.to_i64(), limit }) { f => .Transfer(.File { task, f }) },
+            .Web(x) => ticket = out.ask_dc(dc, tl.rpc.upload.GetWebFile { location: x.clone(), offset: offset.to_i32(), limit }) { f => .Transfer(.Web { task, f }) },
+        }
+    }
+    s.place(i, ticket, Sent { ticket, offset, session }, mut out)
+}
+
+fn State.place(mut s: State, i: u64, ticket: u64, x: Sent, mut out: app.Out) {
+    let c = s.center(s.tasks[i].dc)
+    s.centers[c].sessions[x.session].requested += PART
+    s.centers[c].requested += PART
+    // `killSessionsCancel`
+    s.centers[c].idle_at = 0
+    if s.centers.find_index({ c => c.idle_at != 0 }).is_none() { s.is_idling = false }
+    s.tasks[i].sent.push(Sent { ticket, offset: x.offset, session: x.session, amount: s.centers[c].sessions[x.session].requested, at: now_ms(out), renewals: s.tasks[i].renewals })
+}
+
+/// `finishSentRequest`
+fn State.finish(mut s: State, i: u64, ticket: u64, is_good: bool, mut out: app.Out) -> Sent {
+    let k = s.tasks[i].sent.find_index({ x => x.ticket == ticket }) ?? 0
+    let x = s.tasks[i].sent[k]
+    let _ = s.tasks[i].sent.try_remove(k)
+    if s.tasks[i].hashing == ticket { s.tasks[i].hashing = 0 }
+    let c = s.center(s.tasks[i].dc)
+    s.centers[c].sessions[x.session].requested -= PART
+    s.centers[c].requested -= PART
+    if s.centers[c].sessions.find_index({ x => x.requested > 0 }).is_none() { s.idle(c, mut out) }
+    if is_good && !x.is_delayed {
+        if s.centers[c].succeeded(x.session, x.amount, x.at, now_ms(out)) == .TooSlow { s.late.push(.TimedOut { dc: s.centers[c].dc, session: x.session }) }
+    }
+    x
+}
+
+fn State.cancel_request(mut s: State, i: u64, ticket: u64, mut out: app.Out) {
+    let was_hashing = s.tasks[i].hashing == ticket
+    out.cancel(ticket)
+    let _ = s.finish(i, ticket, false, mut out)
+    if was_hashing && !s.tasks[i].unchecked.is_empty() { s.late.push(.Hashes { task: s.tasks[i].id }) }
+}
+
+fn State.cancel_all(mut s: State, i: u64, mut out: app.Out) {
+    while !s.tasks[i].sent.is_empty() { s.cancel_request(i, s.tasks[i].sent[0].ticket, mut out) }
+    s.tasks[i].locked.clear()
+    s.tasks[i].unchecked.clear()
+    s.tasks[i].resend.clear()
+}
+
+// Answers.
+
+/// A part. False if the task is over because of it.
+fn State.came(mut s: State, task: u64, offset: u64, bytes: [u8], mut out: app.Out) -> bool {
+    let .Some(i) = s.find(task) else { return false }
+    if bytes.len > PART {
+        s.fail_task(i, mut out)
+        return false
+    }
+    if s.tasks[i].is_video {
+        s.took(i, offset, mut out)
+        s.tasks[i].parts.sent.retain({ x => x.0 != offset })
+        s.events.push(.Part { task, offset, bytes: bytes.to_vec() })
+        return true
+    }
+    s.tasks[i].whole.put(offset, bytes)
+    let file = s.tasks[i].whole.file
+    if file != 0 && bytes.len > 0 { out.effects.push(.Fetch { account: out.at.account, order: .Write { file, at: offset, bytes: bytes.to_vec() } }) }
+    // `bad next offset`
+    if bytes.len % 1024 != 0 || bytes.len == 0 { s.tasks[i].whole.is_last = true }
+    let w = s.tasks[i].whole
+    if s.tasks[i].has_requests() || !(w.is_last || (w.size != 0 && w.next >= w.load)) { return true }
+    let has_holes = w.skipped != 0
+    s.dequeue(task, s.tasks[i].dc, mut out)
+    if has_holes {
+        s.fail_task(i, mut out)
+        return false
+    }
+    let whole = std.mem.replace(mut s.tasks[i].whole, Whole {})
+    if !s.tasks[i].cache.is_empty() && whole.bytes.len() > 0 && whole.bytes.len() <= MOST_KEPT {
+        let is_whole = whole.size == 0 || whole.bytes.len() == whole.size
+        out.effects.push(.Cache { account: out.at.account, wish: .Keep { what: s.tasks[i].cache.clone(), bytes: whole.bytes.view_of().to_vec(), is_whole } })
+    }
+    s.events.push(.Loaded { task, bytes: std.bytes.Bytes.into_vec(move whole.bytes) })
+    s.drop_task(task, mut out)
+    false
+}
+
+/// The server said no. Flood waits and errors of its own never get here: `net` asks again.
+fn State.failed(mut s: State, task: u64, ticket: u64, e: net.Error, way: Way, mut out: app.Out) {
+    let .Some(i) = s.find(task) else { return }
+    if way == .File && e.code == 400 && e.what.starts_with("FILE_REFERENCE_") {
+        s.events.push(.Expired { task, ticket })
+    } else if way == .Cdn && (e.what == "FILE_TOKEN_INVALID" || e.what == "REQUEST_TOKEN_INVALID") {
+        let sent = s.finish(i, ticket, false, mut out)
+        s.change_cdn(i, sent, .None, mut out)
+    } else { s.fail_request(task, ticket, mut out) }
+    s.settle(mut out)
+}
+
+fn State.fail_request(mut s: State, task: u64, ticket: u64, mut out: app.Out) {
+    let .Some(i) = s.find(task) else { return }
+    if s.tasks[i].sent.find_index({ x => x.ticket == ticket }).is_none() { return }
+    let dc = s.tasks[i].dc
+    let was_hashing = s.tasks[i].hashing == ticket
+    let x = s.finish(i, ticket, false, mut out)
+    if was_hashing { s.tasks[i].unchecked.clear() } else { s.tasks[i].unchecked.retain({ u => u.offset != x.offset }) }
+    s.fail_task(i, mut out)
+    s.send_next(dc, mut out)
+}
+
+/// `cancelOnFail`
+fn State.fail_task(mut s: State, i: u64, mut out: app.Out) {
+    let task = s.tasks[i].id
+    if s.tasks[i].is_video {
+        let kept = [x for x in s.tasks[i].parts.sent if s.tasks[i].has_sent(x.0)]
+        s.tasks[i].parts.sent = move kept
+        s.events.push(.Stuck { task })
+        return
+    }
+    s.events.push(.Failed { task })
+    s.drop_task(task, mut out)
+}
+
+fn State.drop_task(mut s: State, task: u64, mut out: app.Out) {
+    let .Some(i) = s.find(task) else { return }
+    let dc = s.tasks[i].dc
+    s.cancel_all(i, mut out)
+    let _ = s.tasks.try_remove(i)
+    s.dequeue(task, dc, mut out)
+}
+
+// CDN.
+
+/// `aesCtrEncrypt` with the counter of the offset: the last four bytes of the vector, the highest first.
+pub fn Locked.open(move x: Locked) -> Unlocked needs { native.crypto.Sys } {
+    let Locked { task, offset, key, iv, bytes } = move x
+    for k in 0..4 { iv[15 - k] = ((offset >> 4) >> (8 * k) & 0xff).to_u8() }
+    let state = native.crypto.Ctr.new(key, iv)
+    state.xor(mut bytes.items.slice_mut(0, bytes.len())) catch { native.crypto.CryptoFailed {} => assert false }
+    let hash = native.crypto.sha256(bytes)
+    Unlocked { task, offset, bytes: move bytes, hash }
+}
+
+pub fn State.unlocked(mut s: State, move x: Unlocked, mut out: app.Out) {
+    s.put_unlocked(move x, mut out)
+    s.settle(mut out)
+}
+fn State.put_unlocked(mut s: State, move x: Unlocked, mut out: app.Out) {
+    let Unlocked { task, offset, bytes, hash } = move x
+    let .Some(i) = s.find(task) else { return }
+    // Cancelled meanwhile.
+    let .Some(k) = s.tasks[i].locked.find_index({ l => l.0 == offset }) else { return }
+    let session = s.tasks[i].locked[k].1
+    let _ = s.tasks[i].locked.try_remove(k)
+    let dc = s.tasks[i].dc
+    match s.tasks[i].check(offset, hash) {
+        .None => {
+            let at = s.tasks[i].unchecked.find_index({ u => u.offset >= offset }) ?? s.tasks[i].unchecked.len()
+            s.tasks[i].unchecked.insert(at, Unchecked { offset, session, bytes: move bytes, hash }) catch { NotFound {} => assert false }
+            s.ask_hashes(i, mut out)
+        },
+        .Some(false) => s.fail_task(i, mut out),
+        .Some(true) => { let _ = s.came(task, offset, bytes, mut out) },
+    }
+    s.send_next(dc, mut out)
+}
+
+/// `checkCdnFileHash`: none if the right hash is not known.
+fn Task.check(t: Task, offset: u64, hash: [u8; 32]) -> Option<bool> {
+    let .Some(k) = t.hashes.find_index({ h => h.offset == offset }) else { return .None }
+    .Some(hash[..] == t.hashes[k].hash[..])
+}
+
+fn Task.put_hashes(mut t: Task, xs: [tl.FileHash]) {
+    for x in xs { if t.hashes.find_index({ h => h.offset == x.offset.to_u64() }).is_none() { t.hashes.push(PartHash { offset: x.offset.to_u64(), hash: x.hash.clone() }) } }
+}
+/// Only together with a key that fits.
+fn Task.add_hashes(mut t: Task, xs: [tl.FileHash], key: [u8], iv: [u8]) { if key.len == 32 && iv.len == 16 { t.put_hashes(xs) } }
+
+/// `requestMoreCdnFileHashes`
+fn State.ask_hashes(mut s: State, i: u64, mut out: app.Out) {
+    if s.tasks[i].hashing != 0 || s.tasks[i].unchecked.is_empty() { return }
+    let task = s.tasks[i].id
+    let (offset, session) = (s.tasks[i].unchecked[0].offset, s.tasks[i].unchecked[0].session)
+    let token = match s.tasks[i].cdn { .Some(c) => c.token.clone(), .None => Vec.new<u8>() }
+    let ticket = out.ask_dc(mtp.download_dc_id(s.tasks[i].dc, session.to_i32()), tl.rpc.upload.GetCdnFileHashes { file_token: token, offset: offset.to_i64() }) { f => .Transfer(.Hashes { task, f }) }
+    s.tasks[i].hashing = ticket
+    s.place(i, ticket, Sent { ticket, offset, session }, mut out)
+}
+
+/// `getCdnFileHashesDone`: which of the parts can be checked now.
+fn State.check_again(mut s: State, task: u64, sent: Sent, mut out: app.Out) {
+    let any = false
+    let k: u64 = 0
+    loop {
+        let .Some(i) = s.find(task) else { return }
+        if k >= s.tasks[i].unchecked.len() { break }
+        let offset = s.tasks[i].unchecked[k].offset
+        match s.tasks[i].check(offset, s.tasks[i].unchecked[k].hash) {
+            .None => k += 1,
+            .Some(false) => {
+                s.tasks[i].unchecked.clear()
+                return s.fail_task(i, mut out)
+            },
+            .Some(true) => {
+                any = true
+                if move s.tasks[i].unchecked.try_remove(k) is .Some(u) { if !s.came(task, u.offset, u.bytes, mut out) { return } }
+            },
+        }
+    }
+    let .Some(i) = s.find(task) else { return }
+    if any { s.ask_hashes(i, mut out) } else {
+        s.tasks[i].unchecked.clear()
+        s.fail_task(i, mut out)
+    }
+}
+
+/// `changeCDNParams`: everything that is on its way is asked for again at the new place. `.None` is the data centre itself.
+fn State.change_cdn(mut s: State, i: u64, sent: Sent, move cdn: Option<Cdn>, mut out: app.Out) {
+    if cdn is .Some(c) { if c.key.len() != 32 || c.iv.len() != 16 { return s.fail_task(i, mut out) } }
+    let is_new = s.tasks[i].cdn != cdn
+    s.tasks[i].cdn = move cdn
+    if is_new {
+        let again = Vec.new<Sent>()
+        while !s.tasks[i].sent.is_empty() {
+            let ticket = s.tasks[i].sent[0].ticket
+            out.cancel(ticket)
+            again.push(s.finish(i, ticket, false, mut out))
+        }
+        for x in again { s.ask(i, x.offset, x.session, mut out) }
+    }
+    s.ask(i, sent.offset, sent.session, mut out)
+    if !is_new { return }
+    let was = std.mem.take(mut s.tasks[i].unchecked)
+    let any = false
+    for u in was { if s.tasks[i].sent.find_index({ x => x.offset == u.offset }).is_none() {
+        s.tasks[i].requeue(u.offset)
+        any = true
+    } }
+    if any { s.send_next(s.tasks[i].dc, mut out) }
+}
+
+// Connections.
+
+fn State.timed_out(mut s: State, dc: i32, session: u64, mut out: app.Out) {
+    let c = s.center(dc)
+    if s.centers[c].timed_out(session) { s.remove_session(c, mut out) }
+}
+
+/// Moves what the last session has to answer to the others.
+fn State.remove_session(mut s: State, c: u64, mut out: app.Out) {
+    let last = s.centers[c].sessions.len() - 1
+    // So that nobody chooses it.
+    s.centers[c].sessions[last].requested += MOST_AMOUNT * MOST_SESSIONS
+    let queue = [q.task for q in s.centers[c].queue]
+    for task in queue { if s.find(task) is .Some(i) {
+        for k in 0..s.tasks[i].locked.len() { if s.tasks[i].locked[k].1 == last { s.tasks[i].locked[k].1 = s.centers[c].calmest() } }
+        for k in 0..s.tasks[i].unchecked.len() { if s.tasks[i].unchecked[k].session == last { s.tasks[i].unchecked[k].session = s.centers[c].calmest() } }
+        let moved = [x for x in s.tasks[i].sent if x.session == last]
+        for x in moved {
+            let was_hashing = s.tasks[i].hashing == x.ticket
+            s.cancel_request(i, x.ticket, mut out)
+            if !was_hashing { s.ask(i, x.offset, s.centers[c].calmest(), mut out) }
+        }
+    } }
+    let _ = s.centers[c].sessions.try_pop()
+    out.effects.push(.Idle { account: out.at.account, dc: mtp.download_dc_id(s.centers[c].dc, last.to_i32()) })
+    s.centers[c].removed_at = now_ms(out)
+}
+
+/// `killSessionsSchedule`
+fn State.idle(mut s: State, c: u64, mut out: app.Out) {
+    if s.centers[c].idle_at == 0 { s.centers[c].idle_at = now_ms(out) + IDLE_MS }
+    if !s.is_idling {
+        s.is_idling = true
+        out.later("transfer.idle", IDLE_MS + 5, .Transfer(out.at, .Idle))
+    }
+}
+
+/// `killSessions`: closes the connections and starts from the beginning next time, but with as many as before.
+fn State.close_idle(mut s: State, mut out: app.Out) {
+    if !s.is_idling { return }
+    s.is_idling = false
+    let now = now_ms(out)
+    let left = IDLE_MS
+    let any = false
+    let order = [c for c in 0..s.centers.len()]
+    order.sort_by { a, b => s.centers[a].dc.cmp(s.centers[b].dc) }
+    for c in order { if s.centers[c].idle_at != 0 {
+        if s.centers[c].idle_at <= now {
+            let old = s.centers[c]
+            let (dc, queue, count) = (old.dc, old.queue.clone(), old.sessions.len())
+            s.centers[c] = Center { dc, queue: move queue, sessions: [Session {} for _ in 0..count] }
+            for k in 0..MOST_SESSIONS { out.effects.push(.Idle { account: out.at.account, dc: mtp.download_dc_id(dc, k.to_i32()) }) }
+        } else {
+            any = true
+            left = std.num.min(left, s.centers[c].idle_at - now)
+        }
+    } }
+    if any {
+        s.is_idling = true
+        out.later("transfer.idle", left, .Transfer(out.at, .Idle))
+    }
+}
+
+// One file or video.
+
+fn Task.has_requests(t: Task) -> bool { !t.sent.is_empty() || !t.locked.is_empty() || !t.unchecked.is_empty() || !t.resend.is_empty() }
+/// `haveSentRequestForOffset`
+fn Task.has_sent(t: Task, offset: u64) -> bool {
+    t.sent.find_index({ x => x.offset == offset }).is_some() || t.locked.find_index({ x => x.0 == offset }).is_some() || t.unchecked.find_index({ x => x.offset == offset }).is_some()
+}
+priv fn Task.has_work(t: Task) -> bool { !t.parts.wanted.is_empty() || t.has_requests() }
+
+/// `readyToLoadPart`
+fn Task.is_ready(t: Task) -> bool {
+    if t.sent.len() + t.locked.len() + t.unchecked.len() - (if t.hashing != 0 { 1 } else { 0 }) >= MOST_PARTS { return false }
+    if !t.resend.is_empty() { return true }
+    if t.is_video { return !t.parts.wanted.is_empty() }
+    if t.whole.is_last { return false }
+    if t.whole.size == 0 { !t.has_requests() } else { t.whole.next < t.whole.load }
+}
+
+/// `takeNextRequestOffset`
+fn Task.take_next(mut t: Task, now: u64) -> u64 {
+    if !t.is_video {
+        t.whole.next += PART
+        return t.whole.next - PART
+    }
+    let .Some(x) = t.parts.wanted.take() else { return 0 }
+    t.parts.sent.retain({ y => y.0 != x.offset })
+    t.parts.sent.push((x.offset, x.priority))
+    if t.parts.first == 0 { t.parts.first = now }
+    t.parts.took.push(Took { offset: x.offset, start: now })
+    x.offset
+}
+
+/// `requeueOffset`
+fn Task.requeue(mut t: Task, offset: u64) {
+    if t.is_video {
+        let priority = t.parts.wanted.priority
+        if t.parts.sent.find_index({ x => x.0 == offset }) is .Some(k) {
+            priority = t.parts.sent[k].1
+            let _ = t.parts.sent.try_remove(k)
+        }
+        let _ = t.parts.wanted.add_with(offset, priority)
+    } else if !t.resend.contains(offset) {
+        t.resend.push(offset)
+        t.resend.sort()
+    }
+}
+
+/// `writeResultPart`
+fn Whole.put(mut w: Whole, offset: u64, bytes: [u8]) {
+    if bytes.len == 0 { return }
+    let had = w.have
+    if offset > had { w.skipped += (offset - had).to_i64() } else if offset < had { w.skipped -= bytes.len.to_i64() }
+    w.have = std.num.max(had, offset + bytes.len)
+    if w.file != 0 { return }
+    if offset > had { w.bytes.resize(offset, 0) }
+    if offset >= had { return w.bytes.push_bytes(bytes) }
+    if w.have > had { w.bytes.resize(w.have, 0) }
+    w.bytes.copy_from_slice(offset, bytes, 0, bytes.len)
+}
+
+/// Takes a new reference. False if the file has none or it is the same.
+fn Place.renew(mut p: Place, reference: [u8]) -> bool {
+    if reference.len == 0 { return false }
+    match p {
+        .File(.InputDocumentFileLocation(x)) => {
+            if x.file_reference[..] == reference { return false }
+            p = .File(.InputDocumentFileLocation(tl.d.InputDocumentFileLocation { file_reference: reference.to_vec(), ..x.clone() }))
+        },
+        .File(.InputPhotoFileLocation(x)) => {
+            if x.file_reference[..] == reference { return false }
+            p = .File(.InputPhotoFileLocation(tl.d.InputPhotoFileLocation { file_reference: reference.to_vec(), ..x.clone() }))
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// `LoaderMtproto::feedPart`, for the speed.
+fn State.took(mut s: State, i: u64, offset: u64, mut out: app.Out) {
+    let now = now_ms(out)
+    let .Some(k) = s.tasks[i].parts.took.find_index({ x => x.offset == offset && x.start < now }) else { return }
+    s.tasks[i].parts.took[k].end = now
+    if s.tasks[i].parts.has_timer { return }
+    s.tasks[i].parts.has_timer = true
+    let task = s.tasks[i].id
+    out.later("transfer.speed.$task", std.num.max(now + SPEED_MS, s.tasks[i].parts.first + SPEED_FIRST_MS) - now, .Transfer(out.at, .Speed { task }))
+}
+
+/// `checkStats`: how much came in the time when at least one request was on its way.
+fn State.check_speed(mut s: State, task: u64, now: u64) {
+    let .Some(i) = s.find(task) else { return }
+    s.tasks[i].parts.has_timer = false
+    let from = now - SPEED_FIRST_MS
+    // Only the old ones in front of the first new one.
+    let fresh = s.tasks[i].parts.took.find_index({ x => x.start >= from }) ?? s.tasks[i].parts.took.len()
+    let kept = Vec.new<Took>()
+    for k in 0..s.tasks[i].parts.took.len() {
+        let x = s.tasks[i].parts.took[k]
+        if k >= fresh || x.end == 0 || x.end >= from { kept.push(x) }
+    }
+    s.tasks[i].parts.took = kept.clone()
+    if kept.is_empty() { return }
+    let till = kept[0].start
+    let (duration, received): (u64, u64) = (0, 0)
+    for x in kept {
+        till = std.num.max(till, x.start)
+        let end = if x.end != 0 { x.end } else { now }
+        if end > till {
+            duration += end - till
+            till = end
+        }
+        if x.end != 0 { received += PART }
+    }
+    if duration > 0 { s.events.push(.Speed { task, bytes_per_second: std.num.min(received * 1000 / duration, 67108864), is_rough: received < 3 * PART }) }
+}

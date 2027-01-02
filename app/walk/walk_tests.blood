@@ -1,0 +1,210 @@
+/// A random walk through the whole program. When a rule breaks or the program ends, the walk leaves steps out as long as the same
+/// still happens, and prints what is left:
+///
+///     WALK='o7 t0 o1' blood test app/walk -k "a walk" --show-output
+///
+/// plays exactly that. With `WALK_OUT` it also leaves a picture of each window and its parts in that folder: as they are behind the
+/// last step, and with `-end` when everything has had its time and Esc was pressed. `WALK_SEEDS=100:500` and `WALK_STEPS=200` make a long run of it, which goes on behind a fault.
+///
+/// `std.Tape` cannot do this: it makes a case shorter only in the virtual machine, which does not run a program with windows. And what
+/// ends the process would end `verify.property` too. So each try is a process of its own.
+namespace walk
+
+fn Walk.play(mut w: Walk, words: str, dir: Option<str> = .None) -> Option<str> needs { Bench, std.sys.Fs, std.test.Asserts } {
+    for x in words.split(" ") { if !x.is_empty() {
+        let was = if w.is_in() { w.all_unsent() } else { [] }
+        w.did.push("$x\n")
+        w.step(x)
+        w.trace()
+        if w.wrong(x, was) is .Some(what) {
+            w.show(dir)
+            return .Some(what)
+        }
+    } }
+    w.show(dir)
+    w.did.push("the end\n")
+    w.finish()
+}
+
+/// A picture of each window and its parts, as they are now.
+fn Walk.show(mut w: Walk, dir: Option<str>, name: str = "") needs { Bench, std.sys.Fs, std.test.Asserts } { if dir is .Some(d) { for win in w.windows() {
+    let file = "$d/${match win { .Main => "main", .Chat(n) => "chat-$n" }}$name"
+    let _ = w.d.r.with_window(win) { mut sh => assert sh.screenshot("$file.png") }
+    assert (try std.sys.Fs.write("$file.txt", std.bytes.of_str(w.tree(win)))).is_ok()
+} } }
+
+/// The page and all requests so far, as one number: two walks that are the same have the same ones behind each step.
+fn Walk.trace(mut w: Walk) {
+    for win in w.windows() { for b in std.bytes.of_str(w.tree(win)) { w.mark = mix(w.mark ^ b.to_u64()) } }
+    w.marks.push(mix(w.mark ^ w.v.heard))
+}
+
+/// The program loses what stands in the field of the chat that is open, here and on the disk.
+fn Walk.lose(mut w: Walk) {
+    let .Some(i) = w.d.s.chat_in(w.at) else { assert false }
+    let field = w.d.s.open[i].s.room().field()
+    w.d.s.open[i].field.field.text = parts.text.plain("")
+    w.d.s.open[i].field.field.from = 0
+    w.d.s.open[i].field.field.to = 0
+    let _ = w.d.s.accounts[0].data.drafts.remove(field)
+}
+test "the rules see a text that the program loses, and not one that the person wrote over" { provide { Bench, std.sys.SystemFs } {
+    // The steps, and what the rules say at the end: without a loss, and with one behind the last step.
+    let all: [(str, str); 6] = [
+        // Typed, and not sent.
+        ("o591 t478", "an unsent text is lost"),
+        // The server refuses it, and it is in the field again.
+        ("w875 t425 n16 e40", "a sent text is lost"),
+        // The person selects that and writes something else, which is then to be seen.
+        ("w875 t425 n16 e40 k617 t78", "an unsent text is lost"),
+        // The same with a draft that the server has, in a chat that is closed and opened between.
+        ("o591 t478 i867 k662 x618 o591 k726 t78", "an unsent text is lost"),
+        // The person takes it back with Cmd+Z.
+        ("w672 t806 i867 k663 t78", "an unsent text is lost"),
+        // It goes along with files, and the person writes over it there.
+        ("w25 t788 i867 u799 k844 t842 e345 t78", "an unsent text is lost"),
+    ]
+    for (words, lost) in all { for is_lost in [false, true] {
+        let w = Walk.new()
+        for x in words.split(" ") { w.step(x) }
+        let was = w.all_unsent()
+        if is_lost { w.lose() }
+        // The rule about what was sent looks only at the end.
+        let now: Option<str> = if lost.contains("unsent") { w.wrong("i", was) } else { .None }
+        let found = now ?? w.finish() ?? ""
+        std.test.assert_eq("$words, lost $is_lost", found, if is_lost { lost } else { "" })
+        w.d.close()
+    } }
+} }
+
+/// What went wrong, and what the process said.
+struct Fault { name: str, said: str }
+/// Plays the steps in a process of its own.
+fn attempt(words: Vec<str>, mut said: str) -> Option<Fault> needs { std.sys.Process } {
+    let c = std.sys.command("/bin/sh")
+    c.args = ["-c", "set -- $$(ps -ww -o command= -p $$PPID); WALK='${std.text.join(words, " ")}' \"$$@\" 2>&1; echo \"exit $$?\""]
+    c.timeout_ns = 120_000_000_000
+    let .Some(o) = (try std.sys.Process.run(c)).ok() else { return .Some(Fault { name: "it never ends", said: "" }) }
+    said = o.stdout.clone()
+    if o.stdout.contains("\nexit 0") { return .None }
+    let name = "it ends"
+    for x in o.stdout.lines() {
+        if x.starts_with("walk: ") { name = x.clone() }
+        // Without the numbers behind the place, which are others in a shorter walk.
+        if x.contains("blood trap: ") { name = std.text.join(x.split(": ").slice(0, 2), ": ") }
+    }
+    .Some(Fault { name, said: o.stdout.clone() })
+}
+
+/// Leaves steps out as long as `fails` still says so: halves first, then smaller pieces, then single steps until none can go.
+fn shorter(all: Vec<str>, fails: |Vec<str>| -> bool) -> Vec<str> {
+    let words = all.clone()
+    let size = std.num.max(words.len() / 2, 1)
+    loop {
+        let has_changed = false
+        let at: u64 = 0
+        while at < words.len() {
+            let less = words.slice(0, at)
+            for x in words.slice(std.num.min(at + size, words.len()), words.len()) { less.push(x.clone()) }
+            if fails(less) {
+                words = move less
+                has_changed = true
+            } else { at += size }
+        }
+        if size == 1 && !has_changed { return words }
+        size = std.num.max(size / 2, 1)
+    }
+}
+
+/// Plays what `WALK` says, if it says something. Each test that calls `attempt` begins with this, for it is the same test that runs in
+/// the other process.
+fn replays() -> bool needs { Bench, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.test.Asserts } {
+    let .Some(words) = std.sys.Env.var("WALK") else { return false }
+    let w = Walk.new()
+    let found = w.play(words, std.sys.Env.var("WALK_OUT"))
+    std.sys.Stdio.eprintln(w.did)
+    w.show(std.sys.Env.var("WALK_OUT"), "-end")
+    std.sys.Stdio.eprintln(w.told())
+    std.sys.Stdio.eprintln("marks: ${w.marks}")
+    for (id, n) in w.v.unknown.entries() { std.sys.Stdio.eprintln("no answer for $id, $n times") }
+    if found is .Some(x) { std.sys.Stdio.eprintln("walk: $x") }
+    w.d.close()
+    assert found is .None
+    true
+}
+
+/// In every other walk no call fails. Behind an error the program may know less than the server, and some rules rest.
+fn steps(seed: u64, n: u64) -> Vec<str> {
+    let r = std.rand.seeded(seed)
+    let letters = if seed % 2 == 0 { STEPS.replace("n", "i") } else { STEPS.clone() }
+    [{
+        let i = r.below(letters.len())
+        "${letters[i..i + 1]}${r.below(1000)}"
+    } for _ in 0..n]
+}
+fn number(name: str, otherwise: u64) -> u64 needs { std.sys.Env } { match std.sys.Env.var(name) { .Some(x) => (try std.num.parse_u64(x)).ok() ?? otherwise, .None => otherwise } }
+
+test "a sequence gets shorter until every step counts" {
+    let all = [x.clone() for x in "a1 b2 c3 d4 e5 f6 g7 h8 i9".split(" ")]
+    for need in ["c3", "a1 i9", "b2 e5 h8", ""] {
+        let least = shorter(all) { x => need.is_empty() || need.split(" ").all({ y => x.contains(y) }) }
+        assert std.text.join(least, " ") == need
+    }
+}
+
+@timeout(ms: 7_200_000)
+test "a walk" { provide { Bench, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.SystemFs } {
+    if replays() { return }
+    let range = (std.sys.Env.var("WALK_SEEDS") ?? "1:5").split(":")
+    let (from, count) = ((try std.num.parse_u64(range[0])).ok() ?? 1, if range.len() > 1 { (try std.num.parse_u64(range[1])).ok() ?? 1 } else { 1 })
+    let n = number("WALK_STEPS", 60)
+    let known: Vec<str> = []
+    let finds: Vec<str> = []
+    let went = Map.new<str, u64>()
+    let said = ""
+    for seed in from..from + count {
+        let words = steps(seed, n)
+        let found = attempt(words, mut said)
+        add(mut went, said)
+        let .Some(fault) = move found else { continue }
+        // All are counted. One with the same name may still be another fault: play its seed alone.
+        finds.push("seed $seed, ${fault.name}${if known.contains(fault.name) { " (the name was there before)" } else { "" }}")
+        if known.contains(fault.name) { continue }
+        known.push(fault.name.clone())
+        let least = shorter(words) { x => match move attempt(x, mut said) { .Some(f) => f.name == fault.name, .None => false } }
+        let last = match move attempt(least, mut said) { .Some(f) => f.said.clone(), .None => "It does not happen every time." }
+        std.sys.Stdio.eprintln("seed $seed, ${fault.name}\n  WALK='${std.text.join(least, " ")}' blood test app/walk -k \"a walk\" --show-output\n$last")
+    }
+    std.sys.Stdio.eprintln(report(went, count))
+    std.sys.Stdio.eprintln("\n${finds.len()} finds in $count walks, from seed $from on\n${std.text.join(finds, "\n")}")
+    assert finds.is_empty()
+} }
+
+fn marks(said: str) -> Option<str> {
+    for x in said.lines() { if x.starts_with("marks: ") { return .Some(x.clone()) } }
+    .None
+}
+test "the same steps are the same walk" { provide { Bench, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.SystemFs } {
+    if replays() { return }
+    // Whatever goes wrong on the way goes wrong in both.
+    let words = steps(7, 300)
+    let (a, b) = ("", "")
+    let _ = attempt(words, mut a)
+    let _ = attempt(words, mut b)
+    if marks(a) != marks(b) { std.sys.Stdio.eprintln("WALK='${std.text.join(words, " ")}'\n$a\n$b") }
+    assert marks(a) is .Some(_) && marks(a) == marks(b)
+} }
+
+test "nothing outside of the program happens" { provide { Bench } {
+    // What does these for a person, `app.Host`, is not among the services of a step, so a step that did one would not compile.
+    let w = Walk.new()
+    let all: Vec<app.Effect> = [.Browse { url: "https://example.org" }, .OpenFile { at: app.At {}, path: "/a" }, .Reveal { path: "/a" }, .OpenOther { win: .Main, url: "tel:1", allowed: [] }, .AskMicrophone, .AskNotices, .Bounce, .Badge("3"), .Paste { at: app.At {} }, .OpenFiles { at: app.At {} }]
+    for e in all { w.d.s.out.effects.push(e.clone()) }
+    w.rest()
+    assert w.d.s.out.effects.is_empty()
+    // `ui` itself has a clipboard. A window that nobody sees has none.
+    let text = ""
+    let _ = w.d.r.with_window(.Main) { mut sh => text = sh.clipboard_read() ?? "" }
+    assert text.is_empty()
+    w.d.close()
+} }

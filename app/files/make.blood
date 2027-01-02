@@ -1,0 +1,313 @@
+/// Makes a file ready for the server, on a thread: `FileLoadTask`. A photo becomes a JPEG that is not too large, and for everything
+/// else the server hears what it is.
+/// Still to come: animated stickers, themes.
+namespace files
+
+/// `SendMediaType::Photo` and `SendMediaType::File`, with what else a person chooses.
+pub struct Order {
+    /// A number of ours for the photo or the file, until the server gives one.
+    pub id: i64
+    /// Or only its name, if it has `data`.
+    pub path: str
+    /// What the person calls it, or nothing: `displayName`.
+    pub name: str = ""
+    /// A picture or a text that is no file on the disk.
+    pub data: Vec<u8> = []
+    /// A picture goes as a photo and a film as a video. Without it, they go as they are.
+    pub is_photo: bool = true
+    /// `SendMediaType::Audio`: a sound file goes as a voice message.
+    pub is_voice: bool = false
+    /// How long it is and how it looks, if the program has recorded it itself: then nobody reads `data` once more.
+    pub voice: Option<Voice> = .None
+    /// It becomes this ZIP, and has no `path`.
+    pub pack: Option<Pack> = .None
+    /// Others go with it.
+    pub is_album: bool = false
+    /// Only of a photo or a video: under a spoiler, and how many seconds it lasts.
+    pub is_hidden: bool = false
+    pub ttl: i32 = 0
+    /// `sendLargePhotos`
+    pub is_large: bool = false
+    pub date: i32
+    /// The account may send files of twice the size.
+    pub has_premium: bool = false
+}
+
+pub struct Made {
+    pub parcel: transfer.Parcel
+    /// What stands in the chat until the server has it. The server hears the same of a file.
+    pub media: tl.MessageMedia
+    /// `forceFile`: a video, but as a file.
+    pub is_forced: bool = false
+    /// It has to be packed before it can go. Until then `parcel` has no path.
+    pub load: Option<Load> = .None
+}
+
+@derive(Copy, Eq, Show) pub enum Refused {
+    /// Empty, gone, a folder, or not ours to read.
+    Unreadable
+    /// `helps`: with Premium it would go.
+    TooLarge { helps: bool }
+    /// It is no voice message: `_invalidVoiceFile`.
+    NoVoice
+    /// Something in a folder cannot be read, or the ZIP cannot be written.
+    NotPacked
+}
+
+/// `kFileSizeLimit`, `kFileSizePremiumLimit`
+const MOST: u64 = 2_097_152_000
+const MOST_PREMIUM: u64 = 4_194_304_000
+/// `Images::kReadBytesLimit`
+const MOST_READ: u64 = 67_108_864
+/// `kMaxStickerBytesSize`, and the pixels of `GoodStickerDimensions`
+const MOST_STICKER: u64 = 2_097_152
+const MOST_STICKER_AREA: u64 = 6_553_600
+/// `PhotoSideLimit`
+const SIDE: u32 = 1280
+const LARGE_SIDE: u32 = 2560
+/// `kThumbnailSize`, `kThumbnailQuality`, `kThumbnailUploadBySize`
+const THUMB: u32 = 320
+const QUALITY: i32 = 87
+const THUMB_FROM: u64 = 5_242_880
+/// So much says what kind of picture it is: `native.image.Kind.of`.
+const START: u64 = 144
+
+pub fn Order.run(o: Order) -> Made needs { std.sys.Fs, native.image.Sys, native.media.Sys, mac.Names } fails { Refused } {
+    if o.pack is .Some(p) { return o.packed(p.entries() catch { std.sys.IoError { .. } => fail .NotPacked })? }
+    let (size, data) = o.read() catch { std.sys.IoError { .. } => fail .Unreadable }
+    let name = name_of(o.path)
+    o.made(size, data, if o.voice is .Some(x) { .Voice(x.clone()) } else if o.is_voice { voice_file(o.path) } else if o.data.is_empty() { inside_file(o.path, size, name, type_of(name, data), THUMB) } else { .Nothing })?
+}
+/// The size, and all of the file if it can be a picture. Otherwise its beginning.
+fn Order.read(o: Order) -> (u64, Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !o.data.is_empty() { return (o.data.len(), o.data.clone()) }
+    let st = std.sys.Fs.stat(o.path)?
+    if st.kind != .File || st.len == 0 { return (0, []) }
+    let fd = std.sys.Fs.open(o.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let start = std.sys.Fs.read_exact_at(fd, 0, std.num.min(st.len, START))?
+    if native.image.Kind.of(start).is_none() || st.len > MOST_READ { return (st.len, move start) }
+    (st.len, std.sys.Fs.read_exact_at(fd, 0, st.len)?)
+}
+
+/// The size is what it can be at most, until it is packed.
+fn Order.packed(o: Order, move entries: Vec<Entry>) -> Made fails { Refused } {
+    let size = estimate(entries)
+    check(size, o.has_premium)?
+    let document = tl.Document.Document(tl.d.Document { id: o.id, access_hash: 0, file_reference: [], date: o.date, mime_type: tl.Str.of("application/zip"), size: size.to_i64(), dc_id: 0, attributes: [.DocumentAttributeFilename(tl.d.DocumentAttributeFilename { file_name: tl.Str.of(o.name) })] })
+    Made { parcel: .Disk { name: o.name.clone(), path: "", size, thumb: .None }, media: .MessageMediaDocument(tl.d.MessageMediaDocument { document: tl.Opt.of(move document) }), load: .Some(Load { id: o.id, entries, limit: if o.has_premium { MOST_PREMIUM } else { MOST } }) }
+}
+
+/// `FileLoadTask::process`, `FileLoadTask::finish`
+fn Order.made(o: Order, size: u64, data: [u8], what: Inside) -> Made needs { native.image.Sys } fails { Refused } {
+    check(size, o.has_premium)?
+    let name = name_of(o.path)
+    if o.is_voice && !(what is .Voice(_)) { fail .NoVoice }
+    let mime = if o.is_voice { "audio/ogg" } else { type_of(name, data) }
+    // A voice message has no name.
+    let attributes: Vec<tl.DocumentAttribute> = [.DocumentAttributeFilename(tl.d.DocumentAttributeFilename { file_name: tl.Str.of(if o.is_voice { "" } else if o.name.is_empty() { name } else { o.name }) })]
+    let thumb: Option<Small> = .None
+    if what is .Song(x) {
+        attributes.push(.DocumentAttributeAudio(tl.d.DocumentAttributeAudio { duration: (x.ms / 1000).to_i32(), title: .Some(tl.Str.of(x.title)), performer: .Some(tl.Str.of(x.performer)) }))
+        thumb = x.cover.clone()
+    } else if what is .Voice(x) {
+        attributes.push(.DocumentAttributeAudio(tl.d.DocumentAttributeAudio { flags: tl.d.DocumentAttributeAudio.VOICE, duration: (x.ms / 1000).to_i32(), waveform: if x.wave.is_empty() { .None } else { .Some(x.wave.clone()) } }))
+    } else if what is .Film(x) {
+        if o.is_photo {
+            let is_gif = x.is_gif(size) && !o.is_album && mime == "video/mp4"
+            attributes.push(.DocumentAttributeVideo(tl.d.DocumentAttributeVideo { flags: (if x.can_stream { tl.d.DocumentAttributeVideo.SUPPORTS_STREAMING } else { 0 }) | if x.has_sound || is_gif { 0 } else { tl.d.DocumentAttributeVideo.NOSOUND }, duration: x.ms.to_f64() / 1000.0, w: x.w, h: x.h }))
+            if is_gif { attributes.push(.DocumentAttributeAnimated) }
+        }
+        thumb = .Some(x.still.clone())
+    } else if data.len == size && (try native.image.measure(data)).ok() is .Some(h) {
+        let is_usual = is_usual(h.width, h.height)
+        let is_sticker = mime == "image/webp" && size < MOST_STICKER && !o.is_photo && h.width.to_u64() * h.height.to_u64() <= MOST_STICKER_AREA
+        if is_usual && !is_sticker && !h.animated && o.is_photo && mime.starts_with("image/") { if (try o.photo(name, data, h)).ok() is .Some(x) { return x } }
+        // A file that only looks like a picture has no thumbnail, and nothing more to say.
+        let small: Option<Small> = if is_usual { (try Small.of(data)).ok() } else { .None }
+        if !is_usual || small is .Some(_) {
+            attributes.push(.DocumentAttributeImageSize(tl.d.DocumentAttributeImageSize { w: h.width.to_i32(), h: h.height.to_i32() }))
+            if is_usual { if is_sticker { attributes.push(.DocumentAttributeSticker(tl.d.DocumentAttributeSticker { alt: tl.Str.of(""), stickerset: .InputStickerSetEmpty })) } else if h.animated { attributes.push(.DocumentAttributeAnimated) } }
+        }
+        thumb = move small
+    }
+    let sent: Option<transfer.Thumb> = match thumb { .Some(t) => if wants_thumb(mime, size) { .Some(transfer.Thumb { name: "thumb.jpg", bytes: t.bytes.clone() }) } else { .None }, .None => .None }
+    let thumbs: Option<Vec<tl.PhotoSize>> = match thumb { .Some(t) => .Some([t.shown("m")]), .None => .None }
+    let document = tl.Document.Document(tl.d.Document { id: o.id, access_hash: 0, file_reference: [], date: o.date, mime_type: tl.Str.of(mime), size: size.to_i64(), thumbs: move thumbs, dc_id: 0, attributes: move attributes })
+    let is_film = what is .Film(_)
+    Made {
+        is_forced: is_film && !o.is_photo, parcel: if o.data.is_empty() { .Disk { name: name.clone(), path: o.path.clone(), size, thumb: move sent } } else { .File { name: name.clone(), bytes: o.data.clone(), thumb: move sent } }
+        media: .MessageMediaDocument(tl.d.MessageMediaDocument { flags: if is_film && o.is_photo && o.is_hidden { tl.d.MessageMediaDocument.SPOILER } else { 0 }, document: tl.Opt.of(move document), ttl_seconds: if is_film && o.is_photo && o.ttl != 0 { .Some(o.ttl) } else { .None } })
+    }
+}
+
+fn Order.photo(o: Order, name: str, data: [u8], h: native.image.Head) -> Made needs { native.image.Sys } fails { native.image.Unreadable } {
+    let side = if o.is_large { LARGE_SIDE } else { SIDE }
+    let x = Small.jpeg(data, h, side)?
+    let photo = tl.Photo.Photo(tl.d.Photo { id: o.id, access_hash: 0, file_reference: [], date: o.date, sizes: [x.shown("y")], dc_id: 0 })
+    // A picture that is no file has the name of what it became.
+    let name = if !o.data.is_empty() && name.ends_with(".png") { "${name[0..name.len() - 4]}.jpg" } else { name.clone() }
+    Made { parcel: .Photo { name: move name, bytes: move x.bytes }, media: .MessageMediaPhoto(tl.d.MessageMediaPhoto { flags: if o.is_hidden { tl.d.MessageMediaPhoto.SPOILER } else { 0 }, photo: tl.Opt.of(move photo), ttl_seconds: if o.ttl != 0 { .Some(o.ttl) } else { .None } }) }
+}
+
+/// A JPEG and its size.
+pub struct Small { w: i32, h: i32, bytes: Vec<u8> }
+fn Small.shown(x: Small, letter: str) -> tl.PhotoSize { .PhotoCachedSize(tl.d.PhotoCachedSize { r#type: tl.Str.of(letter), w: x.w, h: x.h, bytes: x.bytes.clone() }) }
+
+/// `PrepareFileThumbnail`
+fn Small.of(data: [u8]) -> Small needs { native.image.Sys } fails { native.image.Unreadable } { Small.drawn(data, THUMB, false)? }
+
+/// `ComputePhotoJpegBytes`: a JPEG that is not too large already goes as it is, but progressive, and without what it tells besides the
+/// picture. The original leaves that in.
+fn Small.jpeg(data: [u8], h: native.image.Head, side: u32) -> Small needs { native.image.Sys } fails { native.image.Unreadable } {
+    if h.kind == .Jpeg && h.width <= side && h.height <= side && data.len <= h.width.to_u64() * h.height.to_u64() * 4 / 8 {
+        // It has to open here, too, or the message would stay empty.
+        let _ = native.image.read(data, THUMB)?
+        let (w, h) = (h.width.to_i32(), h.height.to_i32())
+        // Without its notes first: the library needs many seconds to copy a hundred thousand of them.
+        if bare(data) is .Some(clean) {
+            let whole = if native.image.is_progressive_jpeg(clean) { move clean } else { (try native.image.make_progressive_jpeg(clean)).ok() ?? [] }
+            if bare(whole) is .Some(bytes) { return Small { w, h, bytes: move bytes } }
+        }
+    }
+    Small.drawn(data, side, true)?
+}
+/// The colours can lie in 255 parts, for the number of each is one byte.
+const MOST_NOTES: u32 = 300
+/// A JPEG without the place where it was taken, the camera, the time, and the small copy from before it was cut. Of all that only the
+/// colours stay. `.None` if it has to be turned, or if its parts do not fit together: then it is drawn again.
+fn bare(data: [u8]) -> Option<Vec<u8>> {
+    if data.len < 2 || data[0] != 0xff || data[1] != 0xd8 { return .None }
+    let out = std.bytes.Bytes.with_capacity(data.len)
+    out.push_bytes(data[0..2])
+    let (turn, may_turn, notes) = (0u32, false, 0u32)
+    let at: u64 = 2
+    loop {
+        if at + 2 > data.len || data[at] != 0xff { return .None }
+        let kind = data[at + 1]
+        // It may be filled up in front.
+        if kind == 0xff {
+            at += 1
+            continue
+        }
+        if kind == 0xd9 { break }
+        // Nothing else stands here without a length.
+        if kind < 0xc0 || kind >= 0xd0 && kind <= 0xd8 || at + 4 > data.len { return .None }
+        let end = at + 2 + (data[at + 2].to_u64() << 8 | data[at + 3].to_u64())
+        if end < at + 4 || end > data.len { return .None }
+        let body = data[at + 4..end]
+        if kind == 0xe1 {
+            if begins(body, "Exif\u{0}\u{0}") { if turn == 0 { turn = turn_in(body[6..body.len])? } } else if holds(body, "Orientation") { may_turn = true }
+        }
+        let stays = match kind { 0xe0 => begins(body, "JFIF\u{0}"), 0xe2 => begins(body, "ICC_PROFILE\u{0}"), 0xee => begins(body, "Adobe"), 0xfe => false, _ => kind < 0xe0 || kind > 0xef }
+        // The lines of the picture follow without a length.
+        if kind == 0xda {
+            while end + 1 < data.len && (data[end] != 0xff || data[end + 1] == 0 || data[end + 1] == 0xff || data[end + 1] >= 0xd0 && data[end + 1] <= 0xd7) { end += 1 }
+        }
+        if stays { out.push_bytes(data[at..end]) }
+        if stays && kind >= 0xe0 && kind <= 0xef {
+            notes += 1
+            if notes > MOST_NOTES { return .None }
+        }
+        at = end
+    }
+    // What comes behind the end is no part of the picture: a film, or a larger one.
+    out.push_bytes([0xffu8, 0xd9])
+    if turn > 1 || turn == 0 && may_turn { .None } else { .Some(std.bytes.Bytes.into_vec(move out)) }
+}
+fn begins(data: [u8], words: str) -> bool { data.len >= words.len() && data[0..words.len()] == std.bytes.of_str(words) }
+fn holds(data: [u8], words: str) -> bool {
+    let w = std.bytes.of_str(words)
+    for i in w.len()..=data.len { if data[i - w.len()..i] == w { return true } }
+    false
+}
+/// How a picture with this EXIF lies, from 1 (upright) to 8, or 0 if it does not say it. `.None` if nobody can read it.
+fn turn_in(tiff: [u8]) -> Option<u32> {
+    let is_little = begins(tiff, "II")
+    if !is_little && !begins(tiff, "MM") { return .None }
+    let list = exif_number(tiff, 4, 4, is_little)?.to_u64()
+    for i in 0..exif_number(tiff, list, 2, is_little)?.to_u64() {
+        let at = list + 2 + i * 12
+        if exif_number(tiff, at, 2, is_little)? == 0x0112 { return exif_number(tiff, at + 8, 2, is_little) }
+    }
+    .Some(0)
+}
+fn exif_number(data: [u8], at: u64, size: u64, is_little: bool) -> Option<u32> {
+    if at + size > data.len { return .None }
+    let n: u32 = 0
+    for i in 0..size { n = n << 8 | data[if is_little { at + size - 1 - i } else { at + i }].to_u32() }
+    .Some(n)
+}
+fn Small.drawn(data: [u8], side: u32, progressive: bool) -> Small needs { native.image.Sys } fails { native.image.Unreadable } {
+    let p = native.image.read(data, side)?
+    let (w, h) = (p.width.to_i32(), p.height.to_i32())
+    // 72 dots per inch, as Qt has it for a picture that does not say.
+    Small { w, h, bytes: native.image.jpeg_of_words(on_white(p), w, h, native.image.JpegOptions { quality: QUALITY, progressive, dots_x: 2835, dots_y: 2835 })? }
+}
+
+/// `PreparePeerPhoto`: all pixels of the piece that the person wants.
+fn portrait(at: app.At, path: str, square: Option<parts.pictures.Square>, data: [u8]) -> Done needs { native.image.Sys } {
+    let .Some(s) = square else {
+        let h = (try native.image.measure(data)).ok()
+        return .Measured { at, path: path.clone(), width: match h { .Some(x) => x.width, .None => 0 }, height: match h { .Some(x) => x.height, .None => 0 } }
+    }
+    let .Some(x) = move piece(data, s) else { return .Cut { at, jpeg: [] } }
+    .Cut { at, jpeg: (try native.image.jpeg_of_words(on_white(x), x.width.to_i32(), x.height.to_i32(), native.image.JpegOptions { quality: QUALITY, dots_x: 2835, dots_y: 2835 })).ok() ?? [] }
+}
+/// The whole picture is gone again before the JPEG is made: it can have 400 MB.
+fn piece(data: [u8], s: parts.pictures.Square) -> Option<native.image.Picture> needs { native.image.Sys } {
+    let .Some(whole) = move (try native.image.read(data)).ok() else { return .None }
+    .Some(s.cut(whole))
+}
+/// `Images::Opaque`. A JPEG has no holes.
+fn on_white(p: native.image.Picture) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(p.rgba.len() / 4)
+    for i in 0..p.rgba.len() / 4 {
+        let a = p.rgba[i * 4 + 3].to_u32()
+        let word: u32 = 0xff
+        for k in 0..3 { word = word << 8 | (p.rgba[i * 4 + k].to_u32() * a + 255 * (255 - a) + 127) / 255 }
+        out.push(word)
+    }
+    out
+}
+
+/// `Ui::ValidateThumbDimensions`: a stripe is no photo.
+fn is_usual(w: u32, h: u32) -> bool { w > 0 && h > 0 && w.to_u64() <= 20 * h.to_u64() && h.to_u64() <= 20 * w.to_u64() }
+
+/// `FileThumbnailUploadRequired`: of others the server makes it.
+fn wants_thumb(mime: str, size: u64) -> bool { size > THUMB_FROM || !(match mime { "image/jpeg" | "image/gif" | "image/png" | "image/webp" | "video/mp4" => true, _ => false }) }
+
+pub fn name_of(path: str) -> str {
+    let at: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { at = i + 1 } }
+    path[at..path.len()].clone()
+}
+
+/// `Core::MimeTypeForFile`: the name says it, and without a word there the first bytes do.
+fn type_of(name: str, data: [u8]) -> str {
+    let low = std.text.ascii_lower_str(name)
+    for (end, mime) in [(".webp", "image/webp"), (".tgs", "application/x-tgsticker"), (".tgv", "application/x-tgwallpattern"), (".tdesktop-theme", "application/x-tdesktop-theme"), (".tdesktop-palette", "application/x-tdesktop-palette")] {
+        if low.ends_with(end) { return mime.clone() }
+    }
+    let kind = native.image.Kind.of(data)
+    if kind == .Some(.Webp) { return "image/webp" }
+    // The longest end that has a name: "tar.gz" before "gz".
+    for i in 0..low.len() { if low.byte(i) == '.' { if named(low[i + 1..low.len()]) is .Some(x) { return x } } }
+    match kind { .Some(.Heif) => "image/heif", .Some(.Avif) => "image/avif", .Some(.Jxl) => "image/jxl", _ => std.mime.sniff(data) }
+}
+/// The kind of `TYPES` with this end.
+fn named(end: str) -> Option<str> {
+    if end.is_empty() || end.contains(" ") || end.contains("\n") { return .None }
+    let from: u64 = 0
+    loop {
+        let at = (try TYPES.find_from(" $end", from)).ok()?
+        let after = at + 1 + end.len()
+        from = after
+        if after < TYPES.len() && TYPES.byte(after) != ' ' && TYPES.byte(after) != '\n' { continue }
+        let line = at
+        while line > 0 && TYPES.byte(line - 1) != '\n' { line -= 1 }
+        let stop = line
+        while TYPES.byte(stop) != ' ' { stop += 1 }
+        return .Some(TYPES[line..stop])
+    }
+}

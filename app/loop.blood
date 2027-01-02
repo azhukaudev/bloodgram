@@ -1,0 +1,617 @@
+/// The main loop: one turn is time, events, `on`, `draw`, and then what is on the screen.
+namespace app
+
+/// One turn of all windows, for the program and for tests. `wake` is a file that wakes it, `by` the time when it has to be back,
+/// and with `pretend` every window counts as the one that the person looks at, and time stands still. `host` wakes it too. False when the program ends.
+pub fn turn(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut seen: Vec<(Win, Seen)>, wake: i32 = -1, by: u64 = 0, pretend: bool = false, host: Host = Host {}) -> bool needs { ui.WindowHost, parts.text.Shaper } {
+    ask_windows(mut r, mut s, mut seen, pretend)
+    // `next` draws and then sleeps. After a picture it must not, or `seen` would be late.
+    if has_work(mut r) { r.wake_now() }
+    // No `sh.at` for `by`: after every message, also one that says nothing, `ui` draws all windows.
+    if !pretend { r.set_idle_wait_ms(rest_ms(by, r.now_ns())) }
+    let more = r.next(mut s, { s, mut sh =>
+        shell.windows(s, mut sh)
+        // A test has its own time: `Drive.wait`.
+        if !pretend { for t in s.out.timers { sh.at("${t.id}", t.due, .Due(t.id)) } }
+        if wake >= 0 { sh.fd(wake, .Woke) }
+        if host.fd >= 0 { sh.fd(host.fd, .Woke) }
+    }, { w, s, mut v =>
+        let i = seen.find_index({ x => x.0 == w }) ?? seen.len()
+        if i == seen.len() { seen.push((w, Seen {})) }
+        draw(w, s, mut v, mut seen[i].1)
+    }, { mut s, move m, mut _c => on(mut s, move m) })
+    let main = r.window_handle(.Main)
+    if main != s.host {
+        s.host = main
+        s.come_to_rest()
+        r.invalidate_all()
+    }
+    // `ui` does not say when a window was moved.
+    let corner: Option<(f32, f32)> = .None
+    let _ = r.with_window(.Main) { mut sh => corner = sh.panel_origin() }
+    if corner is .Some(c) { if !s.shell.is_hidden && !s.shell.place(s.out).is_at(c.0, c.1) { on(mut s, .Shell(.Moved { x: c.0, y: c.1 })) } }
+    if s.out.is_over && !s.is_leaving() { r.request_quit() }
+    s.looked.clear()
+    let i: u64 = 0
+    while i < seen.len() {
+        let w = seen[i].0
+        let .Some(at) = r.find_slot(w) else {
+            let _ = seen.try_remove(i)
+            take(mut s, .Seen { win: w, active: false, things: [] })
+            continue
+        }
+        let is_there = s.is_in_sight(w)
+        let is_front = is_there && (pretend || match r.window(w) { .Some(x) => x.focused, .None => false })
+        if move r.take_slot(at) is .Some(slot) {
+            let is_under = s.viewer.is_over(w)
+            seen[i].1.plays = is_front && !is_covered(slot.session.scene, chat.list_id())
+            seen[i].1.layer = if is_under { .Some(viewer.id()) } else { .None }
+            // `countingReads`, `markingAsRead`: in the original the viewer is a window of its own, and this one is not active then.
+            let counts = seen[i].1.plays && !is_under
+            let active = counts && !s.out.is_away()
+            let new = if is_there { seen[i].1.changed(slot.session.scene, active) } else { seen[i].1.hide() }
+            let (field, is_free) = (slot.session.scene.rect_of(slot.session.scene.focused()), slot.session.scene.focused().is_none())
+            // The settings or the viewer over the chats have the keyboard, and what is below them gets it back.
+            let has_box = is_under || (w == .Main && s.has_frame())
+            // `Widget::setInnerFocus`
+            let first = if s.search.is_shown() { search.field_id() } else { chatlist.list_id() }
+            let is_idle = is_free && w == .Main && !has_box && s.chat_in(w) is .None && slot.session.scene.rect_of(first) is .Some(_)
+            if counts && slot.session.scene.rect_of(chat.list_id()) is .Some(_) { if s.chat_in(w) is .Some(k) { if s.open[k].list.is_empty() { s.looked.push(s.open[k].at) } } }
+            let page_has_keys = match (slot.session.scene.rect_of(profile.page_id(true)), slot.session.scene.rect_of(slot.session.scene.focused())) { (.Some(p), .Some(f)) => f.x >= p.x, _ => false }
+            let writes = slot.session.scene.focused()
+            // `hide_frame` writes down who has the keyboard now and whether the program gave it: what asks for a change comes before it,
+            // and what asks who was clicked comes after it.
+            let (has_moved, again) = seen[i].1.follow_keys(mut slot.session.scene)
+            let has_frame = seen[i].1.hide_frame(mut slot.session.scene)
+            let is_clicked = seen[i].1.is_clicked(slot.session.scene)
+            let lost = seen[i].1.lost_keys(slot.session.scene)
+            // In the viewer Space is for the video: whoever clicks on a button leaves the keyboard with the picture, and a menu gives it back.
+            let is_picture = is_under && writes != viewer.picture_id() && slot.session.scene.rect_of(viewer.picture_id()) is .Some(_)
+                && if is_free { is_top(slot.session.scene, viewer.id()) } else { is_clicked && is_in(slot.session.scene, writes, viewer.id()) }
+            let has_ring = slot.session.scene.focus_visible()
+            if !is_under { s.viewer.keep_keys(w, writes) }
+            if w == .Main { s.settings.keep_keys(writes) }
+            r.restore_slot(at, move slot)
+            if s.tell_fields(w, writes, has_ring, seen[i].1.keys.len() > 1) || has_frame || has_moved { r.invalidate_all() }
+            if !has_box && s.chat_in(w) is .Some(k) { if s.profile.keep_keys(s.open[k].at, page_has_keys) { r.invalidate_all() } }
+            // Whoever has just asked for it goes first.
+            let is_asked = s.out.effects.any({ e => match e { .Focus { win, .. } => win == w, _ => false } })
+            if w == .Main && !has_box && shell.keys_back(mut s, writes, field, is_clicked) is .Some(id) { if !is_asked { s.out.focus(w, id) } }
+            if lost is .Some(id) { if !is_asked && !is_under { s.give_back(w, id) } }
+            if is_picture && !is_asked { s.out.focus(w, viewer.picture_id()) }
+            if again is .Some(id) { if !is_asked { s.out.focus(w, id) } }
+            if is_idle && !s.is_offered && !is_asked {
+                s.is_offered = true
+                s.out.focus(w, first)
+            }
+            if s.composing(w, field, is_free) is .Some(c) { let _ = r.with_window(w) { mut sh => let _ = sh.set_ime_cursor(c) } }
+            let now = s.out.now
+            let shape = s.cursor(w)
+            let _ = r.with_window(w) { mut sh => let _ = sh.set_cursor(shape) }
+            fit(mut r, w, look.scale(s.out), pretend)
+            let _ = r.with_window(w) { mut sh => seen[i].1.sweep(mut sh, now) }
+            if move new is .Some(things) {
+                take(mut s, .Seen { win: w, active, things: move things })
+                r.invalidate_all()
+            }
+        }
+        i += 1
+    }
+    s.watch_posts()
+    more
+}
+
+fn rest_ms(by: u64, now: u64) -> u64 { if by == 0 { ui.app.DEFAULT_IDLE_WAIT_MS } else { std.num.min((by.saturating_sub(now) + 999_999) / 1_000_000, ui.app.DEFAULT_IDLE_WAIT_MS) } }
+/// A window has something to draw.
+fn has_work(mut r: ui.app.Runner<Win, Msg>) -> bool {
+    let any = false
+    for i in 0..r.open_count() { if move r.take_slot(i) is .Some(slot) {
+        any = any || slot.session.has_work()
+        r.restore_slot(i, move slot)
+    } }
+    any
+}
+
+/// `countingReads`: `looked` has the chats that the person can see in a window that is in front, with no box over it. The list of the
+/// pinned messages counts nothing, and the chat behind it is not seen.
+fn State.watch_posts(mut s: State) {
+    let here = s.out.at
+    for x in s.open {
+        s.out.at = x.at
+        s.strips = x.s.parts(move std.mem.take(mut s.strips))
+        s.accounts[x.at.account].data.watch_posts(x.s.peer, s.strips, x.s.size.h, s.looked.contains(x.at), mut s.out)
+    }
+    s.out.at = here
+}
+
+/// Gives a window its scale. `ui` keeps the frame and tells the new size as if the person had pulled at the window.
+fn fit(mut r: ui.app.Runner<Win, Msg>, w: Win, scale: u64, pretend: bool) needs { ui.WindowHost } {
+    let has_changed = false
+    let _ = r.with_window(w) { mut sh =>
+        let now = std.f32.round(sh.ui_scale() * 100.0).to_u64()
+        if now == scale { return }
+        // First the smallest size, with the scale that is still there: only `set_ui_scale` says how large the window is then.
+        // A window of a test says it never.
+        if !pretend {
+            let z = shell.least(scale)
+            let _ = sh.set_min_size(z.w * 100.0 / now.to_f32(), z.h * 100.0 / now.to_f32())
+        }
+        has_changed = sh.set_ui_scale(scale * 10)
+    }
+    if has_changed { r.invalidate_all() }
+}
+
+/// Does what `out` wants from the windows. What is for one that is not open yet stays.
+fn ask_windows(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut seen: Vec<(Win, Seen)>, pretend: bool) needs { ui.WindowHost, parts.text.Shaper } {
+    for e in move std.mem.replace(mut s.out.effects, []) { match move e {
+        .Focus { win, id } => {
+            let .Some(i) = r.find_slot(win) else {
+                if s.has(win) { s.out.effects.push(.Focus { win, id }) }
+                continue
+            }
+            if move r.take_slot(i) is .Some(slot) {
+                let floor = slot.session.cmd_floor()
+                let c = slot.session.take_cmds()
+                c.focus(id)
+                slot.session.queue_cmds(move c)
+                let is_clicked = slot.session.scene.eph.pointer_focus
+                // Does it now, or with the next picture if the field is not there yet: then `Seen.hide_frame` does the rest.
+                let _ = slot.session.next_send(floor)
+                let is_hidden = is_clicked && slot.session.scene.focused() == id
+                if is_hidden { slot.session.scene.eph.pointer_focus = true }
+                r.restore_slot(i, move slot)
+                if seen.find_index({ x => x.0 == win }) is .Some(k) {
+                    if is_hidden { seen[k].1.given = id }
+                    seen[k].1.want(id)
+                }
+            }
+        },
+        .Announce { at } => {
+            let text = chat.chosen_words(s, at)
+            let _ = r.with_window(at.win()) { mut sh => let _ = sh.a11y_announce(text, false) }
+        },
+        x => s.out.effects.push(move x),
+    } }
+}
+/// The shape of the pointer. Only messages and the page beside or over them change it: a field does so by itself.
+fn State.cursor(s: State, w: Win) -> ui.PointerCursor {
+    if s.viewer.is_over(w) { return s.viewer.cursor() }
+    if s.shell.cursor(w) is .Some(x) { return x }
+    if s.profile.places().any({ x => x.win() == w && s.profile.is_over_link(x) }) { return .Pointer }
+    match s.chat_in(w) { .Some(i) if !s.is_covered(s.open[i].at) => s.open[i].s.cursor, _ => .Default }
+}
+/// Where the system shows what an input method has not finished. `ui` tells it only about fields of its own, and `is_free` says
+/// that none has the keyboard. `field` is the place of what has it.
+fn State.composing(s: State, w: Win, field: Option<ui.Rect>, is_free: bool) -> Option<ui.ImeCursor> {
+    if field is .Some(b) {
+        for x in s.files.trays { if x.at.win() == w && x.s.caption.focus { return .Some(x.s.caption.ime(b.x, b.y)) } }
+        for x in s.choose.boxes { if x.at.win() == w && x.s.comment.focus { return .Some(x.s.comment.ime(b.x, b.y)) } }
+        if s.manage.about_in(w) is .Some((_, has_it)) { if has_it { return s.manage.about_ime(b.x, b.y) } }
+        if s.create.about_in(w) is .Some((_, has_it)) { if has_it { return s.create.about_ime(b.x, b.y) } }
+        if s.contacts.note_in(w) is .Some((_, has_it)) { if has_it { return s.contacts.note_ime(b.x, b.y) } }
+        if s.chat_in(w) is .Some(i) { if s.open[i].field.field.focus { return .Some(s.open[i].field.field.ime(b.x, b.y)) } }
+    }
+    if is_free { .Some(ui.ImeCursor.inactive()) } else { .None }
+}
+/// `ui` tells a box that is not its own only with the next key or movement of the pointer that the keyboard has come or gone. Until then
+/// two fields would show a caret, so those of `parts.writing` hear it from here. `now` has the keyboard in this window. False when all
+/// of them know already. The messages hear it, too: `has_ring` says that `now` has the frame of the keyboard, and `is_over` that a menu or
+/// a box lies over the chat.
+fn State.tell_fields(mut s: State, w: Win, now: ui.Id, has_ring: bool, is_over: bool) -> bool needs { parts.text.Shaper } {
+    let news: Vec<Msg> = []
+    if s.chat_in(w) is .Some(i) { if s.open[i].field.field.focus != (now == compose.field_id()) { news.push(.Compose(s.open[i].at, .Field(turned(now == compose.field_id())))) } }
+    if s.chat_in(w) is .Some(i) { if s.open[i].turned(has_ring && now == chat.list_id(), is_over) is .Some(m) { news.push(.Chat(s.open[i].at, move m)) } }
+    for x in s.files.trays { if x.at.win() == w && x.s.caption.focus != (now == files.caption_id()) { news.push(.Files(x.at, .Caption(turned(now == files.caption_id())))) } }
+    for x in s.choose.boxes { if x.at.win() == w && x.s.comment.focus != (now == choose.comment_id()) { news.push(.Choose(x.at, .Comment(turned(now == choose.comment_id())))) } }
+    if s.manage.about_in(w) is .Some((at, has_it)) { if has_it != (now == manage.about_id()) { news.push(.Manage(at, .About(turned(now == manage.about_id())))) } }
+    if s.create.about_in(w) is .Some((at, has_it)) { if has_it != (now == create.about_id()) { news.push(.Create(at, .About(turned(now == create.about_id())))) } }
+    if s.contacts.note_in(w) is .Some((at, has_it)) { if has_it != (now == contacts.note_id()) { news.push(.Contacts(at, .Note(turned(now == contacts.note_id())))) } }
+    let has_news = !news.is_empty()
+    for m in move news { on(mut s, move m) }
+    has_news
+}
+fn turned(has_it: bool) -> parts.writing.Msg { if has_it { .Focus } else { .Blur } }
+/// The box that had the keyboard has closed, or the person has clicked on empty space, and nobody has asked for it. `id` had it before,
+/// if that is still there.
+fn State.give_back(mut s: State, w: Win, id: ui.Id) needs { parts.text.Shaper } {
+    // The list of chats is back in the place of the search.
+    let is_over = w == .Main && id == search.field_id() && !s.search.is_shown()
+    if !id.is_none() && !is_over { return s.out.focus(w, id) }
+    if w == .Main && s.settings.is_open { return settings.give_keys(s.settings, settings.pages()[0].key, mut s.out) }
+    if w == .Main && s.has_frame() { return }
+    // `Widget::setInnerFocus`
+    if s.chat_in(w) is .Some(i) { on(mut s, .Compose(s.open[i].at, .Focus)) } else if w == .Main { s.out.focus(w, chatlist.list_id()) }
+}
+fn State.has(s: State, w: Win) -> bool {
+    match w { .Main => true, .Chat(_) => s.chat_in(w).is_some() }
+}
+
+/// Opens the pages and files that `out` wants. `ui.desktop` takes only `https`, `http` and `mailto`, so the server cannot start
+/// another program with an address. Those go through `mac`, which has its own list. True when the person
+/// has something new to see: that it did not open, or a menu of programs.
+fn State.browse(mut s: State) -> bool needs { ui.desktop.Host, mac.Others, parts.text.Shaper } {
+    let i: u64 = 0
+    let has_programs = false
+    let has_failed = false
+    while i < s.out.effects.len() {
+        if !(match s.out.effects[i] { .Browse { .. } | .OpenFile { .. } | .Reveal { .. } | .OpenOther { .. } | .FindPrograms { .. } | .OpenWith { .. } => true, _ => false }) {
+            i += 1
+            continue
+        }
+        match move s.out.effects.try_remove(i) {
+            .Some(.Browse { url }) => { let _ = (try ui.desktop.open_url(url)).ok() },
+            // `UnsafeLaunch`
+            .Some(.OpenFile { at, path }) => if (try mac.open_file(path)).is_err() { s.out.effects.push(.ChooseProgram { at, path }) },
+            .Some(.FindPrograms { at, path }) => {
+                let programs = mac.programs_for(path)
+                take(mut s, .Programs { at, path, programs })
+                has_programs = true
+            },
+            .Some(.OpenWith { path, program, always }) => if (try mac.open_with(path, program)).is_err() { let _ = (try ui.desktop.reveal_file(path)).ok() } else if always { mac.make_usual(path, program) },
+            .Some(.Reveal { path }) => { let _ = (try ui.desktop.reveal_file(path)).ok() },
+            .Some(.OpenOther { win, url, allowed }) => if !mac.open_other(url, allowed) {
+                s.out.at = At { account: s.active, window: match win { .Chat(n) => n, _ => 0 } }
+                links.refuse(s.pack, mut s.out)
+                has_failed = true
+            },
+            _ => {},
+        }
+    }
+    if has_failed { s.follow() }
+    has_failed || has_programs
+}
+
+/// Fills the clipboard and reads it.
+fn State.copy_out(mut s: State) -> bool needs { mac.Sys, mac.Clipboard, parts.text.Shaper } {
+    let has_new = false
+    let refused = Vec.new<At>()
+    let rest = Vec.new<Effect>()
+    for e in move std.mem.take(mut s.out.effects) { match move e {
+        .Copy { at, what } => if (try mac.copy(what)).is_err() && !what.picture.is_empty() { refused.push(at) },
+        .Take { at, is_plain } => {
+            take(mut s, .Taken { at, what: mac.pasted(), is_plain })
+            has_new = true
+        },
+        .Paste { at } => {
+            let text = mac.pasted().text
+            if !text.is_empty() {
+                take(mut s, .Pasted { at, text: move text })
+                has_new = true
+            }
+        },
+        x => rest.push(move x),
+    } }
+    rest.append_move(move s.out.effects)
+    s.out.effects = move rest
+    for at in refused { s.say_unfit(at) }
+    has_new || !refused.is_empty()
+}
+/// A picture from a stranger can begin well and have nothing that macOS can draw. The clipboard keeps what it had.
+fn State.say_unfit(mut s: State, at: At) {
+    s.out.effects.push(.Note { win: at.win(), note: Note { text: lng.bad_photo.now(s.pack).to_owned() } })
+    s.follow()
+}
+
+/// Tells the players what the state wants of them.
+fn direct(mut s: State, mut players: media.Players) needs { Indoors } {
+    for (id, call) in move calls(mut s.out) { players.hear(id, move call) }
+    players.stay_awake(s.plays())
+}
+fn calls(mut out: Out) -> Vec<(u64, media.Call)> {
+    let r = Vec.new<(u64, media.Call)>()
+    let rest = Vec.new<Effect>()
+    for e in move std.mem.take(mut out.effects) { match move e {
+        .Media { id, call } => r.push((id, move call)),
+        x => rest.push(move x),
+    } }
+    out.effects = move rest
+    r
+}
+
+/// Who takes an effect out of `Out.effects`. A new one has to say it here, or the program does not compile.
+@derive(Copy, Eq, Show) enum TakenBy {
+    /// `State.carry_out` and `transfer`: behind each message, so the loop never sees it.
+    State
+    /// `Wire.perform` and `check_connections`
+    Wire
+    /// `State.compute`, `State.browse`, `State.copy_out`
+    Loop
+    /// `ask_windows`, in front of each picture
+    Windows
+    /// `direct`, which also runs behind each word of a player
+    Players
+    /// `Out.errands`: threads, and the animator
+    Threads
+    /// `Host`, behind each turn
+    Mac
+}
+fn Effect.taken_by(e: Effect) -> TakenBy { match e {
+    .Show { .. } | .Profile { .. } | .Open { .. } | .View { .. } | .Shut { .. } | .Back { .. } | .Close { .. } | .Say(_) | .Note { .. } | .Unnote { .. } | .Leave { .. } => .State,
+    .Press { .. } | .PressFile { .. } | .ShowFile { .. } | .ShowPrograms { .. } | .SendFile { .. } => .State,
+    .Ask(_) | .Cancel { .. } | .Ping { .. } | .CheckConnections | .Idle { .. } | .Connect { .. } | .Home { .. } | .Settings { .. } | .Addresses { .. } | .Speak { .. } | .Rename(_) => .Wire,
+    .DropStaleKeys { .. } | .SignedIn { .. } | .Phone { .. } | .Renumbered { .. } | .SignOut { .. } | .Proxies(_) => .Wire,
+    .Secret { .. } | .Unlock { .. } | .Browse { .. } | .OpenFile { .. } | .Reveal { .. } | .OpenOther { .. } | .FindPrograms { .. } | .OpenWith { .. } | .Copy { .. } | .Take { .. } | .Paste { .. } => .Loop,
+    .Focus { .. } | .Announce { .. } => .Windows,
+    .Media { .. } => .Players,
+    .Cache { .. } | .Fetch { .. } | .Files(_) | .OpenNew { .. } | .Voice { .. } | .Decode { .. } | .MoveAgain { .. } => .Threads,
+    .Front { .. } | .Full { .. } | .OpenFiles { .. } | .AskFolder { .. } | .AskPlace { .. } | .ChooseProgram { .. } | .Notice(_) | .TakeBack(_) | .AskNotices | .LookNotices | .NoticeSettings => .Mac,
+    .Badge(_) | .Bounce | .AskMicrophone | .OpenMicrophoneSettings => .Mac,
+} }
+
+/// Something is left that the next turn takes. `Idle` waits for the answers on its connection, and two wait for a window that is not open
+/// yet. What the state takes itself needs a message and no turn: with that the loop would go round and round.
+fn State.is_owed(s: State, r: ui.app.Runner<Win, Msg>) -> bool needs { ui.WindowHost } {
+    s.out.effects.any({ e => match e {
+        .Idle { .. } => false,
+        .Focus { win, .. } => r.find_slot(win).is_some(),
+        .Front { win, .. } => r.window_handle(win) != 0,
+        x => x.taken_by() != .State,
+    } })
+}
+
+/// What the state wants of the threads, for each of them in the order in which it was said. An empty one takes no memory.
+struct Errands {
+    /// Of the files in the cache.
+    wishes: Vec<(u64, transfer.Wish)> = []
+    /// Of files that are sent and saved.
+    fetches: Vec<(u64, transfer.Errand)> = []
+    /// Files that the state wants to know, or to send.
+    makes: Vec<files.Job> = []
+    /// Files that other programs are to open. `Wire.settle` hears from the disk when they are there.
+    plain: Vec<(At, str, str)> = []
+    /// Of the microphone.
+    records: Vec<(u64, voice.Call)> = []
+    /// For the animator.
+    moving: Vec<Motion> = []
+    /// Pictures that stand still, without the sizes: `wanted` knows those.
+    stills: Vec<transfer.Job> = []
+}
+enum Motion {
+    Begin(transfer.Job)
+    /// `Sticker::emojiStickerClicked`
+    Again { account: u64, message: (data.PeerId, i64) }
+}
+/// Takes what is for the threads, all at once. The program and `Drive` both come here, so that what one of them gets the other gets, too.
+/// The rest stays in its order.
+fn Out.errands(mut o: Out) -> Errands {
+    let r = Errands {}
+    if !o.effects.any({ e => e.taken_by() == .Threads }) { return r }
+    let rest = Vec.new<Effect>()
+    for e in move std.mem.take(mut o.effects) { match move e {
+        .Cache { account, wish } => r.wishes.push((account, move wish)),
+        .Fetch { account, order } => r.fetches.push((account, move order)),
+        .Files(j) => r.makes.push(move j),
+        .OpenNew { at, name, text } => r.plain.push((at, move name, move text)),
+        .Voice { id, call } => r.records.push((id, move call)),
+        .Decode { account, what, stage, file, path } => {
+            let moves = what is .Emoji { .. } | .Sticker { .. } && does_move(file)
+            let j = transfer.Job { account, what, stage, file: move file, path: move path, sides: [] }
+            if moves { r.moving.push(.Begin(move j)) } else { r.stills.push(move j) }
+        },
+        .MoveAgain { account, message } => r.moving.push(.Again { account, message }),
+        x => rest.push(move x),
+    } }
+    o.effects = move rest
+    r
+}
+
+/// The pictures that windows wait for, with their sizes. Drops those that nobody shows any more.
+fn wanted(move stills: Vec<transfer.Job>, mut seen: Vec<(Win, Seen)>) -> Vec<transfer.Job> {
+    let jobs = Vec.new<transfer.Job>()
+    for j in move stills {
+        for i in 0..seen.len() { for x in seen[i].1.wants(j.account, j.what, j.stage) { if !j.sides.contains(x) { j.sides.push(x) } } }
+        if !j.sides.is_empty() { jobs.push(move j) }
+    }
+    jobs
+}
+
+/// Gives the windows what a thread has read.
+pub fn hang(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut seen: Vec<(Win, Seen)>, x: transfer.Read) needs { ui.WindowHost, parts.text.Shaper } {
+    let now = s.out.now
+    let is_spoiled = x.pictures.is_empty()
+    for i in 0..seen.len() {
+        let w = seen[i].0
+        let _ = r.with_window(w) { mut sh => if !seen[i].1.hang(mut sh, x, now) { is_spoiled = true } }
+    }
+    // Else the window asks the server for the same file again and again.
+    if is_spoiled { take(mut s, .Spoiled { account: x.account, what: x.what, stage: x.stage }) }
+    r.invalidate_all()
+}
+
+/// Gives the windows the newest pictures of their videos.
+fn show_films(mut r: ui.app.Runner<Win, Msg>, s: State, mut seen: Vec<(Win, Seen)>, mut players: media.Players) needs { ui.WindowHost, ui.MacUnsafeHost, native.media.Sys } {
+    for i in 0..seen.len() {
+        if seen[i].1.films.is_empty() { continue }
+        let (has_new, is_first) = (false, false)
+        let w = seen[i].0
+        let _ = r.with_window(w) { mut sh =>
+            for k in 0..seen[i].1.films.len() {
+                let x = seen[i].1.films[k]
+                let .Some(shot) = players.take_shot(x.id) else { continue }
+                // The window keeps it as long as it needs it.
+                if sh.bind_external(x.slot, .PixelBuffer, shot.surface.pixel_buffer(), false) {
+                    is_first = is_first || !x.has_picture
+                    seen[i].1.films[k].has_picture = true
+                }
+                has_new = true
+                shot.surface.free()
+            }
+            seen[i].1.end_films(mut sh, { id => players.has(id) })
+        }
+        // A window that nobody can see is drawn when it comes back.
+        if is_first { r.invalidate(w) } else if has_new && s.is_in_sight(w) { repaint(mut r, w) }
+    }
+}
+/// For new pixels in a picture that the window shows already: `ui` sends all to the screen again, and nobody calls `draw`.
+fn repaint(mut r: ui.app.Runner<Win, Msg>, w: Win) needs { ui.WindowHost } {
+    let .Some(i) = r.find_slot(w) else { return }
+    let is_busy = false
+    if move r.take_slot(i) is .Some(slot) {
+        is_busy = slot.session.has_work() || slot.session.scene.wants_frame_now()
+        // A video has another texture for each picture, and `ui` refuses a frame that was encoded for the one before.
+        if !is_busy && slot.sh.present(mut slot.session.scene, .Paint, false) == 0 {
+            slot.sh.encode(slot.session.scene, .Paint)
+            let _ = slot.sh.present(mut slot.session.scene, .Paint, false)
+        }
+        r.restore_slot(i, move slot)
+    }
+    // `ui` has something of its own to do there, such as a movement of the pointer, and may find that nothing has changed.
+    if is_busy { r.invalidate(w) }
+}
+
+const READERS: u64 = 2
+
+/// `kQuitPreventTimeoutMs`, in nanoseconds
+const FAREWELL: u64 = 1_500_000_000
+
+/// Behind the turn in which the person quits: from now on the program waits, but not forever.
+fn State.part(mut s: State) { if s.out.is_over && s.farewell.is_none() { s.farewell = .Some(s.out.now + FAREWELL) } }
+/// The program has to end, and the server does not know everything yet.
+fn State.is_leaving(s: State) -> bool {
+    match s.farewell {
+        .None => !s.out.farewells.is_empty() || s.accounts.any({ a => a.data.status.is_online || a.data.owes(s.out) })
+        .Some(end) => s.out.now < end && (s.out.farewells.any({ x => s.out.waits_for(x) }) || s.accounts.any({ a => a.data.owes(s.out) }))
+    }
+}
+
+/// The first of two times, where 0 is never.
+fn sooner(a: u64, b: u64) -> u64 { if a == 0 || (b != 0 && b < a) { b } else { a } }
+
+/// `Lang::Hard::ServerError`
+pub const SERVER_ERROR: str = "Internal server error."
+
+/// Does the work with keys and passwords that `out` wants.
+fn State.compute(mut s: State) needs { native.crypto.Sys, std.sys.Random, parts.text.Shaper } {
+    for e in move std.mem.replace(mut s.out.effects, []) { match move e {
+        .Secret { ticket, work } => {
+            if !s.out.waiting.contains(ticket) { continue }
+            let answer = match work {
+                .Prove { about, password } => match move (try data.prove(about, password)).ok() { .Some(.Some(x)) => net.Answer.of(x), _ => net.Answer.failed(500, SERVER_ERROR) },
+                .Make { algo, password, hint } => match move (try data.make(algo, password, hint)).ok() { .Some(.Some(x)) => net.Answer.of(x), _ => net.Answer.failed(500, SERVER_ERROR) },
+            }
+            take(mut s, .Answer { ticket, answer: move answer })
+        },
+        .Unlock { account, locked } => take(mut s, .Unlocked { account, part: (move locked).open() }),
+        x => s.out.effects.push(move x),
+    } }
+}
+
+/// Runs until the person quits. `start` is what the disk had.
+pub fn run(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut w: net.Wire, mut d: disk.Disk, move start: disk.Start, h: Host = Host {}, move book: journal.Book = journal.Book {})
+    needs { Machine, ui.desktop.Host, mac.Others, mac.Clipboard, voice.Ear } {
+    let seen = Vec.new<(Win, Seen)>()
+    let readers = transfer.Readers.open(READERS, w.number())
+    defer readers.close()
+    let cache = transfer.Cache.start(w.number())
+    defer cache.stop()
+    let fetcher = transfer.Fetcher.start(w.number())
+    defer fetcher.stop()
+    let maker = files.Maker.start(w.number(), "${d.path}/packs")
+    defer maker.stop()
+    let players = media.Players.open(w.number())
+    defer players.close()
+    let recorder = voice.Recorder.start(w.number())
+    defer recorder.stop()
+    let animator = Animator.open()
+    defer animator.close()
+    let told = MacKnows {}
+    begin(mut s, mut w, move start)
+    while round(mut r, mut s, mut w, mut d, mut readers, mut cache, mut fetcher, mut maker, mut players, mut recorder, mut animator, mut seen, mut told, h) {
+        d.add_lines(book.path, book.lines(std.mem.take(mut s.out.journal)))
+    }
+    finish(mut s, mut w, mut d)
+    d.add_lines(book.path, book.lines(std.mem.take(mut s.out.journal)))
+}
+/// One turn with everything outside, and then the Mac around the program. Tests of the whole program come here, too. False when it ends.
+fn round(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut w: net.Wire, mut d: disk.Disk, mut readers: transfer.Readers, mut cache: transfer.Cache, mut fetcher: transfer.Fetcher, mut maker: files.Maker, mut players: media.Players, mut recorder: voice.Recorder, mut animator: Animator, mut seen: Vec<(Win, Seen)>, mut told: MacKnows, h: Host) -> bool
+    needs { Indoors, ui.desktop.Host, mac.Others, mac.Clipboard } {
+    if !step(mut r, mut s, mut w, mut d, mut readers, mut cache, mut fetcher, mut maker, mut players, mut recorder, mut animator, mut seen, h) { return false }
+    if h.hear(r, mut s, { web, what => w.page_said(web, what) }) { r.invalidate_all() }
+    if h.look(r, mut s) { r.invalidate_all() }
+    if h.keep_place(r, mut s) { r.invalidate_all() }
+    s.tell_status(focused(r, s))
+    h.perform(r, mut s)
+    h.show_menus(s, focused(r, s))
+    h.show_playing(s, mut told)
+    true
+}
+fn begin(mut s: State, mut w: net.Wire, move start: disk.Start) needs { parts.text.Shaper, net.Engine } {
+    s.out.values = move start.values
+    s.lost = start.lost
+    language.load(mut s.pack, s.out.values)
+    w.begin_with(s.pack)
+    w.begin_as(s.out.kept(sessions.NAME))
+    w.start(start.logins, mut s)
+    take(mut s, .Started)
+}
+/// Each person has a cache, and nobody else. It has to be closed before `Wire.save` lets the disk remove the folder.
+fn cached(mut c: transfer.Cache, d: disk.Disk, s: State) needs { native.crypto.Sys } {
+    for i in 0..s.accounts.len() {
+        let wanted = s.accounts[i].stage == .In
+        if wanted == c.has(i) { continue }
+        if !wanted { transfer.close_folder(mut c, i) } else if d.cache(i) is .Some((path, key)) { transfer.open_folder(mut c, i, path, key, s.out.values.get(transfer.CACHE_ROOM, i)) }
+    }
+}
+/// Does what the last turn wanted.
+fn finish(mut s: State, mut w: net.Wire, mut d: disk.Disk) needs { net.Engine } {
+    w.perform(mut s.out)
+    w.save(mut d, true)
+}
+/// One turn with threads, files and the network. False when the program ends.
+fn step(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut w: net.Wire, mut d: disk.Disk, mut readers: transfer.Readers, mut cache: transfer.Cache, mut fetcher: transfer.Fetcher, mut maker: files.Maker, mut players: media.Players, mut recorder: voice.Recorder, mut animator: Animator, mut seen: Vec<(Win, Seen)>, h: Host = Host {}) -> bool
+    needs { Indoors, ui.desktop.Host, mac.Others, mac.Clipboard } {
+    mac.go_on(has_work(mut r))
+    r.sample_clock()
+    s.out.now = r.now_ns()
+    s.out.date = w.date()
+    if w.settle(d, mut s) { r.invalidate_all() }
+    cached(mut cache, d, s)
+    if s.browse() { r.invalidate_all() }
+    if s.copy_out() { r.invalidate_all() }
+    s.compute()
+    check_connections(mut s.out, mut w)
+    w.perform(mut s.out)
+    // Behind `Wire.perform`: signing out may leave something for the threads. What is born below waits for the next turn.
+    let Errands { wishes, fetches, makes, plain, records, moving, stills } = move s.out.errands()
+    for (account, wish) in move wishes { cache.ask(account, move wish) }
+    for (account, errand) in move fetches { fetcher.give(account, move errand) }
+    for j in move makes { maker.give(move j) }
+    for (at, name, text) in plain { d.plain(at.account, at.window, name, text) }
+    direct(mut s, mut players)
+    show_films(mut r, s, mut seen, mut players)
+    players.sweep()
+    for (id, call) in move records { recorder.hear(id, move call) }
+    animator.take(move moving, mut seen)
+    let frame = animator.turn(mut r, mut s, mut seen)
+    for j in move wanted(move stills, mut seen) { readers.give(move j) }
+    if h.fd >= 0 { w.work_pages() }
+    w.save(mut d)
+    d.write(mut s.out.values, s.out.now)
+    // It was born behind the one who takes it, or is for the Mac, whose turn comes below. Nobody else would wake the loop for it.
+    if s.is_owed(r) { r.wake_now() }
+    if !turn(mut r, mut s, mut seen, w.wake, sooner(frame, sooner(sooner(w.deadline(s.out.now), s.out.values.deadline()), s.due(focused(r, s)))), false, h) { return false }
+    s.out.now = r.now_ns()
+    // It may have slept for hours in there.
+    s.out.date = w.date()
+    s.part()
+    if w.hear(mut s) { r.invalidate_all() }
+    while move cache.take() is .Some(x) { take(mut s, .Found(move x)) }
+    while move fetcher.take() is .Some(x) { take(mut s, .Fetched(move x)) }
+    while move maker.take() is .Some(x) {
+        take(mut s, .Files(move x))
+        r.invalidate_all()
+    }
+    while move recorder.take() is .Some((id, told)) {
+        take(mut s, .Voice { id, told: move told })
+        r.invalidate_all()
+    }
+    // Before each, or what a player said before it was sent to another place would count for the new one.
+    direct(mut s, mut players)
+    while move players.take() is .Some((id, event)) {
+        take(mut s, .Media { id, event: move event })
+        direct(mut s, mut players)
+        r.invalidate_all()
+    }
+    while move readers.take() is .Some(x) { hang(mut r, mut s, mut seen, x) }
+    true
+}

@@ -1,0 +1,114 @@
+/// The messages of a chat that go out later, in place of it: `HistoryView::ScheduledWidget`. Like the list of the pinned ones it is a
+/// `State` of its own, `OpenChat.list`. The field below it is not that of the chat (`data.Field`), and what is sent from there goes
+/// out later, too.
+/// Still to come: topics, and what is said of a video that the server converts first.
+namespace chat
+
+/// Shows them. `id`: goes to this one, 0 to the one that goes out next.
+fn open_plans(mut x: app.OpenChat, mut d: data.Store, id: i64, mut out: app.Out) {
+    // Those of a topic lie in the list of its group, and that would send to the group.
+    if x.s.part != .Whole { return }
+    if x.shows() != .Plans {
+        // Whoever comes back finds nothing selected.
+        x.s.picked = .None
+        x.s.held = .None
+        x.list = [State { peer: x.s.peer, shows: .Plans, goal: .None, range: .Some(data.ALL_PLANS) }]
+        x.field = compose.State.of(d, x.s.room().plans())
+        d.want_plans(x.s.peer, mut out)
+    }
+    x.list[0].follow_plans(d)
+    x.list[0].go_to_plan(id, mut out)
+    out.effects.push(.Say(.Compose(x.at, .Focus)))
+}
+fn State.go_to_plan(mut s: State, id: i64, mut out: app.Out) {
+    if s.row(id) is .Some(_) {
+        s.at = .Some((id, 0.0))
+        s.is_centred = true
+        s.marked = id
+        out.later("mark", MARKED, .Chat(out.at, .Unmark))
+    } else if id == 0 && !s.rows.is_empty() { s.at = .Some((s.rows[0].id, 0.0)) }
+}
+
+/// What stands in place of the chat, if something does.
+pub fn app.OpenChat.shows(x: app.OpenChat) -> Shows { match x.list.get_view(0) { .Some(s) => s.shows, .None => .History } }
+/// The chat is seen again, with its own field.
+fn drop_list(mut x: app.OpenChat, d: data.Store) {
+    let was = x.shows()
+    x.list = []
+    if was == .Plans { x.field = compose.State.of(d, x.s.room().field()) }
+}
+
+/// The rows are the plans that the store has now. `highlightSingleNewMessage`: a single new one is shown.
+fn State.follow_plans(mut s: State, d: data.Store) {
+    let ids = [m.id for m in d.plans_of(s.peer)]
+    let had_rows = !s.rows.is_empty()
+    let new = [id for id in ids if s.row(id) is .None]
+    for was in [r.id for r in s.rows if !ids.contains(r.id)] {
+        // The server gave it a number, or it has another time.
+        let same = new.find_index({ id => if data.server_id(was) is .Some(n) { data.server_id(id) == .Some(n) } else { data.is_same_time(was, id) && data.server_id(id) is .Some(_) } })
+        if same is .Some(k) {
+            s.rename(was, new[k])
+            let _ = new.try_remove(k)
+        } else if s.row(was) is .Some(i) {
+            s.forget(d, was)
+            s.drop(d, i)
+        }
+    }
+    for id in new { let _ = try s.rows.insert(s.seek(id), Row { id }) }
+    if had_rows && new.len() == 1 {
+        s.at = .Some((new[0], 0.0))
+        s.is_centred = true
+    }
+    // Nobody says which one has other words.
+    for i in 0..s.rows.len() {
+        let id = s.rows[i].id
+        s.forget(d, id)
+        s.rows[i] = Row { id }
+    }
+    s.is_loose = true
+}
+fn State.rename(mut s: State, was: i64, id: i64) {
+    let .Some(i) = s.row(was) else { return }
+    // Whoever looks at it goes along, but not to another time.
+    if s.at is .Some((at, within)) && at == was && !data.is_same_time(was, id) { s.at = match s.behind(i) { .Some(k) => .Some((s.rows[k].id, within)), .None => .None } }
+    if s.held is .Some(h) && h.id == was { s.held = .None }
+    s.renumber(was, id)
+    let _ = s.rows.try_remove(i)
+    let _ = try s.rows.insert(s.seek(id), Row { id })
+}
+
+/// `size`: of the place, without the field.
+fn State.settle_plans(mut s: State, d: data.Store, pack: lng.Pack, host: u64, now: i32, size: ui.Size, large: bool) needs { parts.text.Shaper } {
+    s.fit(d, pack, host, ui.Size { h: std.num.max(size.h - HEAD, 0.0), ..size }, large)
+    s.gather(d)
+    let f = message.Frame { host, peer: s.peer, width: size.w, now, is_large: large }
+    s.stand(d, pack, f)
+    s.stand_chosen(d, pack, f)
+}
+
+fn State.draw_plans(s: State, x: app.OpenChat, a: app.State, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let (d, at) = (a.data(x.at), x.at)
+    v.col("chat", ui.Box { h: .Fill, pad: shell.under(a, at) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(HEAD), align: .Center, gap: 8.0, pad: ui.Insets { left: a.chat_lead(at), top: 0.0, right: PAD, bottom: 0.0 } }) { mut v =>
+            if s.picked is .Rows(ids) { return picked(s, ids, a, d, at, mut v) }
+            ui.kit.icon_button(mut v, "back", lng.go_back.now(a.pack), "chevron.left", .Md, .Ghost, a.look.kit(), .Chat(at, .Unlist))
+            v.text("title", (if s.peer == d.me { lng.reminder_messages } else { lng.scheduled_messages }).now(a.pack), v.style(ui.Style { font: ui.Font { size_pt: 15.0, face: ui.FACE_SEMIBOLD } }))
+        }
+        v.stack("room", ui.Box { h: .Fill }) { mut v =>
+            if !s.rows.is_empty() { return list(s, a, d, at, mut v, mut seen) }
+            v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+                v.text("text", lng.scheduled_messages_empty.now(a.pack), v.style(ui.Style { color: .Some(a.look.colors().muted), text_align: .Some(.Center) }))
+            }
+        }
+        compose.draw(x.field, a, at, !(s.picked is .None), mut v, mut seen)
+        v.key(.Escape, ui.Mods {}, .Chat(at, .Unlist))
+    }
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e => match e.kind { .Down { button: .Left, .. } => .Send(.Compose(at, .Focus)), _ => .Pass } }
+}
+
+/// `ItemDateText`
+fn day_words(a: app.State, m: data.Message) -> str {
+    if data.is_plan(m.id) && m.date == data.UNTIL_ONLINE { return lng.scheduled_date_until_online.now(a.pack).to_owned() }
+    let date = a.pack.day_of_month_full(m.date.to_i64(), a.out.date.to_i64())
+    if data.is_plan(m.id) { lng.ScheduledDate { date }.now(a.pack) } else { date }
+}

@@ -1,0 +1,165 @@
+/// The words of a message below its picture: `refreshCaption`, `refreshCaptionGeometry`. Still to come: the translated ones.
+namespace viewer
+
+struct Caption {
+    account: u64
+    peer: data.PeerId
+    message: i64
+    /// As it came, and with links on the times of a video.
+    own: parts.text.Rich
+    text: parts.text.Rich
+    laid: parts.text.Laid
+    host: u64
+    /// The width and the height it has been laid out for.
+    room: f32
+    most: f32 = 0.0
+    /// The quotes that are open.
+    quotes: Vec<u32> = []
+    /// Hidden words are shown.
+    is_open: bool = false
+    /// The pointer is on something that takes a click.
+    is_over: bool = false
+}
+@derive(Copy, Eq, Show) enum Under { Link(u32), Fold(u32), Hidden }
+
+/// Points are measured from the corner of the words.
+@derive(Copy) pub enum CaptionMsg {
+    Pressed { x: f32, y: f32, has_cmd: bool }
+    Over { is_on: bool }
+    /// A mark of the text, from a screen reader.
+    Opened(u32)
+}
+
+const WORDS: f32 = 13.0
+/// Lines stay readable in a wide window.
+const WORDS_MOST: f32 = 640.0
+/// `mediaviewCaptionPadding`, `mediaviewCaptionMargin`
+const WORDS_X: f32 = 11.0
+const WORDS_Y: f32 = 6.0
+const WORDS_FREE: f32 = 11.0
+
+/// Still to come: a command as a link.
+/// `_message->translatedText()`. The words around a page are not those of its picture.
+fn is_caption(m: data.Message) -> bool { !m.text.text.is_empty() && m.sheet().is_none() }
+
+pub fn State.settle(mut s: State, all: Vec<app.Account>, windows: shell.State, out: app.Out, host: u64) needs { parts.text.Shaper } {
+    let old = move std.mem.replace(mut s.caption, .None)
+    let .Some(x) = s.shown else { return }
+    let .Message(id) = x.what else { return }
+    let .Some(m) = all[x.at.account].data.message(x.peer, id) else { return }
+    if !is_caption(m) { return }
+    let room = std.num.max(std.num.min(windows.size(x.at.win(), out).w - 2.0 * (WORDS_FREE + WORDS_X), WORDS_MOST), 1.0)
+    // `_maxUsedHeight / 4`
+    let most = windows.size(x.at.win(), out).h / 4.0
+    let c = match move old {
+        .Some(c) if (c.account, c.peer, c.message, c.host) == (x.at.account, x.peer, id, host) && c.own == m.text => c
+        _ => {
+            let text = message.timed(m) ?? m.text.clone()
+            let laid = parts.text.lay(host, message.without_commands(text), WORDS, room)
+            Caption { account: x.at.account, peer: x.peer, message: id, own: m.text.clone(), text: move text, laid: move laid, host, room }
+        }
+    }
+    if (c.room, c.most) != (room, most) {
+        c.room = room
+        c.most = most
+        c.laid.fit(c.text, room, ui.Size { w: 0.0, h: 0.0 }, c.quotes)
+        c.laid.cut(host, room, most)
+    }
+    s.caption = .Some(move c)
+}
+
+fn Caption.under(c: Caption, x: f32, y: f32) -> Option<Under> {
+    if x < 0.0 || y < 0.0 || x >= c.laid.w || y >= c.laid.h { return .None }
+    if c.laid.fold(x, y) is .Some(k) { return .Some(.Fold(k)) }
+    let hit = c.laid.hit(x, y)
+    if !c.is_open && c.laid.at(hit, parts.text.Run.SPOILER).is_some() { return .Some(.Hidden) }
+    if c.laid.at(hit, parts.text.Run.LINK) is .Some(r) { if r.mark is .Some(k) { return .Some(.Link(k)) } }
+    .None
+}
+
+fn State.on_caption(mut s: State, mut accounts: Vec<app.Account>, x: Shown, m: CaptionMsg, mut out: app.Out) {
+    let .Some(c) = move std.mem.replace(mut s.caption, .None) else { return }
+    let d: view data.Store = accounts[x.at.account].data
+    let jump: Option<i64> = .None
+    match m {
+        .Pressed { x: px, y: py, has_cmd } => match c.under(px, py) {
+            .Some(.Link(k)) => if message.time_of(c.text, k) is .Some(to) { jump = .Some(to) } else { c.follow(k, has_cmd, d, x, mut out) },
+            .Some(.Fold(k)) => {
+                if c.quotes.contains(k) { c.quotes.retain({ q => q != k }) } else { c.quotes.push(k) }
+                // `settle` breaks the lines again.
+                c.room = 0.0
+            },
+            .Some(.Hidden) => c.is_open = true,
+            .None => {},
+        },
+        .Over { is_on } => c.is_over = is_on,
+        .Opened(k) => if message.time_of(c.text, k) is .Some(to) { jump = .Some(to) } else { c.follow(k, false, d, x, mut out) },
+    }
+    s.caption = .Some(move c)
+    if jump is .Some(to) {
+        let y = x
+        on_film(mut y, mut accounts[y.at.account], .Jumped { to }, mut out)
+        s.shown = .Some(y)
+    }
+}
+/// The page opens in the browser, and none of our windows has a question first.
+fn leaves(c: links.Click) -> bool {
+    if (c.is_hidden && !c.has_cmd) || c.url.starts_with("#") || c.url.starts_with("$$") { return false }
+    match parse.address(c.url) { .Web { url } => c.has_cmd || parse.shown(url).marks.is_empty(), .Mail { .. } => true, _ => false }
+}
+/// `handleMouseRelease`: a chat or a person that opens closes the viewer, and a question stands over it.
+fn Caption.follow(c: Caption, k: u32, has_cmd: bool, d: data.Store, x: Shown, mut out: app.Out) {
+    let .Some(mark) = c.text.marks.get_view(k.to_u64()) else { return }
+    out.at = x.at
+    let who: Option<data.PeerId> = if mark.kind is .MentionName { user } { .Some(data.PeerId.user(user)) } else { .None }
+    if who is .Some(peer) { if !d.knows(peer) { return } }
+    let click: Option<links.Click> = match links.linked(c.text, mark.from) { .Some(y) if who.is_none() => .Some(links.Click { from: .Message { peer: c.peer, id: c.message }, has_cmd, ..y }), _ => .None }
+    if click is .Some(y) { if leaves(y) { return out.open(y.clone()) } }
+    if who.is_none() && click.is_none() { return }
+    if who is .Some(peer) { out.effects.push(.Profile { at: x.at, room: data.Room.whole(peer) }) }
+    if move click is .Some(y) { out.open(move y) }
+}
+
+/// Darker than `parts.pictures.PLATE`, on which only white can be read when the picture is white: here are links, too.
+const WORDS_PLATE: f32 = 0.92
+/// What `app` uses in the dark, for words on that plate.
+fn words_ink() -> parts.text.Ink {
+    let ink = app.Look {}.ink()
+    let light = 1.0 - WORDS_PLATE
+    parts.text.Ink { text: WHITE, link: parts.text.readable(ink.link, ui.Color { r: light, g: light, b: light, a: 1.0 }, WHITE), ..ink }
+}
+
+/// Above the bar of a video, if there is one.
+fn draw_caption(c: Caption, a: app.State, x: Shown, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let has_film = x.film.is_some()
+    let has_bar = if x.film is .Some(f) { !f.is_gif } else { false }
+    let low = WORDS_FREE + if has_bar { BAR + BAR_LOW } else { 0.0 }
+    let panel = v.style(ui.Style { bg: .Some(parts.pictures.PLATE.with_alpha(WORDS_PLATE)), radius: 10.0, pad: ui.Insets.xy(WORDS_X, WORDS_Y) })
+    v.col("words", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: low } }) { mut v =>
+        v.col("panel", ui.Box { w: .Fixed(c.laid.w + 2.0 * WORDS_X), h: .Fixed(c.laid.h + 2.0 * WORDS_Y), style: panel }) { mut v =>
+            v.stack("text", ui.Box.fixed(c.laid.w, c.laid.h)) { mut v =>
+                let ink = words_ink()
+                let look = parts.text.Look { shown: c.is_open }
+                parts.text.paint(mut v, c.text, c.laid, ink, look)
+                parts.text.links(mut v, c.text, c.laid, "…", c.is_open) { k => .Viewer(.Caption(.Opened(k))) }
+                transfer.emoji_of(a, x.at, c.peer, c.message, "emoji", c.text, c.laid, ink, look, mut v, mut seen)
+                v.rect("over", ui.Box.fill())
+                v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Leave)) { move e =>
+                    match e.kind {
+                        .Down { button: .Left, .. } => if c.under(e.x, e.y).is_some() { .Send(.Viewer(.Caption(.Pressed { x: e.x, y: e.y, has_cmd: e.mods.cmd }))) } else { .Pass },
+                        .Move => {
+                            let is_on = c.under(e.x, e.y).is_some()
+                            if is_on != c.is_over { .Send(.Viewer(.Caption(.Over { is_on }))) } else { .Pass }
+                        },
+                        .Leave => if c.is_over { .Send(.Viewer(.Caption(.Over { is_on: false }))) } else { .Pass },
+                        _ => .Pass,
+                    }
+                }
+            }
+            // All of it, also what is cut off.
+            v.describe_label(parts.text.spoken(c.text, "…", c.is_open))
+        }
+        // With it a click beside a link does not go on to the picture. A right one does, for the menu.
+        v.on_input_masked(ui.InputMask.of(.Move)) { move _e => if has_film { .Send(.Viewer(.Film(.Stirred))) } else { .Pass } }
+    }
+}

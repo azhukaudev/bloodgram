@@ -1,0 +1,180 @@
+namespace data
+
+fn under(root: i32, by: i32 = 0, is_topic: bool = false) -> tl.Opt<tl.MessageReplyHeader> {
+    if root == 0 { return .None }
+    let flags = if is_topic { tl.d.MessageReplyHeader.FORUM_TOPIC } else { 0 }
+    tl.Opt.of(tl.MessageReplyHeader.MessageReplyHeader(tl.d.MessageReplyHeader { flags, reply_to_msg_id: .Some(if by == 0 { root } else { by }), reply_to_top_id: if by == 0 { .None } else { .Some(root) } }))
+}
+fn worded(id: i32, reply_to: tl.Opt<tl.MessageReplyHeader> = .None) -> tl.Message {
+    .Message(tl.d.Message { id, from_id: .Some(app.fake.peer(1)), peer_id: app.fake.peer(1), date: 1_700_000_000 + id, message: tl.Str.of("Message $id"), reply_to: reply_to.clone() })
+}
+fn did_there(id: i32, action: tl.MessageAction, reply_to: tl.Opt<tl.MessageReplyHeader> = .None) -> tl.Message {
+    .MessageService(tl.d.MessageService { id, from_id: .Some(app.fake.peer(1)), peer_id: app.fake.peer(1), date: 1_700_000_000 + id, action: action.clone(), reply_to: reply_to.clone() })
+}
+fn rooms_of(m: tl.Message) -> (i64, i64) { match Message.of(m) { .Some(x) => (x.topic(), x.answers_under()), .None => (0, 0) } }
+
+test "the topic of a message, and the message whose answers it is among" {
+    // Of the topic "General" the server says nothing.
+    assert rooms_of(worded(9)) == (GENERAL, 0)
+    assert rooms_of(worded(9, under(4))) == (GENERAL, 4) && rooms_of(worded(9, under(4, 7))) == (GENERAL, 4)
+    assert rooms_of(worded(9, under(4, 0, true))) == (4, 4) && rooms_of(worded(9, under(4, 7, true))) == (4, 4)
+    let new = tl.MessageAction.MessageActionTopicCreate(tl.d.MessageActionTopicCreate { title: tl.Str.of("Rain"), icon_color: 1 })
+    let edit = tl.MessageAction.MessageActionTopicEdit(tl.d.MessageActionTopicEdit { closed: .Some(true) })
+    assert rooms_of(did_there(9, new)).0 == 9 && rooms_of(did_there(9, edit.clone())).0 == GENERAL
+    // A note about a topic belongs to it even if the server does not say that it is one.
+    assert rooms_of(did_there(9, edit, under(4))).0 == 4 && rooms_of(did_there(9, .MessageActionPinMessage, under(4))).0 == GENERAL
+}
+
+fn room(root: i64) -> Room { Room { peer: ADA, part: .Topic(root) } }
+fn look_there(mut d: app.Drive, r: Room, id: i64) {
+    d.s.out.at = app.At {}.of_account()
+    d.s.accounts[0].data.look_room(r, id, mut d.s.out)
+}
+fn there_in(d: app.Drive, r: Room, id: i64 = LAST) -> Vec<i64> { match d.s.accounts[0].data.range_in(r, id) { .Some(x) => d.s.accounts[0].data.ids_in(r, x.from, x.till), .None => [] } }
+fn has_newest(d: app.Drive, r: Room, id: i64) -> bool { d.s.accounts[0].data.range_in(r, id) is .Some(x) && x.till == END }
+/// What a server says that has these messages, from old to new.
+fn answers(q: tl.rpc.messages.GetReplies, all: Vec<tl.Message>) -> tl.messages.Messages { .MessagesSlice(tl.d.messages.MessagesSlice { count: all.len().to_i32(), messages: cut_out(all, q.offset_id, q.add_offset, q.limit), topics: [], chats: [], users: [] }) }
+fn cut_out(all: Vec<tl.Message>, offset: i32, add: i32, limit: i32) -> Vec<tl.Message> {
+    let n = all.len().to_i64()
+    let newer = if offset == 0 { 0 } else { [0u64 for m in all if number_of(m) >= offset].len().to_i64() }
+    let from = newer + add.to_i64()
+    [all[(n - 1 - i).to_u64()].clone() for i in std.num.max(from, 0)..std.num.max(std.num.min(from + limit.to_i64(), n), 0)]
+}
+fn number_of(m: tl.Message) -> i32 { match m { .Message(x) => x.id, .MessageService(x) => x.id, .MessageEmpty(x) => x.id } }
+fn comes(mut d: app.Drive, m: tl.Message, pts: i32) needs { parts.text.Shaper } {
+    d.take(.Updates { account: 0, updates: packet([.UpdateNewMessage(tl.d.UpdateNewMessage { message: m.clone(), pts, pts_count: 1 })]) })
+}
+
+test "the pages of a room are asked for as the original does" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(2)
+    let all = [worded(i * 2, under(7)) for i in 5..=200i32]
+    look_there(mut d, room(7), END)
+    look_there(mut d, room(7), END)
+    assert d.waits() == 1 && d.answer { q: tl.rpc.messages.GetReplies =>
+        assert q.peer is .InputPeerUser(p) && p.user_id == 1
+        assert q.msg_id == 7 && q.offset_id == 0 && q.offset_date == 0 && q.add_offset == 0 && q.limit == 50 && q.max_id == 0 && q.min_id == 0 && q.hash == 0
+        answers(q, all)
+    }
+    look_there(mut d, room(7), END)
+    assert d.waits() == 0 && there_in(d, room(7)).len() == 50 && there_in(d, room(7))[0] == 302 && has_newest(d, room(7), LAST)
+    // Around one, and on from there in both directions.
+    look_there(mut d, room(7), 100)
+    assert d.answer { q: tl.rpc.messages.GetReplies =>
+        assert q.offset_id == 100 && q.add_offset == -25 && q.limit == 50
+        answers(q, all)
+    }
+    assert there_in(d, room(7), 100)[0] == 50 && there_in(d, room(7), 100).len() == 50 && !has_newest(d, room(7), 100)
+    look_there(mut d, room(7), 60)
+    assert d.answer { q: tl.rpc.messages.GetReplies =>
+        assert q.offset_id == 50 && q.add_offset == 0 && q.limit == 50
+        answers(q, all)
+    }
+    look_there(mut d, room(7), 140)
+    assert d.answer { q: tl.rpc.messages.GetReplies =>
+        assert q.offset_id == 149 && q.add_offset == -50 && q.limit == 50
+        answers(q, all)
+    }
+    let ids = there_in(d, room(7), 100)
+    assert ids[0] == 10 && ids[ids.len() - 1] == 248
+    // The other rooms and the chat as a whole know nothing of that.
+    assert there_in(d, room(8), 100).is_empty() && d.s.accounts[0].data.chat(ADA) is .Some(c) && c.known.len() == 1 && c.known[0].from == 1000
+} }
+
+test "a message in two rooms is changed, deleted and taken back in both" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(2)
+    for r in [room(7), room(GENERAL), room(8)] {
+        look_there(mut d, r, END)
+        assert d.answer { _q: tl.rpc.messages.GetReplies => tl.messages.Messages.Messages(tl.d.messages.Messages { messages: [], topics: [], chats: [], users: [] }) }
+    }
+    // An answer without a topic is in "General", too, and so is the last message, which the chat had already.
+    comes(mut d, worded(1001, under(7)), 2)
+    comes(mut d, worded(1002, under(7, 1001)), 3)
+    comes(mut d, worded(1003), 4)
+    assert there_in(d, room(7)) == [1001, 1002] && there_in(d, room(GENERAL)) == [1000, 1001, 1002, 1003] && there_in(d, room(8)).is_empty()
+    // There is only one of it, so nobody can miss a change.
+    let edited = match worded(1001, under(7)) { .Message(m) => tl.Message.Message(tl.d.Message { message: tl.Str.of("Better"), edit_date: .Some(1_700_001_500), ..m }), x => x }
+    d.take(.Updates { account: 0, updates: packet([.UpdateEditMessage(tl.d.UpdateEditMessage { message: edited, pts: 5, pts_count: 1 })]) })
+    assert d.s.accounts[0].data.message(ADA, 1001) is .Some(m) && m.text.text == "Better"
+    assert there_in(d, room(7)) == [1001, 1002] && there_in(d, room(GENERAL)) == [1000, 1001, 1002, 1003]
+    d.s.out.at = app.At {}
+    d.s.accounts[0].data.delete_messages(ADA, [1002], false, d.s.pack, mut d.s.out)
+    d.say(.Woke)
+    assert there_in(d, room(7)) == [1001] && there_in(d, room(GENERAL)) == [1000, 1001, 1003]
+    back(mut d)
+    assert there_in(d, room(7)) == [1001, 1002] && there_in(d, room(GENERAL)) == [1000, 1001, 1002, 1003]
+    // The whole chat is cleared, and that is taken back.
+    clean(mut d, ADA)
+    assert there_in(d, room(7)).is_empty() && there_in(d, room(GENERAL)).is_empty()
+    back(mut d)
+    assert there_in(d, room(7)) == [1001, 1002] && there_in(d, room(GENERAL)) == [1000, 1001, 1002, 1003]
+    d.take(.Updates { account: 0, updates: packet([.UpdateDeleteMessages(tl.d.UpdateDeleteMessages { messages: [1001], pts: 6, pts_count: 1 })]) })
+    assert there_in(d, room(7)) == [1002] && there_in(d, room(GENERAL)) == [1000, 1002, 1003]
+} }
+
+/// Whatever happens, what is known of a room is what the server has.
+test "rooms and the whole chat learn from each other" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let r = std.rand.seeded(seed)
+    let d = app.Drive.with_chats(2)
+    let roots: Vec<i32> = [0, 7, 8]
+    let all = [worded(i, under(roots[r.below(3)])) for i in 10..1000i32 if r.below(4) == 0]
+    all.push(worded(1000))
+    let (last, pts, hidden): (i32, i32, i32) = (1000, 1, 0)
+    for _ in 0..40 {
+        match r.below(8) {
+            0 | 1 => {
+                last += 1 + r.below(3).to_i32()
+                all.push(worded(last, under(roots[r.below(3)])))
+                pts += 1
+                comes(mut d, all[all.len() - 1].clone(), pts)
+            },
+            2 => {
+                let k = r.below(all.len())
+                let id = number_of(all[k])
+                if id == hidden || d.s.accounts[0].data.message(ADA, id.to_i64()).is_none() { continue }
+                pts += 1
+                d.take(.Updates { account: 0, updates: packet([.UpdateDeleteMessages(tl.d.UpdateDeleteMessages { messages: [id], pts, pts_count: 1 })]) })
+                let _ = all.try_remove(k)
+            },
+            3 => {
+                for _ in 0..1 + r.below(60) {
+                    last += 1
+                    all.push(worded(last, under(roots[r.below(3)])))
+                }
+                // More came than we were told. The list says which one is the newest.
+                d.s.accounts[0].data.add_newest(all[all.len() - 1], false)
+            },
+            4 => {
+                // The chat as a whole.
+                let id = number_of(all[r.below(all.len())]).to_i64()
+                d.s.out.at = app.At {}
+                d.s.accounts[0].data.load_at(ADA, id, mut d.s.out)
+            },
+            5 => if hidden == 0 {
+                let id = number_of(all[r.below(all.len())])
+                if d.s.accounts[0].data.message(ADA, id.to_i64()).is_none() { continue }
+                d.s.out.at = app.At {}
+                d.s.accounts[0].data.delete_messages(ADA, [id.to_i64()], false, d.s.pack, mut d.s.out)
+                hidden = id
+            } else {
+                back(mut d)
+                hidden = 0
+            },
+            _ => {},
+        }
+        d.say(.Woke)
+        let root = [GENERAL, 7, 8][r.below(3)]
+        look_there(mut d, room(root), if r.below(4) == 0 { END } else { number_of(all[r.below(all.len())]).to_i64() })
+        for _ in 0..8 {
+            let is_any = d.answer { q: tl.rpc.messages.GetReplies => answers(q, [m.clone() for m in all if in_room(m, q.msg_id.to_i64())]) }
+            if d.answer({ q: tl.rpc.messages.GetHistory => tl.messages.Messages.MessagesSlice(tl.d.messages.MessagesSlice { count: all.len().to_i32(), messages: cut_out(all, q.offset_id, q.add_offset, q.limit), topics: [], chats: [], users: [] }) }) { is_any = true }
+            if !is_any { break }
+        }
+        // A room hears of a gap when somebody looks at it the next time.
+        for root in [GENERAL, 7i64, 8] { if d.s.accounts[0].data.shared.get(room(root), .All) is .Some(g) && g.cuts == d.s.accounts[0].data.cuts_of(ADA) { for p in g.parts {
+            let real = [number_of(m).to_i64() for m in all if in_room(m, root) && number_of(m) != hidden && number_of(m).to_i64() >= p.range.from && number_of(m).to_i64() <= p.range.till]
+            assert p.ids == real
+        } } }
+    }
+    assert there_in(d, room(GENERAL), number_of(all[all.len() - 1]).to_i64()).len() + there_in(d, room(7)).len() + there_in(d, room(8)).len() > 0
+} }
+fn in_room(m: tl.Message, root: i64) -> bool { rooms_of(m).0 == root || rooms_of(m).1 == root }

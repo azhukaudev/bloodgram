@@ -1,0 +1,119 @@
+namespace folders
+
+fn news(id: i64) -> data.PeerId { data.PeerId.channel(id) }
+fn shared(links: bool = false) -> tl.DialogFilter {
+    let peers = [tl.InputPeer.InputPeerChannel(tl.d.InputPeerChannel { channel_id: c, access_hash: 1 }) for c in [102i64, 103, 104]]
+    peers.push(known_input(1))
+    .DialogFilterChatlist(tl.d.DialogFilterChatlist { flags: if links { tl.d.DialogFilterChatlist.HAS_MY_INVITES } else { 0 }, id: 5, title: tl.TextWithEntities { text: tl.Str.of("Trips"), entities: [] }, emoticon: .Some(tl.Str.of("")), pinned_peers: [], include_peers: peers })
+}
+/// The person is in the first two channels, and no longer in the third.
+fn with_shared(links: bool = false) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(12)
+    let gone = app.fake.group(104, "Old News", tl.d.Channel.BROADCAST | tl.d.Channel.LEFT)
+    d.s.accounts[0].data.add_people([], [app.fake.group(102, "City News", tl.d.Channel.BROADCAST), app.fake.group(103, "Hikers", tl.d.Channel.MEGAGROUP), gone])
+    hear(mut d, [work(), shared(links)])
+    d
+}
+fn asks(d: app.Drive) -> bool { d.s.folders.removal is .Some(r) && r.ticket == 0 }
+fn wonders(d: app.Drive) -> bool { d.asked<tl.rpc.chatlists.GetLeaveChatlistSuggestions>().is_some() }
+fn has(d: app.Drive, id: i32) -> bool { d.s.data(HOME).folder(id).is_some() }
+fn advise(mut d: app.Drive, ids: Vec<i64>) -> bool needs { parts.text.Shaper } {
+    d.answer { q: tl.rpc.chatlists.GetLeaveChatlistSuggestions =>
+        assert q.chatlist.filter_id == 5
+        [tl.Peer.PeerChannel(tl.d.PeerChannel { channel_id: id }) for id in ids]
+    }
+}
+
+test "a folder is removed after a question" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_shared()
+    defer d.close()
+    say(mut d, .Remove(2))
+    assert asks(d) && !wonders(d)
+    d.save(.Main, "remove-dark")
+    d.key(.Main, 27)
+    assert !asks(d) && has(d, 2)
+    say(mut d, .Remove(2))
+    d.key(.Main, 13)
+    // There is no way back, and the server hears it at once.
+    assert !asks(d) && !has(d, 2) && d.s.notes.all.is_empty()
+    assert d.asked<tl.rpc.messages.UpdateDialogFilter>() is .Some((_, q)) && q.id == 2 && q.filter.get().is_none()
+    // All chats are no folder that can go.
+    say(mut d, .Remove(0))
+    assert !asks(d)
+} }
+
+fn put(k: lng.Key, words: str) -> tl.LangPackString { .LangPackString(tl.d.LangPackString { key: tl.Str.of(k.name()), value: tl.Str.of(words) }) }
+
+test "answers that are too long for one row stand below each other, and nothing of them is cut" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_shared()
+    defer d.close()
+    say(mut d, .Remove(5))
+    assert advise(mut d, [103, 104, 999])
+    let buttons = ui.Id.root().child("window").child("choose").child("center").child("middle").child("panel").child("body").child("buttons")
+    let (.Some(no), .Some(yes)) = (d.rect(.Main, buttons.child("cancel")), d.rect(.Main, buttons.child("done"))) else { return assert false }
+    assert no.y == yes.y && no.right() <= yes.x
+    let p = lng.Pack.english()
+    p.switch_to(lng.Language { id: "de", plural_id: "de" })
+    assert p.apply_difference(.Current, tl.LangPackDifference { lang_code: tl.Str.of("de"), from_version: 0, version: 1, strings: [put(lng.cancel, "Abbrechen"), put(lng.filters_by_link_remove_button, "Ordner entfernen und alle Chats behalten")] })
+    d.s.pack = move p
+    d.say(.Choose(HOME, .Pressed(.Chat(news(103)))))
+    d.save(.Main, "leave-long")
+    let (.Some(above), .Some(below)) = (d.rect(.Main, buttons.child("cancel")), d.rect(.Main, buttons.child("done"))) else { return assert false }
+    assert above.bottom() < below.y && above.right() == below.right() && below.w > yes.w
+    assert d.faults(.Main) == []
+    assert d.press(.Main, buttons.child("done")) && !has(d, 5)
+} }
+
+test "a shared folder asks which of its chats go with it" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_shared()
+    defer d.close()
+    say(mut d, .Remove(5))
+    // Nothing is shown before the server has said what it would leave.
+    assert !asks(d) && advise(mut d, [103, 104, 999])
+    let button = ui.Id.root().child("window").child("choose").child("center").child("middle").child("panel").child("body").child("buttons").child("done")
+    d.save(.Main, "leave-dark")
+    d.say(.Choose(HOME, .Pressed(.Chat(news(102)))))
+    d.save(.Main, "leave-two-dark")
+    d.say(.Choose(HOME, .Pressed(.Chat(news(103)))))
+    d.say(.Choose(HOME, .Pressed(.Chat(news(102)))))
+    d.light()
+    d.save(.Main, "leave-none-light")
+    assert has(d, 5)
+    d.say(.Choose(HOME, .Pressed(.Chat(news(103)))))
+    let _ = d.press(.Main, button)
+    assert !has(d, 5) && note(d) == "Folder Trips removed"
+    d.save(.Main, "undo-light")
+    d.wait(5000)
+    assert d.asked<tl.rpc.chatlists.LeaveChatlist>() is .Some((_, q)) && q.peers.len() == 1 && q.peers[0] is .InputPeerChannel(c) && c.channel_id == 103
+} }
+
+test "a shared folder with links, with a refusal, and one that is given up" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_shared(true)
+    defer d.close()
+    say(mut d, .Remove(5))
+    // Once is enough.
+    say(mut d, .Remove(5))
+    assert !asks(d) && advise(mut d, []) && !wonders(d) && asks(d)
+    d.save(.Main, "remove-links-dark")
+    d.key(.Main, 13)
+    assert !asks(d) && has(d, 5)
+    d.key(.Main, 27)
+    assert has(d, 5) && d.s.notes.all.is_empty()
+    // The server says nothing about the chats: then they stay.
+    say(mut d, .Remove(5))
+    assert d.refuse<tl.rpc.chatlists.GetLeaveChatlistSuggestions>(400, "X") && asks(d)
+    d.key(.Main, 13)
+    assert !has(d, 5) && note(d) == "Folder Trips removed"
+    d.wait(5000)
+    assert d.asked<tl.rpc.messages.UpdateDialogFilter>().is_some()
+    // Another one takes the place of the one that is asked about.
+    hear(mut d, [work(), shared()])
+    say(mut d, .Remove(5))
+    say(mut d, .Remove(2))
+    assert asks(d) && !advise(mut d, [102])
+    // The folder goes on another device while the question is open.
+    hear(mut d, [shared()])
+    d.save(.Main, "remove-gone-dark")
+    say(mut d, .Sure)
+    assert !asks(d)
+} }

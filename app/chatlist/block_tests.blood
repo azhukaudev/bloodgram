@@ -1,0 +1,141 @@
+namespace chatlist
+
+const EVA: data.PeerId = data.PeerId { raw: 1 }
+const BOT: data.PeerId = data.PeerId { raw: 9 }
+fn page_offers(d: app.Drive, peer: data.PeerId) -> Vec<Deed> { page_deeds(store(d), peer) }
+/// The answer about somebody. `asks`: the server wants to know whether they send spam.
+fn learns(mut d: app.Drive, peer: data.PeerId, is_blocked: bool, asks: bool = false) -> bool needs { parts.text.Shaper } {
+    d.s.accounts[0].data.ask_full(peer, mut d.s.out)
+    d.answer { q: tl.rpc.users.GetFullUser =>
+        assert q.id is .InputUser(u) && u.user_id == peer.raw.to_i64()
+        let x = app.fake.full(peer.raw.to_i64(), if is_blocked { tl.UserFull.BLOCKED } else { 0 })
+        if asks { x.full_user.settings.flags |= tl.PeerSettings.REPORT_SPAM }
+        x
+    }
+}
+fn blocked(d: app.Drive, peer: data.PeerId) -> bool { store(d).is_blocked(peer) == .Some(true) }
+
+test "what the menu of a page offers" { provide { parts.text.Shaper.Fixed } {
+    let d = many()
+    assert page_offers(d, EVA) == [.Timer { now: 0 }, .AddContact, .Block] && page_offers(d, BOT) == [.Timer { now: 0 }, .Block]
+    assert page_offers(d, data.PeerId.chat(FAMILY)) == [.Timer { now: 0 }, .Manage, .AddPeople, .LeaveGroup]
+    assert page_offers(d, data.PeerId.channel(102)) == [.LeaveChannel] && page_offers(d, data.PeerId.channel(103)) == [.Timer { now: 0 }, .Manage, .AddPeople, .LeaveGroup]
+    assert learns(mut d, EVA, true) && page_offers(d, EVA) == [.Timer { now: 0 }, .AddContact, .Unblock]
+    // Nobody blocks these.
+    assert page_offers(d, data.VERIFY_CODES).is_empty() && !page_offers(d, data.PeerId { raw: 708513 }).contains(.Block)
+    d.s.accounts[0].data.add_people([.User(tl.d.User { flags: tl.d.User.DELETED, id: 2 })], [app.fake.group(102, "City News", tl.d.Channel.BROADCAST | tl.d.Channel.LEFT)])
+    assert page_offers(d, person(2)).is_empty() && page_offers(d, data.PeerId.channel(102)).is_empty()
+    d.s.accounts[0].data.me = person(3)
+    assert page_offers(d, person(3)).is_empty()
+    // A folder is only for what is in the list.
+    let e = with_tabs()
+    assert page_offers(e, EVA).contains(.Folders) && !page_offers(e, person(99)).contains(.Folders)
+} }
+
+test "a person is blocked after a question, a bot at once" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = many()
+    defer d.close()
+    act(mut d, EVA, .Block)
+    assert d.s.chatlist.blocking is .Some(q) && q.peer == EVA && !q.reports && d.asked<tl.rpc.contacts.Block>().is_none()
+    d.save(.Main, "block-ask-dark")
+    // Enter does not say yes.
+    d.key(.Main, 13)
+    assert d.s.chatlist.blocking is .None && d.asked<tl.rpc.contacts.Block>().is_none() && notes(d).is_empty()
+    act(mut d, EVA, .Block)
+    d.say(.Chatlist(at(), .Block))
+    assert d.s.chatlist.blocking is .None && notes(d) == ["Person 1 is now blocked"]
+    assert d.asked<tl.rpc.messages.ReportSpam>().is_none()
+    assert d.answer { q: tl.rpc.contacts.Block =>
+        assert q.id is .InputPeerUser(u) && u.user_id == 1 && !q.is_my_stories_from()
+        true
+    }
+    assert blocked(d, EVA)
+    act(mut d, BOT, .Block)
+    assert d.s.chatlist.blocking is .None && d.answer({ _q: tl.rpc.contacts.Block => true }) && blocked(d, BOT) && notes(d).len() == 1
+} }
+
+test "whoever sends spam can be reported, too" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = many()
+    defer d.close()
+    assert learns(mut d, EVA, false, true)
+    act(mut d, EVA, .Block)
+    assert d.s.chatlist.blocking is .Some(q) && q.reports
+    d.save(.Main, "block-report-dark")
+    d.light()
+    d.save(.Main, "block-report-light")
+    d.say(.Chatlist(at(), .Reports))
+    assert d.s.chatlist.blocking is .Some(q) && !q.reports
+    d.say(.Chatlist(at(), .Reports))
+    d.say(.Chatlist(at(), .Block))
+    let (blocks, reports) = (d.asked<tl.rpc.contacts.Block>(), d.asked<tl.rpc.messages.ReportSpam>())
+    assert blocks is .Some((first, _)) && reports is .Some((second, q)) && first < second && q.peer is .InputPeerUser(u) && u.user_id == 1
+    assert store(d).owes(d.s.out)
+} }
+
+test "a bot starts again when it may write, and a person hears nothing" { provide { parts.text.Shaper.Fixed } {
+    let d = many()
+    assert learns(mut d, BOT, true) && learns(mut d, EVA, true)
+    act(mut d, EVA, .Unblock)
+    assert d.answer({ _q: tl.rpc.contacts.Unblock => true }) && !blocked(d, EVA)
+    act(mut d, BOT, .Unblock)
+    assert d.asked<tl.rpc.messages.SendMessage>().is_none()
+    assert d.answer({ _q: tl.rpc.contacts.Unblock => true }) && !blocked(d, BOT)
+    assert d.asked<tl.rpc.messages.SendMessage>() is .Some((_, q)) && q.message.shown() == "/start" && q.peer is .InputPeerUser(u) && u.user_id == 9 && !q.is_clear_draft()
+} }
+
+test "a bot that stays blocked is not started, also not later from the settings" { provide { parts.text.Shaper.Fixed } {
+    let d = many()
+    assert learns(mut d, BOT, true)
+    act(mut d, BOT, .Unblock)
+    assert d.refuse<tl.rpc.contacts.Unblock>(400, "NO") && blocked(d, BOT)
+    d.s.out.at = at()
+    d.s.accounts[0].data.block(BOT, false, mut d.s.out)
+    assert d.answer({ _q: tl.rpc.contacts.Unblock => true }) && !blocked(d, BOT)
+    assert d.asked<tl.rpc.messages.SendMessage>().is_none()
+} }
+
+test "the folders of a chat in a window of its own have the keyboard there" { provide { parts.text.Shaper.Fixed } {
+    let d = with_tabs()
+    d.say(.Chatlist(at(), .Opened(EVA)))
+    let own = d.s.open[d.s.open.len() - 1].at
+    d.say(.Chatlist(own, .Asked { peer: EVA, x: 300.0, y: 40.0, from: .Page }))
+    let i = match d.s.chatlist.menu { .Some(m) => m.all.find_index({ x => x == Deed.Folders }) ?? 99, .None => 99 }
+    d.say(.Chatlist(own, .Picked(i)))
+    assert d.s.chatlist.menu is .Some(m) && m.all[0] is .Folder { .. }
+    assert d.s.out.effects.any({ e => match e { .Focus { win, id } => win == own.win() && id == app.menu_id(), _ => false } })
+} }
+
+test "a menu that is open hears that the person is blocked" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = many()
+    defer d.close()
+    let row: u64 = 7
+    for (peer, says) in [(EVA, "Unblock user"), (BOT, "Restart bot")] {
+        d.say(.Chatlist(at(), .Asked { peer, x: 100.0, y: 40.0 }))
+        assert d.s.chatlist.menu is .Some(m) && m.all[row] == .Block
+        for _ in 0..6 { d.key(.Main, ui.engine.HOST_KEY_DOWN) }
+        assert d.s.chatlist.menu is .Some(m) && m.state.highlighted is .Some(at_row) && at_row.to_u64() == row
+        assert d.answer { q: tl.rpc.users.GetFullUser =>
+            assert q.id is .InputUser(u) && u.user_id == peer.raw.to_i64()
+            app.fake.full(peer.raw.to_i64(), tl.UserFull.BLOCKED)
+        }
+        assert d.s.chatlist.menu is .Some(m) && m.state.highlighted is .Some(at_row) && at_row.to_u64() == row && m.all[row].today(store(d), peer).entry(store(d), d.s.pack, peer) is .Action { label, .. } && label == says
+        d.key(.Main, 13)
+        assert d.s.chatlist.menu is .None && d.s.chatlist.blocking is .None
+        assert d.answer({ _q: tl.rpc.contacts.Unblock => true }) && !blocked(d, peer)
+        // Now it is known, so nobody asks again.
+        d.say(.Chatlist(at(), .Asked { peer, x: 100.0, y: 40.0 }))
+        assert d.asked<tl.rpc.users.GetFullUser>().is_none()
+        d.say(.Chatlist(at(), .Away))
+    }
+} }
+
+test "a question that is open gets no box for spam" { provide { parts.text.Shaper.Fixed } {
+    let d = many()
+    act(mut d, EVA, .Block)
+    assert learns(mut d, EVA, false, true)
+    assert d.s.chatlist.blocking is .Some(q) && !q.offers && !q.reports
+    d.say(.Chatlist(at(), .Block))
+    assert d.asked<tl.rpc.contacts.Block>().is_some() && d.asked<tl.rpc.messages.ReportSpam>().is_none()
+    act(mut d, EVA, .Block)
+    assert d.s.chatlist.blocking is .Some(q) && q.offers && q.reports
+} }

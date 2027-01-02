@@ -1,0 +1,146 @@
+/// The chats on top of the list, and the mark of a chat that the person wants to come back to.
+/// Still to come: the folders, which have pins of their own.
+namespace data
+
+
+/// From the top. The archive has its own.
+pub fn Store.pins(d: Store, place: Place = .List) -> Vec<PeerId> {
+    // Also those that the list does not show: a deleted chat may come back.
+    let all = Vec.new<(u32, PeerId)>()
+    for c in d.chats.items { if c.pin != 0 && (c.place == .Archive) == (place == .Archive) { all.push((c.pin, c.id)) } }
+    // The archive itself is pinned, too, and takes a place.
+    if place != .Archive && d.archived.pin != 0 { all.push((d.archived.pin, ARCHIVE)) }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    [x.1 for x in all]
+}
+pub fn Store.pin_limit(d: Store, place: Place = .List) -> u64 { d.pin_limit_for(d.about(d.me).is_premium, place) }
+/// `dialogsPinnedDefault`, `dialogsPinnedPremium`, `dialogsFolderPinnedDefault`, `dialogsFolderPinnedPremium`
+pub fn Store.pin_limit_for(d: Store, is_premium: bool, place: Place = .List) -> u64 {
+    let n = if place == .Archive { if is_premium { d.config.int("dialogs_folder_pinned_limit_premium", 200) } else { d.config.int("dialogs_folder_pinned_limit_default", 100) } }
+        else if is_premium { d.config.int("dialogs_pinned_limit_premium", 10) } else { d.config.int("dialogs_pinned_limit_default", 5) }
+    std.num.max(n, 0).to_u64()
+}
+/// The list that has the pin of this chat.
+fn Store.home(d: Store, peer: PeerId) -> Place { if d.is_archived(peer) { .Archive } else { .List } }
+
+/// All pins of one list, from the top.
+fn Store.set_pins(mut d: Store, all: Vec<PeerId>, place: Place = .List) {
+    for p in d.pins(place) { if !all.contains(p) { d.set_pin(p, 0) } }
+    for i in 0..all.len() { d.set_pin(all[i], i.to_u32() + 1) }
+}
+fn Store.set_pin(mut d: Store, peer: PeerId, pin: u32) {
+    if peer == ARCHIVE {
+        d.archived.pin = pin
+        return
+    }
+    let i = d.ensure(peer)
+    if d.chats.items[i].pin == pin { return }
+    d.chats.items[i].pin = pin
+    d.sort_chat(i)
+}
+/// `PinnedList::setPinned`: a new one goes on top, and the last ones make room for it. Another device may have pinned more than
+/// this account may now, so only the higher limit counts here.
+fn Store.put_pin(mut d: Store, peer: PeerId, is_on: bool) {
+    let place = d.home(peer)
+    let all = d.pins(place)
+    let is_there = all.contains(peer)
+    all.retain({ p => p != peer })
+    if is_on {
+        if !is_there { while all.len() >= std.num.max(d.pin_limit_for(true, place), 1) { let _ = try all.pop() } }
+        let _ = try all.insert(0, peer)
+    }
+    d.set_pins(all, place)
+}
+
+/// `TogglePinnedThread`. False: there are as many as there may be.
+pub fn Store.pin(mut d: Store, peer: PeerId, is_on: bool, mut out: app.Out) -> bool {
+    let place = d.home(peer)
+    let all = d.pins(place)
+    if is_on && !all.contains(peer) && all.len() >= d.pin_limit(place) {
+        // `FindWastedPin`: a group that became another one may still hold a place.
+        let .Some(i) = all.find_index({ p => p.raw >> 48 == 1 && d.about(p).is_forbidden && d.about(p).moved_to.is_some() }) else { return false }
+        d.put_pin(all[i], false)
+        d.put_pin(peer, true)
+        d.save_pins(place, mut out)
+        return true
+    }
+    d.put_pin(peer, is_on)
+    let _ = out.ask(tl.rpc.messages.ToggleDialogPin { flags: if is_on { tl.rpc.messages.ToggleDialogPin.PINNED } else { 0 }, peer: d.dialog(peer) }) { f => .Data(.Entry(.Heard(f))) }
+    true
+}
+/// `ApiWrap::savePinnedOrder`
+fn Store.save_pins(d: Store, place: Place, mut out: app.Out) {
+    let order = [d.dialog(p) for p in d.pins(place)]
+    let _ = out.ask(tl.rpc.messages.ReorderPinnedDialogs { flags: tl.rpc.messages.ReorderPinnedDialogs.FORCE, folder_id: place.folder(), order: move order }) { f => .Data(.Entry(.Heard(f))) }
+}
+fn Store.dialog(d: Store, peer: PeerId) -> tl.InputDialogPeer {
+    if peer == ARCHIVE { .InputDialogPeerFolder(tl.d.InputDialogPeerFolder { folder_id: FOLDER }) } else { .InputDialogPeer(tl.d.InputDialogPeer { peer: d.input(peer) }) }
+}
+
+/// The chat or the archive that an update names, if it is here.
+fn Store.met_as(d: Store, p: tl.DialogPeer) -> Option<PeerId> {
+    match p {
+        .DialogPeer(p) => if d.chats.find(PeerId.of(p.peer)).is_some() { .Some(PeerId.of(p.peer)) } else { .None },
+        .DialogPeerFolder(f) => if f.folder_id == FOLDER && !d.archive.is_empty() { .Some(ARCHIVE) } else { .None },
+        _ => .None,
+    }
+}
+/// `updateDialogPinned`, `updatePinnedDialogs`: somebody did it on another device.
+fn Store.change_pins(mut d: Store, u: tl.Update, mut out: app.Out) {
+    match u {
+        .UpdateDialogPinned(x) => {
+            let place = list_of(x.folder_id ?? 0)
+            let .Some(peer) = d.met_as(x.peer) else { return d.ask_pins_of(place, mut out) }
+            if peer != ARCHIVE { d.settle_place(peer, place) }
+            d.put_pin(peer, x.flags & tl.d.UpdateDialogPinned.PINNED != 0)
+        },
+        .UpdatePinnedDialogs(x) => {
+            let place = list_of(x.folder_id ?? 0)
+            let .Some(order) = x.order else { return d.ask_pins_of(place, mut out) }
+            let all = Vec.new<PeerId>()
+            for o in order {
+                let .Some(peer) = d.met_as(o) else { return d.ask_pins_of(place, mut out) }
+                all.push(peer)
+            }
+            for p in all { if p != ARCHIVE { d.settle_place(p, place) } }
+            d.set_pins(all, place)
+        },
+        _ => {},
+    }
+}
+/// A chat is pinned in the list where it is. While we move it, the server speaks of where it was.
+fn Store.settle_place(mut d: Store, peer: PeerId, place: Place) {
+    if !d.archived.moves.any({ m => m.peers.contains(peer) }) { d.set_place(d.ensure(peer), place) }
+}
+
+// -- Read and unread
+
+/// `Thread::canToggleUnread`: a group with topics can only be read.
+pub fn Store.can_mark(d: Store, peer: PeerId, is_unread: bool) -> bool { (!d.has_parts(peer) || (is_unread && d.about(peer).is_forum)) && match d.chat(peer) { .Some(c) => !c.is_cleared, .None => true } }
+
+/// `Histories::changeDialogUnreadMark`
+pub fn Store.mark(mut d: Store, peer: PeerId, is_on: bool, mut out: app.Out) {
+    let i = d.ensure(peer)
+    d.chats.items[i].entry.is_marked = is_on
+    let _ = out.ask(tl.rpc.messages.MarkDialogUnread { flags: if is_on { tl.rpc.messages.MarkDialogUnread.UNREAD } else { 0 }, peer: d.dialog(peer) }) { f => .Data(.Entry(.Heard(f))) }
+}
+/// `readInboxTillNeedsRequest`: whoever reads a chat has come back to it.
+fn Store.unmark(mut d: Store, peer: PeerId, mut out: app.Out) {
+    if d.chat(peer) is .Some(c) { if c.entry.is_marked { d.mark(peer, false, mut out) } }
+}
+/// `MarkAsReadThread`
+pub fn Store.read_all(mut d: Store, peer: PeerId, mut out: app.Out) {
+    if d.about(peer).is_forum { return d.read_topics(peer, mut out) }
+    d.read_one(peer, mut out)
+    // `migrateSibling`: what was written before the group became another one.
+    for i in 0..d.chats.items.len() {
+        let id = d.chats.items[i].id
+        if d.about(id).moved_to == .Some(peer) || d.about(peer).moved_to == .Some(id) { d.read_one(id, mut out) }
+    }
+}
+fn Store.read_one(mut d: Store, peer: PeerId, mut out: app.Out) {
+    let .Some(i) = d.chats.find(peer) else { return }
+    d.read(peer, d.chats.items[i].newest(), mut out)
+    // `readInboxTill`: up to the last one nothing is left, whatever the server says later.
+    d.set_unread(i, 0)
+}

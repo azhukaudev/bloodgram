@@ -1,0 +1,188 @@
+/// The menu of an advert and its boxes: who pays for it, what adverts are, and what is wrong with it (`menu/menu_sponsored.cpp`).
+/// Still to come: the page of Premium. Until then a note says that Premium turns them off.
+namespace actions
+
+/// It stays open when the advert is over.
+struct AdvertBox { at: app.At, peer: data.PeerId, id: i64, key: Vec<u8>, what: AdvertPage }
+enum AdvertPage {
+    Payer(Vec<str>)
+    About
+    /// The questions so far, the last one on top. `asked`: the request for the next one, or 0.
+    Report { all: Vec<Reasons>, asked: u64 }
+}
+struct Reasons { title: str, all: Vec<tl.SponsoredMessageReportOption> }
+
+/// `kUrl`
+const ADVERTS: str = "https://promote.telegram.org"
+const RULES: str = "https://promote.telegram.org/guidelines"
+const SMALL_PRINT: f32 = 11.5
+
+/// `Menu::FillSponsored`
+fn advert_deeds(x: data.Advert) -> Vec<Deed> {
+    let all: Vec<Deed> = []
+    if !x.sponsor.is_empty() || !x.more.is_empty() { all.append_copy([Deed.Payer, .Line]) }
+    if x.can_report { all.append_copy([Deed.AboutAdverts, .ReportAdvert, .Line]) }
+    all.push(.HideAdvert)
+    all
+}
+
+fn State.open_advert_menu(mut s: State, d: data.Store, peer: data.PeerId, id: i64, x: f32, y: f32, mut out: app.Out) {
+    let .Some(ad) = d.advert(peer, id) else { return }
+    s.is_found = false
+    s.menu = .Some(Menu { at: out.at, ask: Ask { peer, id, x, y }, all: advert_deeds(ad) })
+    out.focus(out.at.win(), app.menu_id())
+}
+/// False: the row is about something else.
+fn State.act_on_advert(mut s: State, mut d: data.Store, pack: lng.Pack, peer: data.PeerId, id: i64, x: Deed, mut out: app.Out) -> bool {
+    match x {
+        .Payer | .AboutAdverts | .ReportAdvert | .HideAdvert => {},
+        _ => return false,
+    }
+    if x == .AboutAdverts {
+        s.about_adverts(out.at)
+        return true
+    }
+    let .Some(ad) = d.advert(peer, id) else { return true }
+    let b = AdvertBox { at: out.at, peer, id, key: ad.key.clone(), what: .About }
+    match x {
+        .Payer => {
+            let lines: Vec<str> = []
+            if !ad.sponsor.is_empty() { lines.push(lng.SponsoredInfoSubmenu { text: ad.sponsor.clone() }.now(pack)) }
+            if !ad.more.is_empty() { lines.push(ad.more.clone()) }
+            b.what = .Payer(move lines)
+            s.advert = .Some(move b)
+        },
+        .ReportAdvert => {
+            b.what = .Report { all: [], asked: 0 }
+            s.advert = .Some(move b)
+            s.report_advert([], mut out)
+        },
+        _ => if d.about(d.me).is_premium { d.hide_advert(peer, id) } else { out.note(only_premium(pack)) },
+    }
+    true
+}
+fn State.about_adverts(mut s: State, at: app.At) { s.advert = .Some(AdvertBox { at, peer: data.PeerId { raw: 0 }, id: 0, key: [], what: .About }) }
+
+/// `ShowReportSponsoredBox`: every answer can bring another question.
+fn State.report_advert(mut s: State, option: Vec<u8>, mut out: app.Out) {
+    let .Some(b) = move std.mem.replace(mut s.advert, .None) else { return }
+    let b = move b
+    if b.what is .Report { all, asked } {
+        if asked == 0 {
+            let ticket = out.ask(tl.rpc.messages.ReportSponsoredMessage { random_id: b.key.clone(), option: option.clone() }) { f => .Actions(.Reported(f, option.clone())) }
+            b.what = .Report { all: all.clone(), asked: ticket }
+        }
+    }
+    s.advert = .Some(move b)
+}
+fn State.reported_advert(mut s: State, mut d: data.Store, pack: lng.Pack, f: net.For<tl.channels.SponsoredMessageReportResult>, option: Vec<u8>, a: net.Answer, mut out: app.Out) {
+    // Whoever closed the box has heard enough, but the server has it.
+    let .Some(b) = move std.mem.replace(mut s.advert, .None) else { return }
+    let b = move b
+    let .Report { all, asked } = b.what.clone() else { return s.advert = .Some(move b) }
+    if asked != f.id { return s.advert = .Some(move b) }
+    match move try a.read(f) {
+        .Ok(.SponsoredMessageReportResultChooseOption(x)) => {
+            all.push(Reasons { title: x.title.shown().clone(), all: x.options.clone() })
+            b.what = .Report { all, asked: 0 }
+            s.advert = .Some(move b)
+            return
+        },
+        .Ok(.SponsoredMessageReportResultAdsHidden) => out.note(lng.report_sponsored_hidden.now(pack)),
+        .Ok(.SponsoredMessageReportResultReported) => {
+            d.hide_advert(b.peer, b.id)
+            // 49 is "1", "I don't like it": nobody reviews that.
+            if option != [49u8] { out.note(lng.ReportSponsoredReported { link: lng.report_sponsored_reported_link.now(pack).to_owned() }.now(pack)) }
+        },
+        .Err(e) => out.note(if e.what == "PREMIUM_ACCOUNT_REQUIRED" { only_premium(pack) } else { e.what.clone() }),
+    }
+    s.back(mut out)
+}
+/// There is no page of Premium yet, so this is all that a person hears.
+fn only_premium(pack: lng.Pack) -> str { lng.SponsoredRevenuedInfo3SearchDescription { link: "" }.now(pack).trim().clone() }
+fn without_adverts(d: data.Store, pack: lng.Pack) -> str {
+    let level = d.config.int("channel_restrict_sponsored_level_min", 20)
+    lng.SponsoredRevenuedInfo3Description { count: lng.Count.of(level), link: lng.settings_privacy_premium_link.now(pack).to_owned() }.now(pack).replace("**", "")
+}
+
+pub enum AdvertMsg { Choose(Vec<u8>), Back, Rules, Site, Copy }
+fn State.on_advert(mut s: State, m: AdvertMsg, pack: lng.Pack, mut out: app.Out) {
+    match m {
+        .Choose(option) => s.report_advert(option, mut out),
+        .Back => {
+            let .Some(b) = move std.mem.replace(mut s.advert, .None) else { return }
+            let b = move b
+            if b.what is .Report { all, .. } {
+                let left = all.clone()
+                if left.len() > 1 { let _ = left.try_pop() }
+                b.what = .Report { all: move left, asked: 0 }
+            }
+            s.advert = .Some(move b)
+        },
+        .Rules => out.open(links.Click { url: RULES }),
+        .Site => out.open(links.Click { url: ADVERTS }),
+        .Copy => if s.advert is .Some(b) { if b.what is .Payer(lines) {
+            out.effects.push(.Copy { at: out.at, what: mac.Copied { text: std.text.join(lines, "\n") } })
+            out.note(lng.text_copied.now(pack))
+        } },
+    }
+}
+
+fn AdvertBox.draw(b: AdvertBox, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let (kit, t) = (a.look.kit(), a.look.colors())
+    let title = match b.what {
+        .Payer(_) => lng.sponsored_info_menu.now(a.pack).to_owned(),
+        .About => lng.sponsored_menu_revenued_about.now(a.pack).to_owned(),
+        .Report { all, .. } => if all.is_empty() { lng.sponsored_menu_revenued_report.now(a.pack).to_owned() } else { all[all.len() - 1].title.clone() },
+    }
+    ui.kit.dialog(mut v, "advert", true, title, kit, .Actions(at, .Away)) { mut v =>
+        let plain = v.style(ui.Style { color: .Some(t.text) })
+        match b.what {
+            .Payer(lines) => {
+                for i in 0..lines.len() { v.text("line$i", lines[i], plain) }
+                v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+                    ui.kit.button(mut v, "copy", lng.context_copy_text.now(a.pack).to_owned(), ui.kit.ButtonStyle {}, kit, .Actions(at, .OnAdvert(.Copy)))
+                    ui.kit.button(mut v, "ok", lng.box_ok.now(a.pack).to_owned(), ui.kit.ButtonStyle { kind: .Primary }, kit, .Actions(at, .Away))
+                }
+            },
+            .About => {
+                let about = v.style(ui.Style { color: .Some(t.muted) })
+                let strong = v.style(ui.Style { color: .Some(t.text), font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD } })
+                let all = [
+                    ("lock", lng.sponsored_revenued_info1_title, lng.sponsored_revenued_info1_description.now(a.pack).to_owned()),
+                    ("person.2", lng.sponsored_revenued_info2_title, lng.sponsored_revenued_info2_description.now(a.pack).to_owned()),
+                    ("nosign", lng.sponsored_revenued_info3_title, without_adverts(a.data(at), a.pack)),
+                    ("megaphone", lng.sponsored_revenued_footer_title, lng.SponsoredRevenuedFooterDescription { link: "" }.now(a.pack).replace("**", "").trim().clone()),
+                ]
+                for i in 0..all.len() { v.row("part$i", ui.Box { gap: 12.0 }) { mut v =>
+                    v.icon("sign", all[i].0, ui.Size { w: 20.0, h: 20.0 }, ui.IconSpec { weight: 1, pt_size: 15.0, tint: .Color { color: a.look.tint(.Link) } })
+                    v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.text("title", all[i].1.now(a.pack), strong)
+                        v.text("text", all[i].2, about)
+                    }
+                } }
+                v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+                    ui.kit.button(mut v, "site", lng.sponsored_ads_launch_button.now(a.pack).to_owned(), ui.kit.ButtonStyle {}, kit, .Actions(at, .OnAdvert(.Site)))
+                    ui.kit.button(mut v, "ok", lng.box_ok.now(a.pack).to_owned(), ui.kit.ButtonStyle { kind: .Primary }, kit, .Actions(at, .Away))
+                }
+            },
+            .Report { all, asked } => {
+                if all.is_empty() { v.text("wait", lng.contacts_loading.now(a.pack), v.style(ui.Style { color: .Some(t.muted) })) } else {
+                    let last = all[all.len() - 1]
+                    v.col("options", ui.Box { gap: 6.0 }) { mut v => for i in 0..last.all.len() {
+                        ui.kit.button(mut v, "option$i", last.all[i].text.shown().clone(), ui.kit.ButtonStyle {}, kit, .Actions(at, .OnAdvert(.Choose(last.all[i].option.clone()))))
+                    } }
+                    if all.len() == 1 { v.row("rules", ui.Box {}) { mut v =>
+                        v.on_click(.Actions(at, .OnAdvert(.Rules)))
+                        v.text("text", lng.ReportSponsoredReportedLearn { link: lng.report_sponsored_reported_link.now(a.pack).to_owned() }.now(a.pack), v.style(ui.Style { color: .Some(a.look.tint(.Link)), font: ui.Font { size_pt: SMALL_PRINT } }))
+                    } }
+                }
+                v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+                    if all.len() > 1 && asked == 0 { ui.kit.button(mut v, "back", lng.create_group_back.now(a.pack).to_owned(), ui.kit.ButtonStyle {}, kit, .Actions(at, .OnAdvert(.Back))) }
+                    ui.kit.button(mut v, "close", lng.close.now(a.pack).to_owned(), ui.kit.ButtonStyle {}, kit, .Actions(at, .Away))
+                }
+            },
+        }
+        if !(b.what is .Report { .. }) { v.key(.Enter, ui.Mods {}, .Actions(at, .Away)) }
+    }
+}

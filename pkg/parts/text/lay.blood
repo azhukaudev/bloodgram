@@ -1,0 +1,401 @@
+/// Lines for a width, and what is where in them.
+namespace parts.text
+
+/// A part of a run on one line. `x` is its left edge.
+@derive(Copy)
+pub struct Piece { pub from: u32, pub to: u32, pub x: f32, pub w: f32, pub run: u32 }
+
+/// Letters `from..to`, the pieces `first..end`, and where they stand. `w` leaves out the spaces at the end.
+@derive(Copy)
+pub struct Line {
+    pub from: u32
+    pub to: u32
+    pub first: u32
+    pub end: u32
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    /// The line the letters stand on, from `y`.
+    pub base: f32
+    pub rtl: bool
+}
+
+/// The box behind a quote or a block of code.
+@derive(Copy)
+pub struct Panel { pub mark: u32, pub code: bool, pub y: f32, pub h: f32, pub can_fold: bool = false, pub folded: bool = false }
+
+/// Nothing is under a point and the caret is at the start until `fit` has run.
+@derive(std.Default)
+pub struct Laid {
+    pub shaped: Shaped = Shaped {}
+    pub lines: Vec<Line> = []
+    pub pieces: Vec<Piece> = []
+    pub panels: Vec<Panel> = []
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    /// The place for time and ticks: beside the last line, or below it.
+    pub tail_x: f32 = 0.0
+    pub tail_y: f32 = 0.0
+    /// It is being written: every long quote has the arrow, which says whether the reader gets it folded.
+    pub editing: bool = false
+    /// How wide the "…" at the end of the last line is, after `cut`.
+    dots: f32 = 0.0
+}
+
+const LINE_GAP: f32 = 2.0
+const PANEL_X: f32 = 10.0
+const PANEL_Y: f32 = 4.0
+const PANEL_GAP: f32 = 3.0
+/// The language above a block of code.
+const CODE_HEAD: f32 = 18.0
+const FOLDED_LINES: u64 = 3
+/// The arrow of a quote that folds.
+const FOLD_W: f32 = 12.0
+
+pub fn lay(host: u64, t: Rich, size: f32, width: f32, tail: ui.Size = ui.Size { w: 0.0, h: 0.0 }, open: [u32] = [], has_tones: bool = false) -> Laid needs { Shaper } {
+    let l = Laid { shaped: shape(host, t, size, std.f32.round(size * 1.4), has_tones) }
+    l.fit(t, width, tail, open)
+    l
+}
+
+/// Breaks lines for `width`, without asking for the letters again. `tail` is the room to leave for the time. `open` has
+/// the marks of the folded quotes that a person has opened.
+pub fn Laid.fit(mut l: Laid, t: Rich, width: f32, tail: ui.Size = ui.Size { w: 0.0, h: 0.0 }, open: [u32] = []) {
+    l.lines.clear()
+    l.pieces.clear()
+    l.panels.clear()
+    l.dots = 0.0
+    let h = std.f32.ceil(l.shaped.ascent + l.shaped.descent + LINE_GAP)
+    let y: f32 = 0.0
+    let widest: f32 = 0.0
+    let run: u64 = 0
+    let block: Block = .Plain
+    let count: u64 = 0
+    for p in 0..l.shaped.paras.len() {
+        let para = l.shaped.paras[p]
+        if para.block != block {
+            y = l.end_panel(y, block)
+            if para.block != .Plain { y = l.start_panel(if p == 0 { y } else { y + PANEL_GAP }, para.block) }
+            block = para.block
+            count = 0
+        }
+        let folded = block is .Quote { mark } && t.marks[mark.to_u64()].kind is .Quote { folded: true }
+        let folds = folded || (l.editing && block is .Quote { .. })
+        let shut = folded && block is .Quote { mark } && !std.slice.any(open, { x => x == mark })
+        let inset: f32 = if block is .Plain { 0.0 } else { PANEL_X }
+        let room = width - inset * 2.0 - (if folds { FOLD_W } else { 0.0 })
+        let from = para.from
+        loop {
+            count += 1
+            if folds && count > FOLDED_LINES {
+                let k = l.panels.len() - 1
+                l.panels[k].can_fold = true
+                l.panels[k].folded = if l.editing { folded } else { shut }
+                if shut { break }
+            }
+            let (to, w) = l.shaped.line(from, para.to, room)
+            let line = Line { from, to, first: l.pieces.len().to_u32(), end: 0, x: inset, y, w, h, base: l.shaped.ascent, rtl: para.rtl }
+            l.place(mut run, line, para.mixed)
+            widest = std.num.max(widest, w + width - room)
+            y += h
+            from = to
+            if from >= para.to { break }
+        }
+    }
+    y = l.end_panel(y, block)
+    l.finish(width, std.num.max(0.0, y), widest, tail, block is .Plain)
+}
+
+/// Keeps the whole lines that end within `most`, but one at least, and ends the last of them with "…" if there are more.
+/// `width` is that of `fit`, which brings the others back. The marks stay those of the whole text. Not for one with a tail.
+pub fn Laid.cut(mut l: Laid, host: u64, width: f32, most: f32) needs { Shaper } {
+    let n: u64 = 0
+    while n < l.lines.len() && l.foot(l.lines[n]) <= most { n += 1 }
+    if n == l.lines.len() { return }
+    n = std.num.max(n, 1)
+    let old: Line = l.lines[n - 1]
+    let end = old.y + old.h
+    let foot = l.foot(old)
+    let at: u64 = 0
+    while at + 1 < l.shaped.paras.len() && l.shaped.paras[at + 1].from <= old.from { at += 1 }
+    let para = l.shaped.paras[at]
+    let inset: f32 = if para.block is .Plain { 0.0 } else { PANEL_X }
+    let beside = inset * 2.0 + if l.panels.any({ p => p.can_fold && p.holds(old) }) { FOLD_W } else { 0.0 }
+    let dots = lay(host, plain("…"), l.shaped.size, 1000.0).w
+    // The line goes on behind its last word, as far as there is room, and no space stands before the "…".
+    let (to, w, full) = (old.from, 0.0f32, 0.0f32)
+    for e in old.from..para.to {
+        full += l.shaped.wide[e.to_u64()]
+        if l.shaped.known[e.to_u64()] & SPACE != 0 { continue }
+        if full + dots > width - beside && to > old.from { break }
+        to = e + 1
+        w = full
+    }
+    l.lines.truncate(n - 1)
+    l.pieces.truncate(old.first.to_u64())
+    let run: u64 = 0
+    l.place(mut run, Line { to, end: 0, x: inset, w: w + dots, ..old }, para.mixed)
+    if old.rtl { l.shift(n - 1, l.w - inset * 2.0 - w - dots) }
+    l.widen(std.f32.ceil(std.num.min(w + dots + beside, width)))
+    l.panels.retain({ p => p.y < end })
+    for p in mut l.panels { if p.y + p.h > foot { p.h = foot - p.y } }
+    l.h = foot
+    l.dots = dots
+}
+/// Where the text ends if this is its last line.
+fn Laid.foot(l: Laid, line: Line) -> f32 { line.y + line.h + if l.panels.any({ p => p.holds(line) }) { PANEL_Y } else { 0.0 } }
+priv fn Panel.holds(p: Panel, line: Line) -> bool { line.y >= p.y && line.y < p.y + p.h }
+
+/// The end of the line that begins at `from`, and its width without the spaces at its end.
+priv fn Shaped.line(s: Shaped, from: u32, to: u32, room: f32) -> (u32, f32) {
+    let w: f32 = 0.0
+    let full: f32 = 0.0
+    let best = from
+    let best_w: f32 = 0.0
+    for e in from..to {
+        let known = s.known[e.to_u64()]
+        if known & CAN_BREAK != 0 && e > from { best = e; best_w = w }
+        full += s.wide[e.to_u64()]
+        if known & SPACE != 0 { continue }
+        // A word wider than the line is cut anywhere, but a line has one letter at least.
+        if full > room && e > from { return if best > from { (best, best_w) } else { (e, w) } }
+        w = full
+    }
+    (to, w)
+}
+
+priv fn Laid.start_panel(mut l: Laid, y: f32, block: Block) -> f32 {
+    let (mark, code) = match block { .Quote { mark } => (mark, false), .Pre { mark } => (mark, true), .Plain => return y }
+    l.panels.push(Panel { mark, code, y, h: 0.0 })
+    y + PANEL_Y + (if code { CODE_HEAD } else { 0.0 })
+}
+
+priv fn Laid.end_panel(mut l: Laid, y: f32, block: Block) -> f32 {
+    if block is .Plain { return y }
+    let k = l.panels.len() - 1
+    l.panels[k].h = y + PANEL_Y - l.panels[k].y
+    y + PANEL_Y + PANEL_GAP
+}
+
+/// Cuts the runs into the pieces of a line, in the order they are seen.
+priv fn Laid.place(mut l: Laid, mut run: u64, line: Line, mixed: bool) {
+    let n = l.shaped.runs.len()
+    while run > 0 && l.shaped.runs[run - 1].to > line.from { run -= 1 }
+    while run < n && l.shaped.runs[run].to <= line.from { run += 1 }
+    let first = l.pieces.len()
+    let all: f32 = 0.0
+    for r in run..n {
+        let x = l.shaped.runs[r]
+        if x.from >= line.to { break }
+        let from = std.num.max(x.from, line.from)
+        let to = std.num.min(x.to, line.to)
+        let w = l.shaped.width(from, to)
+        all += w
+        l.pieces.push(Piece { from, to, x: 0.0, w, run: r.to_u32() })
+    }
+    if mixed {
+        let order: Vec<ui.tokens.BidiRun> = []
+        for k in first..l.pieces.len() {
+            order.push(ui.tokens.BidiRun { start: k, len: 1, level: l.shaped.known[l.pieces[k].from.to_u64()] >> LEVEL })
+        }
+        ui.tokens.bidi_reorder_runs_in_place(mut order)
+        let old = l.pieces.slice(first, l.pieces.len())
+        for k in 0..order.len() { l.pieces[first + k] = old[order[k].start - first] }
+    }
+    // Spaces at the end hang over the edge, which is the left one in right-to-left text.
+    let x = if line.rtl { line.x + line.w - all } else { line.x }
+    for k in first..l.pieces.len() {
+        l.pieces[k].x = x
+        x += l.pieces[k].w
+    }
+    l.lines.push(Line { end: l.pieces.len().to_u32(), ..line })
+}
+
+/// How many letters from the start have room.
+fn Shaped.fits(s: Shaped, room: f32) -> u32 {
+    let w: f32 = 0.0
+    for c in 0..s.wide.len() {
+        w += s.wide[c]
+        if w > room { return c.to_u32() }
+    }
+    s.wide.len().to_u32()
+}
+
+fn Shaped.width(s: Shaped, from: u32, to: u32) -> f32 {
+    let w: f32 = 0.0
+    for c in from.to_u64()..to.to_u64() { w += s.wide[c] }
+    w
+}
+
+/// Finds the place for the time, the size of all, and moves right-to-left lines to the right.
+priv fn Laid.finish(mut l: Laid, width: f32, y: f32, widest: f32, tail: ui.Size, plain_end: bool) {
+    let last: Line = l.lines[l.lines.len() - 1]
+    let beside = plain_end && !last.rtl && last.w + tail.w <= width
+    let w = std.num.max(widest, if beside { last.w + tail.w } else { tail.w })
+    l.w = std.f32.ceil(std.num.min(w, width))
+    l.h = if beside { y } else { y + tail.h }
+    l.tail_x = l.w - tail.w
+    l.tail_y = l.h - tail.h
+    for k in 0..l.lines.len() {
+        let line = l.lines[k]
+        if line.rtl { l.shift(k, l.w - line.x * 2.0 - line.w) }
+    }
+}
+priv fn Laid.shift(mut l: Laid, k: u64, dx: f32) {
+    l.lines[k].x += dx
+    for q in l.lines[k].first.to_u64()..l.lines[k].end.to_u64() { l.pieces[q].x += dx }
+}
+
+/// The place turned out wider than the text: right-to-left lines stand at its end, and quotes and code fill it.
+pub fn Laid.widen(mut l: Laid, w: f32) {
+    let dx = w - l.w
+    if dx <= 0.0 { return }
+    for k in 0..l.lines.len() { if l.lines[k].rtl { l.shift(k, dx) } }
+    l.w = w
+    l.tail_x += dx
+}
+
+pub fn Laid.run_of(l: Laid, p: Piece) -> Run { l.shaped.runs[p.run.to_u64()] }
+
+/// The pieces of a line, from left to right.
+pub fn Laid.on(l: Laid, line: Line) -> [Piece] from { l } { l.pieces.view_of()[line.first.to_u64()..line.end.to_u64()] }
+
+/// The left edge of a letter in a piece, or its right edge in right-to-left text.
+pub fn Laid.edge(l: Laid, p: Piece, letter: u32) -> f32 {
+    let w = l.shaped.width(p.from, letter)
+    if l.run_of(p).is(Run.RTL) { p.x + p.w - w } else { p.x + w }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Hit {
+    /// The byte the caret goes to.
+    pub at: u64
+    /// The byte of the letter under the pointer.
+    pub on: u64
+    /// Its run, when the pointer is on a letter and not beside the text.
+    pub run: Option<u32> = .None
+}
+
+pub fn Laid.hit(l: Laid, x: f32, y: f32) -> Hit {
+    if l.lines.is_empty() { return Hit { at: 0, on: 0 } }
+    let k: u64 = 0
+    while k + 1 < l.lines.len() && y >= l.lines[k + 1].y { k += 1 }
+    let line = l.lines[k]
+    let inside = y >= line.y && y < line.y + line.h
+    for p in l.on(line) {
+        if x < p.x { break }
+        if x >= p.x + p.w { continue }
+        let rest = if l.run_of(p).is(Run.RTL) { p.x + p.w - x } else { x - p.x }
+        let c = p.from
+        while c + 1 < p.to && l.shaped.wide[c.to_u64()] <= rest { rest -= l.shaped.wide[c.to_u64()]; c += 1 }
+        let half = rest > l.shaped.wide[c.to_u64()] / 2.0
+        return Hit { at: l.shaped.byte(if half { c + 1 } else { c }), on: l.shaped.byte(c), run: if inside { .Some(p.run) } else { .None } }
+    }
+    let left = line.first == line.end || x < l.pieces[line.first.to_u64()].x
+    let at = l.shaped.byte(if left == line.rtl { line.to } else { line.from })
+    Hit { at, on: at }
+}
+
+/// Where the first line of a mark that takes a click stands.
+pub fn Laid.place_of(l: Laid, mark: u32) -> Option<ui.Rect> {
+    for line in l.lines { for p in l.on(line) { if l.run_of(p).mark == .Some(mark) { return .Some(ui.Rect.new(p.x, line.y, p.w, line.h)) } } }
+    .None
+}
+
+/// The run at a hit, when it has all of `flag`: a link, code, hidden text.
+pub fn Laid.at(l: Laid, h: Hit, flag: u16) -> Option<Run> {
+    let r = l.shaped.runs[(h.run ?? return .None).to_u64()]
+    if r.is(flag) { .Some(r) } else { .None }
+}
+
+/// The block of code whose head is at a place.
+pub fn Laid.head(l: Laid, y: f32) -> Option<u32> {
+    for p in l.panels { if p.code && y >= p.y && y < p.y + PANEL_Y + CODE_HEAD { return .Some(p.mark) } }
+    .None
+}
+
+/// The panel whose arrow, or whose folded text, is at a place.
+pub fn Laid.fold(l: Laid, x: f32, y: f32) -> Option<u32> {
+    for p in l.panels {
+        if !p.can_fold || y < p.y || y >= p.y + p.h { continue }
+        if p.folded || x > l.w - PANEL_X - FOLD_W && y > p.y + p.h - 20.0 { return .Some(p.mark) }
+    }
+    .None
+}
+
+/// The panel whose arrow is at a place.
+pub fn Laid.arrow(l: Laid, x: f32, y: f32) -> Option<u32> {
+    for p in l.panels {
+        if p.can_fold && x > l.w - PANEL_X - FOLD_W && x <= l.w && y > p.y + p.h - 20.0 && y < p.y + p.h { return .Some(p.mark) }
+    }
+    .None
+}
+
+/// The line of the caret at a byte, and its box.
+pub fn Laid.caret(l: Laid, at: u64) -> (u64, ui.Rect) {
+    if l.lines.is_empty() { return (0, ui.Rect.new(0.0, 0.0, 1.5, 0.0)) }
+    let c = l.shaped.letter(at)
+    let k: u64 = 0
+    while k + 1 < l.lines.len() && l.lines[k + 1].from <= c { k += 1 }
+    let line = l.lines[k]
+    let x = if line.rtl { line.x + line.w } else { line.x }
+    for p in l.on(line) {
+        if c >= p.from && c < p.to { x = l.edge(p, c); break }
+        if c == p.to { x = l.edge(p, c) }
+    }
+    (k, ui.Rect.new(x, line.y, 1.5, line.h))
+}
+
+/// Every line in the middle of the widest one. For words without quotes and code.
+pub fn Laid.center(mut l: Laid) {
+    for k in 0..l.lines.len() {
+        let line = l.lines[k]
+        let dx = (l.w - line.w) / 2.0 - line.x
+        l.lines[k].x = line.x + dx
+        for i in line.first.to_u64()..line.end.to_u64() { l.pieces[i].x += dx }
+    }
+}
+
+/// A custom emoji and its place, for the one who has its picture. `in_link`: one that takes the colour of the text takes that of links.
+@derive(Copy)
+pub struct Spot { pub id: i64, pub at: ui.Rect, pub hidden: bool, pub in_link: bool }
+
+pub fn Laid.emoji(l: Laid, t: Rich) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    for line in l.lines {
+        for p in l.on(line) {
+            let r = l.run_of(p)
+            if !r.is(Run.EMOJI) { continue }
+            for c in p.from..p.to {
+                let byte = l.shaped.byte(c)
+                let w = l.shaped.wide[c.to_u64()]
+                let x = l.edge(p, c) - (if r.is(Run.RTL) { w } else { 0.0 })
+                for m in t.marks {
+                    if m.from == byte && m.kind is .Emoji { id } {
+                        out.push(Spot { id, at: ui.Rect.new(x, line.y + (line.h - w) / 2.0, w, w), hidden: r.is(Run.SPOILER), in_link: r.is(Run.LINK) })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What a click takes: nothing, the word, or the paragraph around it.
+@derive(Copy, Eq)
+pub enum Unit { Letter, Word, Paragraph }
+
+pub fn Unit.of_clicks(clicks: u32) -> Unit { match clicks { 0 | 1 => .Letter, 2 => .Word, _ => .Paragraph } }
+
+pub fn around(text: str, at: u64, unit: Unit) -> (u64, u64) {
+    match unit {
+        .Letter => (at, at)
+        .Word => ui.edit_run(text, 0, text.len(), at)
+        .Paragraph => {
+            let from = at
+            while from > 0 && text.byte(from - 1) != '\n' { from -= 1 }
+            (from, text.find_from("\n", at) ?? text.len())
+        }
+    }
+}

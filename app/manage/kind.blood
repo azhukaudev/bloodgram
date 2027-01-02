@@ -1,0 +1,474 @@
+/// Who can find a channel or a group: everybody by its name, or only who has the link. `SetupChannelBox` for a new channel,
+/// `EditPeerTypeBox` and `saveUsername` of `edit_peer_info_box.cpp` for one that exists. With too many public ones one of them can give
+/// up its name: `PublicLinksLimitBox`.
+/// To open it for a chat: `.Kind(at, .Open(peer))`. It opens only if `Store.can_set_name` allows it.
+/// Still to come: who may join and write, copying, and the order of names that were bought.
+namespace manage
+
+pub struct KindState { kind: Option<Kind> = .None }
+struct Kind {
+    at: app.At
+    peer: data.PeerId
+    is_new: bool = false
+    /// `editableUsername`, when the box was opened.
+    was: str = ""
+    is_public: bool = true
+    /// `UsernameState::NotAvailable`
+    is_closed: bool = false
+    /// The question before a public chat becomes private.
+    asks: bool = false
+    /// The group has to become a supergroup first. Then its name is saved.
+    moves: bool = false
+    /// Its link was asked for: `_creatingInviteLink`.
+    has_asked: bool = false
+    name: ui.TextField = ui.TextField {}
+    said: Said = .Nothing
+    /// `_tooMuchUsernames`
+    is_full: bool = false
+    /// Those of one's own that have a name, while they are shown.
+    own: Option<OwnNames> = .None
+    check: u64 = 0
+    saving: u64 = 0
+}
+struct OwnNames { ticket: u64, all: Vec<data.PeerId> = [], giving: Option<data.PeerId> = .None, is_sent: bool = false }
+/// Below the name.
+@derive(Copy, Eq) enum Said { Nothing, Free, Taken, Invalid, Short, Symbols }
+
+pub enum KindMsg {
+    /// This channel was made just now. Then people come next.
+    New(data.PeerId)
+    /// One that exists.
+    Open(data.PeerId)
+    Public(bool)
+    Name(ui.FieldChange)
+    /// The person has not typed for a moment.
+    Check
+    /// The invite link: to the clipboard, or a new one if there is none.
+    Link
+    Save
+    /// Whether it becomes private after all.
+    Sure(bool)
+    /// `migrateFail`, with what the server says.
+    NotMoved(str)
+    /// "Skip"
+    Closed
+    /// This one of one's own gives up its name. First a question.
+    Give(data.PeerId)
+    Given(bool)
+    /// None of them.
+    Kept
+}
+
+pub enum KindThen {
+    /// Whether there may be one more public name at all.
+    First(net.For<bool>)
+    Checked(net.For<bool>)
+    Named(net.For<bool>, str)
+    /// `channels.deactivateAllUsernames`, before the own name goes.
+    Hidden(net.For<bool>)
+    Own(net.For<tl.messages.Chats>)
+    Gave(net.For<bool>, data.PeerId)
+    Freed(net.For<bool>, data.PeerId)
+}
+
+/// `kMinUsernameLength`, `kMaxUsernameLength`
+const SHORTEST_NAME: u64 = 5
+const LONGEST_NAME: u64 = 32
+/// `kUsernameCheckTimeout`
+const NAME_TYPED: u64 = 200
+const NAME_SIDE: f32 = 36.0
+
+fn kind_panel() -> ui.Id { ui.Id.root().child("window").child("kind").child("center").child("middle").child("panel") }
+fn link_id() -> ui.Id { kind_panel().child("link").child("field") }
+
+fn KindState.begin(mut s: KindState, peer: data.PeerId, mut d: data.Store, mut out: app.Out) {
+    if d.link(peer).is_empty() { d.want_full(peer, mut out) }
+    // The server says with any name whether another public one is allowed.
+    let check = out.ask(tl.rpc.channels.CheckUsername { channel: d.input_channel(peer), username: tl.Str.of("preston") }) { f => .Kind(.First(f)) }
+    s.kind = .Some(Kind { at: out.at, peer, is_new: true, check })
+    out.focus(out.at.win(), link_id())
+}
+fn KindState.open(mut s: KindState, peer: data.PeerId, mut d: data.Store, mut out: app.Out) {
+    if out.is_frozen(d) || !d.can_set_name(peer) { return }
+    // `updateFull`
+    d.want_full(peer, mut out)
+    let (was, is_public) = (d.own_name(peer), d.has_username(peer))
+    let name = ui.TextField {}
+    name.set(was)
+    // Only a private one has to know whether there may be one more.
+    let check: u64 = if is_public { 0 } else { out.ask(tl.rpc.channels.CheckUsername { channel: named_channel(peer, d), username: tl.Str.of(".bad.") }) { f => .Kind(.First(f)) } }
+    s.kind = .Some(Kind { at: out.at, peer, was: move was, is_public, name: move name, check })
+    if is_public { out.focus(out.at.win(), link_id()) }
+}
+/// A basic group has no name, but the server says whether one would be free.
+fn named_channel(peer: data.PeerId, d: data.Store) -> tl.InputChannel { if peer.is_channel() { d.input_channel(peer) } else { .InputChannelEmpty } }
+pub fn on_kind(mut s: KindState, move m: KindMsg, mut d: data.Store, p: lng.Pack, mut out: app.Out) {
+    if m is .New(peer) { return s.begin(peer, mut d, mut out) }
+    if m is .Open(peer) { return s.open(peer, mut d, mut out) }
+    if m is .NotMoved(why) {
+        // The answer knows its account, but not the window.
+        out.at = match s.kind { .Some(x) if x.at.account == out.at.account => x.at, _ => app.At { account: out.at.account } }
+        if why != "CHANNELS_TOO_MUCH" { return out.note(lng.attach_failed.now(p)) }
+        // That box would be behind this one.
+        if s.kind is .Some(x) && x.at == out.at && !x.peer.is_channel() { s.kind = .None }
+        return out.effects.push(.Say(.Chatlist(out.at, .TooMany)))
+    }
+    let .Some(x) = move std.mem.replace(mut s.kind, .None) else { return }
+    if x.at != out.at {
+        s.kind = .Some(move x)
+        return
+    }
+    match move m {
+        .New(_) | .Open(_) | .NotMoved(_) => {},
+        .Public(on) => if on && x.is_closed {} else if on && x.is_full { x.show_own(mut out) } else {
+            x.is_public = on
+            if on { out.focus(out.at.win(), link_id()) }
+        },
+        .Name(k) => x.typed(k, mut out),
+        .Check => x.ask(d, mut out),
+        .Link => {
+            let link = d.link(x.peer)
+            if !link.is_empty() {
+                out.effects.push(.Copy { at: out.at, what: mac.Copied { text: link } })
+                out.note(lng.create_channel_link_copied.now(p))
+            } else if d.is_full(x.peer) { d.make_link(x.peer, false, mut out) } else { d.want_full(x.peer, mut out) }
+        },
+        .Save => if x.saving == 0 && !x.moves {
+            let name = x.name.value.trim().clone()
+            // Nothing is another now.
+            if if x.is_public { !name.is_empty() && name == x.was } else { x.is_new || !d.has_username(x.peer) } { return x.end(mut out) }
+            if !x.is_public { x.asks = true } else if name.is_empty() || (!x.is_new && x.said is .Taken | .Invalid | .Short | .Symbols) { out.focus(out.at.win(), link_id()) } else if x.peer.is_channel() { x.save(d, mut out) } else {
+                x.moves = true
+                d.migrate(x.peer, mut out)
+            }
+        },
+        .Sure(sure) => if x.asks {
+            x.asks = false
+            // `saveUsernamesOrder`, then `saveUsername`
+            if sure && x.saving == 0 { x.saving = out.ask(tl.rpc.channels.DeactivateAllUsernames { channel: d.input_channel(x.peer) }) { f => .Kind(.Hidden(f)) } }
+        },
+        .Closed => return x.end(mut out),
+        .Give(peer) => if x.own is .Some(o) { x.own = .Some(OwnNames { giving: .Some(peer), ..o.clone() }) },
+        .Given(sure) => {
+            let own = x.own.clone()
+            let .Some(o) = own else {
+                s.kind = .Some(move x)
+                return
+            }
+            let giving = o.giving
+            x.own = .Some(OwnNames { giving: .None, is_sent: sure || o.is_sent, ..o.clone() })
+            if sure && !o.is_sent { if giving is .Some(peer) { let _ = out.ask(tl.rpc.channels.UpdateUsername { channel: d.input_channel(peer), username: tl.Str.of("") }) { f => .Kind(.Gave(f, peer)) } } }
+        },
+        .Kept => x.own = .None,
+    }
+    s.kind = .Some(move x)
+}
+/// The name in the field, or none if it is private.
+fn Kind.save(mut x: Kind, d: data.Store, mut out: app.Out) {
+    let name = if x.is_public { x.name.value.trim().clone() } else { "" }
+    x.saving = out.ask(tl.rpc.channels.UpdateUsername { channel: d.input_channel(x.peer), username: tl.Str.of(name) }) { f => .Kind(.Named(f, name.clone())) }
+}
+/// After a new channel people come next: `AddParticipantsBoxController::Start`.
+fn Kind.end(x: Kind, mut out: app.Out) {
+    if x.check != 0 { out.cancel(x.check) }
+    if x.is_new { return out.effects.push(.Say(.Create(out.at, .Invite(x.peer)))) }
+    out.effects.push(.Say(.Chat(out.at, .Touch(.Back))))
+    out.effects.push(.Say(.Profile(out.at, .Focus)))
+    // The page that it was opened from.
+    out.effects.push(.Say(.Manage(out.at, .Back)))
+}
+fn Kind.show_own(mut x: Kind, mut out: app.Out) {
+    x.own = .Some(OwnNames { ticket: out.ask(tl.rpc.channels.GetAdminedPublicChannels {}) { f => .Kind(.Own(f)) } })
+}
+/// `handleChange`
+fn Kind.typed(mut x: Kind, k: ui.FieldChange, mut out: app.Out) {
+    if !type_name(mut x.name, k) { return }
+    // An answer about the name before says nothing about this one.
+    if x.check != 0 {
+        out.cancel(x.check)
+        x.check = 0
+    }
+    let name = x.name.value.trim().clone()
+    x.said = said_before(name)
+    if x.said == .Nothing && !name.is_empty() { out.later("kind.name", NAME_TYPED, .Kind(out.at, .Check)) } else { out.never("kind.name") }
+}
+/// Whether the text is another now. One that gets too long stays as it was. Also for the name of a person, in `app/own`.
+fn type_name(mut f: ui.TextField, k: ui.FieldChange) -> bool {
+    let was = f.clone()
+    if !(f.apply_change(k) is .Changed) { return false }
+    if f.value.replace("@", "").len() > LONGEST_NAME && f.value.len() > was.value.len() { f = move was }
+    true
+}
+/// What is wrong with a name before the server is asked.
+fn said_before(name: str) -> Said { if name.is_empty() { .Nothing } else if !is_plain(name) { .Symbols } else if name.len() < SHORTEST_NAME { .Short } else { .Nothing } }
+/// Latin letters, digits and "_".
+fn is_plain(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false }
+    }
+    true
+}
+/// `check`
+fn Kind.ask(mut x: Kind, d: data.Store, mut out: app.Out) {
+    let name = x.name.value.trim().clone()
+    if name.len() < SHORTEST_NAME || !is_plain(name) { return }
+    if x.check != 0 { out.cancel(x.check) }
+    x.check = out.ask(tl.rpc.channels.CheckUsername { channel: named_channel(x.peer, d), username: tl.Str.of(name) }) { f => .Kind(.Checked(f)) }
+}
+
+pub fn got_kind(mut s: KindState, mut d: data.Store, p: lng.Pack, then: KindThen, a: net.Answer, mut out: app.Out) {
+    match then {
+        .First(f) => s.got_check(f, true, a, mut out),
+        .Checked(f) => s.got_check(f, false, a, mut out),
+        .Named(f, name) => s.got_name(f, name, mut d, p, a, mut out),
+        .Hidden(f) => s.got_hidden(f, mut d, p, a, mut out),
+        .Own(f) => s.got_own(f, mut d, a),
+        .Gave(f, peer) => s.gave(f, peer, d, a, mut out),
+        .Freed(f, peer) => s.freed(f, peer, mut d, a, mut out),
+    }
+}
+/// `checkInviteLink`: a new channel gets its link at once.
+pub fn follow_kind(mut s: KindState, mut all: Vec<app.Account>, mut out: app.Out) {
+    let .Some(x) = move std.mem.replace(mut s.kind, .None) else { return }
+    if x.moves && !all[x.at.account].data.is_migrating(x.peer) {
+        x.moves = false
+        if all[x.at.account].data.about(x.peer).moved_to is .Some(to) {
+            let here = out.at
+            out.at = x.at
+            x.peer = to
+            x.save(all[x.at.account].data, mut out)
+            out.at = here
+        }
+    }
+    if x.is_new && !x.has_asked && all[x.at.account].data.is_full(x.peer) {
+        let here = out.at
+        out.at = x.at
+        if all[x.at.account].data.link(x.peer).is_empty() { all[x.at.account].data.make_link(x.peer, false, mut out) }
+        out.at = here
+        x.has_asked = true
+    }
+    s.kind = .Some(move x)
+}
+pub fn KindState.leave(mut s: KindState, at: app.At) { if s.kind is .Some(x) && x.at == at { s.kind = .None } }
+pub fn KindState.forget(mut s: KindState, account: u64) { if s.kind is .Some(x) && x.at.account == account { s.kind = .None } }
+
+/// `is_first`: only whether there may be one more, not whether this name is free.
+fn KindState.got_check(mut s: KindState, f: net.For<bool>, is_first: bool, a: net.Answer, mut out: app.Out) {
+    let .Some(x) = move std.mem.replace(mut s.kind, .None) else { return }
+    if x.check != f.id {
+        s.kind = .Some(move x)
+        return
+    }
+    x.check = 0
+    match try a.read(f) {
+        .Ok(is_free) => if !is_first { x.said = if is_free || x.name.value.trim() == x.was { .Free } else { .Taken } },
+        .Err(e) => match e.what {
+            // `hideLayer`
+            "CHANNEL_PUBLIC_GROUP_NA" => {
+                if x.is_new { return x.end(mut out) }
+                x.is_closed = true
+                x.is_public = false
+            },
+            "CHANNELS_ADMIN_PUBLIC_TOO_MUCH" => {
+                x.is_full = true
+                x.is_public = false
+            },
+            _ => if !is_first { x.said = said_of(e.what) },
+        },
+    }
+    s.kind = .Some(move x)
+}
+/// `parseError`
+fn said_of(what: str) -> Said {
+    match what {
+        "USERNAME_INVALID" => .Invalid,
+        "USERNAME_OCCUPIED" | "USERNAME_PURCHASE_AVAILABLE" | "USERNAMES_UNAVAILABLE" => .Taken,
+        _ => .Nothing,
+    }
+}
+fn KindState.got_name(mut s: KindState, f: net.For<bool>, name: str, mut d: data.Store, p: lng.Pack, a: net.Answer, mut out: app.Out) {
+    let .Some(x) = move std.mem.replace(mut s.kind, .None) else { return }
+    if x.saving != f.id {
+        s.kind = .Some(move x)
+        return
+    }
+    x.saving = 0
+    match try a.read(f) {
+        .Ok(_) => {
+            d.has_new_name(x.peer, name)
+            return x.end(mut out)
+        },
+        .Err(e) => {
+            if e.what == "USERNAME_NOT_MODIFIED" {
+                d.has_new_name(x.peer, name)
+                return x.end(mut out)
+            }
+            if x.is_public {
+                x.said = said_of(e.what)
+                // `saveUsername`: whatever else it was.
+                if !x.is_new && x.said == .Nothing && !intro.is_flood(e) { x.said = .Invalid }
+            }
+            if intro.is_flood(e) { out.note(lng.flood_error.now(p)) } else if !x.is_public { out.note(lng.attach_failed.now(p)) }
+            out.focus(out.at.win(), link_id())
+        },
+    }
+    s.kind = .Some(move x)
+}
+fn KindState.got_hidden(mut s: KindState, f: net.For<bool>, mut d: data.Store, p: lng.Pack, a: net.Answer, mut out: app.Out) {
+    let .Some(x) = move std.mem.replace(mut s.kind, .None) else { return }
+    if x.saving != f.id {
+        s.kind = .Some(move x)
+        return
+    }
+    x.saving = 0
+    if (try a.read(f)).is_err() { out.note(lng.attach_failed.now(p)) } else if x.was.is_empty() {
+        d.has_new_name(x.peer, "")
+        return x.end(mut out)
+    } else { x.save(d, mut out) }
+    s.kind = .Some(move x)
+}
+fn KindState.got_own(mut s: KindState, f: net.For<tl.messages.Chats>, mut d: data.Store, a: net.Answer) {
+    let .Some(x) = move std.mem.replace(mut s.kind, .None) else { return }
+    if x.own is .Some(o) && o.ticket == f.id {
+        let all: Vec<data.PeerId> = []
+        if (try a.read(f)).ok() is .Some(r) {
+            let chats = match r { .Chats(c) => c.chats.clone(), .ChatsSlice(c) => c.chats.clone() }
+            d.add_people([], chats)
+            for c in chats { if c is .Channel(x) { if d.has_username(data.PeerId.channel(x.id)) { all.push(data.PeerId.channel(x.id)) } } }
+        }
+        x.own = .Some(OwnNames { ticket: 0, all: move all })
+    }
+    s.kind = .Some(move x)
+}
+/// Its first name is gone. The others go, too, and then the new channel can have one.
+fn KindState.gave(mut s: KindState, f: net.For<bool>, peer: data.PeerId, d: data.Store, a: net.Answer, mut out: app.Out) {
+    if (try a.read(f)).is_ok() { let _ = out.ask(tl.rpc.channels.DeactivateAllUsernames { channel: d.input_channel(peer) }) { f => .Kind(.Freed(f, peer)) } } else { s.unlock() }
+}
+fn KindState.freed(mut s: KindState, f: net.For<bool>, peer: data.PeerId, mut d: data.Store, a: net.Answer, mut out: app.Out) {
+    if (try a.read(f)).is_err() { return s.unlock() }
+    d.has_new_name(peer, "")
+    let .Some(x) = move std.mem.replace(mut s.kind, .None) else { return }
+    if x.own is .Some(_) {
+        x.own = .None
+        x.is_full = false
+        x.is_public = true
+        x.ask(d, mut out)
+        out.focus(out.at.win(), link_id())
+    }
+    s.kind = .Some(move x)
+}
+fn KindState.unlock(mut s: KindState) {
+    let .Some(x) = move std.mem.replace(mut s.kind, .None) else { return }
+    if x.own is .Some(o) { x.own = .Some(OwnNames { is_sent: false, ..o.clone() }) }
+    s.kind = .Some(move x)
+}
+
+/// Over the whole window.
+pub fn draw_kind(s: KindState, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let .Some(x) = s.kind else { return }
+    if x.at != at { return }
+    if x.own is .Some(o) { return o.draw(a, at, mut v, mut seen) }
+    let p = a.pack
+    let d = a.data(at)
+    let (t, kit) = (a.look.colors(), a.look.kit())
+    let is_group = d.about(x.peer).kind != .Channel
+    if x.asks { return x.draw_asks(is_group, a, at, mut v) }
+    ui.kit.dialog(mut v, "kind", true, if x.is_new { d.name(x.peer).to_owned() } else { (if is_group { lng.manage_peer_group_type } else { lng.manage_peer_channel_type }).now(p).to_owned() }, kit, .Kind(at, .Closed)) { mut v =>
+        v.col("which", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+            ui.kit.radio_row(mut v, "public", (if is_group { lng.create_public_group_title } else { lng.create_public_channel_title }).now(p), x.is_public, .Kind(at, .Public(true)), kit)
+            ui.kit.radio_row(mut v, "private", (if is_group { lng.create_private_group_title } else { lng.create_private_channel_title }).now(p), !x.is_public, .Kind(at, .Public(false)), kit)
+        }
+        v.text_box("about", (if x.is_public { if is_group { lng.create_public_group_about } else { lng.create_public_channel_about } } else { if is_group { lng.create_private_group_about } else { lng.create_private_channel_about } }).now(p), .Fill, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
+        if x.is_public {
+            let word: Option<lng.Key> = match x.said {
+                .Nothing => .None,
+                .Free => .Some(lng.create_channel_link_available),
+                .Taken => .Some(lng.create_channel_link_occupied),
+                .Invalid => .Some(lng.create_channel_link_invalid),
+                .Short => .Some(lng.create_channel_link_too_short),
+                .Symbols => .Some(lng.create_channel_link_bad_symbols),
+            }
+            draw_name(link_id(), x.name, lng.create_group_link, match word { .Some(k) => k.now(p).to_owned(), .None => "" }, if x.said == .Nothing || x.said == .Free { t.muted } else { a.look.tint(.Danger) }, .Kind(at, .Save), .Kind(at, .Closed), a, at, mut v) { move k => .Kind(at, .Name(move k)) }
+        } else {
+            let link = d.link(x.peer)
+            ui.kit.button(mut v, "invite", if link.is_empty() { lng.group_invite_create.now(p).to_owned() } else { link.replace("https://", "") }, ui.kit.ButtonStyle { fill: true, disabled: link.is_empty() && (d.is_asking_full(x.peer) || d.is_making_link(x.peer)) }, kit, .Kind(at, .Link))
+        }
+        v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "skip", (if x.is_new { lng.create_group_skip } else { lng.cancel }).now(p), ui.kit.ButtonStyle {}, kit, .Kind(at, .Closed))
+            ui.kit.button(mut v, "save", lng.settings_save.now(p), ui.kit.ButtonStyle { kind: .Primary, disabled: x.saving != 0 || x.moves }, kit, .Kind(at, .Save))
+        }
+    }
+}
+/// The field for a name behind the address, and what is known about the name. A name that is wrong has `ink` around it.
+fn draw_name(id: ui.Id, name: ui.TextField, label: lng.Key, said: str, ink: ui.Color, save: app.Msg, close: app.Msg, a: app.State, at: app.At, mut v: ui.View<app.Msg>, typed: |move ui.FieldChange| -> app.Msg) {
+    let t = a.look.colors()
+    let edge = if ink == a.look.tint(.Danger) { ink } else { t.border }
+    v.row("link", ui.Box { h: .Fixed(NAME_SIDE), gap: 4.0, align: .Center }) { mut v =>
+        v.text("site", a.data(at).site(), v.style(ui.Style { color: .Some(t.muted) }))
+        let look = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, focus_for: id, bg: .Some(t.bg), border_w: 1.0, border: .Some(edge) })
+        v.text_field("field", label.now(a.pack), name, ui.FieldSpec { w: .Fill, h: .Fixed(NAME_SIDE), style: look }) { move k => typed(move k) }
+        v.on_key(.Enter, ui.Mods {}, save.clone())
+        v.on_key(.Escape, ui.Mods {}, close.clone())
+    }
+    // The line keeps its place, so that nothing jumps while one types.
+    v.text_box("said", if said.is_empty() { " " } else { said }, .Fill, .Hug, v.style(ui.Style { color: .Some(ink) }))
+}
+/// `Controller::submit`
+fn Kind.draw_asks(x: Kind, is_group: bool, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let p = a.pack
+    let d = a.data(at)
+    let kit = a.look.kit()
+    let link = "${d.site()}${if x.was.is_empty() { d.username(x.peer) } else { x.was.clone() }}"
+    // A name that was bought is only switched off.
+    let text = if x.was.is_empty() { if is_group { lng.ManagePeerMakePrivateHideLinkGroup { link }.now(p) } else { lng.ManagePeerMakePrivateHideLink { link }.now(p) } }
+        else { if is_group { lng.ManagePeerMakePrivateTextGroup { link }.now(p) } else { lng.ManagePeerMakePrivateText { link }.now(p) } }
+    ui.kit.dialog(mut v, "private", true, (if is_group { lng.manage_peer_make_private_title_group } else { lng.manage_peer_make_private_title }).now(p), kit, .Kind(at, .Sure(false))) { mut v =>
+        v.text_box("text", text.replace("**", ""), .Fill, .Hug, v.style(ui.Style { color: .Some(a.look.colors().text) }))
+        v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "cancel", lng.cancel.now(p), ui.kit.ButtonStyle {}, kit, .Kind(at, .Sure(false)))
+            ui.kit.button(mut v, "ok", lng.r#continue.now(p), ui.kit.ButtonStyle { kind: .Danger }, kit, .Kind(at, .Sure(true)))
+        }
+    }
+}
+fn OwnNames.draw(o: OwnNames, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let p = a.pack
+    let d = a.data(at)
+    let (t, kit) = (a.look.colors(), a.look.kit())
+    if o.giving is .Some(peer) {
+        let (link, group) = ("${d.site()}${d.username(peer)}", d.name(peer).to_owned())
+        let text = if d.about(peer).kind == .Channel { lng.ChannelsTooMuchPublicRevokeConfirmChannel { link, group }.now(p) } else { lng.ChannelsTooMuchPublicRevokeConfirmGroup { link, group }.now(p) }
+        ui.kit.dialog(mut v, "giving", true, "", kit, .Kind(at, .Given(false))) { mut v =>
+            v.text_box("text", text, .Fill, .Hug, v.style(ui.Style { color: .Some(t.text) }))
+            v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+                ui.kit.button(mut v, "cancel", lng.cancel.now(p), ui.kit.ButtonStyle {}, kit, .Kind(at, .Given(false)))
+                ui.kit.button(mut v, "ok", lng.channels_too_much_public_revoke.now(p), ui.kit.ButtonStyle { kind: .Danger }, kit, .Kind(at, .Given(true)))
+            }
+        }
+        return
+    }
+    ui.kit.dialog(mut v, "own", true, lng.links_limit_title.now(p), kit, .Kind(at, .Kept)) { mut v =>
+        v.text_box("text", too_many_names(d, p), .Fill, .Hug, v.style(ui.Style { color: .Some(t.text) }))
+        if o.ticket != 0 { ui.kit.spinner(mut v, "wait", 20.0, t.muted) }
+        v.scroll("all", ui.Box { h: .Fixed(std.num.min(o.all.len().to_f32() * 52.0, 312.0)), gap: 4.0 }) { mut v => for i in 0..o.all.len() {
+            let peer = o.all[i]
+            v.row_ix(i, ui.Box { h: .Fixed(48.0), gap: 10.0, align: .Center }) { mut v =>
+                transfer.face(a, at, peer, "face", 36.0, mut v, mut seen)
+                v.col("words", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("name", d.name(peer), v.style(ui.Style { color: .Some(t.text) }))
+                    v.text("link", "${d.site()}${d.username(peer)}", v.style(ui.Style { color: .Some(t.muted) }))
+                }
+                ui.kit.button(mut v, "give", lng.channels_too_much_public_revoke.now(p), ui.kit.ButtonStyle { size: .Sm, disabled: o.is_sent }, kit, .Kind(at, .Give(peer)))
+            }
+        } }
+        v.row("buttons", ui.Box { justify: .End }) { mut v => ui.kit.button(mut v, "cancel", lng.cancel.now(p), ui.kit.ButtonStyle {}, kit, .Kind(at, .Kept)) }
+    }
+}
+/// `channelsPublicDefault`, `channelsPublicPremium`
+fn too_many_names(d: data.Store, p: lng.Pack) -> str {
+    let (most, more) = (d.config.int("channels_public_limit_default", 10), d.config.int("channels_public_limit_premium", 20))
+    let is_premium = d.about(d.me).is_premium
+    let first = lng.LinksLimit1 { count: lng.Count.of(if is_premium { more } else { most }) }.now(p)
+    let second = if is_premium { lng.links_limit2_final.now(p).to_owned() } else { lng.LinksLimit2 { count: lng.Count.of(more) }.now(p) }
+    "$first $second".replace("**", "")
+}

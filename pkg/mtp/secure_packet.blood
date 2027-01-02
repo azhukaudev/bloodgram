@@ -1,0 +1,46 @@
+/// Messages under a key: the middle of `SessionPrivate::sendSecureRequest` and `handleReceived`.
+namespace mtp
+
+const MAX_MESSAGE_LENGTH: u64 = 16 * 1024 * 1024
+
+/// `plain`: salt, session, message and padding.
+pub fn seal(key: AuthKey, plain: [u8]) -> Vec<u8> needs { native.crypto.Sys } fails { native.crypto.CryptoFailed } {
+    let large = native.crypto.sha256(concat([key.part_for_msg_key(true), plain]))
+    let msg_key = large[8..24]
+    let aes = key.prepare_aes(msg_key, true)
+    let d = Vec.with_capacity<u8>(24 + plain.len())
+    d.push_u64_le(key.key_id)
+    d.push_bytes(msg_key)
+    d.push_bytes(plain)
+    native.crypto.ige_encrypt(aes.key, aes.iv, mut d.items.slice_mut(24, d.len()))?
+    d
+}
+
+pub struct Opened {
+    pub salt: u64
+    pub session_id: u64
+    pub msg_id: u64
+    pub seq_no: u32
+    pub body: Vec<u8>
+}
+
+/// Nothing if the original restarts the connection for such a packet.
+pub fn open(key: AuthKey, packet: [u8]) -> Option<Opened> needs { native.crypto.Sys } {
+    // The packet's length is counted in whole ints.
+    let size = packet.len() / 4 * 4
+    if size < 72 || size > MAX_MESSAGE_LENGTH || std.bytes.load_u64_le(packet, 0) != key.key_id { return .None }
+    let msg_key = packet[8..24]
+    let plain = packet[24..24 + (size - 24) / 16 * 16].to_vec()
+    let aes = key.prepare_aes(msg_key, false)
+    let ok = try native.crypto.ige_decrypt(aes.key, aes.iv, mut plain.items.slice_mut(0, plain.len()))
+    let large = native.crypto.sha256(concat([key.part_for_msg_key(false), plain]))
+    if ok.is_err() || !ct_eq(msg_key, large[8..24]) { return .None }
+    let length = std.bytes.load_u32_le(plain, 28).to_u64()
+    if length < 4 || length > MAX_MESSAGE_LENGTH || length % 4 != 0 || 32 + length > plain.len() { return .None }
+    let padding = plain.len() - 32 - length
+    if padding < 12 || padding > 1024 { return .None }
+    .Some(Opened {
+        salt: std.bytes.load_u64_le(plain, 0), session_id: std.bytes.load_u64_le(plain, 8),
+        msg_id: std.bytes.load_u64_le(plain, 16), seq_no: std.bytes.load_u32_le(plain, 24), body: plain[32..32 + length].to_vec(),
+    })
+}

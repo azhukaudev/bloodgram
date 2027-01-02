@@ -1,0 +1,203 @@
+/// Marks as the tags of the original's field, which other programs of Telegram put on the clipboard too, and back.
+namespace parts.text
+
+/// A stretch of text and the marks that lie on all of it.
+priv struct Strip { from: u64, to: u64, on: Vec<u64> }
+
+/// The whole text, cut wherever a mark begins or ends.
+fn strips(t: Rich) -> Vec<Strip> {
+    let places: Vec<u64> = [0, t.text.len()]
+    for m in t.marks { places.push(m.from); places.push(m.to) }
+    places.sort()
+    places.dedup()
+    let out: Vec<Strip> = []
+    let on: Vec<u64> = []
+    let next: u64 = 0
+    for i in 1..places.len() {
+        let from = places[i - 1]
+        on.retain({ k => t.marks[k].to > from })
+        while next < t.marks.len() && t.marks[next].from <= from {
+            if t.marks[next].to > from { on.push(next) }
+            next += 1
+        }
+        out.push(Strip { from, to: places[i], on: on.clone() })
+    }
+    out
+}
+
+/// `me` is the account: a mention is good only there, as it holds the `hash` this account has for the person.
+fn tags(t: Rich, me: i64, hash: |i64| -> Option<i64>) -> Vec<mac.Tag> {
+    let names = [name_of(t.marks[i], i, me, hash) for i in 0..t.marks.len()]
+    let spans: Vec<tl.Span> = []
+    let ids: Vec<str> = []
+    for p in strips(t) {
+        let parts: Vec<str> = []
+        for k in p.on { for name in names[k] { parts.push(name.clone()) } }
+        let id = tag_id(parts)
+        if id.is_empty() { continue }
+        let last = ids.len()
+        if last > 0 && spans[last - 1].to == p.from && ids[last - 1] == id {
+            spans[last - 1].to = p.to
+        } else {
+            spans.push(tl.Span { from: p.from, to: p.to })
+            ids.push(id)
+        }
+    }
+    let places = tl.units(t.text, spans)
+    [mac.Tag { at: places[i].offset.to_u32(), len: places[i].length.to_u32(), id: ids[i].clone() } for i in 0..ids.len()]
+}
+
+/// `JoinTag` and `TagWithAdded`: sorted, and code stands alone or in a quote.
+priv fn tag_id(parts: Vec<str>) -> str {
+    let sorted = parts.clone()
+    sorted.sort()
+    sorted.dedup()
+    let out = ""
+    let quote = true
+    for p in sorted {
+        if out.is_empty() || !(p == "`" || p == "```") || (quote && p == "`") {
+            if !out.is_empty() { out.push("\\") }
+            out.push(p)
+        }
+        quote = quote && (p == ">" || p == ">^")
+    }
+    out
+}
+
+/// `ConvertEntitiesToTextTags`. `n` keeps two equal custom emoji apart that stand side by side.
+priv fn name_of(m: Mark, n: u64, me: i64, hash: |i64| -> Option<i64>) -> Vec<str> {
+    match m.kind {
+        .Bold => ["**"]
+        .Italic => ["__"]
+        .Underline => ["^^"]
+        .Strike => ["~~"]
+        .Spoiler => ["||"]
+        .Code => ["`"]
+        .Pre => [if is_language(m.data) { "```${m.data}" } else { "```" }]
+        .Quote { folded } => [if folded { ">^" } else { ">" }]
+        // A backslash would cut the address in two.
+        .Link => if m.sent() { [m.data.replace("\\", "%5C")] } else { [] }
+        .MentionName { user } => {
+            let known = hash(user) ?? (try std.num.parse_i64(m.data)).ok() ?? return []
+            ["mention://$user.${known.cast_unsigned()}:$me"]
+        }
+        .Emoji { id } => ["custom-emoji://${id.cast_unsigned()}?${n + 1}"]
+        .Date { at, flags } => {
+            if at <= 0 { return [] }
+            let out = ["custom-date://$at"]
+            if flags != 0 { out.push("td-date-data-${std.enc.hex_str(std.bytes.of_str("$at:$flags"))}") }
+            out
+        }
+        .Url | .Email | .Phone | .Mention | .Hashtag | .Cashtag | .Command | .Card | .Ton => []
+    }
+}
+
+priv fn is_language(s: str) -> bool {
+    for i in 0..s.len() { if !(std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '-' || s.byte(i) == '+') { return false } }
+    !s.is_empty()
+}
+
+/// Marks in the order of the text. One that goes on where the last of its kind ended makes that one longer.
+@derive(std.Default)
+struct Runs { marks: Vec<Mark> = [], last: [u64; 9] = [std.u64.MAX; 9] }
+
+fn Runs.put(mut r: Runs, from: u64, to: u64, kind: Kind, data: str = "") {
+    let slot = kind.slot() ?? return
+    let i = r.last[slot]
+    if i < r.marks.len() && r.marks[i].to == from && r.marks[i].kind == kind && r.marks[i].data == data {
+        r.marks[i].to = to
+        return
+    }
+    r.last[slot] = r.marks.len()
+    r.marks.push(Mark { from, to, kind, data: data.clone() })
+}
+
+fn Runs.done(move r: Runs) -> Vec<Mark> {
+    let marks = r.marks
+    marks.retain({ m => m.from < m.to })
+    marks.sort_by(order)
+    marks
+}
+
+/// Another program may have written these, so they can hold anything. Mentions of another account are left out: its
+/// hashes mean nothing here. Whether this person may send a custom emoji is not asked.
+fn tagged(m: mac.Marked, me: i64) -> Rich {
+    let places = tl.spans(m.text, [tl.Units { offset: t.at.to_i32(), length: t.len.to_i32() } for t in m.tags])
+    let runs = Runs {}
+    let end: u64 = 0
+    for i in 0..places.len() {
+        let p = places[i]
+        if p.from >= p.to || p.from < end { continue }
+        end = p.to
+        let block = false
+        let link: Option<Mark> = .None
+        let flags: u32 = 0
+        for part in m.tags[i].id.split("\\") {
+            let kind: Kind = match part {
+                "**" => .Bold
+                "__" => .Italic
+                "^^" => .Underline
+                "~~" => .Strike
+                "||" => .Spoiler
+                "`" => .Code
+                ">" => .Quote { folded: false }
+                ">^" => .Quote { folded: true }
+                _ if part.starts_with("```") => .Pre
+                _ => {
+                    if part.starts_with("td-date-data-") { flags = date_flags(part); continue }
+                    let found = link_of(part, me) ?? continue
+                    let emoji = if link is .Some(l) { l.kind is .Emoji { .. } } else { false }
+                    if !emoji || found.kind is .Emoji { .. } { link = .Some(found) }
+                    continue
+                }
+            }
+            if kind is .Pre | .Quote { .. } {
+                if block { continue }
+                block = true
+            }
+            runs.put(p.from, p.to, kind, if kind == .Pre { part[3..].clone() } else { "" })
+        }
+        if link is .Some(l) {
+            let kind: Kind = match l.kind { .Date { at, .. } => .Date { at, flags }, k => k }
+            runs.put(p.from, p.to, kind, l.data)
+        }
+    }
+    let out = Rich { text: m.text.clone(), marks: runs.done() }
+    // What told two emoji apart has done its work.
+    for i in 0..out.marks.len() { if out.marks[i].kind is .Emoji { .. } { out.marks[i].data = "" } }
+    out
+}
+
+/// `ParseLinkTag`
+priv fn link_of(part: str, me: i64) -> Option<Mark> {
+    if part.starts_with("mention://") {
+        // user.hash:account
+        let rest = part[10..].clone().split("/")[0].clone()
+        let dot = rest.find(".") ?? return .None
+        let colon = rest.find_from(":", dot) ?? return .None
+        let user = std.num.parse_i64(rest[0..dot]) ?? return .None
+        let hash = std.num.parse_u64(rest[dot + 1..colon]) ?? return .None
+        let account = std.num.parse_i64(rest[colon + 1..]) ?? return .None
+        return if user > 0 && account == me { .Some(loose(.MentionName { user }, "${hash.cast_signed()}")) } else { .None }
+    }
+    if part.starts_with("custom-emoji://") {
+        let id = std.num.parse_u64(part[15..].clone().split("?")[0]) ?? return .None
+        return if id != 0 { .Some(loose(.Emoji { id: id.cast_signed() }, part)) } else { .None }
+    }
+    if part.starts_with("custom-date://") {
+        let at = std.num.parse_i64(part[14..]) ?? return .None
+        return if at > 0 && at <= std.i32.MAX.to_i64() { .Some(loose(.Date { at: at.to_i32(), flags: 0 }, "")) } else { .None }
+    }
+    let link = loose(.Link, part)
+    if link.sent() { .Some(link) } else { .None }
+}
+
+priv fn loose(kind: Kind, data: str) -> Mark { Mark { from: 0, to: 0, kind, data: data.clone() } }
+
+/// `at:flags` in hex
+priv fn date_flags(part: str) -> u32 {
+    let bytes = std.enc.hex_decode_vec(part[13..]) ?? return 0
+    let f = (std.text.from_utf8(bytes) ?? return 0).split(":")
+    if f.len() != 2 || (std.num.parse_i64(f[0]) ?? 0) <= 0 { return 0 }
+    ((std.num.parse_u64(f[1]) ?? 0) & 0xff).to_u32()
+}

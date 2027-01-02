@@ -1,0 +1,87 @@
+/// Photos and files that can be looked at or played only once, or for some seconds after they are opened. When they are gone, `Message.media` still says what they were, but without
+/// the photo or the file, and the message is a note of the service: `HasExpiredMediaTimeToLive`, `HistoryItem::clearMediaAsExpired`.
+namespace data
+
+/// `ttlSecondsSingleView`: it is gone after the first time, and not some seconds later.
+pub const ONCE: i32 = 0x7fff_ffff
+
+/// Somebody has opened it, and at this time of the server it goes: `HistoryServiceSelfDestruct`, `registerMediaDestroy`.
+@derive(Copy) struct Burn { peer: PeerId, id: i64, at: i64 }
+
+/// For how many seconds the photo or the file can be looked at, or 0 if that has no end.
+fn seconds_of(x: tl.MessageMedia) -> i32 { match x { .MessageMediaPhoto(p) => p.ttl_seconds ?? 0, .MessageMediaDocument(f) => f.ttl_seconds ?? 0, _ => 0 } }
+/// Its photo or its file is gone.
+pub fn Message.has_vanished(m: Message) -> bool {
+    match m.media() {
+        .Some(.MessageMediaPhoto(x)) => x.ttl_seconds.is_some() && !(x.photo() is .Some(.Photo(_))),
+        .Some(.MessageMediaDocument(x)) => x.ttl_seconds.is_some() && !(x.document() is .Some(.Document(_))),
+        _ => false,
+    }
+}
+/// The same while it is there: seconds, `ONCE`, or 0.
+pub fn Message.lasts(m: Message) -> i32 { match m.media() { .Some(x) if !m.has_vanished() => std.num.max(seconds_of(x), 0), _ => 0 } }
+/// `isTtlCoveredMedia`: a photo or a video of which people see only a blur, until they open it in the viewer.
+pub fn Message.is_fleeting(m: Message) -> bool {
+    if m.lasts() == 0 { return false }
+    match m.media() { .Some(.MessageMediaPhoto(_)) => true, .Some(.MessageMediaDocument(x)) => x.document() is .Some(.Document(f)) && sort_of(f) == .Video, _ => false }
+}
+/// `ShowTtlMediaAsExpired`: somebody has looked at it before, so nobody may do it again.
+fn is_spent(x: tl.d.Message) -> bool { x.flags & (OUT.to_u64() | NOT_PLAYED.to_u64()) == 0 && match x.media.get() { .Some(m) => match m { .MessageMediaPhoto(p) => p.ttl_seconds.is_some(), .MessageMediaDocument(f) => f.ttl_seconds.is_some(), _ => false }, .None => false } }
+/// `clearMediaAsExpired` asks the file whether it is a video, and not only the server. Later the file is gone.
+fn kind_of(x: tl.d.MessageMediaDocument) -> u32 { if x.document() is .Some(.Document(f)) && sort_of(f) == .Video { tl.d.MessageMediaDocument.VIDEO } else { 0 } }
+/// What is left of it.
+fn emptied(x: tl.MessageMedia) -> tl.MessageMedia {
+    match x {
+        .MessageMediaPhoto(p) => .MessageMediaPhoto(tl.d.MessageMediaPhoto { flags: p.flags, ttl_seconds: p.ttl_seconds }),
+        .MessageMediaDocument(f) => .MessageMediaDocument(tl.d.MessageMediaDocument { flags: f.flags | kind_of(f), ttl_seconds: f.ttl_seconds }),
+        _ => x.clone(),
+    }
+}
+/// `createServiceFromMtp`
+fn More.of_spent(x: tl.d.Message) -> tl.Opt<More> {
+    let .Some(m) = x.media.get() else { return .None }
+    tl.Opt.of(More { media: tl.Opt.of(emptied(m)), reactions: x.reactions.clone(), ttl_period: x.ttl_period })
+}
+
+/// `clearMediaAsExpired`
+pub fn Store.vanish(mut d: Store, peer: PeerId, id: i64) {
+    d.burns.retain({ x => x.peer != peer || x.id != id })
+    let .Some(i) = d.chats.find(peer) else { return }
+    let .Some(k) = d.chats.items[i].find(id) else { return }
+    let m: view Message = d.chats.items[i].messages[k]
+    let .Some(x) = m.media() else { return }
+    if seconds_of(x) <= 0 || m.has_vanished() { return }
+    let more = More { media: tl.Opt.of(emptied(x)), reactions: match m.reactions() { .Some(r) => tl.Opt.of(r.to_owned()), .None => .None }, ttl_period: match m.more.get() { .Some(o) => o.ttl_period, .None => .None } }
+    d.chats.items[i].messages[k].more = tl.Opt.of(move more)
+    d.chats.items[i].messages[k].text = parts.text.plain("")
+    d.news.push(.Changed { peer, id })
+}
+/// `applyMediaContentsRead`: somebody has looked at it, on another device or in another place, at this time of the server or at one that
+/// it does not say.
+fn Store.looked_at(mut d: Store, peer: PeerId, id: i64, date: i32, now: i32) {
+    let ttl = match d.message(peer, id) { .Some(m) => m.lasts(), .None => 0 }
+    if ttl == 0 { return }
+    let at = date.to_i64() + ttl.to_i64()
+    if ttl == ONCE || date == 0 || at <= now.to_i64() { d.vanish(peer, id) } else { d.burn(peer, id, at) }
+}
+/// `armMediaDestroy`
+fn Store.burn(mut d: Store, peer: PeerId, id: i64, at: i64) {
+    d.burns.retain({ x => x.peer != peer || x.id != id })
+    d.burns.push(Burn { peer, id, at })
+}
+/// `mediaDestroyAt`: 0 as long as nobody has opened it, and for one that can be seen once.
+pub fn Store.burns_at(d: Store, peer: PeerId, id: i64) -> i64 { match d.burns.find_index({ x => x.peer == peer && x.id == id }) { .Some(i) => d.burns[i].at, .None => 0 } }
+
+/// `PaintTtlLabel`: of one with seconds.
+pub fn Store.seconds_left(d: Store, peer: PeerId, m: Message, now: i32) -> i32 { match d.burns_at(peer, m.id) { 0 => m.lasts(), at => std.num.max(at - now.to_i64(), 0).to_i32() } }
+
+/// `markTimedMediaRead`: this person opens it. The other one hears of it at once, and the seconds begin.
+pub fn Store.open_fleeting(mut d: Store, peer: PeerId, id: i64, mut out: app.Out) {
+    let .Some(m) = d.message(peer, id) else { return }
+    if m.is_fleeting() && !m.is_out() && d.is_unheard(peer, m, out.date) { d.mark_contents(peer, [id], mut out) }
+}
+/// `checkSingleViewMediaBurn`: they look at something else now. The one who sent it may look at it again.
+pub fn Store.close_fleeting(mut d: Store, peer: PeerId, id: i64) {
+    let .Some(m) = d.message(peer, id) else { return }
+    if m.is_fleeting() && !m.is_out() && m.lasts() == ONCE { d.vanish(peer, id) }
+}

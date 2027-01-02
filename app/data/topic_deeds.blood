@@ -1,0 +1,116 @@
+/// What a person does with a topic: naming, closing, pinning and deleting it. Muting is in `mute.blood`, reading in `topics.blood`.
+/// Making one is in `new_topic.blood`.
+namespace data
+
+/// `kMaxMessagesToDeleteMyTopic`
+const MINE: u64 = 10
+
+// -- What a person may do
+
+/// `ForumTopic::canEdit`, and `canToggleClosed`.
+pub fn Store.can_edit_topic(d: Store, peer: PeerId, root: i64) -> bool { d.about(peer).rights.topics || match d.topic(peer, root) { .Some(t) => t.is_mine, .None => false } }
+/// `ForumTopic::canTogglePinned`
+pub fn Store.can_pin_topic(d: Store, peer: PeerId) -> bool { d.about(peer).rights.topics }
+/// `ForumTopic::canDelete`
+pub fn Store.can_delete_topic(d: Store, peer: PeerId, root: i64) -> bool {
+    let .Some(t) = d.topic(peer, root) else { return false }
+    root != GENERAL && (d.about(peer).can_delete || (t.is_mine && d.is_only_mine(Room { peer, part: .Topic(root) }, root)))
+}
+/// `RepliesList::canDeleteMyTopic`: all of its messages are known, few, and ours.
+fn Store.is_only_mine(d: Store, room: Room, root: i64) -> bool {
+    let .Some(g) = d.shared.get(room, .All) else { return false }
+    let .Some(k) = g.part(root) else { return false }
+    let .Some(p) = g.parts.get_view(k) else { return false }
+    if g.cuts != d.cuts_of(room.peer) || p.range.till < END { return false }
+    let n: u64 = 0
+    for id in p.ids { if id != root {
+        if !(d.message(room.peer, id) is .Some(m) && m.is_out()) { return false }
+        n += 1
+    } }
+    n <= MINE
+}
+/// `forumTopicPinnedLimit`
+pub fn Store.topic_pin_limit(d: Store) -> u64 { std.num.max(d.config.int("topics_pinned_limit", 5), 0).to_u64() }
+
+/// The person deleted it, or somebody else did: nobody can look at it any more.
+pub fn Store.has_lost(d: Store, room: Room) -> bool {
+    if room.part is .With(who) { return match d.saved_chat(who) { .Some(c) => c.is_going, .None => false } }
+    let .Topic(root) = room.part else { return false }
+    let .Some(f) = d.forums.get(room.peer) else { return false }
+    f.gone.contains(root) || match f.find(root) { .Some(k) => f.topics[k].is_going, .None => false }
+}
+
+// -- Doing it
+
+/// `EditForumTopicBox`. The new name is there at once, and the old one comes back when the server refuses.
+pub fn Store.name_topic(mut d: Store, peer: PeerId, root: i64, title: str, mut out: app.Out) {
+    let .Some((i, k)) = d.topic_at(peer, root.to_i32()) else { return }
+    if title.is_empty() || d.forums.items[i].topics[k].title == title { return }
+    d.forums.items[i].topics[k].title = title.clone()
+    if root < 0 { return }
+    let icon: Option<i64> = if root == GENERAL { .None } else { .Some(d.forums.items[i].topics[k].icon) }
+    let ticket = out.ask(tl.rpc.messages.EditForumTopic { peer: d.input(peer), topic_id: root.to_i32(), title: .Some(tl.Str.of(title)), icon_emoji_id: icon }) { f => .Data(.Topics(.Edited(f, peer, root))) }
+    d.owe(ticket, out)
+}
+/// `setClosedAndSave`
+pub fn Store.close_topic(mut d: Store, peer: PeerId, root: i64, is_on: bool, mut out: app.Out) {
+    let .Some((i, k)) = d.topic_at(peer, root.to_i32()) else { return }
+    d.forums.items[i].topics[k].is_closed = is_on
+    let ticket = out.ask(tl.rpc.messages.EditForumTopic { peer: d.input(peer), topic_id: root.to_i32(), closed: .Some(is_on) }) { f => .Data(.Topics(.Edited(f, peer, root))) }
+    d.owe(ticket, out)
+}
+fn Store.edited_topic(mut d: Store, peer: PeerId, root: i64, f: net.For<tl.Updates>, a: net.Answer, mut out: app.Out) {
+    if move (try a.read(f)).ok() is .Some(u) { d.apply(move u, mut out) } else if !a.is_error("TOPIC_NOT_MODIFIED") { d.renew_topic(peer, root) }
+}
+/// `TogglePinnedThread`. False: there are as many as there can be.
+pub fn Store.pin_topic(mut d: Store, peer: PeerId, root: i64, is_on: bool, mut out: app.Out) -> bool {
+    let .Some((i, _)) = d.topic_at(peer, root.to_i32()) else { return true }
+    let n: u64 = 0
+    for t in d.forums.items[i].topics { if t.pin != 0 { n += 1 } }
+    if is_on && n >= d.topic_pin_limit() { return false }
+    d.forums.items[i].pin_topic(root, is_on, true)
+    d.sort_topics(peer, i)
+    let ticket = out.ask(tl.rpc.messages.UpdatePinnedForumTopic { peer: d.input(peer), topic_id: root.to_i32(), pinned: is_on }) { f => .Data(.Topics(.Pinned(f))) }
+    d.owe(ticket, out)
+    true
+}
+/// Those that the list shows, from the top.
+pub fn Store.pinned_topics(d: Store, peer: PeerId) -> Vec<i64> {
+    let all = d.topic_order(peer)
+    [all[all.len() - 1 - n].1 for n in 0..all.len() if d.topic(peer, all[all.len() - 1 - n].1) is .Some(t) && t.pin != 0]
+}
+/// `ApiWrap::savePinnedOrder`. Whoever is left out here loses the pin at the server, so one that is about to go is named, too: it may stay.
+pub fn Store.order_topics(mut d: Store, peer: PeerId, move order: Vec<i64>, mut out: app.Out) {
+    let i = d.topics_of(peer)
+    for t in d.forums.items[i].topics { if t.pin != 0 && !order.contains(t.id) { order.push(t.id) } }
+    for k in 0..d.forums.items[i].topics.len() { if order.find_index({ x => x == d.forums.items[i].topics[k].id }) is .Some(n) { d.forums.items[i].topics[k].pin = n.to_u32() + 1 } }
+    d.sort_topics(peer, i)
+    let ticket = out.ask(tl.rpc.messages.ReorderPinnedForumTopics { flags: tl.rpc.messages.ReorderPinnedForumTopics.FORCE, peer: d.input(peer), order: [x.to_i32() for x in order] }) { f => .Data(.Topics(.Pinned(f))) }
+    d.owe(ticket, out)
+}
+
+/// `setPendingRemoval`
+fn Store.hide_topic(mut d: Store, peer: PeerId, root: i64, is_on: bool) {
+    let .Some((i, k)) = d.topic_at(peer, root.to_i32()) else { return }
+    d.forums.items[i].topics[k].is_going = is_on
+    d.sort_topic(peer, i, root)
+}
+/// `Api::DeleteThread`
+fn Store.send_topic_gone(mut d: Store, peer: PeerId, root: i64, mut out: app.Out) {
+    // Somebody else was faster.
+    if d.topic(peer, root) is .None { return }
+    let ticket = out.ask(tl.rpc.messages.DeleteTopicHistory { peer: d.input(peer), top_msg_id: root.to_i32() }) { f => .Data(.Topics(.Gone(f, peer, root))) }
+    d.owe(ticket, out)
+}
+fn Store.deleted_topic(mut d: Store, peer: PeerId, root: i64, f: net.For<tl.messages.AffectedHistory>, a: net.Answer, mut out: app.Out) {
+    let .Some(x) = move (try a.read(f)).ok() else { return d.hide_topic(peer, root, false) }
+    d.arrived(if peer.is_channel() { peer } else { ACCOUNT }, x.pts, x.pts_count, .Count, mut out)
+    // The server does it in parts.
+    if x.offset > 0 { d.send_topic_gone(peer, root, mut out) } else { d.lose_topic(peer, root) }
+}
+
+/// `TopicLink`, and whether strangers can open it.
+pub fn Store.topic_link(d: Store, peer: PeerId, root: i64) -> (str, bool) {
+    let name = d.username(peer)
+    ("${d.config.site}${if name.is_empty() { "c/${peer.bare()}" } else { name.clone() }}/$root", !name.is_empty())
+}

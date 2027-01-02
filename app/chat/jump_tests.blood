@@ -1,0 +1,148 @@
+namespace chat
+
+/// What a link to a message does. `from` is the message that has the link, or 0.
+fn go(mut d: app.Drive, peer: data.PeerId, message: i64, from: i64 = 0) needs { parts.text.Shaper } {
+    d.s.open[0].s.clicked = from
+    d.s.out.effects.push(.Show { at: at(), peer, spot: app.Spot { message } })
+    d.say(.Woke)
+}
+/// How far the middle of this message is from the middle of the window.
+fn off(d: app.Drive, id: i64) -> f32 {
+    let s = feed(d)
+    let assert .Some(i) = s.row(id)
+    assert i >= s.first && i < s.end
+    std.f32.abs(row_top(s, i) + s.rows[i].h / 2.0 - s.size.h / 2.0)
+}
+fn says(d: app.Drive, note: str) -> bool { d.s.notes.all.find_index({ x => x.note.text == note }).is_some() }
+const GONE: str = "Message doesn't exist."
+
+test "a chat goes to a message, which stands in the middle and is marked" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    go(mut d, person(2), 300)
+    // What was here stays until the messages have come.
+    assert feed(d).rows.len() == 51 && feed(d).marked == 0
+    assert d.answer { q: tl.rpc.messages.GetHistory =>
+        assert q.offset_id == 300 && q.add_offset == -25 && q.limit == 50
+        app.fake.page(q, 2, 1000)
+    }
+    assert off(d, 300) < 0.6 && feed(d).marked == 300
+    d.wait(1500)
+    assert feed(d).marked == 300
+    // It is here, so nobody is asked. The mark begins anew.
+    go(mut d, person(2), 310)
+    assert d.asked<tl.rpc.messages.GetHistory>() is .None && off(d, 310) < 0.6 && feed(d).marked == 310
+    d.wait(1500)
+    assert feed(d).marked == 310
+    d.wait(600)
+    assert feed(d).marked == 0 && off(d, 310) < 0.6 && !says(d, GONE)
+} }
+
+test "a message that is gone" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    go(mut d, person(2), 300)
+    assert d.answer { q: tl.rpc.messages.GetHistory => without(app.fake.page(q, 2, 1000), [300, 301]) }
+    assert says(d, GONE) && feed(d).marked == 0 && off(d, 302) < 0.6
+    // The server says no: everything stays.
+    go(mut d, person(2), 600)
+    assert d.refuse<tl.rpc.messages.GetHistory>(500, "TIMEOUT")
+    assert off(d, 302) < 0.6 && feed(d).goal is .None
+} }
+
+test "the round button leads back to the message whose link was clicked" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    go(mut d, person(2), 300, 999)
+    assert d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 2, 1000) }
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    assert feed(d).returns == [999] && feed(d).is_far()
+    d.say(.Chat(at(), .Down {}))
+    assert feed(d).marked == 999 && feed(d).returns.is_empty()
+    // Two steps, and the message in between is deleted.
+    go(mut d, person(2), 300, 998)
+    go(mut d, person(2), 290, 305)
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    assert feed(d).returns == [998, 305]
+    d.s.accounts[0].data.delete(person(2), [305], true, mut d.s.out)
+    d.say(.Woke)
+    assert feed(d).returns == [998]
+    // With Cmd it goes to the end at once.
+    d.say(.Chat(at(), .Down { skips_back: true }))
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    assert feed(d).at is .None && feed(d).returns.is_empty() && feed(d).marked == 0
+    // What a person scrolls to needs no way back.
+    go(mut d, person(2), 960, 980)
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    let n = feed(d).returns.len()
+    d.say(.Chat(at(), .Scrolled { by: 3000.0 }))
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    assert n == 1 && feed(d).returns.is_empty()
+    // A link to something below: nothing to go back to.
+    go(mut d, person(2), 990, 970)
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    assert feed(d).returns.is_empty()
+} }
+
+test "a click with Cmd on the round button goes to the end at once" { provide { ui.WindowHost, parts.text.Shaper.Fixed, std.sys.SystemEnv } {
+    let d = opened()
+    defer d.close()
+    go(mut d, person(2), 300, 999)
+    assert d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 2, 1000) }
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    let .Some((x, y)) = d.middle(.Main, app.root().child("chat").child("room").child("corner").child("down").child("under").child("button")) else { assert false; return }
+    d.click(.Main, x, y, app.CMD)
+    assert feed(d).returns.is_empty() && feed(d).marked == 0 && feed(d).at is .None
+    // Without it, back to the message with the link.
+    go(mut d, person(2), 300, 999)
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    d.click(.Main, x, y)
+    assert feed(d).returns.is_empty() && feed(d).marked == 999
+} }
+
+test "the line above what is new comes when it is below the message" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    d.s.accounts[0].data.chats.items[1].read_till = 500
+    d.s.accounts[0].data.chats.items[1].unread = 499
+    d.say(.Chatlist(at(), .Chosen(person(2))))
+    assert d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 2, 999) }
+    go(mut d, person(2), 490)
+    assert feed(d).bar == 501 && feed(d).marked == 490
+    d.say(.Chat(at(), .Down { skips_back: true }))
+    go(mut d, person(2), 510)
+    assert feed(d).marked == 510
+} }
+
+test "who stands at the end of a part stays there when more comes" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    go(mut d, person(2), 300)
+    assert d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 2, 1000) }
+    d.say(.Chat(at(), .Scrolled { by: 9000.0 }))
+    let s = feed(d)
+    let (id, y) = mark(s)
+    assert s.range == .Some(data.Range { from: 275, till: 324 }) && s.end == s.rows.len()
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    while (d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 2, 1000) }) {}
+    assert feed(d).rows.len() > 50 && std.f32.abs(top_of(feed(d), id) - y) < 0.1
+} }
+
+test "pictures of a jump" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let link: Vec<tl.MessageEntity> = [.MessageEntityTextUrl(tl.d.MessageEntityTextUrl { offset: 4, length: 4, url: tl.Str.of("https://t.me/c/77/8") })]
+    let all: Vec<tl.Message> = [said(i.to_i32() + 1, "Message number ${i + 1}") for i in 0..60]
+    all.push(said(61, "See here", link))
+    let d = talk(move all)
+    defer d.close()
+    let _ = d.turn()
+    let to = place(d, 61, 5)
+    d.click(.Main, to.0, to.1)
+    // The address is not the one that is written, so the program asks.
+    if d.s.links.asked(at()) is .Some(_) { d.say(.Links(at(), .Yes)) }
+    let _ = d.turn()
+    assert feed(d).marked == 8 && feed(d).returns == [61]
+    d.save(.Main, "jump")
+    d.light()
+    d.save(.Main, "jump-light")
+    // The round button.
+    d.click(.Main, 864, 507)
+    assert feed(d).marked == 61 && feed(d).returns.is_empty()
+    go(mut d, GROUP, 8, 61)
+    d.click(.Main, 864, 507, app.CMD)
+    assert feed(d).marked == 0 && feed(d).at is .None
+} }

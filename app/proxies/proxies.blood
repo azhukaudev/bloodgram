@@ -1,0 +1,319 @@
+/// The proxies that a person has, and which one is in use: core/core_settings_proxy.cpp. `net` obeys `PROXIES`.
+namespace proxies
+
+@derive(Copy, Eq, Show, std.Json) pub enum Kind { Socks5, Http, Mtproto, Web }
+
+/// Not `Show`: the password would end up in a log.
+@derive(Eq, std.Json) pub struct Proxy {
+    pub kind: Kind = .Socks5
+    pub host: str = ""
+    pub port: u32 = 0
+    /// For "Web" the path of its address.
+    pub user: str = ""
+    /// For `Mtproto` and "Web" the secret.
+    pub password: str = ""
+}
+
+/// `ProxyData::Settings`
+@derive(Copy, Eq, Show, std.Json) pub enum Use {
+    /// What macOS says, for each connection anew.
+    System
+    Own
+    Nothing
+}
+
+@derive(std.Json) pub struct Settings {
+    pub use: Use = .System
+    /// Stays when the proxy is turned off.
+    pub chosen: Option<Proxy> = .None
+    pub list: Vec<Proxy> = []
+    pub try_ipv6: bool = true
+    /// Another one is used when the chosen one fails. `_proxyRotationEnabled`
+    pub rotates: bool = false
+    /// `_proxyRotationTimeout`, in seconds
+    pub rotate_after: u64 = 10
+    /// Those that worked when they were checked, the last one in front. `_proxyRotationPreferredIndices`
+    pub preferred: Vec<Proxy> = []
+    /// The person has read that a check shows the proxy who they are. `_checkIpWarningShown`
+    pub knows_check: bool = false
+}
+/// As strong as in the original, whose key for this file comes from an empty password.
+pub const PROXIES: disk.Kept<Settings> = disk.Kept { name: "proxies", of: .Program, first: Settings {} }
+
+/// What is not in the list is gone from the disk too.
+fn Settings.keep(move x: Settings, mut out: app.Out) {
+    x.preferred.retain({ p => x.list.contains(p) })
+    out.keep(PROXIES, x)
+}
+
+pub fn Proxy.data(p: Proxy) -> mtp.ProxyData {
+    mtp.ProxyData {
+        kind: match p.kind { .Socks5 => .Socks5, .Http => .Http, .Mtproto => .Mtproto, .Web => .Web }
+        host: std.bytes.of_str(p.host), port: p.port, user: std.bytes.of_str(p.user), password: std.bytes.of_str(p.password)
+    }
+}
+pub fn Proxy.of(p: mtp.ProxyData) -> Proxy {
+    Proxy {
+        kind: match p.kind { .Http => .Http, .Mtproto => .Mtproto, .Web => .Web, _ => .Socks5 }
+        host: text_of(p.host), port: p.port, user: text_of(p.user), password: text_of(p.password)
+    }
+}
+fn text_of(d: Vec<u8>) -> str { (try std.text.from_utf8_slice(d)).ok() ?? "" }
+
+/// Its address for a person to read.
+fn Proxy.shown(p: Proxy) -> str { if p.kind == .Web { text_of(p.data().web_address()) } else { "${p.host}:${p.port}" } }
+fn Proxy.has_secret(p: Proxy) -> bool { p.kind is .Mtproto | .Web }
+
+/// The proxy to connect through, or one of kind `None`. As in the original a list without a choice means directly, and not
+/// what macOS says: `Sandbox::refreshGlobalProxy`.
+pub fn Settings.now(x: Settings) -> mtp.ProxyData {
+    match x.use {
+        .System => mtp.ProxyData { is_system: true },
+        .Own => match x.chosen { .Some(p) => p.data(), .None => mtp.ProxyData {} },
+        .Nothing => mtp.ProxyData {},
+    }
+}
+
+/// Whether everything goes through a proxy of the person.
+pub fn Settings.is_on(x: Settings) -> bool { x.use == .Own && x.chosen.is_some() }
+
+/// For `net`.
+pub enum Wish {
+    /// `PROXIES` says something else now: all accounts begin new connections.
+    Use
+    /// This account begins new connections. The others take what changed with their next ones.
+    Reconnect { account: u64 }
+    /// `MTP::StartProxyCheck`. Gives `News.Checked`.
+    Check { account: u64, ticket: u64, proxy: Proxy }
+    Drop { ticket: u64 }
+    /// The browser of the person shall carry this one, of type "Web". `Transport::OpenBrowser`
+    Browser(Proxy)
+}
+pub enum News {
+    Checked { ticket: u64, result: mtp.CheckResult }
+    /// The server says that this proxy is set up wrongly.
+    Bad(Proxy)
+    /// How the page of a proxy of type "Web" is doing. `Transport::StateChanges`
+    Page { proxy: Proxy, state: mtp.WebProxyState }
+}
+
+pub enum Msg {
+    /// Shows the page, or takes away what lies on top: the menu, then the fields of a proxy, then the page.
+    Opened
+    Closed
+    Use(Use)
+    Ipv6(bool)
+    /// Whether the proxies are switched, and after how long: a place in `WAITS`.
+    Rotates(bool)
+    After(u64)
+    /// By the number of its row.
+    Chosen(u64)
+    /// Up or down with the keys, and Enter.
+    Moved(i64)
+    Entered
+    Scrolled { by: f32 }
+    /// The pointer selects rows: `Page.grip`.
+    Grip(Grip)
+    DeleteSeveral
+    /// The menu of a row, or with 0 that of the list.
+    Menu(u64)
+    Picked(u64)
+    /// The fields, empty.
+    Add
+    Kind(Kind)
+    Typed(Part, ui.FieldChange)
+    /// Enter in a field.
+    Next(Part)
+    /// Backspace at the start of the port.
+    ToHost
+    Save
+    /// The answers to the question about a proxy that is set up wrongly.
+    Disable
+    Keep
+    /// And to the one about the browser.
+    Browse
+    Wait
+    /// The links of a row, of the list or what is selected of it, and of the proxy that was offered go to the clipboard: `State.share`.
+    Copy(u64)
+    CopyAll
+    CopyOffer
+    /// The same with a code instead of the link. The code is copied as a picture.
+    ShowCode(u64)
+    ShowOfferCode
+    CopyCode
+    /// Adds the proxies whose links are in the clipboard.
+    Paste
+    /// Somebody opened the link of a proxy.
+    Offered(parse.Proxy)
+    /// Not this one. Also the end of a code, of what is said about a wrong link, and "no" to a check.
+    Refused
+    Connect
+    /// Checks the one that was offered. First comes a warning, once.
+    Status
+    Proceed
+    /// The connection is away for long enough to say so.
+    Away
+    /// One second less until the next try.
+    Tick
+    /// Tries now.
+    Again
+    /// It is time for `State.rotate`, which runs behind every message.
+    Woken
+}
+
+pub struct State {
+    pub trials: Vec<Trial> = []
+    /// The server says that this one, which is in use, is set up wrongly. `_badProxyConfiguration`
+    pub bad: Option<Proxy> = .None
+    /// The person has not answered yet.
+    asks: bool = false
+    /// The proxy of type "Web" in use, and its page.
+    web: Option<(Proxy, mtp.WebProxyState)> = .None
+    /// Whether to use the browser, since the page does not work. `_webProxyFallbackBox`
+    asks_browser: bool = false
+    /// The page, while it is open.
+    page: Option<Page> = .None
+    window: f32 = 0.0
+    rotation: Option<Rotation> = .None
+    offer: Option<Offer> = .None
+    /// The code that is on the screen.
+    code: Option<parts.qr.Code> = .None
+    /// Why a link cannot be used.
+    wrong: Option<mtp.ProxyStatus> = .None
+}
+/// `result` is nothing until the check ends.
+pub struct Trial { pub ticket: u64, pub proxy: Proxy, pub result: Option<mtp.CheckResult> = .None }
+
+/// How high the main window is now. `app` says it before each message.
+pub fn State.fit(mut s: State, window: f32) {
+    s.window = window
+    if move std.mem.replace(mut s.page, .None) is .Some(p) {
+        p.window = window
+        s.page = .Some(move p)
+    }
+}
+
+pub fn State.on(mut s: State, move m: Msg, mut out: app.Out) {
+    // The menu covers only the list. Whatever is clicked beside it takes it away.
+    if m is .Use(_) | .Ipv6(_) | .Rotates(_) | .After(_) | .Chosen(_) | .Add { if move std.mem.replace(mut s.page, .None) is .Some(p) {
+        p.menu = .None
+        s.page = .Some(move p)
+    } }
+    match move m {
+        .Use(use) => s.turn(use, mut out),
+        .Ipv6(on) => s.set_ipv6(on, mut out),
+        .Rotates(on) => {
+            let x = out.values.get(PROXIES, 0)
+            x.rotates = on
+            x.keep(mut out)
+        },
+        .After(i) => {
+            let x = out.values.get(PROXIES, 0)
+            x.rotate_after = WAITS[i]
+            x.keep(mut out)
+        },
+        .Disable => {
+            let x = out.values.get(PROXIES, 0)
+            if x.use == .Own && s.bad.is_some() && x.chosen == s.bad { s.choose(x.chosen.clone(), .System, mut out) }
+            s.asks = false
+        },
+        // Nobody is asked about the same one twice.
+        .Keep => s.asks = false,
+        .Browse => s.browse(mut out),
+        .Wait => s.asks_browser = false,
+        .Again => out.effects.push(.Proxies(.Reconnect { account: out.at.account })),
+        // `app` keeps these for each account.
+        .Away | .Tick | .Woken | .Copy(_) | .CopyAll | .CopyOffer | .CopyCode => {},
+        .Paste => if s.page.is_some() { out.effects.push(.Take { at: app.At { window: PASTE, ..out.at }, is_plain: true }) },
+        x if x is .Offered(_) | .ShowCode(_) | .ShowOfferCode | .Refused | .Connect | .Status | .Proceed => s.on_offer(move x, mut out),
+        x => s.on_page(move x, mut out),
+    }
+    // The list may be higher now.
+    if move std.mem.replace(mut s.page, .None) is .Some(p) {
+        p.scroll = std.num.min(p.scroll, p.end(out))
+        s.page = .Some(move p)
+    }
+}
+
+/// `setProxySettings`: turned on without a choice it takes the last one, and without a list it stays off.
+fn State.turn(mut s: State, use: Use, mut out: app.Out) {
+    let x = out.values.get(PROXIES, 0)
+    if use == x.use || (use == .Own && x.list.is_empty()) { return }
+    s.choose(if use == .Own && x.chosen.is_none() { x.list.get_cloned(x.list.len() - 1) } else { x.chosen.clone() }, use, mut out)
+}
+
+/// `Application::setCurrentProxy`
+fn State.choose(mut s: State, chosen: Option<Proxy>, use: Use, mut out: app.Out) {
+    let x = out.values.get(PROXIES, 0)
+    x.chosen = chosen.clone()
+    x.use = use
+    if s.bad.is_some() && (use != .Own || s.bad != chosen) {
+        s.bad = .None
+        s.asks = false
+    }
+    x.keep(mut out)
+    out.effects.push(.Proxies(.Use))
+}
+/// `ProxiesBoxController::setTryIPv6`
+fn State.set_ipv6(mut _s: State, on: bool, mut out: app.Out) {
+    let x = out.values.get(PROXIES, 0)
+    if x.try_ipv6 == on { return }
+    x.try_ipv6 = on
+    x.keep(mut out)
+    out.effects.push(.Proxies(.Reconnect { account: out.at.account }))
+}
+/// What the page of this one does, if it is in use.
+fn State.page_of(s: State, p: Proxy, x: Settings) -> mtp.WebProxyState {
+    if x.use != .Own || x.chosen != .Some(p.clone()) { return .Idle }
+    match s.web { .Some(w) => if w.0 == p { w.1 } else { .Idle }, .None => .Idle }
+}
+/// `ProxiesBoxController::openBrowser`
+fn State.browse(mut s: State, mut out: app.Out) {
+    s.asks_browser = false
+    let x = out.values.get(PROXIES, 0)
+    if x.chosen is .Some(p) { if s.page_of(p, x) != .Idle { out.effects.push(.Proxies(.Browser(p.clone()))) } }
+}
+/// Whether a question lies over the window.
+pub fn State.is_asking(s: State) -> bool { s.asks || s.asks_browser || s.offer.is_some() || s.code.is_some() || s.wrong.is_some() }
+
+/// Whether this one works, once more.
+fn State.check(mut s: State, proxy: Proxy, mut out: app.Out) {
+    s.forget(proxy, mut out)
+    let ticket = out.ticket()
+    s.trials.push(Trial { ticket, proxy: proxy.clone() })
+    out.effects.push(.Proxies(.Check { account: out.at.account, ticket, proxy: proxy.clone() }))
+}
+fn State.forget(mut s: State, proxy: Proxy, mut out: app.Out) {
+    let .Some(i) = s.trials.find_index({ t => t.proxy == proxy }) else { return }
+    let .Some(t) = s.trials.try_remove(i) else { return }
+    if t.result.is_none() { out.effects.push(.Proxies(.Drop { ticket: t.ticket })) }
+}
+
+pub fn State.heard(mut s: State, x: News, out: app.Out) {
+    match x {
+        .Checked { ticket, result } => {
+            for i in 0..s.trials.len() { if s.trials[i].ticket == ticket { s.trials[i].result = .Some(result) } }
+            if move std.mem.replace(mut s.rotation, .None) is .Some(r) {
+                for i in 0..r.probes.len() { if r.probes[i].ticket == ticket { r.probes[i].result = .Some(result) } }
+                s.rotation = .Some(move r)
+            }
+            if move std.mem.replace(mut s.offer, .None) is .Some(o) {
+                if o.ticket == ticket { o.result = .Some(result) }
+                s.offer = .Some(move o)
+            }
+        },
+        // `badMtprotoConfigurationError`
+        .Bad(p) => {
+            let now = out.values.get(PROXIES, 0)
+            let bad: Option<Proxy> = .Some(p.clone())
+            if now.use != .Own || now.chosen != bad || s.bad == bad { return }
+            s.bad = move bad
+            s.asks = true
+        },
+        .Page { proxy, state } => {
+            let now = out.values.get(PROXIES, 0)
+            s.asks_browser = state == .NeedsBrowser && now.use == .Own && now.chosen == .Some(proxy.clone())
+            s.web = if state == .Idle { .None } else { .Some((proxy.clone(), state)) }
+        },
+    }
+}

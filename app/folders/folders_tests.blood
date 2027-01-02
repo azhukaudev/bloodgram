@@ -1,0 +1,224 @@
+namespace folders
+
+const HOME: app.At = app.At {}
+fn person(id: i64) -> data.PeerId { data.PeerId.user(id) }
+fn known_input(p: i64) -> tl.InputPeer { .InputPeerUser(tl.d.InputPeerUser { user_id: p, access_hash: p * 7 }) }
+fn work(title: str = "Work", entities: Vec<tl.MessageEntity> = []) -> tl.DialogFilter {
+    .DialogFilter(tl.d.DialogFilter { flags: tl.d.DialogFilter.GROUPS | tl.d.DialogFilter.EXCLUDE_MUTED, id: 2, title: tl.TextWithEntities { text: tl.Str.of(title), entities: entities.clone() }, emoticon: .Some(tl.Str.of("💼"))
+        pinned_peers: [known_input(1)], include_peers: [known_input(2), known_input(3)], exclude_peers: [known_input(4)] })
+}
+fn with_work() -> app.Drive needs { parts.text.Shaper } { with_folders([work()]) }
+fn with_folders(all: Vec<tl.DialogFilter>, n: i64 = 12) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(n)
+    hear(mut d, all)
+    d
+}
+fn hear(mut d: app.Drive, all: Vec<tl.DialogFilter>) needs { parts.text.Shaper } {
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateDialogFilters, date: 1 }) })
+    assert d.answer { _q: tl.rpc.messages.GetDialogFilters => tl.messages.DialogFilters { filters: all.clone() } }
+}
+fn say(mut d: app.Drive, move m: Msg) needs { parts.text.Shaper } { d.say(.Folders(HOME, move m)) }
+fn is_open(d: app.Drive) -> bool { d.s.folders.edit.is_some() }
+fn name(d: app.Drive) -> str { match d.s.folders.edit { .Some(e) => e.name.value.clone(), .None => "" } }
+/// The list as a person reads it.
+fn lines(d: app.Drive) -> str { match d.s.folders.edit { .Some(e) => std.text.join([x.word(d.s.data(HOME), d.s.pack) for x in e.lines if !(x is .Share | .Link(_))], "|"), .None => "" } }
+fn type_over(mut d: app.Drive, text: str) needs { parts.text.Shaper } {
+    let n = name(d).len()
+    let all = ui.TextField {}
+    all.set(name(d))
+    all.select(0, n)
+    say(mut d, .Typed(ui.FieldChange { operation: .Paste, selection: all.selection, text: text.clone() }))
+}
+fn note(d: app.Drive) -> str { if d.s.notes.all.is_empty() { "" } else { d.s.notes.all[d.s.notes.all.len() - 1].note.text.clone() } }
+/// What the server gets.
+fn sent(d: app.Drive) -> Option<tl.d.DialogFilter> {
+    let .Some((_, q)) = d.asked<tl.rpc.messages.UpdateDialogFilter>() else { return .None }
+    let .Some(.DialogFilter(f)) = q.filter.get() else { return .None }
+    assert q.id == f.id
+    .Some(f.clone())
+}
+fn ids(peers: Vec<tl.InputPeer>) -> Vec<i64> { [match p { .InputPeerUser(x) => x.user_id, _ => 0 } for p in peers] }
+
+test "a folder is changed: its name, its icon, who is in it and who is not" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_work()
+    defer d.close()
+    say(mut d, .Edit(2))
+    assert name(d) == "Work" && lines(d) == "Included chats|Groups|Person 2|Person 3|Person 1|Excluded chats|Muted|Person 4"
+    d.save(.Main, "edit-dark")
+    // The field has the keyboard, with the caret behind the name.
+    d.typed(.Main, "ing")
+    assert name(d) == "Working"
+    say(mut d, .Icons)
+    d.save(.Main, "icons-dark")
+    say(mut d, .Icon(10))
+    say(mut d, .Removed(.Chat { is_in: true, peer: person(1) }))
+    say(mut d, .Removed(.Kind { is_in: true, sort: 2 }))
+    say(mut d, .Choose { is_in: true })
+    d.save(.Main, "choose-dark")
+    // Who is let in is no longer kept out.
+    d.say(.Choose(HOME, .Pressed(.Chat(person(4)))))
+    d.say(.Choose(HOME, .Pressed(.Kind("bots"))))
+    d.say(.Choose(HOME, .Done))
+    assert lines(d) == "Included chats|Bots|Person 2|Person 3|Person 4|Excluded chats|Muted"
+    // Nobody has heard of it yet.
+    assert sent(d) is .None && store(d).folder(2) is .Some(f) && f.title.text == "Work"
+    d.key(.Main, 13)
+    assert !is_open(d)
+    let .Some(f) = sent(d) else {
+        assert false
+        return
+    }
+    assert f.flags & (data.FOLDER_KINDS | data.EXCEPT) == tl.d.DialogFilter.BOTS | tl.d.DialogFilter.EXCLUDE_MUTED
+    assert f.title.text.shown() == "Working" && f.emoticon is .Some(x) && x.shown() == "⭐"
+    assert ids(f.pinned_peers).is_empty() && ids(f.include_peers) == [2, 3, 4] && ids(f.exclude_peers).is_empty()
+    // Here it is so already.
+    assert store(d).folder(2) is .Some(f) && f.title.text == "Working"
+} }
+fn store(d: app.Drive) -> view data.Store from { d } { d.s.accounts[0].data }
+
+test "a new folder has a name before anybody types one" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_work()
+    defer d.close()
+    d.light()
+    say(mut d, .New { peers: [] })
+    assert lines(d) == "Included chats|Excluded chats"
+    d.save(.Main, "new-light")
+    for (kinds, out, want) in [("groups", "archived", "Groups"), ("contacts", "", "Contacts"), ("contacts strangers", "", "People"), ("groups channels", "read", "Unread"), ("groups bots", "muted", "Unmuted"), ("groups bots", "muted read", ""), ("bots", "", "Bots")] {
+        say(mut d, .Chosen { is_in: true, items: [.Kind(k.clone()) for k in kinds.split(" ")] })
+        say(mut d, .Chosen { is_in: false, items: [.Kind(k.clone()) for k in out.split(" ")] })
+        std.test.assert_eq("name", name(d), want)
+    }
+    // With a chat of its own it is no longer about a kind.
+    say(mut d, .Chosen { is_in: true, items: [.Kind("bots"), .Chat(person(5))] })
+    assert name(d) == ""
+    say(mut d, .Save)
+    assert is_open(d) && d.s.folders.edit is .Some(e) && e.is_wrong
+    d.save(.Main, "new-nameless-light")
+    type_over(mut d, "Mine")
+    say(mut d, .Chosen { is_in: true, items: [.Kind("bots")] })
+    assert name(d) == "Mine"
+    say(mut d, .Save)
+    assert !is_open(d) && sent(d) is .Some(f) && f.id == 3 && f.title.text.shown() == "Mine" && f.emoticon is .Some(x) && x.shown() == ""
+    // It comes with the next list.
+    assert store(d).folder(3) is .None && d.answer { _q: tl.rpc.messages.UpdateDialogFilter => true }
+    assert d.asked<tl.rpc.messages.GetDialogFilters>().is_some()
+} }
+
+test "a folder needs somebody in it, a rule of its own and a short name" { provide { parts.text.Shaper.Fixed } {
+    let d = with_work()
+    say(mut d, .New { peers: [] })
+    type_over(mut d, "Everybody")
+    say(mut d, .Save)
+    assert is_open(d) && note(d) == "Please choose at least one chat for this folder."
+    say(mut d, .Chosen { is_in: true, items: [.Kind(k.clone()) for k in ["contacts", "strangers", "groups", "channels", "bots"]] })
+    say(mut d, .Chosen { is_in: false, items: [.Kind("archived")] })
+    say(mut d, .Save)
+    assert is_open(d) && note(d) == "Please change at least one rule for this folder."
+    say(mut d, .Removed(.Kind { is_in: false, sort: 7 }))
+    // Twelve letters, and an emoji is one of them.
+    type_over(mut d, "Привет, мир👍!")
+    say(mut d, .Save)
+    assert is_open(d) && sent(d) is .None
+    type_over(mut d, "Привет, ми👍!")
+    say(mut d, .Save)
+    assert !is_open(d) && sent(d) is .Some(f) && f.title.text.shown() == "Привет, ми👍!"
+    // Nobody can type a whole book.
+    say(mut d, .Edit(2))
+    type_over(mut d, "a".repeat(22))
+    assert name(d) == "Work"
+    type_over(mut d, "a".repeat(21))
+    assert name(d).len() == 21
+} }
+
+test "custom emoji stay in a name that changes around them" { provide { parts.text.Shaper.Fixed } {
+    let emoji = tl.MessageEntity.MessageEntityCustomEmoji(tl.d.MessageEntityCustomEmoji { offset: 0, length: 2, document_id: 77 })
+    let d = with_folders([work("🔥 Hot", [emoji])])
+    say(mut d, .Edit(2))
+    type_over(mut d, "🔥 Hotter")
+    say(mut d, .Still)
+    say(mut d, .Save)
+    let .Some(f) = sent(d) else {
+        assert false
+        return
+    }
+    assert f.title.entities.len() == 1 && f.is_title_noanimate() && f.title.text.shown() == "🔥 Hotter"
+    assert f.title.entities[0] is .MessageEntityCustomEmoji(x) && x.offset == 0 && x.length == 2 && x.document_id == 77
+    say(mut d, .Edit(2))
+    // Of the same length and with the same first bytes.
+    type_over(mut d, "🔦 Hotter")
+    say(mut d, .Save)
+    assert store(d).folder(2) is .Some(f) && f.title.marks.is_empty() && !f.is_still
+} }
+
+fn some_text(mut r: std.rand.Rng) -> str {
+    let texts = ["a", "é", "🔥", "🔦", "ж", "\u{301}", "ab", ""]
+    let s = ""
+    for _ in 0..r.below(6) { s.push(texts[r.below(texts.len())]) }
+    s
+}
+test "any names: the title says what the field says" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let r = std.rand.seeded(seed)
+    for _ in 0..200 {
+        let e = Edit { at: HOME, folder: data.Folder { id: 2, title: parts.text.plain(some_text(mut r)) } }
+        if e.folder.title.text.starts_with("🔥") { e.folder.title.mark(0, 4, .Emoji { id: 1 }) }
+        for _ in 0..4 {
+            e.name.set(some_text(mut r))
+            e.retitle()
+            std.test.assert_eq("title", e.folder.title.text, e.name.value)
+            for m in e.folder.title.marks { assert e.folder.title.text[m.from..m.to] == "🔥" }
+        }
+    }
+} }
+
+test "the box closes only when the person wants it" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = with_work()
+    defer d.close()
+    say(mut d, .Edit(2))
+    d.click(.Main, 5, 5)
+    assert is_open(d)
+    say(mut d, .Icons)
+    d.key(.Main, 27)
+    assert is_open(d) && d.s.folders.edit is .Some(e) && !e.has_icons
+    say(mut d, .Choose { is_in: false })
+    d.key(.Main, 27)
+    assert is_open(d)
+    // The name has the keyboard again.
+    d.typed(.Main, "!")
+    assert name(d) == "Work!"
+    d.key(.Main, 27)
+    assert !is_open(d) && sent(d) is .None
+    // There is nothing to edit.
+    say(mut d, .Edit(9))
+    say(mut d, .Edit(0))
+    assert !is_open(d)
+} }
+
+test "as many chats and folders as there may be" { provide { parts.text.Shaper.Fixed } {
+    let d = with_work()
+    d.s.accounts[0].data.config.values = Map.new<str, tl.JSONValue>()
+    let _ = d.s.accounts[0].data.config.values.insert("dialog_filters_chats_limit_default", app.fake.json_number(3.0))
+    let _ = d.s.accounts[0].data.config.values.insert("dialog_filters_limit_default", app.fake.json_number(1.0))
+    say(mut d, .Edit(2))
+    say(mut d, .Choose { is_in: true })
+    d.say(.Choose(HOME, .Pressed(.Chat(person(5)))))
+    assert note(d).starts_with("Sorry, you can't add more than 3 chats to a folder.")
+    d.say(.Choose(HOME, .Closed))
+    say(mut d, .Closed)
+    say(mut d, .New { peers: [] })
+    assert !is_open(d)
+} }
+
+test "the worst names, and more chats than there is room for" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_folders([work("WWWWWWWWWWWW")], 60)
+    defer d.close()
+    d.s.accounts[0].data.add_people([app.fake.user(5, "Donaudampfschifffahrtselektrizitätenhauptbetriebswerkbauunterbeamter"), app.fake.user(6, "مرحبا بالعالم"), app.fake.user(7, "🔥")], [])
+    say(mut d, .Edit(2))
+    say(mut d, .Chosen { is_in: true, items: [.Chat(person(x)) for x in 5i64..60] })
+    d.typed(.Main, "WWWWWWWWW")
+    d.save(.Main, "edit-worst-dark")
+    d.wheel(.Main, 400, 300, 100000)
+    assert d.s.folders.edit is .Some(e) && e.lines[e.lines.len() - 1] is .Share && e.lines[e.lines.len() - 2] is .Chat { is_in: false, .. } && e.seen().1 == e.lines.len()
+    d.light()
+    d.save(.Main, "edit-end-light")
+    assert d.clean(.Main) == ""
+} }

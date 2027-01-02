@@ -1,0 +1,115 @@
+/// The question before a message that costs Stars: `ShowSendPaidConfirm`. When it is asked stands in `app/data/tolls.blood`.
+/// Stars are not sold here.
+namespace pay
+
+pub struct State { ask: Option<Ask> = .None, waits: Vec<Wait> = [] }
+/// `again` sends what waits for the answer.
+struct Ask { at: app.At, dues: Vec<data.Due>, again: app.Msg, is_always: bool = false }
+/// Until the price is known, and what the person has.
+struct Wait { at: app.At, to: Vec<(data.PeerId, u64)>, again: app.Msg }
+
+pub enum Msg {
+    Ask { dues: Vec<data.Due>, again: Box<app.Msg> }
+    Wait { to: Vec<(data.PeerId, u64)>, again: Box<app.Msg> }
+    /// Do not ask again.
+    Always
+    Sure
+    /// `again` was said.
+    Said
+    Away
+}
+
+pub fn on(mut s: State, mut d: data.Store, move m: Msg, mut out: app.Out) {
+    match move m {
+        .Ask { dues, again } => {
+            s.ask = .Some(Ask { at: out.at, dues: move dues, again: again.into_inner() })
+            // Enter must not pay.
+            out.focus(out.at.win(), cancel_id())
+        },
+        .Wait { to, again } => s.waits.push(Wait { at: out.at, to: move to, again: again.into_inner() }),
+        .Always => if move std.mem.replace(mut s.ask, .None) is .Some(q) { s.ask = .Some(Ask { is_always: !q.is_always, ..move q }) },
+        .Sure => {
+            let .Some(q) = move std.mem.replace(mut s.ask, .None) else { return }
+            back(q.again, mut out)
+            d.accept(q.dues, q.is_always, mut out)
+            out.effects.push(.Say(q.again.clone()))
+            out.effects.push(.Say(.Pay(out.at, .Said)))
+        },
+        .Said => d.end_accepted(),
+        .Away => {
+            let .Some(q) = move std.mem.replace(mut s.ask, .None) else { return }
+            back(q.again, mut out)
+        },
+    }
+}
+/// The keyboard goes back to where the message was written.
+fn back(again: app.Msg, mut out: app.Out) { out.effects.push(.Say(if again is .Choose(at, .Done) { .Choose(at, .Back) } else { .Compose(out.at, .Focus) })) }
+
+/// Says again what waited for the server. After an error it stays where it is, and the person can try once more.
+pub fn follow(mut s: State, all: Vec<app.Account>, mut out: app.Out) {
+    if s.waits.is_empty() { return }
+    let here = out.at
+    let rest: Vec<Wait> = []
+    for x in std.mem.replace(mut s.waits, []) {
+        out.at = x.at
+        let d = all[x.at.account].data
+        if d.knows_dues(x.to, out) { out.effects.push(.Say(x.again.clone())) } else if d.asks_dues(x.to) { rest.push(x.clone()) } else { out.note(UNKNOWN) }
+    }
+    s.waits = move rest
+    out.at = here
+}
+pub fn State.leave(mut s: State, at: app.At) {
+    if match s.ask { .Some(q) => q.at == at, .None => false } { s.ask = .None }
+    s.waits.retain({ x => x.at != at })
+}
+pub fn State.forget(mut s: State, account: u64) {
+    if match s.ask { .Some(q) => q.at.account == account, .None => false } { s.ask = .None }
+    s.waits.retain({ x => x.at.account != account })
+}
+
+/// They are not in the texts of the original.
+const UNKNOWN: str = "The price is not known yet. Please try again."
+const BUY: str = "Buy Stars in Telegram on your phone."
+pub const CHANGED: str = "The price has changed. Please try again."
+
+fn count(n: i64) -> lng.Count { lng.Count.of(n) }
+fn cancel_id() -> ui.Id { ui.Id.root().child("window").child("pay").child("center").child("middle").child("panel").child("buttons").child("cancel") }
+fn Ask.messages(q: Ask) -> i64 {
+    let n: i64 = 0
+    for x in q.dues { n += x.messages }
+    n
+}
+/// Who takes how much.
+fn Ask.price(q: Ask, d: data.Store, p: lng.Pack) -> str {
+    let n = q.dues.len().to_i64()
+    if n == 1 { lng.PaymentConfirmText { count: count(q.dues[0].each), name: d.short_name(q.dues[0].peer).to_owned() }.now(p) }
+        else if q.dues.all({ x => x.peer.is_user() }) { lng.PaymentConfirmUsers { count: count(n) }.now(p) } else { lng.PaymentConfirmChats { count: count(n) }.now(p) }
+}
+
+/// So many Stars are not there.
+fn Ask.missing(q: Ask, d: data.Store) -> i64 { std.num.max(data.stars_of(q.dues) - (d.purse.stars ?? 0), 0) }
+/// The title, and what stands below it.
+fn Ask.words(q: Ask, d: data.Store, p: lng.Pack) -> (str, str) {
+    let (price, missing) = (q.price(d, p).replace("**", ""), q.missing(d))
+    if missing > 0 { return (lng.CreditsSmallBalanceTitle { count: count(missing) }.now(p), "$price $BUY") }
+    let amount = lng.PaymentConfirmAmount { count: count(data.stars_of(q.dues)) }.now(p)
+    (lng.payment_confirm_title.now(p).to_owned(), "$price ${lng.PaymentConfirmSure { count: count(q.messages()), amount }.now(p).replace("**", "")}")
+}
+
+pub fn draw_over(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let .Some(q) = s.ask else { return }
+    if q.at != at { return }
+    let kit = a.look.kit()
+    let missing = q.missing(a.data(at))
+    let (title, text) = q.words(a.data(at), a.pack)
+    ui.kit.dialog(mut v, "pay", true, title, kit, .Pay(at, .Away)) { mut v =>
+        v.text_box("text", text, .Fill, .Hug, v.style(ui.Style { color: .Some(a.look.colors().text) }))
+        if missing <= 0 && q.dues.len() == 1 { ui.kit.checkbox(mut v, "always", lng.payment_confirm_dont_ask.now(a.pack), if q.is_always { .Checked } else { .Unchecked }, .Pay(at, .Always), kit) }
+        v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            if missing > 0 { ui.kit.button(mut v, "cancel", lng.box_ok.now(a.pack), ui.kit.ButtonStyle {}, kit, .Pay(at, .Away)) } else {
+                ui.kit.button(mut v, "cancel", lng.cancel.now(a.pack), ui.kit.ButtonStyle {}, kit, .Pay(at, .Away))
+                ui.kit.button(mut v, "ok", lng.PaymentConfirmButton { count: count(q.messages()) }.now(a.pack), ui.kit.ButtonStyle { kind: .Primary }, kit, .Pay(at, .Sure))
+            }
+        }
+    }
+}

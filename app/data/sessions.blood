@@ -1,0 +1,196 @@
+/// The devices that are signed in to the account: api/api_authorizations.cpp.
+/// Those that are new are in unsure.blood. Still to come: calls.
+namespace data
+
+pub struct Session {
+    /// 0 is this one: it ends with `Effect.SignOut` and not here.
+    pub hash: i64
+    pub device: str
+    /// The program with its version.
+    pub app: str
+    pub system: str
+    pub platform: str
+    pub ip: str
+    /// A country, or "".
+    pub place: str
+    /// When it was used last.
+    pub active: i32
+    pub api: i32
+    /// The code was right, and the password is missing: it sees no messages.
+    pub is_pending: bool
+}
+pub struct Sessions {
+    /// This one, and then the others from the one that was used last on.
+    pub all: Vec<Session> = []
+    /// Those that the server is asked to end.
+    pub ending: Vec<i64> = []
+    /// It is asked to end all others, and has not said yet who is left.
+    pub is_ending: bool = false
+    /// The server did not tell, and nothing is known.
+    pub has_failed: bool = false
+    /// After how many days without use the server ends one of the others. 0 is not known yet.
+    pub days: i32 = 0
+    /// The server has not heard of a new number of days.
+    saving: u64 = 0
+    pub doubts: Doubts = Doubts {}
+    asked: u64 = 0
+    heard: Option<u64> = .None
+}
+pub enum SessionMsg {
+    /// Asks for the list, if it is old.
+    Look
+    End(i64)
+    EndOthers
+    /// After so many days without use the others end.
+    Days(i32)
+    /// The new ones are the person, or a stranger who has to go.
+    Review { is_me: bool }
+    TooLate
+    Expired
+}
+pub enum SessionThen {
+    All(net.For<tl.account.Authorizations>)
+    Ended(net.For<bool>, i64)
+    OthersEnded(net.For<bool>)
+    DaysSaved(net.For<bool>)
+    Reviewed(net.For<bool>, i64)
+}
+
+/// `kShortPollTimeout`, in milliseconds
+pub const SESSIONS_EVERY: u64 = 60_000
+/// `Values(Type::Sessions)`
+pub const DAYS: [i32; 5] = [7, 30, 90, 180, 365]
+/// `DesktopApiId`, `TestApiId`, `SnapApiId`
+const DESKTOP: [i32; 3] = [2040, 17349, 611335]
+const TEST: i32 = 17349
+
+/// In how many milliseconds the list is old, `shortPollSessions`.
+pub fn Sessions.wait(s: Sessions, now: u64) -> u64 {
+    let .Some(t) = s.heard else { return 0 }
+    let passed = (now - std.num.min(t, now)) / 1_000_000
+    SESSIONS_EVERY - std.num.min(passed, SESSIONS_EVERY)
+}
+/// `Authorizations::total`
+pub fn Sessions.count(s: Sessions) -> u64 {
+    let n: u64 = 0
+    for x in s.all { if !x.is_pending { n += 1 } }
+    n
+}
+pub fn Sessions.find(s: Sessions, hash: i64) -> Option<view Session> { match s.all.find_index({ x => x.hash == hash }) { .Some(i) => s.all.get_view(i), .None => .None } }
+
+/// `ParseEntry`
+fn Session.of(x: tl.Authorization) -> Session {
+    let is_desktop = DESKTOP.any({ i => i == x.api_id })
+    let name = if !is_desktop { x.app_name.shown() } else if x.api_id == TEST { "Telegram Desktop (GitHub)" } else { "Telegram Desktop" }
+    let version = version_of(x.app_version.shown(), is_desktop)
+    Session {
+        hash: if x.is_current() { 0 } else { x.hash }
+        device: x.device_model.shown(), app: if version.is_empty() { name } else { "$name $version" }
+        system: x.system_version.shown(), platform: x.platform.shown(), ip: x.ip.shown(), place: x.country.shown()
+        active: if x.date_active != 0 { x.date_active } else { x.date_created }, api: x.api_id, is_pending: x.is_password_pending()
+    }
+}
+fn version_of(v: str, is_desktop: bool) -> str {
+    if !is_desktop { return match (try v.find("(")).ok() { .Some(i) => v[i..].clone(), .None => v.clone() } }
+    // `Core::FormatVersionDisplay`
+    let .Some(n) = (try std.num.parse_u64(v)).ok() else { return v.clone() }
+    if "$n" != v { return v.clone() }
+    let last = if n % 1000 != 0 { ".${n % 1000}" } else { "" }
+    "${n / 1_000_000}.${n % 1_000_000 / 1000}$last"
+}
+
+fn Store.on_sessions(mut d: Store, m: SessionMsg, mut out: app.Out) {
+    match m {
+        // While the others are ended a list would be from before.
+        .Look => if !d.sessions.is_ending && d.sessions.wait(out.now) == 0 { d.ask_sessions(mut out) },
+        .End(hash) => d.end_session(hash, mut out),
+        .Review { is_me } => d.review(is_me, mut out),
+        .TooLate => d.stop_review(mut out),
+        .Expired => d.expire_unsure(mut out),
+        // `Authorizations::updateTTL`
+        .Days(days) => if days != d.sessions.days && DAYS.any({ x => x == days }) {
+            out.cancel(d.sessions.saving)
+            d.sessions.days = days
+            d.sessions.saving = out.ask(tl.rpc.account.SetAuthorizationTTL { authorization_ttl_days: days }) { f => .Data(.Sessions(.DaysSaved(f))) }
+            d.owe(d.sessions.saving, out)
+        },
+        .EndOthers => if !d.sessions.is_ending {
+            d.sessions.is_ending = true
+            out.cancel(d.sessions.asked)
+            d.sessions.asked = 0
+            let ticket = out.ask(tl.rpc.auth.ResetAuthorizations {}) { f => .Data(.Sessions(.OthersEnded(f))) }
+            d.owe(ticket, out)
+        },
+    }
+}
+/// `Authorizations::reload`
+fn Store.ask_sessions(mut d: Store, mut out: app.Out) {
+    if d.sessions.asked != 0 { return }
+    d.sessions.has_failed = false
+    d.sessions.doubts.before = d.sessions.doubts.all.clone()
+    d.sessions.asked = out.ask(tl.rpc.account.GetAuthorizations {}) { f => .Data(.Sessions(.All(f))) }
+}
+/// Now, however old the list is. While the others are ended it comes anyway, and one from before would bring them back.
+fn Store.look_again(mut d: Store, mut out: app.Out) { if !d.sessions.is_ending { d.ask_sessions(mut out) } }
+/// The answer that is on its way may be from before the change. While the others are ended the list comes behind that.
+fn Store.renew_sessions(mut d: Store, mut out: app.Out) {
+    if d.sessions.is_ending { return }
+    out.cancel(d.sessions.asked)
+    d.sessions.asked = 0
+    d.ask_sessions(mut out)
+}
+/// `Authorizations::requestTerminate`. This device is none of them, whatever asks.
+fn Store.end_session(mut d: Store, hash: i64, mut out: app.Out) {
+    if hash == 0 || d.sessions.find(hash).is_none() || d.sessions.ending.contains(hash) { return }
+    d.sessions.ending.push(hash)
+    let ticket = out.ask(tl.rpc.account.ResetAuthorization { hash }) { f => .Data(.Sessions(.Ended(f, hash))) }
+    d.owe(ticket, out)
+}
+
+fn Store.got_sessions(mut d: Store, then: SessionThen, a: net.Answer, mut out: app.Out) {
+    match then {
+        .All(f) => {
+            d.sessions.asked = 0
+            d.sessions.is_ending = false
+            match move try a.read(f) {
+                .Ok(x) => {
+                    d.sessions.heard = .Some(out.now)
+                    // An answer from before the choice does not undo it.
+                    if d.sessions.saving == 0 { d.sessions.days = x.authorization_ttl_days }
+                    // `SessionsContent::parse`: an empty list says nothing, for we are in it.
+                    if x.authorizations.is_empty() { return }
+                    d.compare_unsure(x.authorizations, mut out)
+                    d.sessions.all = [Session.of(y) for y in x.authorizations]
+                    d.sessions.all.sort_by { a, b => if (a.hash == 0) != (b.hash == 0) { if a.hash == 0 { .Less } else { .Greater } } else { b.active.cmp(a.active) } }
+                },
+                .Err(_) => d.sessions.has_failed = d.sessions.all.is_empty(),
+            }
+        },
+        .Ended(f, hash) => {
+            d.sessions.ending.retain({ x => x != hash })
+            if d.has_ended(f, a, mut out) {
+                if d.sessions.asked != 0 || d.sessions.doubts.find(hash).is_some() { d.renew_sessions(mut out) }
+                d.sessions.all.retain({ x => x.hash != hash })
+            } else { d.renew_sessions(mut out) }
+        },
+        .OthersEnded(f) => {
+            if d.has_ended(f, a, mut out) { d.sessions.all.retain({ x => x.hash == 0 }) }
+            d.ask_sessions(mut out)
+        },
+        .Reviewed(f, hash) => d.got_review(hash, f, a, mut out),
+        .DaysSaved(f) => {
+            d.sessions.saving = 0
+            // The original goes on to show what the server did not take. A list on its way may be from before.
+            let r = try a.read(f)
+            if !(r is .Ok(true)) || d.sessions.asked != 0 { d.renew_sessions(mut out) }
+        },
+    }
+}
+/// The original says nothing when the server refuses. A person who thinks that a stranger is out has to know. 406 has been told in
+/// another way: a device that is new here may not end older ones.
+fn Store.has_ended(d: Store, f: net.For<bool>, a: net.Answer, mut out: app.Out) -> bool {
+    let r = try a.read(f)
+    if r is .Ok(true) { return true }
+    if !(r is .Err(e) && e.code == 406) { out.effects.push(.Say(.Sessions(app.At { account: out.at.account }, .Refused))) }
+    false
+}

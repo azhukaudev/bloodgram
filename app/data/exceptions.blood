@@ -1,0 +1,138 @@
+/// Notifications of a whole kind of chats, the chats that differ from their kind, and the notice about contacts that join:
+/// data/notify/data_notify_settings.cpp. Muting a single chat is in `mute.blood`.
+/// Still to come: tones, their volume, and reactions.
+namespace data
+
+pub const NOTIFY_KINDS: [NotifyKind; 3] = [.Users, .Groups, .Channels]
+
+struct Kinds {
+    /// `_exceptionsRequestId`: once in a run is enough, the rest comes as updates.
+    asked: Vec<NotifyKind> = []
+    /// The server does not know yet what was chosen for these.
+    unsaved: Vec<NotifyKind> = []
+    /// The tones of kinds whose sound was turned off here.
+    tones: Vec<(NotifyKind, tl.NotificationSound)> = []
+    /// `_contactSignupSilent`
+    is_quiet: Option<bool> = .None
+    ticket: u64 = 0
+}
+pub enum KindThen {
+    Exceptions(net.For<tl.Updates>, NotifyKind)
+    Joined(net.For<bool>)
+    /// Whether it was turned off.
+    Quieted(net.For<bool>, bool)
+}
+
+/// `DefaultNotifyToMTP`
+fn NotifyKind.input(k: NotifyKind) -> tl.InputNotifyPeer { match k { .Users => .InputNotifyUsers, .Groups => .InputNotifyChats, .Channels => .InputNotifyBroadcasts } }
+
+/// The page of notifications is open: `loadExceptions`, `reloadContactSignupSilent`.
+pub fn Store.look_notices(mut d: Store, mut out: app.Out) {
+    d.ask_defaults(mut out)
+    for k in NOTIFY_KINDS {
+        if d.kinds.asked.contains(k) { continue }
+        d.kinds.asked.push(k)
+        let _ = out.ask(tl.rpc.account.GetNotifyExceptions { peer: tl.Opt.of(k.input()) }) { f => .Data(.Kinds(.Exceptions(f, k))) }
+    }
+    if d.kinds.ticket == 0 { d.kinds.ticket = out.ask(tl.rpc.account.GetContactSignUpNotification {}) { f => .Data(.Kinds(.Joined(f))) } }
+}
+fn Store.kinds_got(mut d: Store, t: KindThen, a: net.Answer, mut out: app.Out) {
+    match t {
+        .Exceptions(f, k) => match move (try a.read(f)) {
+            .Ok(x) => d.apply(move x, mut out),
+            // The next look at the page asks again.
+            .Err(_) => d.kinds.asked.retain({ x => x != k }),
+        },
+        .Joined(f) => {
+            d.kinds.ticket = 0
+            if (try a.read(f)) is .Ok(x) { d.kinds.is_quiet = .Some(x) }
+        },
+        .Quieted(f, was) => {
+            d.kinds.ticket = 0
+            // The switch goes back to where it was.
+            if (try a.read(f)).is_err() { d.kinds.is_quiet = .Some(!was) }
+        },
+    }
+}
+
+// -- A kind
+
+/// Nothing can be chosen before.
+pub fn Store.knows_kind(d: Store, k: NotifyKind) -> bool { d.default_of(k).settings.is_some() }
+pub fn Store.is_kind_on(d: Store, k: NotifyKind, now: i32) -> bool { match until(d.default_of(k).settings) { .Some(t) => t <= now, .None => false } }
+pub fn Store.has_kind_sound(d: Store, k: NotifyKind) -> bool { !(tone_of(d.default_of(k).settings) is .Some(x) && x is .NotificationSoundNone) }
+
+/// `NotifySettings::defaultUpdate`
+pub fn Store.mute_kind(mut d: Store, k: NotifyKind, m: Mute, mut out: app.Out) {
+    let .Some(x) = d.default_of(k).settings.get() else { return }
+    let s = x.to_owned()
+    let until = m.until(out.date)
+    if s.mute_until == .Some(until) { return }
+    s.mute_until = .Some(until)
+    d.set_default(k, NotifyDefault { settings: tl.Opt.of(move s) })
+    d.watch_mutes(mut out)
+    d.save_kind(k, mut out)
+}
+/// The tone is there again when the sound comes back, as with a single chat.
+pub fn Store.set_kind_sound(mut d: Store, k: NotifyKind, is_on: bool, mut out: app.Out) {
+    let .Some(x) = d.default_of(k).settings.get() else { return }
+    if d.has_kind_sound(k) == is_on { return }
+    let s = x.to_owned()
+    if is_on {
+        s.other_sound = match d.kinds.tones.find_index({ t => t.0 == k }) { .Some(i) => tl.Opt.of(d.kinds.tones[i].1.clone()), .None => tl.Opt.of(tl.NotificationSound.NotificationSoundDefault) }
+    } else {
+        d.kinds.tones.retain({ t => t.0 != k })
+        if s.other_sound.get() is .Some(tone) { d.kinds.tones.push((k, tone.to_owned())) }
+        s.other_sound = tl.Opt.of(tl.NotificationSound.NotificationSoundNone)
+    }
+    d.set_default(k, NotifyDefault { settings: tl.Opt.of(move s) })
+    d.save_kind(k, mut out)
+}
+fn Store.save_kind(mut d: Store, k: NotifyKind, mut out: app.Out) {
+    if d.kinds.unsaved.contains(k) { return }
+    d.kinds.unsaved.push(k)
+    d.save_notify_soon(mut out)
+}
+/// `sendNotifySettingsUpdates`: the kinds go behind the chats.
+fn Store.send_kinds(mut d: Store, mut out: app.Out) {
+    for k in std.mem.replace(mut d.kinds.unsaved, []) {
+        let .Some(x) = d.default_of(k).settings.get() else { continue }
+        let ticket = out.ask(tl.rpc.account.UpdateNotifySettings { peer: k.input(), settings: input_settings(x) }) { f => .Data(.Entry(.Heard(f))) }
+        d.owe(ticket, out)
+    }
+}
+
+// -- What differs
+
+/// `NotifySettings::exceptions`: when they are muted was set for them alone. In no order.
+pub fn Store.exceptions(d: Store, k: NotifyKind) -> Vec<PeerId> { [c.id for c in d.chats.items if d.is_exception(c.id) && d.notify_kind(c.id) == k] }
+/// `updateException`, `SkipAddException`
+pub fn Store.is_exception(d: Store, peer: PeerId) -> bool {
+    let .Some(c) = d.chats.get(peer) else { return false }
+    let about = d.about(peer)
+    until(c.entry.notify).is_some() && peer != d.me && !about.is_deleted && !about.is_forbidden
+}
+/// `resetToDefault`: the chat follows its kind again, in everything.
+pub fn Store.drop_exception(mut d: Store, peer: PeerId, mut out: app.Out) {
+    let .Some(i) = d.chats.find(peer) else { return }
+    if d.chats.items[i].entry.notify is .None { return }
+    d.chats.items[i].entry.notify = .None
+    d.chats.items[i].entry.tone = .None
+    d.watch_mutes(mut out)
+    d.save_notify(Room.whole(peer), mut out)
+}
+/// `clearExceptions`
+pub fn Store.clear_exceptions(mut d: Store, k: NotifyKind, mut out: app.Out) { for peer in d.exceptions(k) { d.drop_exception(peer, mut out) } }
+
+// -- "Ann joined Telegram"
+
+/// Until the server has said it, there is a notice: `contactSignupSilentCurrent().value_or(false)`.
+pub fn Store.tells_joined(d: Store) -> bool { !(d.kinds.is_quiet ?? false) }
+/// `saveContactSignupSilent`
+pub fn Store.tell_joined(mut d: Store, is_on: bool, mut out: app.Out) {
+    if d.tells_joined() == is_on { return }
+    out.cancel(d.kinds.ticket)
+    d.kinds.is_quiet = .Some(!is_on)
+    d.kinds.ticket = out.ask(tl.rpc.account.SetContactSignUpNotification { silent: !is_on }) { f => .Data(.Kinds(.Quieted(f, !is_on))) }
+    d.owe(d.kinds.ticket, out)
+}

@@ -1,0 +1,215 @@
+namespace intro
+
+/// The server has new terms, and wants to be asked again in a minute.
+fn news(d: app.Drive, x: tl.help.TermsOfService) -> tl.help.TermsOfServiceUpdate { .TermsOfServiceUpdate(tl.d.help.TermsOfServiceUpdate { expires: d.s.out.date + 60, terms_of_service: x.clone() }) }
+/// Signed in, with new terms in front of the first account.
+fn locked(x: tl.help.TermsOfService, accounts: u64 = 1) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(3, accounts)
+    lock(mut d, x)
+    d
+}
+fn lock(mut d: app.Drive, x: tl.help.TermsOfService) needs { parts.text.Shaper } {
+    d.say(.Data(app.At {}, .Terms))
+    let u = news(d, x)
+    assert d.answer { _q: tl.rpc.help.GetTermsOfServiceUpdate => u.clone() }
+    assert d.s.is_locked(at())
+}
+fn say_lock(mut d: app.Drive, m: LockMsg) needs { parts.text.Shaper } { d.say(.Lock(at(), m)) }
+fn agreed(d: app.Drive) -> str { match d.asked<tl.rpc.help.AcceptTermsOfService>() { .Some((_, q)) => q.id.data.text.clone(), .None => "" } }
+
+test "an account asks for new terms, and again when it is time" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.open(1)
+    assert d.asked<tl.rpc.help.GetTermsOfServiceUpdate>().is_some()
+    // What the server says, and how many seconds until the next question.
+    for (expires, wait) in [(60i32, 60u64), (3, 10), (-5, 10), (100_000, 86_400)] {
+        let date = d.s.out.date
+        assert d.answer { _q: tl.rpc.help.GetTermsOfServiceUpdate => tl.help.TermsOfServiceUpdate.TermsOfServiceUpdateEmpty(tl.d.help.TermsOfServiceUpdateEmpty { expires: date + expires }) }
+        d.wait(wait * 1000 - 1)
+        assert d.asked<tl.rpc.help.GetTermsOfServiceUpdate>().is_none()
+        d.wait(1)
+        assert d.asked<tl.rpc.help.GetTermsOfServiceUpdate>().is_some()
+    }
+    assert d.refuse<tl.rpc.help.GetTermsOfServiceUpdate>(500, "ODD")
+    // It goes on while another account is shown.
+    d.s.accounts.push(app.Account { stage: .In })
+    d.say(.Account { index: 1 })
+    d.wait(10_000)
+    assert d.asked<tl.rpc.help.GetTermsOfServiceUpdate>().is_some() && !d.s.is_locked(at())
+} }
+
+test "new terms stand in front of the account until they are agreed to" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    let _ = d.turn()
+    lock(mut d, some_terms(false, .Some(16)))
+    d.save(.Main, "lock")
+    // Neither Esc nor Enter nor a click beside them leads past them.
+    d.key(.Main, 27)
+    d.click(.Main, 20, 580)
+    d.click(.Main, 100, 100)
+    d.key(.Main, 13)
+    assert d.s.is_locked(at()) && d.s.accounts[0].lock.is_age_wrong && agreed(d).is_empty() && d.s.open.is_empty()
+    say_lock(mut d, .Age)
+    say_lock(mut d, .Link(3))
+    d.save(.Main, "lock-mention")
+    // The same terms again do not take away what the person did.
+    d.say(.Data(at(), .Terms))
+    let u = news(d, some_terms(false, .Some(16)))
+    assert d.answer { _q: tl.rpc.help.GetTermsOfServiceUpdate => u.clone() }
+    assert d.s.accounts[0].lock.is_old_enough && d.s.accounts[0].lock.mention == "@example"
+    on_lock(mut d.s.accounts[0].lock, mut d.s.accounts[0].data, .Agree, mut d.s.out)
+    assert d.s.out.effects.find_index({ e => match e { .Say(.Links(_, .Clicked(c))) => c.url == "tg://resolve?domain=example", _ => false } }).is_some()
+    d.say(.Woke)
+    assert agreed(d) == "{}" && !d.s.is_locked(at())
+    d.save(.Main, "lock-open")
+    // Terms after those begin anew.
+    lock(mut d, some_terms(false, .Some(18)))
+    assert !d.s.accounts[0].lock.is_old_enough && d.s.accounts[0].lock.mention.is_empty()
+} }
+
+test "declining deletes the account only after two questions" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    d.s.accounts[0].phone = "9996620001"
+    let _ = d.turn()
+    lock(mut d, some_terms())
+    say_lock(mut d, .Delete)
+    say_lock(mut d, .Decline)
+    d.save(.Main, "lock-sorry")
+    say_lock(mut d, .Delete)
+    say_lock(mut d, .Agree)
+    d.key(.Main, 13)
+    assert !asks(d) && agreed(d).is_empty() && d.s.accounts[0].lock.page == .Sorry
+    d.key(.Main, 27)
+    assert d.s.accounts[0].lock.page == .Terms
+    say_lock(mut d, .Decline)
+    say_lock(mut d, .Decline)
+    d.save(.Main, "lock-warning")
+    d.key(.Main, 13)
+    say_lock(mut d, .Decline)
+    assert !asks(d) && d.s.accounts[0].lock.page == .Warning
+    say_lock(mut d, .Delete)
+    say_lock(mut d, .Delete)
+    let .Some((_, q)) = d.asked<tl.rpc.account.DeleteAccount>() else { assert false }
+    assert q.reason.text == "Decline ToS update" && q.flags == 0 && !q.password.is_some()
+    // On its way: there is no way back to agree, and it goes out once.
+    say_lock(mut d, .Back)
+    assert d.s.accounts[0].lock.page == .Warning
+    assert d.refuse<tl.rpc.account.DeleteAccount>(420, "2FA_CONFIRM_WAIT_604799") && !asks(d)
+    d.save(.Main, "lock-refused")
+    say_lock(mut d, .Back)
+    assert d.s.accounts[0].lock.page == .Terms && d.s.is_locked(at())
+    say_lock(mut d, .Decline)
+    say_lock(mut d, .Decline)
+    say_lock(mut d, .Delete)
+    assert d.s.accounts[0].data.terms.refused.is_none()
+    assert d.answer { _q: tl.rpc.account.DeleteAccount => true }
+    say_lock(mut d, .Delete)
+    assert !asks(d) && d.s.is_locked(at())
+} }
+
+test "terms lock all windows of their account, and no other account" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(3, 2)
+    defer d.close()
+    let _ = d.turn()
+    d.say(.Chatlist(at(), .Opened(data.PeerId { raw: 1 })))
+    let _ = d.turn()
+    let win = app.Win.Chat(d.s.open[0].at.window)
+    d.say(.Shell(.Sized { win, w: 300.0, h: 400.0 }))
+    lock(mut d, some_terms(true, .None, "\n\nAnd so on, one more thing that has to be said here.".repeat(40)))
+    // Each window has the lines that fit into it.
+    let t = d.s.accounts[0].lock.terms.sheet
+    assert [x.w for x in t.laid] == [380.0f32, 260.0] && t.laid[1].laid.w <= 260.0
+    assert t.in_window(ui.Size { w: 900.0, h: 600.0 }) == .Some(0) && t.in_window(ui.Size { w: 300.0, h: 400.0 }) == .Some(1) && t.in_window(ui.Size { w: 200.0, h: 400.0 }) == .Some(1)
+    d.save(win, "lock-chat")
+    d.save(.Main, "lock-two")
+    // The other account is in the menu, whose button stands in the corner.
+    assert d.press(.Main, ui.Id.root().child("window").child("corner").child("head").child("menu").child("open").child("action")) && d.s.settings.menu.is_open
+    // The menu slides in.
+    for _ in 0..60 { let _ = d.turn() }
+    assert d.press(.Main, settings.deed_id("account1").child("choose"))
+    assert d.s.active == 1 && !d.s.is_locked(app.At { account: 1 })
+    d.save(.Main, "lock-other")
+    d.say(.Account { index: 0 })
+    say_lock(mut d, .Agree)
+    d.save(win, "lock-chat-open")
+    assert !d.s.is_locked(at())
+} }
+
+test "new terms close a question about a link" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3, 2)
+    d.say(.Chatlist(at(), .Opened(data.PeerId { raw: 1 })))
+    let beside = d.s.open[0].at
+    let other = app.At { account: 1 }
+    for x in [at(), beside, other] {
+        d.say(.Links(x, .Clicked(links.Click { url: "https://example.org/a", is_hidden: true })))
+        assert d.s.links.asked(x).is_some()
+    }
+    lock(mut d, some_terms())
+    assert d.s.links.asked(at()).is_none() && d.s.links.asked(beside).is_none() && d.s.links.asked(other).is_some()
+    // One in the terms may ask, and stays when nothing new comes.
+    say_lock(mut d, .Link(0))
+    assert d.s.links.asked(at()).is_some() && d.s.is_locked(at())
+    d.say(.Links(at(), .Yes))
+    assert browsed(mut d) == "https://example.org/a" && d.s.is_locked(at())
+    // It does not come back behind them.
+    say_lock(mut d, .Agree)
+    assert d.s.links.asked(at()).is_none() && d.s.links.asked(beside).is_none()
+} }
+
+test "no order of events agrees to terms or deletes an account by itself" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let r = std.rand.seeded(seed)
+    let needs_age = r.below(2) == 0
+    let d = locked(some_terms(true, if needs_age { .Some(16) } else { .None }))
+    for _ in 0..200 {
+        let l = d.s.accounts[0].lock.clone()
+        let was_locked = d.s.is_locked(at())
+        let (had, had_left) = (!agreed(d).is_empty(), asks(d))
+        let m: Option<LockMsg> = match r.below(12) {
+            0 => .Some(.Age),
+            1 | 2 => .Some(.Agree),
+            3 | 4 | 5 => .Some(.Decline),
+            6 => .Some(.Back),
+            7 => .Some(.Delete),
+            8 => .Some(.Link(r.below(5).to_u32())),
+            _ => .None,
+        }
+        if m is .Some(x) { say_lock(mut d, x) } else { match r.below(4) {
+            0 => {
+                let u = news(d, some_terms(true, if needs_age { .Some(16) } else { .None }, if r.below(2) == 0 { "" } else { " More." }))
+                let _ = d.answer { _q: tl.rpc.help.GetTermsOfServiceUpdate => u.clone() }
+            },
+            1 => { let _ = d.answer { _q: tl.rpc.help.AcceptTermsOfService => true } },
+            2 => { let _ = d.refuse<tl.rpc.account.DeleteAccount>(400, "ODD") },
+            _ => d.wait(r.below(30_000)),
+        } }
+        if !agreed(d).is_empty() && !had { assert m is .Some(.Agree) && was_locked && l.page == .Terms && (l.is_old_enough || !needs_age) && !had_left }
+        if asks(d) && !had_left { assert m is .Some(.Delete) && was_locked && l.page == .Warning }
+        // They go away only by agreeing.
+        if was_locked && !d.s.is_locked(at()) { assert m is .Some(.Agree) }
+    }
+} }
+
+test "new terms in light, and in the smallest window" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    d.light()
+    let _ = d.turn()
+    lock(mut d, some_terms(true, .Some(16)))
+    d.save(.Main, "lock-light")
+    // The most that can stand there: long terms, the age and a channel.
+    let e = app.Drive.with_chats(3)
+    defer e.close()
+    e.s.accounts[0].phone = "9996620001"
+    e.say(.Shell(.Sized { win: .Main, w: 380.0, h: 480.0 }))
+    let _ = e.turn()
+    lock(mut e, some_terms(true, .Some(16), "\n\nAnd so on, one more thing that has to be said here.".repeat(40)))
+    say_lock(mut e, .Link(3))
+    e.save(.Main, "lock-small")
+    say_lock(mut e, .Decline)
+    e.save(.Main, "lock-sorry-small")
+    say_lock(mut e, .Decline)
+    say_lock(mut e, .Delete)
+    assert e.refuse<tl.rpc.account.DeleteAccount>(420, "2FA_CONFIRM_WAIT_604799")
+    e.save(.Main, "lock-refused-small")
+} }

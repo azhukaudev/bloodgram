@@ -1,0 +1,177 @@
+/// The tab with the stickers: the favourite ones, the recent ones, and then the packs of the person: `StickersListWidget`.
+/// `data.Stickers` has them. A click sends one.
+/// Still to come: the pack of a group, a search, and holding one to see it large.
+namespace panel
+
+@derive(Copy, Eq, Show) pub enum Kind { Favourite, Recent, Pack(i64), Found }
+/// `n` stickers with a name above them.
+struct Group { kind: Kind, n: u64, title: str }
+/// The menu of a sticker.
+struct Stuck { id: i64, of: Kind, x: f32, y: f32, state: ui.kit.MenuState = ui.kit.MenuState { open: true } }
+
+/// `kRecentDisplayLimit`
+const RECENT_SHOWN: u64 = 20
+/// `Lang::Hard::FavedSetTitle`: the original has it in no language.
+const FAVOURITE: str = "Favorite stickers"
+const STICKERS_ACROSS: u64 = 5
+const STICKER_CELL: f32 = 65.0
+const STICKER_SIDE: f32 = 55.0
+
+/// `refreshMySets`. A pack without its stickers waits until they are here.
+fn groups(d: data.Store, pack: lng.Pack) -> Vec<Group> {
+    let all = Vec.new<Group>()
+    let s: view data.Stickers = d.stickers
+    if !s.favourite.is_empty() { all.push(Group { kind: .Favourite, n: s.favourite.len(), title: FAVOURITE }) }
+    let n = recent_stickers(d).len()
+    if n > 0 { all.push(Group { kind: .Recent, n, title: lng.recent_stickers.now(pack).to_owned() }) }
+    for id in s.order { if d.pack(id) is .Some(p) { if !p.all.is_empty() && !p.about.is_archived() { all.push(Group { kind: .Pack(id), n: p.all.len(), title: p.about.title.shown() }) } } }
+    all
+}
+/// `collectRecentStickers`: their places in the store. A favourite one stands above already.
+fn recent_stickers(d: data.Store) -> Vec<u64> {
+    let all = Vec.new<u64>()
+    for i in 0..d.stickers.recent.len() { if all.len() < RECENT_SHOWN && !d.is_favourite(d.stickers.recent[i].id) { all.push(i) } }
+    all
+}
+fn sticker_in(d: data.Store, kind: Kind, i: u64) -> Option<tl.d.Document> {
+    match kind {
+        .Favourite => d.stickers.favourite.get_cloned(i),
+        .Recent => d.stickers.recent.get_cloned(recent_stickers(d).get_cloned(i)?),
+        .Pack(id) => match d.pack(id) { .Some(p) => p.all.get_cloned(i), .None => .None },
+        .Found => .None,
+    }
+}
+
+// -- The menu of one
+
+@derive(Copy, Eq) enum Choice { Favour(bool), Pack, Forget, Drop, Save }
+/// `StickersListWidget::fillContextMenu`
+fn choices(d: data.Store, x: Stuck, p: lng.Pack) -> (Vec<Choice>, Vec<ui.kit.MenuEntry>) {
+    let all: Vec<Choice> = if d.has_gif(x.id) { [.Drop] } else if x.of == .Found { [.Save] } else { [.Favour(!d.is_favourite(x.id))] }
+    if d.sticker(x.id) is .Some(f) { if data.pack_of(f).is_some() { all.push(.Pack) } }
+    if x.of == .Recent && !d.has_gif(x.id) { all.push(.Forget) }
+    let rows = Vec.new<ui.kit.MenuEntry>()
+    for c in all {
+        let label = match c { .Favour(is_on) => if is_on { lng.faved_stickers_add } else { lng.faved_stickers_remove }, .Pack => lng.context_pack_info, .Forget => lng.recent_stickers_remove, .Drop => lng.context_delete_gif, .Save => lng.context_save_gif }
+        rows.push(.Action { id: "${rows.len()}", label: label.now(p).to_owned(), shortcut: "", disabled: false, destructive: false })
+    }
+    (all, rows)
+}
+fn State.choose(mut s: State, mut d: data.Store, x: Stuck, i: u64, pack: lng.Pack, mut out: app.Out) {
+    let .Some(f) = d.sticker(x.id) else { return }
+    let .Some(c) = choices(d, x, pack).0.get_cloned(i) else { return }
+    match c {
+        .Favour(is_on) => d.favour_sticker(f, is_on, mut out),
+        .Forget => d.forget_recent(f, mut out),
+        // `AddGifAction`
+        .Drop => d.save_gif(f, false, .None, mut out),
+        .Save => d.save_gif(f, true, .None, mut out),
+        .Pack => if data.pack_of(f) is .Some(y) { s.show_pack(y, mut out) },
+    }
+}
+
+/// Its box takes the place of the panel.
+fn State.show_pack(mut s: State, x: tl.d.InputStickerSetID, mut out: app.Out) {
+    s.end(mut out)
+    out.effects.push(.Say(.Packs(out.at, .Opened(.InputStickerSetID(x)))))
+}
+
+// -- The row with the packs
+
+const SIGN: f32 = 36.0
+fn State.widest(s: State) -> f32 { std.num.max(s.shelf.len().to_f32() * SIGN - (WIDTH - 2.0 * PAD), 0.0) }
+fn State.slide(mut s: State, x: f32) { s.foot = std.num.clamp(x, 0.0f32, s.widest()) }
+/// The list has moved: the pack at its top can be seen in the row.
+fn State.follow_foot(mut s: State) {
+    if s.tab != .Stickers { return }
+    let k = s.here()
+    if k != s.foot_at {
+        s.foot_at = k
+        let x = k.to_f32() * SIGN
+        if x < s.foot { s.foot = x } else if x + SIGN > s.foot + WIDTH - 2.0 * PAD { s.foot = x + SIGN - (WIDTH - 2.0 * PAD) }
+    }
+    s.slide(s.foot)
+}
+
+// -- How it looks
+
+fn State.draw_stickers(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let t = a.look.colors()
+    let d = a.data(at)
+    let (lines, h) = (s.all_lines(), s.room_for_list())
+    if s.shelf.is_empty() {
+        return v.row("nothing", ui.Box { h: .Fixed(h), align: .Center, justify: .Center }) { mut v =>
+            if d.awaits_stickers() { ui.kit.spinner(mut v, "sign", 20.0, t.muted) } else { v.text("text", lng.stickers_nothing_found.now(a.pack), v.style(ui.Style { color: .Some(t.muted) })) }
+        }
+    }
+    let first = lines.find_index({ l => l.y + l.h > s.scroll }) ?? 0
+    let end = lines.find_index({ l => l.y >= s.scroll + h }) ?? lines.len()
+    let title = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(PAD, 0.0) })
+    let sides = v.style(ui.Style { pad: ui.Insets.xy((WIDTH - STICKER_CELL * STICKERS_ACROSS.to_f32()) / 2.0, 0.0) })
+    let plain = v.style(ui.Style { radius: 8.0, hover_bg: .Some(t.border) })
+    v.list("stickers", ui.Box { h: .Fixed(h) }, ui.ListAt { first, end, anchor: first, top: lines[first].y - s.scroll, sticky: .None, count: lines.len() }) { mut v =>
+        seen.within(v)
+        for i in first..end {
+            let l = lines[i]
+            v.row_ix(i, ui.Box { h: .Fixed(l.h), align: .Center, style: sides }) { mut v =>
+                if l.is_head {
+                    if l.kind < s.shelf.len() {
+                        v.text_box("title", s.shelf[l.kind].title, .Fill, .Hug, title)
+                        if s.shelf[l.kind].kind is .Pack(id) { v.on_click(.Panel(at, .Open(id))) }
+                    }
+                    return
+                }
+                let of = s.shelf[l.kind].kind
+                for k in l.from..l.from + l.n {
+                    // The store may have fewer than a moment ago.
+                    let .Some(f) = sticker_in(d, of, k) else { continue }
+                    let id = f.id
+                    v.row_ix(k, ui.Box { w: .Fixed(STICKER_CELL), h: .Fixed(STICKER_CELL), align: .Center, justify: .Center, style: plain }) { mut v =>
+                        v.on_click(.Panel(at, .Stick { id, of }))
+                        v.describe_label(packs.word_of(f))
+                        packs.one(a, at, f, "it", STICKER_SIDE, mut v, mut seen)
+                    }
+                    v.on_input_masked(ui.InputMask.of(.Down)) { move e => match e.kind {
+                        .Down { button, .. } if button is .Right || (button is .Left && e.mods.ctrl) => .Send(.Panel(at, .StickerMenu { id, of, x: e.rect.x + e.x, y: e.rect.y + e.y })),
+                        _ => .Pass,
+                    } }
+                }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind { .Wheel { dy, .. } => .Send(.Panel(at, .Rolled { by: dy })), _ => .Pass } }
+}
+/// One sign for each group. A pack has its first sticker.
+fn State.draw_packs(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let t = a.look.colors()
+    v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.border) }) })
+    let here = s.here()
+    let first = (s.foot / SIGN).to_u64()
+    let end = std.num.min(s.shelf.len(), ((s.foot + WIDTH) / SIGN).to_u64() + 1)
+    v.row("packs", ui.Box { h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        seen.within(v)
+        v.row("all", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: PAD + first.to_f32() * SIGN - s.foot, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            for k in first..end {
+                let g: view Group = s.shelf[k]
+                v.row_ix(k, ui.Box { w: .Fixed(SIGN), h: .Fixed(SIGN), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 8.0, bg: if k == here { .Some(t.border) } else { .None }, hover_bg: .Some(t.border) }) }) { mut v =>
+                    v.on_click(.Panel(at, .Jump(k)))
+                    v.describe_label(g.title)
+                    let sign = match g.kind { .Favourite => "star", .Recent => "clock", _ => "" }
+                    if !sign.is_empty() { v.icon("sign", sign, ui.Size { w: 20.0, h: 20.0 }, ui.IconSpec { weight: 1, pt_size: 15.0, tint: .Color { color: if k == here { t.text } else { t.muted } } }) } else if sticker_in(a.data(at), g.kind, 0) is .Some(f) { packs.one(a, at, f, "it", 26.0, mut v, mut seen, true) }
+                }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind { .Wheel { dx, dy, .. } => .Send(.Panel(at, .Slid { by: dx + dy })), _ => .Pass } }
+}
+
+/// What the server has said to a wish about stickers, in words.
+pub fn told(pack: lng.Pack, n: data.News) -> Option<str> {
+    match n {
+        .NoPack => .Some(lng.stickers_not_found.now(pack).to_owned()),
+        .PacksArchived => .Some(lng.stickers_packs_archived.now(pack).to_owned()),
+        .FavouriteReplaced { was, most } => .Some("${lng.FaveStickerLimitTitle { count: lng.Count.of(was.to_i64()) }.now(pack)}\n${lng.FaveStickerLimitMore { count: lng.Count.of(most.to_i64()), link: lng.fave_sticker_limit_link.now(pack).to_owned() }.now(pack)}"),
+        .GifReplaced { was, most } => .Some("${lng.SavedGifLimitTitle { count: lng.Count.of(was.to_i64()) }.now(pack)}\n${lng.SavedGifLimitMore { count: lng.Count.of(most.to_i64()), link: lng.saved_gif_limit_link.now(pack).to_owned() }.now(pack)}"),
+        _ => .None,
+    }
+}

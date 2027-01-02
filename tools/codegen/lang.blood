@@ -1,0 +1,157 @@
+namespace gen.lang
+
+const PARTS: [str; 6] = ["zero", "one", "two", "few", "many", "other"]
+
+pub struct Phrase {
+    pub key: str
+    /// One text, or six for a plural phrase (missing forms are empty).
+    pub texts: Vec<str>
+    pub plural: bool
+    /// Tag names in the order they first appear; `count` always leads in a plural phrase.
+    pub tags: Vec<str>
+}
+
+priv fn tags_of(file: str, text: str) -> Vec<str> fails { gen.Bad } {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        let open = text.find_from("{", at) ?? std.u64.MAX
+        if open == std.u64.MAX { break }
+        let close = text.find_from("}", open) ?? std.u64.MAX
+        if close == std.u64.MAX { fail gen.Bad { at: file.clone(), why: "open tag in $text" } }
+        let tag = text[open + 1..close].clone()
+        if out.contains(tag) { fail gen.Bad { at: file.clone(), why: "tag $tag twice in $text" } }
+        out.push(move tag)
+        at = close + 1
+    }
+    out
+}
+
+pub fn parse(file: str, text: str) -> Vec<Phrase> fails { gen.Bad } {
+    let toks = lex(file, text)
+    let out: Vec<Phrase> = []
+    let at: Map<str, u64> = Map.new()
+    let i: u64 = 0
+    while i + 3 < toks.len() {
+        let line = toks[i].line
+        let (key, value) = match (toks[i].t, toks[i + 2].t) {
+            (.Text(k), .Text(v)) => (k.clone(), v.clone())
+            _ => fail gen.Bad { at: "$file:$line", why: "expected \"key\" = \"value\";" }
+        }
+        i += 4
+        let parts = key.split("#")
+        let tags = tags_of(file, value)?
+        if parts.len() == 1 {
+            if at.contains(key) { fail gen.Bad { at: "$file:$line", why: "key $key twice" } }
+            at.insert(key.clone(), out.len())
+            out.push(Phrase { key: move key, texts: [move value], plural: false, tags: move tags })
+            continue
+        }
+        let form = std.u64.MAX
+        for k in 0..6 { if PARTS[k] == parts[1] { form = k } }
+        if form == std.u64.MAX { fail gen.Bad { at: "$file:$line", why: "bad plural form in $key" } }
+        if !at.contains(parts[0]) {
+            at.insert(parts[0].clone(), out.len())
+            out.push(Phrase { key: parts[0].clone(), texts: ["", "", "", "", "", ""], plural: true, tags: ["count"] })
+        }
+        let id = at.lookup(parts[0]) ?? 0
+        out[id].texts[form] = move value
+        for t in tags { if !out[id].tags.contains(t) { out[id].tags.push(t.clone()) } }
+    }
+    out
+}
+
+/// The enum of the tags. `name` gives what stands in braces.
+priv fn emit_tags(mut v: gen.Writer, tags: [str]) {
+    v.line("\n/// What stands in braces in a phrase.\n@derive(Copy, Eq, Show) pub enum Tag {")
+    for t in tags { v.line("    ${gen.camel(t)}") }
+    v.line("}\n\npub fn Tag.name(t: Tag) -> str {\n    match t {")
+    for t in tags { v.line("        .${gen.camel(t)} => \"$t\"") }
+    v.line("    }\n}")
+}
+
+/// `lng_action_add_user` -> `action_add_user`.
+priv fn short(key: str) -> str { if key.starts_with("lng_") { key[4..].clone() } else { key.clone() } }
+
+const DIR: str = "pkg/lng/gen"
+
+pub fn emit(ps: Vec<Phrase>) -> Vec<gen.File> {
+    let k = gen.Writer.new(DIR, "keys", "namespace lng")
+    let t = gen.Writer.new(DIR, "tagged", "namespace lng")
+    let v = gen.Writer.single(DIR, "english", "namespace lng")
+    let slots: u64 = 0
+    for p in ps { slots += p.texts.len() }
+    v.line("/// Number of texts in a language pack; a plural phrase takes six in a row.")
+    v.line("pub const SLOTS: u64 = $slots\n\n/// Name in language files and English text of every slot.\npub const ENGLISH: [Entry; $slots] = [")
+    // The original numbers the tags as they first appear in lang.strings.
+    let tags: Vec<str> = []
+    for p in ps { for x in p.texts { for t in tags_of("", x) ?? [] { if !tags.contains(t) { tags.push(t.clone()) } } } }
+    let id: u64 = 0
+    for p in ps {
+        for i in 0..p.texts.len() {
+            let form = if p.plural { "#${PARTS[i]}" } else { "" }
+            v.line("    Entry { key: \"${p.key}$form\", text: \"${gen.quote(p.texts[i].clone())}\" },")
+        }
+        let base = short(p.key)
+        if p.tags.is_empty() {
+            k.line("pub const ${gen.ident(base)}: Key = Key { i: $id }")
+            k.cut()
+        } else {
+            let name = gen.camel(base)
+            for x in p.texts { if !x.is_empty() { t.line("/// ${x.replace("\n", " ")}") } }
+            t.line("pub struct $name {")
+            let args: Vec<str> = []
+            for i in 0..p.tags.len() {
+                let count = p.plural && i == 0
+                let field = gen.ident(p.tags[i])
+                t.line("    pub $field: ${if count { "Count" } else { "str" }}")
+                if !count { args.push("Arg { tag: .${gen.camel(p.tags[i])}, val: x.$field }") }
+            }
+            t.line("}\n")
+            let list = std.text.join(args, ", ")
+            for (call, made) in [("now", "str"), ("pieces", "Vec<Piece>")] {
+                let how = if p.plural { "${if call == "now" { "counted" } else { "counted_pieces" }}(p, $id, x.count, [$list])" } else { "${if call == "now" { "joined" } else { "rich" }}(p.texts[$id], \"\", [$list])" }
+                t.line("pub fn $name.$call(x: $name, p: Pack) -> $made { $how }")
+            }
+            t.line("")
+            t.cut()
+        }
+        id += p.texts.len()
+    }
+    v.line("]")
+    let keys: Vec<(str, u64)> = []
+    for p in ps {
+        for i in 0..p.texts.len() { keys.push((if p.plural { "${p.key}#${PARTS[i]}" } else { p.key.clone() }, keys.len())) }
+    }
+    keys.sort_by { a, b => a.0.cmp(b.0) }
+    v.line("\n/// The slots in the order of their keys, for `Key.of`.\npriv const BY_KEY: [u16; $slots] = [")
+    let row = "   "
+    for k in keys {
+        row.push(" ${k.1},")
+        if row.len() > 110 {
+            v.line(row)
+            row = "   "
+        }
+    }
+    v.line("$row\n]")
+    emit_tags(mut v, tags)
+    let out: Vec<gen.File> = []
+    k.finish(mut out)
+    t.finish(mut out)
+    v.finish(mut out)
+    out
+}
+
+pub fn run(src: str) -> gen.Output needs { std.sys.Fs } fails { gen.Bad, std.sys.IoError, std.Malformed } {
+    let path = "$src/Resources/langs/lang.strings"
+    let ps = parse(path, std.sys.Fs.read_text(path)?)?
+    let plural: u64 = 0
+    let tagged: u64 = 0
+    for p in ps {
+        if p.plural { plural += 1 }
+        if !p.tags.is_empty() { tagged += 1 }
+    }
+    let files = emit(ps)
+    let values = emit_values(src, mut files)?
+    gen.Output { dirs: [DIR], files, note: "${ps.len()} phrases, $plural plural, $tagged with tags, $values" }
+}

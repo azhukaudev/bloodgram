@@ -1,0 +1,518 @@
+/// The search inside one chat or topic: `ComposeSearch`, `Api::MessagesSearchMerged`. It stands in the head of the chat, and whoever goes to a found
+/// message can go on typing.
+namespace search
+
+pub struct Inside {
+    room: data.Room
+    /// It stands in the list of pinned messages and finds only those: `PinnedWidget::searchInPinned`.
+    is_pins: bool = false
+    query: str = ""
+    /// Only what this person has written, or the group itself for its admins without a name.
+    from: Option<data.PeerId> = .None
+    /// Only what has all these tags, in Saved Messages: `_searchTagsSelected`.
+    tags: Vec<tl.Reaction> = []
+    /// `by_tag.blood`: the line of tags, and how far it is moved.
+    chips: Vec<TagChip> = []
+    slid: f32 = 0.0
+    /// `_typedRequests`: these do not wait for the timer again.
+    typed: Set<Wish> = Set.new<Wish>()
+    /// What `found` is about.
+    asked: Option<Wish> = .None
+    found: Found = Found {}
+    /// `_cacheOfStartByToken`: first pages.
+    starts: Map<Wish, Found> = Map.new<Wish, Found>()
+    /// `_cacheOutdated`: a message of the chat is gone.
+    is_stale: bool = false
+    /// The one of `found` that is shown, or that will be when the next page is here: `_pendingJump`.
+    at: u64 = 0
+    is_due: bool = false
+    /// `_currentRemoved`: `at` is the one after it now. Also when none was shown yet.
+    is_gone: bool = false
+    /// A page did not come. Nobody asks again before the person does something.
+    is_stuck: bool = false
+    /// The results stand where the messages are.
+    is_listed: bool = false
+    /// The results come as a list and the chat stays: of a hashtag that was clicked, and of the whole group in one of its topics.
+    is_list_due: bool = false
+    /// While `room` is the whole group: the topic that the chat shows meanwhile, or 0.
+    topic: i64 = 0
+    /// The chat goes to another topic of the group now, and the search with it.
+    is_moving: bool = false
+    menu: Option<PlaceMenu> = .None
+    scroll: f32 = 0.0
+    /// From `settle_inside`: the rows that can be seen, and the room they have.
+    shown: Vec<Shown> = []
+    size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    /// Says who `from` is.
+    chip: Chip = Chip {}
+}
+/// `MessagesSearch::Request`
+@derive(Eq, Hash) struct Wish { query: str, from: Option<data.PeerId>, tags: str }
+struct Chip { words: str = "", host: u64 = 0, name: parts.text.Short = parts.text.Short {} }
+
+pub enum Act {
+    Open { room: data.Room, is_pins: bool = false }
+    /// A hashtag that was clicked, in place of what the person has looked for here.
+    Seek { room: data.Room, tag: str }
+    Typed { text: str }
+    Stopped
+    /// Shows the people of the group, to choose one.
+    People
+    /// This one is chosen, or nobody any more.
+    From(Option<data.PeerId>)
+    /// A tag on a message was clicked, or found in its menu.
+    SeekTag { room: data.Room, what: tl.Reaction }
+    /// A click on a tag, or one with Shift.
+    Tagged { what: tl.Reaction, is_more: bool }
+    /// The line of tags goes sideways.
+    Slid { by: f32 }
+    Entered { is_newer: bool }
+    Step { is_newer: bool }
+    Focus
+    /// Shows the list of results, or the chat again.
+    Listed
+    Scrolled { by: f32 }
+    Paged { is_down: bool }
+    Chosen(i64)
+    /// Escape: the list goes first.
+    Back
+    Leave
+    /// The menu of the places, below this point of the window.
+    Places { x: f32, y: f32 }
+    Reached { is_down: bool }
+    /// A row of the menu.
+    Turned(u64)
+    Away
+}
+
+/// The boxes from the window to the field.
+fn inside_id() -> ui.Id { app.root().child("chat").child("head").child("inside") }
+fn State.inside_at(s: State, at: app.At) -> Option<u64> { s.inside.find_index({ x => x.at == at }) }
+pub fn is_inside(a: app.State, at: app.At) -> bool { a.search.inside_at(at) is .Some(_) }
+/// The results stand where the messages are.
+pub fn is_inside_listed(a: app.State, at: app.At) -> bool { match a.search.inside_at(at) { .Some(i) => a.search.inside[i].s.is_listed, .None => false } }
+
+fn State.act_inside(mut s: State, mut d: data.Store, move x: Act, mut out: app.Out) {
+    if x is .Open { room, is_pins } && s.inside_at(out.at) is .None {
+        s.inside.push(app.Placed { at: out.at, s: Inside { room, is_pins } })
+        // `myTagsValue`
+        if room.peer == d.me { d.ask_saved_tags(room, mut out) }
+    }
+    if x is .Seek { room, tag } {
+        s.leave_inside(out.at, mut out)
+        // `SearchByHashtag`: in a topic it begins with the whole group.
+        s.inside.push(app.Placed { at: out.at, s: Inside { room: data.Room.whole(room.peer), topic: match room.part { .Topic(root) => root, _ => 0 }, query: tag.clone(), is_list_due: true } })
+        // `saveRecentSearchHashtags`
+        out.effects.push(.Say(.Data(out.at, .Tags(.Used { of: .Sought, text: tag.clone() }))))
+    }
+    if x is .SeekTag { room, what } {
+        s.leave_inside(out.at, mut out)
+        s.inside.push(app.Placed { at: out.at, s: Inside { room, tags: [what.clone()], is_list_due: true } })
+        d.ask_saved_tags(room, mut out)
+    }
+    let .Some(i) = s.inside_at(out.at) else { return }
+    match move x {
+        .Seek { .. } | .SeekTag { .. } => {
+            s.inside[i].s.look(d, mut out)
+            out.focus(out.at.win(), inside_id())
+        },
+        .Open { .. } | .Focus => out.focus(out.at.win(), inside_id()),
+        .Typed { text } => s.inside[i].s.type_in(d, move text, mut out),
+        .People => s.inside[i].s.ask_from(d, mut out),
+        .From(x) => {
+            s.inside[i].s.set_from(x, d, mut out)
+            out.focus(out.at.win(), inside_id())
+        },
+        .Tagged { what, is_more } => {
+            s.inside[i].s.pick_tag(what, is_more)
+            // `requestSearch`: at once.
+            if s.inside[i].s.is_empty() { s.inside[i].s.drop(mut out) } else { s.inside[i].s.look(d, mut out) }
+            out.focus(out.at.win(), inside_id())
+        },
+        .Slid { by } => s.inside[i].s.slid += by,
+        // Enter was faster.
+        .Stopped => if !s.inside[i].s.is_asked() { s.inside[i].s.look(d, mut out) },
+        .Entered { is_newer } => if s.inside[i].s.is_asked() { s.inside[i].s.step(d, is_newer, mut out) } else { s.inside[i].s.look(d, mut out) },
+        .Listed => {
+            s.inside[i].s.is_listed = !s.inside[i].s.is_listed && s.inside[i].s.found.len() != 0
+            s.inside[i].s.is_stuck = false
+            out.focus(out.at.win(), inside_id())
+        },
+        .Scrolled { by } => s.inside[i].s.scroll_by(by),
+        .Paged { is_down } => s.inside[i].s.scroll_by(if is_down { s.inside[i].s.size.h } else { 0.0 - s.inside[i].s.size.h }),
+        .Chosen(id) => {
+            if s.inside[i].s.found.find(id) is .Some(k) { s.inside[i].s.go(d, k, mut out) }
+            out.focus(out.at.win(), inside_id())
+        },
+        .Back => if s.inside[i].s.is_listed { s.inside[i].s.is_listed = false } else { s.end_inside(mut out) },
+        .Step { is_newer } => {
+            s.inside[i].s.step(d, is_newer, mut out)
+            // An arrow that was clicked has the keyboard.
+            out.focus(out.at.win(), inside_id())
+        },
+        .Leave => s.end_inside(mut out),
+        .Places { x, y } => {
+            s.inside[i].s.menu = .Some(PlaceMenu { x, y })
+            out.focus(out.at.win(), app.menu_id())
+        },
+        .Reached { is_down } => s.inside[i].s.reach(is_down),
+        .Turned(k) => if s.inside[i].s.places().get_cloned(k) is .Some(x) { s.turn_to(i, x, d, mut out) },
+        .Away => {
+            s.inside[i].s.menu = .None
+            out.focus(out.at.win(), inside_id())
+        },
+    }
+}
+fn State.end_inside(mut s: State, mut out: app.Out) {
+    let is_pins = match s.inside_at(out.at) { .Some(i) => s.inside[i].s.is_pins, .None => false }
+    s.leave_inside(out.at, mut out)
+    if is_pins { out.focus(out.at.win(), chat.list_id()) } else { out.effects.push(.Say(.Compose(out.at, .Focus))) }
+}
+/// The chat of this place is closed, or something else needs its head.
+pub fn State.leave_inside(mut s: State, at: app.At, mut out: app.Out) {
+    let .Some(i) = s.inside_at(at) else { return }
+    s.inside[i].s.drop(mut out)
+    let _ = s.inside.try_remove(i)
+}
+
+fn Inside.wish(s: Inside) -> Wish { Wish { query: s.query.clone(), from: s.from, tags: tag_words(s.tags) } }
+fn Inside.is_asked(s: Inside) -> bool { match s.asked { .Some(w) => w == s.wish(), .None => false } }
+/// The words that were looked for.
+fn Inside.sought(s: Inside) -> str { match s.asked { .Some(w) => w.query.clone(), .None => "" } }
+fn Inside.drop(mut s: Inside, mut out: app.Out) {
+    s.found.cancel(mut out)
+    s.asked = .None
+    s.found = Found {}
+    s.at = 0
+    s.is_due = false
+    s.is_gone = false
+    s.is_stuck = false
+    s.scroll = 0.0
+}
+fn Inside.type_in(mut s: Inside, d: data.Store, move text: str, mut out: app.Out) {
+    let text = text.replace("\n", " ")
+    if text == s.query { return }
+    // `applySearchUpdate`: not when it is what is left of a longer text.
+    let asks_from = text == FROM && FROM.starts_with(s.query)
+    s.query = move text
+    if asks_from && s.has_people(d) {
+        out.never("search inside")
+        return s.ask_from(d, mut out)
+    }
+    s.look_soon(d, mut out)
+}
+/// `requestSearchDelayed`
+fn Inside.look_soon(mut s: Inside, d: data.Store, mut out: app.Out) {
+    s.is_listed = false
+    s.is_list_due = s.topic != 0
+    if s.is_empty() { return s.drop(mut out) }
+    if s.typed.contains(s.wish()) { s.look(d, mut out) } else { out.later("search inside", DELAY, .Search(out.at, .Inside(.Stopped))) }
+}
+fn Inside.is_empty(s: Inside) -> bool { s.query.is_empty() && s.from is .None && s.tags.is_empty() }
+
+/// `SwitchToChooseFromQuery`
+const FROM: str = "from:"
+/// `HasChooseFrom`, `_filterAllowsFrom`
+fn Inside.has_people(s: Inside, d: data.Store) -> bool { !s.is_pins && d.about(s.room.peer).is_group() }
+fn Inside.ask_from(s: Inside, d: data.Store, mut out: app.Out) { if s.has_people(d) { out.choose(choose.Ask { goal: .Writer { group: s.room.peer } }) } }
+/// `TopBar::setFrom`
+fn Inside.set_from(mut s: Inside, from: Option<data.PeerId>, d: data.Store, mut out: app.Out) {
+    if s.query == FROM { s.query = "" }
+    s.from = if s.has_people(d) { from } else { .None }
+    s.look_soon(d, mut out)
+}
+/// `MessagesSearchMerged::search`
+fn Inside.look(mut s: Inside, d: data.Store, mut out: app.Out) {
+    if s.is_empty() { return }
+    s.drop(mut out)
+    let _ = s.typed.insert(s.wish())
+    s.asked = .Some(s.wish())
+    if s.is_stale { s.starts = Map.new<Wish, Found>() }
+    s.is_stale = false
+    if s.starts.lookup(s.wish()) is .Some(x) {
+        s.found = x
+        return s.begin(d, mut out)
+    }
+    // The list of pinned messages has none of the old group.
+    if s.room.part == .Whole && !s.is_pins && d.old_group(s.room.peer).is_some() {
+        s.found.before.count = .None
+        s.ask(d, true, mut out)
+    }
+    s.ask(d, false, mut out)
+}
+/// `MessagesSearch::searchRequest`
+fn Inside.ask(mut s: Inside, d: data.Store, is_before: bool, mut out: app.Out) {
+    let peer = s.room.peer
+    if is_before {
+        let .Some(old) = d.old_group(peer) else { return s.found.before.end() }
+        peer = old
+    }
+    let from: tl.Opt<tl.InputPeer> = match s.asked { .Some(Wish { from: .Some(x), .. }) => tl.Opt.of(d.input(x)), _ => .None }
+    let q = tl.rpc.messages.Search {
+        from_id: from, top_msg_id: s.room.part.root(), saved_peer_id: d.saved_in(s.room), saved_reaction: if s.tags.is_empty() { .None } else { .Some(s.tags.clone()) }
+        peer: d.input(peer), q: tl.Str.of(s.sought()), filter: if s.is_pins { .InputMessagesFilterPinned } else { .InputMessagesFilterEmpty }, min_date: 0, max_date: 0
+        offset_id: (if is_before { s.found.before.last } else { s.found.own.last }).to_i32(), add_offset: 0, limit: MESSAGES, max_id: 0, min_id: 0, hash: 0
+    }
+    let ticket = out.ask(q) { f => .Search(.Inside(f)) }
+    if is_before { s.found.before.ticket = ticket } else { s.found.own.ticket = ticket }
+}
+/// `searchMore`
+fn Inside.ask_more(mut s: Inside, d: data.Store, mut out: app.Out) { s.ask(d, s.found.own.is_full(), mut out) }
+fn Inside.has_more(s: Inside) -> bool { !s.found.is_waiting() && !(s.found.own.is_full() && s.found.before.is_full()) }
+
+fn State.got_inside(mut s: State, mut d: data.Store, f: net.For<tl.messages.Messages>, a: net.Answer, mut out: app.Out) {
+    let .Some(i) = s.inside.find_index({ x => x.s.found.own.ticket == f.id || x.s.found.before.ticket == f.id }) else { return }
+    let is_before = s.inside[i].s.found.before.ticket == f.id
+    if is_before { s.inside[i].s.found.before.ticket = 0 } else { s.inside[i].s.found.own.ticket = 0 }
+    match move try a.read(f) {
+        .Ok(x) => s.inside[i].s.take(mut d, x, is_before, mut out),
+        .Err(e) => s.inside[i].s.refused(d, e.what == "SEARCH_QUERY_EMPTY", is_before, mut out),
+    }
+}
+fn Inside.refused(mut s: Inside, d: data.Store, is_nothing: bool, is_before: bool, mut out: app.Out) {
+    let is_first = s.found.count() is .None
+    if !is_nothing && !is_before && is_first { return s.drop(mut out) }
+    if !is_nothing && !is_first {
+        // The next step tries once more.
+        s.is_stuck = true
+        return s.stay()
+    }
+    // What the old group refuses says nothing about this one, and the next search asks it again.
+    if !is_nothing { s.is_stale = true }
+    if is_before { s.found.before.end() } else { s.found.own.end() }
+    s.come(is_first, d, mut out)
+}
+/// `MessagesSearch::searchReceived`
+fn Inside.take(mut s: Inside, mut d: data.Store, x: tl.messages.Messages, is_before: bool, mut out: app.Out) {
+    let is_first = s.found.count() is .None
+    let b = Batch.of(mut d, x, Last {})
+    if !is_before && b.pts is .Some(pts) { d.arrived(s.room.peer, pts, 0, .Count, mut out) }
+    d.add_topics(s.room.peer, b.topics, mut out)
+    let ids = Vec.new<i64>()
+    for (peer, id) in b.hits { if d.row_in(s.room.peer, peer, id) is .Some(row) { if d.has_in(s.room, row) { ids.push(row) } } }
+    if s.topic != 0 { for id in ids { want_topic(mut d, s.room.peer, id) } }
+    let last = if b.hits.is_empty() { 0 } else { b.hits[b.hits.len() - 1].1 }
+    if is_before { s.found.before.add(ids, last, b.count) } else { s.found.own.add(ids, last, b.count) }
+    s.come(is_first, d, mut out)
+}
+/// `checkWaitingForTotal`: nothing is shown before both groups have said how many they have.
+fn Inside.come(mut s: Inside, is_first: bool, d: data.Store, mut out: app.Out) {
+    if s.found.count() is .None { return }
+    if is_first {
+        if s.asked is .Some(q) { let _ = s.starts.insert(q.clone(), s.found.clone()) }
+        return s.begin(d, mut out)
+    }
+    if s.is_due { if s.at < s.found.len() { s.go(d, s.at, mut out) } else { s.stay() } }
+}
+/// The first results are here.
+fn Inside.begin(mut s: Inside, d: data.Store, mut out: app.Out) {
+    if !std.mem.replace(mut s.is_list_due, false) || s.found.len() == 0 { return s.go(d, 0, mut out) }
+    s.at = 0
+    s.is_gone = true
+    s.is_listed = true
+}
+fn Inside.stay(mut s: Inside) {
+    s.is_due = false
+    if s.at >= s.found.len() { s.at = std.num.max(s.found.len(), 1) - 1 }
+}
+
+fn Inside.can_step(s: Inside, is_newer: bool) -> bool {
+    let n = s.found.count() ?? 0
+    if s.is_due { return is_newer && s.at > 0 }
+    if is_newer { s.at > 0 } else { s.at + (if s.is_gone { 0 } else { 1 }) < n }
+}
+fn Inside.step(mut s: Inside, d: data.Store, is_newer: bool, mut out: app.Out) {
+    if !s.can_step(is_newer) { return }
+    s.go(d, if is_newer { s.at - 1 } else if s.is_gone { s.at } else { s.at + 1 }, mut out)
+}
+/// `showItemRequests`. The next page is asked for as soon as the last one we know is shown.
+fn Inside.go(mut s: Inside, d: data.Store, at: u64, mut out: app.Out) {
+    s.at = at
+    s.is_gone = false
+    let n = s.found.len()
+    if at + 1 >= n && s.has_more() { s.ask_more(d, mut out) }
+    s.is_due = at >= n && s.found.is_waiting()
+    if at >= n { return }
+    s.is_listed = false
+    let id = s.found.at(at)
+    let query = s.sought()
+    if s.topic != 0 {
+        // `chosenRow`: a message opens in its own topic.
+        let thread = topic_of(d, s.room.peer, id)
+        s.is_moving = thread != s.topic
+        out.effects.push(.Show { at: out.at, peer: s.room.peer, spot: app.Spot { message: id, part: data.RoomPart.of(thread), query, keeps_focus: true }, way: .Step })
+        if s.is_moving { out.effects.push(.Say(.Search(out.at, .Inside(.Focus)))) }
+        s.topic = thread
+        return
+    }
+    if s.is_pins { out.effects.push(.Say(.Chat(out.at, .Listed { id, query }))) } else { out.effects.push(.Show { at: out.at, peer: s.room.peer, spot: app.Spot { message: id, part: d.part_for(s.room, s.room.peer, id), query, keeps_focus: true }, way: .Step }) }
+}
+
+/// Of the chat in this place, after each turn. It ends when messages are selected
+/// (`updateTopBarSelection`), and when the list of pinned messages opens or closes.
+/// `size`: what the messages have, and the list of results too.
+pub fn State.settle_inside(mut s: State, d: data.Store, at: app.At, is_picked: bool, is_pins: bool, pack: lng.Pack, host: u64, size: ui.Size, mut out: app.Out) needs { parts.text.Shaper } {
+    let .Some(i) = s.inside_at(at) else { return }
+    if is_picked || s.inside[i].s.is_pins != is_pins { return s.leave_inside(at, mut out) }
+    s.inside[i].s.forget_gone(d)
+    s.inside[i].s.settle(d, pack, host, size, mut out)
+}
+fn Inside.settle(mut s: Inside, d: data.Store, pack: lng.Pack, host: u64, size: ui.Size, mut out: app.Out) needs { parts.text.Shaper } {
+    s.size = size
+    s.settle_chip(d, pack, host)
+    let old = std.mem.replace(mut s.shown, [])
+    if s.found.len() == 0 { s.is_listed = false }
+    if !s.is_listed { return }
+    s.scroll_by(0.0)
+    // `PeerListContent::checkScrollForPreload`
+    if !s.is_stuck && s.has_more() && s.scroll + size.h * 4.0 >= s.height() { s.ask_more(d, mut out) }
+    let looked = words(s.sought())
+    for i in s.first()..s.end() {
+        let id = s.found.at(i)
+        let (item, peer) = (Item.Message(s.room.peer, id), d.source(s.room.peer, id).0)
+        let .Some(m) = d.message(s.room.peer, id) else { continue }
+        let who = message.author(d, peer, m)
+        let r = chatlist.row(d, pack, who.id ?? NOBODY, out.date).bare()
+        r = chatlist.Row { name: who.says(d, pack, false), kind: "", is_online: false, has_call: false, is_speaking: false, is_author: true, ..r }
+        // A channel names who has signed.
+        tell(mut r, d, pack, peer, m, looked, out.date, d.about(peer).kind != .Channel)
+        if old.find_index({ x => x.item == item && x.row.width == size.w && x.row.host == host && x.row.row == r }) is .Some(k) {
+            if move old.try_remove(k) is .Some(x) { s.shown.push(move x) }
+        } else { s.shown.push(Shown { item, row: chatlist.fitted(who.id ?? NOBODY, move r, pack, host, size.w) }) }
+    }
+}
+fn Inside.settle_chip(mut s: Inside, d: data.Store, pack: lng.Pack, host: u64) needs { parts.text.Shaper } {
+    let .Some(from) = s.from else { return }
+    let words = lng.DlgSearchFrom { user: d.short_name(from).to_owned().replace("\n", " ") }.now(pack)
+    if s.chip.words != words || s.chip.host != host { s.chip = Chip { name: parts.text.short(host, parts.text.plain(words), 12.0, 150.0), words, host } }
+}
+/// Of an author who is known by name alone.
+const NOBODY: data.PeerId = data.PeerId { raw: 0 }
+fn Inside.height(s: Inside) -> f32 { s.found.len().to_f32() * chatlist.ROW }
+fn Inside.scroll_by(mut s: Inside, by: f32) {
+    if by != 0.0 { s.is_stuck = false }
+    s.scroll = std.num.clamp(s.scroll + by, 0.0, std.num.max(s.height() - s.size.h, 0.0))
+}
+fn Inside.first(s: Inside) -> u64 { (s.scroll / chatlist.ROW).to_u64() }
+fn Inside.end(s: Inside) -> u64 { std.num.min(((s.scroll + s.size.h) / chatlist.ROW).to_u64() + 1, s.found.len()) }
+
+/// `MessagesSearchMerged::removeFound`
+fn Inside.forget_gone(mut s: Inside, d: data.Store) {
+    let i: u64 = 0
+    while i < s.found.known() {
+        if d.message(s.room.peer, s.found.at(i)).is_some() {
+            i += 1
+            continue
+        }
+        // Nobody steps to the old group yet.
+        let is_ahead = i >= s.found.own.ids.len() && !s.found.own.is_full()
+        s.found.remove(i)
+        s.is_stale = true
+        if is_ahead { continue }
+        if i == s.at { s.is_gone = true } else if i < s.at { s.at -= 1 }
+    }
+}
+
+/// The width of a chat whose search has the button of the calendar.
+const DATED: f32 = 400.0
+fn is_roomy(a: app.State, at: app.At) -> bool { room_of(a, at) >= DATED }
+fn room_of(a: app.State, at: app.At) -> f32 { a.chat_size(at).w + chat.PAD - a.chat_lead(at) }
+/// Whether the names of the place and of the person fit beside the words. Else a sign and a face stand for them.
+fn Inside.has_names(s: Inside, a: app.State, at: app.At) -> bool { room_of(a, at) >= (if s.from is .Some(_) { 600.0 } else { 500.0 }) }
+/// In the head of a chat, instead of its name.
+pub fn draw_inside(a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let .Some(i) = a.search.inside_at(at) else { return }
+    a.search.inside[i].s.draw(a, at, mut v, mut seen)
+}
+fn Inside.draw(s: Inside, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let kit = a.look.kit()
+    if !s.is_pins && is_roomy(a, at) { s.draw_place(a, at, mut v) }
+    if s.from is .Some(from) { s.draw_chip(from, a, at, mut v, mut seen) }
+    let look = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 8.0, bg: .Some(a.look.colors().surface) })
+    v.field("inside", lng.dlg_filter.now(a.pack), s.query, ui.FieldSpec { h: .Fixed(32.0), style: look }) { move x => .Search(at, .Inside(.Typed { text: move x })) }
+    v.on_key(.Escape, ui.Mods {}, .Search(at, .Inside(.Back)))
+    // Whoever was chosen goes first, and then the tags.
+    if s.query.is_empty() {
+        let n = s.tags.len()
+        v.on_key(.Backspace, ui.Mods {}, .Search(at, .Inside(if s.from is .Some(_) { .From(.None) } else if n > 0 { .Tagged { what: s.tags[n - 1].clone(), is_more: true } } else { .Leave })))
+    }
+    if s.is_listed { for (key, is_down) in [(ui.KeyIn.PageUp, false), (ui.KeyIn.PageDown, true)] { v.on_key(key, ui.Mods {}, .Search(at, .Inside(.Paged { is_down }))) } }
+    v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Search(at, .Inside(.Focus)))
+    for is_newer in [false, true] {
+        v.on_key(.Enter, ui.Mods { shift: is_newer }, .Search(at, .Inside(.Entered { is_newer })))
+        // `BottomBar::handleKeyPress`
+        v.key(.Char { ch: 'g' }, ui.Mods { cmd: true, shift: is_newer }, .Search(at, .Inside(.Step { is_newer })))
+        v.key(.F { n: 3 }, ui.Mods { shift: is_newer }, .Search(at, .Inside(.Step { is_newer })))
+    }
+    // In a small window the words need the room, and the day over the messages opens the calendar, too.
+    if s.from is .None && is_roomy(a, at) { ui.kit.icon_button(mut v, "date", lng.sr_search_date.now(a.pack), "calendar", .Md, .Ghost, kit, .Calendar(at, .Opened { room: s.room, date: calendar.date_at(a, at), is_search: true, is_pins: s.is_pins })) }
+    // In a small window one can type "from:".
+    if s.from is .None && is_roomy(a, at) && s.has_people(a.data(at)) { ui.kit.icon_button(mut v, "people", lng.search_messages_from.now(a.pack), "person", .Md, .Ghost, kit, .Search(at, .Inside(.People))) }
+    if s.found.count() is .Some(n) {
+        let text = if n == 0 { lng.search_messages_none.now(a.pack).to_owned() } else { lng.SearchMessagesNOfAmount { n: "${std.num.min(s.at + 1, n)}", amount: "$n" }.now(a.pack) }
+        let t = a.look.colors()
+        let small = v.style(ui.Style { color: .Some(t.muted), font: ui.Font { size_pt: 11.5, tabular_digits: true } })
+        if n == 0 { v.text("count", text, small) } else {
+            let look = v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0), radius: 6.0, bg: if s.is_listed { .Some(t.border) } else { .None }, hover_bg: if s.is_listed { .None } else { .Some(t.surface) } })
+            v.row("count", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: look }) { mut v =>
+                v.on_click(.Search(at, .Inside(.Listed)))
+                v.text("text", text, small)
+            }
+            v.describe_label("${lng.search_results_header.now(a.pack)}, $text")
+            for (key, label, sign, is_newer) in [("older", lng.mac_menu_player_previous, "chevron.up", false), ("newer", lng.mac_menu_player_next, "chevron.down", true)] {
+                v.row(key, ui.Box { w: .Hug, h: .Hug, style: if s.can_step(is_newer) { ui.StyleId.none() } else { v.style(ui.Style { opacity: 0.35 }) } }) { mut v =>
+                    ui.kit.icon_button(mut v, "step", label.now(a.pack), sign, .Md, .Ghost, kit, .Search(at, .Inside(.Step { is_newer })))
+                }
+            }
+        }
+    }
+    ui.kit.icon_button(mut v, "leave", lng.cancel.now(a.pack), "xmark", .Md, .Ghost, kit, .Search(at, .Inside(.Leave)))
+}
+
+/// A press chooses somebody else, the cross nobody.
+fn Inside.draw_chip(s: Inside, from: data.PeerId, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let t = a.look.colors()
+    let pill = v.style(ui.Style { corners: .Capsule, bg: .Some(t.border), hover_bg: .Some(t.subtle), pad: ui.Insets { left: 3.0, top: 0.0, right: 4.0, bottom: 0.0 } })
+    v.row("from", ui.Box { w: .Hug, h: .Fixed(26.0), gap: 5.0, align: .Center, style: pill }) { mut v =>
+        // Before what is in it: `ui` gives both to the box that was closed last.
+        v.on_click(.Search(at, .Inside(.People)))
+        v.describe_label(s.chip.words)
+        transfer.face(a, at, from, "face", 20.0, mut v, mut seen)
+        // In a small window the field needs the room.
+        if s.has_names(a, at) { s.chip.name.draw(mut v, "name", a.look.ink()) }
+        v.row("off", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, hover_bg: .Some(t.bg) }) }) { mut v =>
+            v.on_click(.Search(at, .Inside(.From(.None))))
+            v.describe_label(lng.cancel.now(a.pack))
+            v.icon("x", "xmark", ui.Size { w: 10.0, h: 10.0 }, ui.IconSpec { weight: 1, pt_size: 8.0, tint: .Color { color: t.muted } })
+        }
+    }
+}
+
+/// The results, instead of the messages of the chat: `ListController`.
+pub fn draw_inside_list(a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let .Some(i) = a.search.inside_at(at) else { return }
+    a.search.inside[i].s.draw_list(a, at, mut v, mut seen)
+}
+fn Inside.draw_list(s: Inside, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let t = a.look.colors()
+    let pad = ui.Insets.xy(chatlist.PAD, 0.0)
+    let plain = v.style(ui.Style { pad, hover_bg: .Some(t.surface) })
+    let current = v.style(ui.Style { pad, bg: .Some(t.border) })
+    let (first, end) = (s.first(), s.end())
+    v.list("found", ui.Box { h: .Fill }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * chatlist.ROW - s.scroll, sticky: .None, count: s.found.len() }) { mut v =>
+        seen.within(v)
+        for i in first..end {
+            let id = s.found.at(i)
+            let item = Item.Message(s.room.peer, id)
+            v.row(item.key(), ui.Box { h: .Fixed(chatlist.ROW), gap: chatlist.PAD, align: .Center, style: if i == s.at && !s.is_gone { current } else { plain } }) { mut v =>
+                v.on_click(.Search(at, .Inside(.Chosen(id))))
+                if s.shown.find_index({ x => x.item == item }) is .Some(k) { chatlist.draw_row(s.shown[k].row, a, at, mut v, mut seen) }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel).with(.Down)) { move e => match e.kind {
+        .Down { .. } => .Send(.Search(at, .Inside(.Focus))),
+        .Wheel { dy, .. } => .Send(.Search(at, .Inside(.Scrolled { by: dy }))),
+        _ => .Pass,
+    } }
+}

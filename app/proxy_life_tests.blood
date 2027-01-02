@@ -1,0 +1,307 @@
+/// Proxies with real sessions. The server is a proxy itself: it knows who came straight, through SOCKS5 or through MTProto.
+namespace app
+
+const SECRET: str = "00112233445566778899aabbccddeeff"
+
+fn proxy_at(kind: proxies.Kind, port: u16) -> proxies.Proxy {
+    proxies.Proxy { kind, host: "127.0.0.1", port: port.to_u32(), password: if kind == .Mtproto { SECRET } else { "" } }
+}
+/// How many came each way, and how many said hello.
+@derive(Copy, Eq, Show) struct Ways { direct: u64, tunnels: u64, relayed: u64, begun: u64 }
+fn ways(h: mtp.Host) -> Ways {
+    let r = Ways { direct: 0, tunnels: 0, relayed: 0, begun: 0 }
+    h.town { mut t => r = Ways { direct: t.direct, tunnels: t.tunnels, relayed: t.relayed, begun: t.begun.len() } }
+    r
+}
+/// What `initConnection` said of the proxy since then.
+fn begun(h: mtp.Host, from: u64) -> Vec<str> {
+    let r = Vec.new<str>()
+    h.town { mut t => for x in t.begun[from..] { r.push(x.clone()) } }
+    r
+}
+/// True if the other side has hung up.
+fn is_over(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    try { loop { if std.sys.Net.recv_upto(fd, mut b, 100)? == 0 { return true } } } catch { std.sys.IoError { kind, .. } => kind != .WouldBlock }
+}
+
+/// `initConnection` goes out with the next request, and nobody waits for the answer to this one.
+fn State.ask_something(mut s: State) {
+    let ticket = s.out.ticket()
+    s.out.effects.push(.Ask(Asked { ticket, at: At {}, call: net.call_of(tl.rpc.help.GetNearestDc.ID), after: 0 }))
+}
+/// Uses this proxy, or none. Returns what the server had seen before, and when nobody could be on the old way any more.
+fn Life.go_through(mut l: Life, h: mtp.Host, p: Option<proxies.Proxy>)
+    -> (Ways, Ways) needs { Machine, ui.desktop.Host, std.test.Asserts } {
+    let use: proxies.Use = if p.is_some() { .Own } else { .Nothing }
+    let before = ways(h)
+    l.s.proxies.choose(p, use, mut l.s.out)
+    let _ = l.step()
+    std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+    (before, ways(h))
+}
+
+test "the first connection already goes through the proxy" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let (d, start) = disk.open(folder, 0)?
+        let v = move start.values
+        v.set(proxies.PROXIES, 0, proxies.Settings { use: .Own, chosen: .Some(proxy_at(.Socks5, h.port)) }, 0)
+        disk.Disk.close(move d, mut v)
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        assert l.s.accounts[0].stage == .In
+        assert l.s.out.journal.any({ e => e.says() == "connected main: TCP/IPv4, through a proxy" })
+        Life.quit(move l)
+        h.town { mut t => assert t.direct == 0 && t.tunnels > 0 }
+    }
+}
+
+/// A Mac whose proxy listens where the server does.
+layer SameDoor: mtp.SystemProxies {
+    fn find(q: mtp.SystemQuery) -> mtp.SystemAnswer {
+        if q.is_http { .Direct } else { .Through(mtp.ProxyData { kind: .Socks5, host: std.bytes.of_str(q.host), port: q.port.to_u32() }) }
+    }
+}
+
+test "a new person goes through the proxy of the system, until it is turned off, and then again" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } { provide { SameDoor } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        assert ways(h).direct == 0 && ways(h).tunnels > 0
+        assert l.s.out.journal.any({ e => e.says() == "connected main: TCP/IPv4, through a proxy" })
+        // The server is not told of it.
+        assert begun(h, 0).view_of().all({ x => x.is_empty() })
+        let (before, after) = l.go_through(h, .None)
+        l.wait(h, "a straight connection", { t => t.direct > before.direct })
+        l.until("connection", { s => s.accounts[0].is_online && s.out.journal.any({ e => e.says() == "connected main: TCP/IPv4" }) })
+        assert ways(h).tunnels == after.tunnels
+        let before = ways(h)
+        l.s.proxies.on(.Use(.System), mut l.s.out)
+        l.wait(h, "a tunnel again", { t => t.tunnels > before.tunnels })
+        Life.quit(move l)
+    } }
+}
+
+test "another proxy is for all accounts, for one that comes later, and for keys that have to die" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        let _ = l.s.add_account()
+        on(mut l.s, .Account { index: 1 })
+        l.sign_in("6620002")
+        h.town { mut t => assert t.direct > 0 && t.tunnels == 0 }
+        let (before, after) = l.go_through(h, .Some(proxy_at(.Socks5, h.port)))
+        l.wait(h, "tunnels of both", { t => t.tunnels >= before.tunnels + 2 })
+        l.until("connections of both", { s => s.accounts[0].is_online && s.accounts[1].is_online })
+        l.s.out.effects.push(.SignOut { account: 1 })
+        // It began at the right data centre, so it has one key only.
+        l.wait(h, "dead key", { t => t.dead.len() == 1 })
+        let account = l.s.add_account()
+        on(mut l.s, .Account { index: account })
+        l.sign_in("6620003")
+        // The server is told only of proxies that it can thank with a chat.
+        assert ways(h).direct == after.direct && ways(h).begun > before.begun
+        assert begun(h, 0).view_of().all({ x => x.is_empty() })
+        let (before, after) = l.go_through(h, .None)
+        l.wait(h, "straight connections", { t => t.direct >= before.direct + 2 })
+        l.until("connections of both", { s => s.accounts[0].is_online && s.accounts[account].is_online })
+        assert ways(h).tunnels == after.tunnels
+        Life.quit(move l)
+        // The choice is there after a restart, and the proxy too.
+        let (d, start) = disk.open(folder, 0)?
+        let v = move start.values
+        assert v.get(proxies.PROXIES, 0).use == .Nothing
+        disk.Disk.close(move d, mut v)
+    }
+}
+
+test "keys that are dying already go through another proxy too" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        // They fail until the proxy is there, and wait a second or more for the next try.
+        h.town { mut t => t.busy = 1000 }
+        l.s.out.effects.push(.SignOut { account: 0 })
+        l.until("end", { s => s.accounts[0].stage == .Gone })
+        let end = mtp.now() + 20000
+        while l.w.reapers[0].doomed.view_of().any({ d => d.again == 0 }) && mtp.now() < end { let _ = l.step() }
+        assert mtp.now() < end && l.w.reapers[0].doomed.len() == 2
+        h.town { mut t => t.is_away = true }
+        let (_, after) = l.go_through(h, .Some(proxy_at(.Socks5, h.port)))
+        h.town { mut t =>
+            t.is_away = false
+            t.busy = 0
+        }
+        l.wait(h, "two dead keys", { t => t.dead.len() == 2 })
+        assert ways(h).direct == after.direct
+        Life.quit(move l)
+    }
+}
+
+test "the server is told of an MTProto proxy, and when it is gone" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        h.town { mut t => t.secret = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff] }
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        let name = "127.0.0.1:${h.port}"
+        let (before, after) = l.go_through(h, .Some(proxy_at(.Mtproto, h.port)))
+        l.s.ask_something()
+        l.wait(h, "word of the proxy", { t => t.begun[before.begun..].any({ x => x == name }) })
+        l.until("connection", { s => s.accounts[0].is_online })
+        assert ways(h).direct == after.direct && ways(h).relayed > before.relayed && begun(h, after.begun).view_of().all({ x => x == name })
+        let (before, after) = l.go_through(h, .None)
+        l.s.ask_something()
+        l.wait(h, "word of its end", { t => t.begun[before.begun..].any({ x => x.is_empty() }) })
+        assert ways(h).relayed == after.relayed && begun(h, after.begun).view_of().all({ x => x.is_empty() })
+        Life.quit(move l)
+    }
+}
+
+test "what one account learns of the name of the proxy is for all of them, and for checks" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        let p = proxies.Proxy { kind: .Socks5, host: "localhost", port: h.port.to_u32() }
+        let (before, _) = l.go_through(h, .Some(p.clone()))
+        l.wait(h, "tunnel", { t => t.tunnels > before.tunnels })
+        // The system knows the name too. These come from a question over HTTPS, which `Wire` does not send yet.
+        let host = std.bytes.of_str("localhost")
+        let ips: Vec<Vec<u8>> = [std.bytes.of_str("127.0.0.1"), std.bytes.of_str("127.0.0.2")]
+        assert !l.w.heard_of_proxy(0, .ProxyResolved { host: host.clone(), ips: ips.clone(), expire_at: 77 }, mut l.s)
+        let _ = l.s.add_account()
+        let _ = l.step()
+        for i in 0..2 { l.w.lines[i].s.change { mut o, mut _h => assert o.options.proxy.resolved_ips == ips && o.options.proxy.resolved_expire_at == 77 } }
+        assert !l.w.heard_of_proxy(0, .GoodProxyDomain { host: host.clone(), ip: ips[1].clone() }, mut l.s)
+        for i in 0..2 { l.w.lines[i].s.change { mut o, mut _h => assert o.options.proxy.resolved_ips == [ips[1].clone(), ips[0].clone()] } }
+        assert l.w.known.fill(p.data()).resolved_ips.len() == 2 && l.w.known.fill(proxy_at(.Socks5, h.port).data()).resolved_ips.is_empty()
+        // Chosen again it still has them.
+        let _ = l.go_through(h, .None)
+        let _ = l.go_through(h, .Some(p.clone()))
+        assert l.w.ground.how.proxy.resolved_ips.len() == 2
+        assert l.w.heard_of_proxy(0, .BadConfiguration { proxy: l.w.ground.how.proxy.clone() }, mut l.s) && l.s.proxies.bad == .Some(p)
+        Life.quit(move l)
+    }
+}
+
+test "a check says whether a proxy works, also for an account whose sessions are replaced" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let silent = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move silent) }
+        let nobody = std.sys.Net.local_port(silent)?
+        let calls = Vec.new_linear<std.os.Fd>()
+        defer { Vec.drain_with(move calls, { move x => std.sys.Net.close_quiet(move x) }) }
+        let l = Life.start(folder, h)?
+        defer { Life.quit(move l) }
+        l.sign_in("6620001")
+        let good = proxy_at(.Socks5, h.port)
+        l.s.proxies.check(good, mut l.s.out)
+        // Nobody listens there.
+        l.s.proxies.check(proxy_at(.Http, 1), mut l.s.out)
+        l.until("two results", { s => s.proxies.trials.view_of().all({ t => t.result.is_some() }) })
+        assert l.s.proxies.trials[0].result is .Some(.Available { .. }) && l.s.proxies.trials[1].result == .Some(.Unavailable)
+        assert l.w.known.trials.is_empty()
+        // It takes the call and says nothing.
+        let quiet = proxy_at(.Socks5, nobody)
+        l.s.proxies.check(quiet, mut l.s.out)
+        let _ = l.step()
+        let first = l.w.known.trials[0].id
+        calls.push_linear(std.sys.Net.accept(silent)?)
+        l.s.out.effects.push(.SignOut { account: 0 })
+        l.until("end", { s => s.accounts[0].stage == .Gone })
+        // The new sessions go on with it.
+        calls.push_linear(std.sys.Net.accept(silent)?)
+        assert l.w.known.trials.len() == 1 && l.s.proxies.trials[2].result.is_none()
+        l.s.proxies.forget(quiet, mut l.s.out)
+        let _ = l.step()
+        std.sys.Net.set_nonblocking(calls[1], true)?
+        let end = mtp.now() + 10000
+        while !is_over(calls[1]) && mtp.now() < end { let _ = l.step() }
+        assert mtp.now() < end
+        assert l.w.known.trials.is_empty() && l.s.proxies.trials.len() == 2 && first > 0
+    }
+}
+
+test "the person can see when the next try begins, and does not have to wait for it" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        h.town { mut t => t.is_away = true }
+        l.until("wait of two seconds", { s => s.accounts[0].retry_at > s.out.now + 2_000_000_000 })
+        assert !l.s.accounts[0].is_online
+        h.town { mut t => t.is_away = false }
+        l.s.out.effects.push(.Proxies(.Reconnect { account: 0 }))
+        let from = l.s.out.now
+        let till = l.s.accounts[0].retry_at
+        l.until("connection", { s => s.accounts[0].is_online })
+        assert l.s.out.now < till && l.s.accounts[0].retry_at == 0 && from < till
+        Life.quit(move l)
+    }
+}
+
+test "a dead proxy is left for one that works, without the person" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        let good = proxy_at(.Socks5, h.port)
+        // Nobody listens at these two.
+        let dead = [proxy_at(.Socks5, 1), proxy_at(.Http, 1)]
+        let x = l.s.out.values.get(proxies.PROXIES, 0)
+        x.list = [dead[0].clone(), dead[1].clone(), good.clone()]
+        x.rotates = true
+        x.rotate_after = 5
+        l.s.out.keep(proxies.PROXIES, x)
+        let (before, _) = l.go_through(h, .Some(dead[0].clone()))
+        l.until("rotation", { s => s.proxies.rotation.is_some() })
+        let from = l.s.out.now
+        l.until("proxy that works", { s => s.out.values.get(proxies.PROXIES, 0).chosen == .Some(good.clone()) })
+        assert l.s.out.now >= from + 4_900_000_000
+        l.until("connection", { s => s.accounts[0].is_online })
+        assert l.s.proxies.rotation.is_none() && l.w.known.trials.is_empty() && ways(h).tunnels > before.tunnels
+        assert l.s.out.values.get(proxies.PROXIES, 0).preferred == [good]
+        Life.quit(move l)
+    }
+}

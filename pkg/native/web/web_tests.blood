@@ -1,0 +1,174 @@
+/// The door against a small HTTP server on this machine. What HTTPS and HTTP/2 add is not seen here.
+namespace native.web
+
+/// Answers one connection after the other with `replies`, and holds one with an empty reply until the client leaves.
+/// Gives back what the clients said, and puts each request into `asked` at once.
+pub linear struct Host { pub url: str, thread: std.sys.Thread<Vec<str>>, asked: std.sync.Channel<str> }
+
+linear struct Listener { fd: std.os.Fd, replies: Vec<Vec<u8>>, asked: std.sync.Sink<str> }
+
+fn Listener.release(move x: Listener) needs { std.sys.Net } {
+    let Listener { fd, asked, .. } = move x
+    std.sys.Net.close_quiet(move fd)
+    std.sync.Sink.release(move asked)
+}
+
+pub fn Host.start(move replies: Vec<Vec<u8>>) -> Host needs { std.sys.Threads, std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16, v6_only: .None })?
+    let port = (try std.sys.Net.local_port(fd)).ok() ?? 0
+    let asked = std.sync.Channel.unbounded<str>()
+    let started = std.sys.Thread.spawn(Listener { fd: move fd, replies: move replies, asked: asked.sink() }) { move x =>
+        let heard = Vec.new<str>()
+        for reply in x.replies { heard.push((try x.serve(reply)).ok() ?? "the socket broke") }
+        Listener.release(move x)
+        heard
+    }
+    match move started {
+        .Ok(thread) => Host { url: "http://127.0.0.1:$port", thread: move thread, asked: move asked },
+        .Err(e) => {
+            Listener.release(move e.arg)
+            std.sync.Channel.release(move asked)
+            fail e.error
+        },
+    }
+}
+
+pub fn Host.stop(move h: Host) -> Vec<str> {
+    let Host { thread, asked, .. } = move h
+    std.sync.Channel.release(move asked)
+    std.sys.Thread.join(move thread)
+}
+
+fn Listener.serve(x: Listener, reply: [u8]) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.accept(x.fd)?
+    defer std.sys.Net.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    while !head.to_str()?.contains("\r\n\r\n") { if std.sys.Net.recv(fd, mut head)? == 0 { break } }
+    let _ = x.asked.send(head.to_str()?)
+    if reply.len() > 0 {
+        std.sys.Net.send(fd, reply)?
+    } else {
+        while ((try std.sys.Net.recv(fd, mut head)).ok() ?? 0) > 0 {}
+    }
+    head.to_str()?
+}
+
+pub fn reply(status: str, headers: str, body: [u8]) -> Vec<u8> {
+    let r = std.bytes.Bytes.new()
+    r.push_str("HTTP/1.1 $status\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n$headers\r\n")
+    r.push_bytes(body)
+    std.bytes.Bytes.into_vec(move r)
+}
+
+fn get(r: Request) -> Answer needs { Sys } {
+    match try start(r) {
+        .Ok(g) => g.wait(),
+        .Err(_) => Answer { failure: .Some(.Other { code: 0 }), status: 0, date: "", body: [] },
+    }
+}
+
+test "the server sees our headers, and no cookie comes back" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, Sys } {
+        let ok = reply("200 OK", "Date: Wed, 30 Dec 2026 10:00:00 GMT\r\nSet-Cookie: a=b\r\nCache-Control: max-age=600\r\n", std.bytes.of_str("{}"))
+        let host = Host.start([ok.clone(), ok])?
+        let headers = [
+            ("host", "dns.google.com"), ("user-agent", "Mozilla/5.0"), ("accept-language", "en-US,*")
+            ("accept-encoding", "gzip, deflate"), ("accept", "application/dns-json")
+        ]
+        // The same address twice: neither the cookie nor the cache plays a part.
+        for _ in 0..2 {
+            let a = get(Request { url: "${host.url}/resolve?name=a%20b&type=16", headers: headers.to_vec() })
+            assert a.is_ok() && a.status == 200 && a.date == "Wed, 30 Dec 2026 10:00:00 GMT" && a.body == std.bytes.of_str("{}")
+        }
+        for heard in Host.stop(move host) {
+            let lines = heard.trim().split("\r\n")
+            assert lines[0] == "GET /resolve?name=a%20b&type=16 HTTP/1.1"
+            let rest = lines.slice(1, lines.len()).map({ x => std.text.ascii_lower_str(x) })
+            rest.sort()
+            assert rest == [
+                "accept-encoding: gzip, deflate", "accept-language: en-us,*", "accept: application/dns-json", "connection: keep-alive", "host: dns.google.com"
+                "user-agent: mozilla/5.0"
+            ]
+        }
+    }
+}
+
+/// 100000 times `a`, by `gzip`.
+const A_100000: [u8; 133] = [
+    31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 237, 193, 49, 1, 0, 0, 0, 194, 160, 172, 235, 95, 194, 26, 30, 64, 1, 0, 0, 0, 0, 0
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 175, 6, 135, 250, 226
+    27, 160, 134, 1, 0
+]
+
+test "a packed body is unpacked, and the limit counts what comes out" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, Sys } {
+        let text = Vec.filled(100000, 'a')
+        let packed = reply("200 OK", "Content-Encoding: gzip\r\n", A_100000)
+        let host = Host.start([packed.clone(), packed.clone(), packed])?
+        let headers = [("accept-encoding", "gzip, deflate")]
+        assert get(Request { url: host.url.clone(), headers: headers.to_vec(), limit: 100000 }).body == text
+        let a = get(Request { url: host.url.clone(), headers: headers.to_vec(), limit: 99999 })
+        assert a.failure == .Some(.TooLarge) && !a.is_ok() && a.body.len() <= 99999
+        assert get(Request { url: host.url.clone(), headers: headers.to_vec(), limit: 0 }).failure == .Some(.TooLarge)
+        let _ = Host.stop(move host)
+    }
+}
+
+test "a redirect is followed, and an error of the server keeps its body" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, Sys } {
+        let host = Host.start([
+            reply("302 Found", "Location: /after\r\n", []), reply("200 OK", "", std.bytes.of_str("there")), reply("404 Not Found", "", std.bytes.of_str("no"))
+        ])?
+        let a = get(Request { url: "${host.url}/moved", headers: [("host", "example.com")] })
+        assert a.is_ok() && a.body == std.bytes.of_str("there") && a.date == ""
+        let b = get(Request { url: host.url.clone() })
+        assert !b.is_ok() && b.failure.is_none() && b.status == 404 && b.body == std.bytes.of_str("no")
+        let heard = Host.stop(move host)
+        assert heard[1].starts_with("GET /after HTTP/1.1\r\n") && heard[1].contains("example.com")
+    }
+}
+
+test "a silent server ends with the timeout or with a cancel" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Clock.Live, Sys } {
+        let host = Host.start([[], []])?
+        let from = std.sys.Clock.now()
+        let a = get(Request { url: host.url.clone(), timeout_ms: 300 })
+        let took = (std.sys.Clock.now() - from) / 1000000
+        assert a.failure == .Some(.TimedOut) && a.status == 0 && a.body.is_empty()
+        assert took >= 290 && took < 5000
+        assert (try host.asked.recv()).is_ok()
+        let g = match try start(Request { url: host.url.clone() }) { .Ok(g) => g, .Err(_) => Get { id: 0 } }
+        let waiting = std.sys.Thread.spawn(g) { move x => x.wait() }
+        assert (try host.asked.recv()).is_ok()
+        g.cancel()
+        match move waiting {
+            .Ok(thread) => {
+                let b = std.sys.Thread.join(move thread)
+                assert b.failure == .Some(.Canceled)
+            },
+            .Err(_) => assert false,
+        }
+        // It is gone now.
+        g.cancel()
+        assert g.wait().failure.is_some()
+        let _ = Host.stop(move host)
+    }
+}
+
+test "what is no request, and a server that is not there" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, Sys } {
+        for url in ["", "google.com", "https://", "file:///etc/hosts", "ftp://127.0.0.1/a", "https://a b/"] {
+            assert (try start(Request { url: url.clone() })).is_err()
+        }
+        for h in [("a\nb", "c"), ("a", "b\r\nc: d"), ("a", "b\0")] {
+            assert (try start(Request { url: "http://127.0.0.1", headers: [h.clone()] })).is_err()
+        }
+        let host = Host.start([])?
+        let url = host.url.clone()
+        let _ = Host.stop(move host)
+        let a = get(Request { url })
+        assert a.failure == .Some(.Other { code: -1004 }) && a.status == 0
+    }
+}

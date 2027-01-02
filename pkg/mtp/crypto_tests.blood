@@ -1,0 +1,220 @@
+/// fixtures/crypto.txt holds the answers of the original's own functions, see tools/original.
+/// The other cases of the original's tests/test_mtproto_aes.cpp are in pkg/native/crypto.
+namespace mtp
+
+fn hex(s: str) -> Vec<u8> fails { std.Malformed } {
+    if s == "-" { Vec.new<u8>() } else { std.enc.hex_decode_vec(s)? }
+}
+
+fn number(s: str) -> u64 fails { std.Malformed, std.Overflow } { std.num.parse_u64(s)? }
+
+fn sha(d: [u8]) -> str needs { native.crypto.Sys } { std.enc.hex_str(native.crypto.sha256(d)) }
+
+fn array256(d: [u8]) -> [u8; 256] {
+    let r: [u8; 256] = [0u8; 256]
+    for i in 0..256 { r[i] = d[i] }
+    r
+}
+
+/// Lines of one kind, split into fields.
+fn fixture(kind: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let r = Vec.new<Vec<str>>()
+    for line in std.sys.Fs.read_text("pkg/mtp/fixtures/crypto.txt")?.lines() {
+        let f = line.split(" ")
+        if f[0] == kind { r.push(move f) }
+    }
+    r
+}
+
+/// ige.continuation-state and ige-decrypt.continuation-state
+test "ige in two calls gives what the original gives in one" {
+    provide { std.sys.SystemFs, native.crypto.Sys } {
+        let lines = fixture("ige-parts")?
+        assert lines.len() == 6
+        for f in lines {
+            let encrypt = f[1] == "E"
+            let seed = number(f[2])?.to_u32()
+            let first = number(f[3])?
+            let size = first + number(f[4])?
+            let key = generate(32, seed)
+            let input = generate(size, seed + 2)
+            let data = input.clone()
+            if encrypt {
+                native.crypto.ige_encrypt(key, generate(32, seed + 1), mut data.items.slice_mut(0, first))?
+            } else {
+                native.crypto.ige_decrypt(key, generate(32, seed + 1), mut data.items.slice_mut(0, first))?
+            }
+            let (c, p) = if encrypt { (data.clone(), input.clone()) } else { (input.clone(), data.clone()) }
+            // Both ways the next call starts from the last encrypted block, then the last plain one.
+            let next = c[first - 16..first].to_vec()
+            next.push_bytes(p[first - 16..first])
+            if encrypt {
+                native.crypto.ige_encrypt(key, next, mut data.items.slice_mut(first, size))?
+            } else {
+                native.crypto.ige_decrypt(key, next, mut data.items.slice_mut(first, size))?
+            }
+            std.test.assert_eq("${f[1]} $first", sha(data), f[5])
+        }
+    }
+}
+
+/// The counter `blocks` blocks after `iv`, as `CtrState::incrementedIv`.
+fn counter_at(iv: [u8], blocks: u64) -> Vec<u8> {
+    let r = iv.to_vec()
+    let add = blocks
+    for i in 0..16 {
+        add += r[15 - i].to_u64()
+        r[15 - i] = (add & 255).to_u8()
+        add = add >> 8
+    }
+    r
+}
+
+/// The storage-ctr.* checks
+test "ctr from any block gives what the original's storage gives" {
+    provide { std.sys.SystemFs, native.crypto.Sys } {
+        let lines = fixture("storage-ctr")?
+        assert lines.len() == 27
+        for f in lines {
+            let offset = number(f[2])?
+            let size = number(f[3])?
+            let seed = number(f[4])?.to_u32()
+            let c = native.crypto.Ctr.new(generate(32, seed * 2 + 1), counter_at(hex(f[1])?, offset / 16))
+            let data = generate(size, seed * 2 + 2)
+            c.xor(mut data.items.slice_mut(0, size))?
+            std.test.assert_eq("$seed $offset $size", sha(data), f[5])
+        }
+    }
+}
+
+test "auth keys: id, both ways to make AES keys, part for the message key" {
+    provide { std.sys.SystemFs, native.crypto.Sys } {
+        let lines = fixture("auth-key")?
+        assert lines.len() == 8
+        for f in lines {
+            let seed = number(f[1])?.to_u32()
+            let k = AuthKey.local(array256(generate(256, seed)))
+            let msg_key = generate(16, seed + 50)
+            let got: Vec<str> = [f[0].clone(), f[1].clone(), "${k.key_id}"]
+            for send in [true, false] {
+                let a = k.prepare_aes(msg_key, send)
+                got.push(std.enc.hex_str(a.key))
+                got.push(std.enc.hex_str(a.iv))
+                got.push(std.enc.hex_str(k.part_for_msg_key(send)))
+                let b = k.prepare_aes_oldmtp(msg_key, send)
+                got.push(std.enc.hex_str(b.key))
+                got.push(std.enc.hex_str(b.iv))
+            }
+            assert got == f
+        }
+    }
+}
+
+test "only keys made here know their time" {
+    provide { std.sys.Clock.Test, native.crypto.Sys } {
+        std.sys.Clock.Test.advance(std.time.millis(1500))
+        let at = now()
+        assert at >= 1500
+        for kind in [AuthKeyType.Generated, .Temporary, .ReadFromFile, .Local] {
+            let k = AuthKey.new(kind, 2, [7u8; 256])
+            assert k.creation_time == (if kind is .Generated | .Temporary { at } else { 0 })
+            assert k.dc_id == 2 && k.expires_at == 0
+        }
+    }
+}
+
+const TEST_PEM: str = "-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEAyMEdY1aR+sCR3ZSJrtztKTKqigvO/vBfqACJLZtS7QMgCGXJ6XIR\nyy7mx66W0/sOFa7/1mAZtEoIokDP3ShoqF4fVNb6XeqgQfaUHd8wJpDWHcR2OFwv\nplUUI1PLTktZ9uW2WE23b+ixNwJjJGwBDJPQEQFBE+vfmH0JP503wr5INS1poWg/\nj25sIWeYPHYeOrFp/eXaqhISP6G+q2IeTaWTXpwZj4LzXq5YOpk4bYEQ6mvRq7D1\naHWfYmlEGepfaYR8Q0YqvvhYtMte3ITnuSJs171+GDqpdKcSwHnd6FudwGO4pcCO\nj4WcDuXc2CTHgH8gFTNhp/Y8/SpDOhvn9QIDAQAB\n-----END RSA PUBLIC KEY-----"
+
+test "rsa fingerprints" {
+    provide { std.sys.SystemFs, native.crypto.Sys } {
+        let lines = fixture("rsa")?
+        assert lines.len() == 3
+        for f in lines {
+            // Zeros in front of either number change nothing.
+            let n = [0u8, 0].to_vec()
+            n.push_bytes(hex(f[3])?)
+            let e = [0u8].to_vec()
+            e.push_bytes(hex(f[4])?)
+            for k in [RsaPublicKey.new(hex(f[3])?, hex(f[4])?), RsaPublicKey.new(n, e)] {
+                std.test.assert_eq(f[1], "${k.fingerprint}", f[2])
+                std.test.assert_eq(f[1], std.enc.hex_str(k.key.n), f[3])
+                std.test.assert_eq(f[1], std.enc.hex_str(k.key.e), f[4])
+            }
+        }
+        let k = RsaPublicKey.from_pem(TEST_PEM)?
+        assert "${k.fingerprint}" == lines[0][2]
+    }
+}
+
+@tag("slow")
+test "dh primes and g" {
+    provide { std.sys.SystemFs, native.crypto.Sys } {
+        let lines = fixture("prime")?
+        assert lines.len() == 41
+        for f in lines {
+            let got = is_prime_and_good(hex(f[1])?, std.num.parse_i64(f[2])?.to_i32())
+            std.test.assert_eq("${f[1]} ${f[2]}", if got { "1" } else { "0" }, f[3])
+        }
+    }
+}
+
+test "range of g_a and g_b" {
+    provide { std.sys.SystemFs } {
+        let lines = fixture("first")?
+        assert lines.len() == 20
+        for f in lines {
+            let got = is_good_mod_exp_first(hex(f[1])?, hex(f[2])?)
+            std.test.assert_eq("${f[1]} ${f[2]}", if got { "1" } else { "0" }, f[3])
+        }
+    }
+}
+
+test "g_b takes the same random bytes, draws again when it is out of range, and has no zeros in front" {
+    provide { std.sys.SystemFs, native.crypto.Sys } {
+        let lines = fixture("create")?
+        assert lines.len() == 10
+        let short: u64 = 0
+        for f in lines {
+            let state = number(f[2])?
+            let draws = number(f[3])?
+            let seed = generate(256, state.to_u32() + 500)
+            // Draws equal to the seed give the power 0, so g_b is 1.
+            let first = Vec.new<Vec<u8>>()
+            for _ in 1..draws { first.push(seed.clone()) }
+            provide { Replay(script(state, move first)) } {
+                let r = create_mod_exp(number(f[1])?.to_i32(), GOOD_PRIME, seed)?
+                std.test.assert_eq("power $state", std.enc.hex_str(r.random_power), f[4])
+                std.test.assert_eq("g_b $state", std.enc.hex_str(r.mod_exp), f[5])
+                if r.mod_exp.len() < 256 { short += 1 }
+            }
+        }
+        assert short == 2
+    }
+}
+
+test "auth keys from g_a, with zeros in front of a short one" {
+    provide { std.sys.SystemFs, native.crypto.Sys } {
+        let lines = fixture("agree")?
+        assert lines.len() == 6
+        let short: u64 = 0
+        for f in lines {
+            if f[3] == "255" { short += 1 }
+            let got = match create_auth_key(hex(f[1])?, hex(f[2])?, GOOD_PRIME)? { .Some(k) => std.enc.hex_str(k), .None => "-" }
+            std.test.assert_eq(f[1], got, f[4])
+        }
+        assert short == 1
+    }
+}
+
+test "ct_eq sees a change in any byte" {
+    let a = generate(16, 1)
+    assert ct_eq(a, a.clone())
+    for i in 0..16 {
+        for bit in 0..8u8 {
+            let b = a.clone()
+            b[i] = b[i] ^ (1u8 << bit)
+            assert !ct_eq(a, b)
+        }
+    }
+    assert ct_eq([], [])
+}

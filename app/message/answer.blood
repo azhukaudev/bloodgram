@@ -1,0 +1,281 @@
+/// The box above the words that says what a message answers.
+namespace message
+
+/// `HistoryMessageReply`: what it says, before it has a width.
+pub struct Said {
+    pub name: str = ""
+    pub text: parts.text.Rich = parts.text.Rich {}
+    /// Whose colour it has.
+    pub who: Option<data.PeerId> = .None
+    /// The answered words are not here: they are loading, or gone.
+    pub is_blank: bool = false
+    pub is_quote: bool = false
+    /// It keeps its lines, because the reader may not be able to go there.
+    is_long: bool = false
+    signs: Vec<str> = []
+    /// The message that has a small picture of it. With an answer to another chat the picture can come in the answer itself.
+    picture: Option<(data.PeerId, i64)> = .None
+    is_brought: bool = false
+}
+/// `has_picture`: there is one, and room for it.
+struct Answer { said: Said, name: parts.text.Short, words: parts.text.Short, at: ui.Rect, leads: bool, can_open: bool, has_picture: bool = false }
+
+/// Where a click on it leads. `Visit`: `profile.visit`.
+pub enum Way { Message { peer: data.PeerId, id: i64, quote: str = "", quote_at: i32 = 0 }, Page(data.PeerId), Visit(data.PeerId), Closed(lng.Key) }
+
+/// The author of a message as others see them, who may be known by name alone.
+struct Author { id: Option<data.PeerId> = .None, name: str = "" }
+
+fn called(d: data.Store, pack: lng.Pack, id: data.PeerId, is_short: bool = false) -> str {
+    if d.about(id).is_deleted { lng.deleted.now(pack).to_owned() } else if is_short { d.short_name(id).to_owned() } else { d.name(id).to_owned() }
+}
+fn Author.of(from: Option<tl.Peer>, name: Option<tl.Str>) -> Author { Author { id: match from { .Some(p) => .Some(data.PeerId.of(p)), .None => .None }, name: match name { .Some(n) => n.shown(), .None => "" } } }
+fn Author.says(a: Author, d: data.Store, pack: lng.Pack, is_short: bool) -> str { match a.id { .Some(id) => called(d, pack, id, is_short), .None => a.name.clone() } }
+
+/// `discussionPostOriginalSender`: a post of the channel in the group where people talk about it.
+fn posted_by(d: data.Store, peer: data.PeerId, m: data.Message) -> Option<data.PeerId> {
+    let f = m.fwd()?
+    if d.about(peer).kind != .Supergroup || f.saved_from_msg_id is .None { return .None }
+    let .Some(p) = f.saved_from_peer else { return .None }
+    let from = data.PeerId.of(p)
+    if from.is_channel() { .Some(from) } else { .None }
+}
+/// `displayFrom`, `displayHiddenSenderInfo`
+fn author(d: data.Store, peer: data.PeerId, m: data.Message) -> Author {
+    if posted_by(d, peer, m) is .Some(p) { return Author { id: .Some(p) } }
+    if m.fwd() is .Some(f) { if chatlist.from_sender(d, peer, f) { return if chatlist.is_twice(f) { Author.of(f.saved_from_id, f.saved_from_name) } else { Author.of(f.from_id, f.from_name) } } }
+    Author { id: .Some(m.from) }
+}
+
+/// `inReplyText`: a message in one line, where its author is named beside it.
+pub fn in_reply(d: data.Store, pack: lng.Pack, peer: data.PeerId, m: data.Message, now: i32) -> chatlist.Preview {
+    if !m.is_service() { return chatlist.preview(d, pack, peer, m, chatlist.Options { hide_sender: true, ignore_group: true }) }
+    let t = chatlist.line_of(service(d, pack, peer, m, now))
+    let name = d.name(m.from).to_owned()
+    if !name.is_empty() && t.text.starts_with(name) { t = chatlist.line_of(t.slice(name.len(), t.text.len())) }
+    let all = t.text.len()
+    if all > 0 { t.mark(0, all, .Link) }
+    chatlist.Preview { text: move t }
+}
+
+/// One task of a list, or one choice of a poll.
+fn part_of(m: data.Message, h: tl.d.MessageReplyHeader) -> Option<(str, str)> {
+    match m.media()? {
+        .MessageMediaToDo(x) => {
+            let id = h.todo_item_id?
+            let is_done = match x.completions { .Some(all) => all.any({ c => c.id == id }), .None => false }
+            for t in x.todo.list { if t.id == id { return .Some((t.title.text.shown(), if is_done { "checkmark.circle.fill" } else { "circle" })) } }
+        },
+        .MessageMediaPoll(x) => {
+            let .Some(option) = h.poll_option else { return .None }
+            for a in x.poll.answers { if a is .PollAnswer(a) { if a.option == option { return .Some((a.text.text.shown(), "chart.bar.fill")) } } }
+        },
+        _ => {},
+    }
+    .None
+}
+
+/// `HistoryMessageReply::updateData`, `Reply::update`, `Reply::updateName`. Nothing for a message that answers nobody.
+pub fn answers(d: data.Store, pack: lng.Pack, peer: data.PeerId, m: data.Message, now: i32) -> Option<Said> {
+    let .Some(more) = m.more.get() else { return .None }
+    if m.is_service() || m.media() is .Some(.MessageMediaGiveawayResults(_)) { return .None }
+    let h = match more.reply_to.get()? {
+        .MessageReplyHeader(h) => h,
+        // Nobody can see stories here yet.
+        .MessageReplyStoryHeader(s) => {
+            let id = data.PeerId.of(s.peer)
+            return .Some(Said { name: called(d, pack, id), text: chatlist.loud(lng.in_dlg_story.now(pack).to_owned()), who: .Some(id), signs: ["circle.dashed"] })
+        },
+    }
+    if h.is_reply_to_scheduled() || h.is_reply_to_ephemeral() { return .None }
+    let place: Option<data.PeerId> = match h.reply_to_peer_id { .Some(p) => .Some(data.PeerId.of(p)), .None => .None }
+    let there = place ?? peer
+    let id = (h.reply_to_msg_id ?? 0).to_i64()
+
+    // Who wrote it, as the header says it.
+    let has_quote = h.quote_text is .Some(_)
+    let named = Author {}
+    if h.reply_from.get() is .Some(f) { named = Author.of(match f.from_id { .Some(p) => .Some(p), .None => if has_quote { f.saved_from_peer } else { .None } }, f.from_name.clone()) }
+    if has_quote && place is .Some(p) { if p != peer && p.raw >> 48 == 0 { named.id = .Some(p) } }
+    let prefers_named = has_quote && (named.id.is_some() || !named.name.is_empty())
+    if id == 0 && named.id is .None && named.name.is_empty() { return .None }
+
+    let is_external = place.is_some() || named.id.is_some() || !named.name.is_empty()
+    let to = d.shown(there, id)
+    let is_away = is_external && (to is .None || there != peer)
+    let quote = quoted(h)
+    let shows_quote = !quote.text.is_empty() && (is_away || h.is_quote())
+    let is_missing = id == 0 || d.is_missing(there, id)
+    let out = Said { is_quote: h.is_quote() && !quote.text.is_empty(), is_long: is_away || shows_quote }
+
+    if to is .None && !((shows_quote || h.reply_media.is_some()) && is_missing) {
+        out.is_blank = true
+        out.is_quote = false
+        out.is_long = false
+        out.text = parts.text.plain(if is_missing { lng.deleted_message.now(pack).to_owned() } else { lng.profile_loading.now(pack).to_owned() })
+        return .Some(move out)
+    }
+
+    let who = named.clone()
+    if to is .Some(x) { if !prefers_named {
+        who = author(d, there, x)
+        // An answer that was forwarded shows who wrote the first message at first.
+        if m.fwd().is_some() { if x.fwd() is .Some(f) { who = Author.of(f.from_id, f.from_name) } }
+    } }
+    let behind = ""
+    if is_away {
+        if place is .Some(p) { if who.id != .Some(p) && (d.about(p).is_group()) { behind = " · ${called(d, pack, p)}" } }
+    } else if to is .Some(x) { if x.fwd() is .Some(f) { if !prefers_named && posted_by(d, there, x) is .None && (chatlist.is_twice(f) || (!chatlist.from_sender(d, there, f) && m.fwd() is .None)) {
+        behind = " → ${Author.of(f.from_id, f.from_name).says(d, pack, false)}"
+    } } }
+    let bot = ""
+    if to is .Some(x) { if x.fwd() is .None { if x.more.get() is .Some(e) { if e.via_bot_id is .Some(b) { bot = d.username(data.PeerId.user(b)) } } } }
+    out.name = who.says(d, pack, !behind.is_empty() || !bot.is_empty())
+    out.name.push(behind)
+    if !bot.is_empty() { out.name.push(" @$bot") }
+
+    // `contentColorsFrom`
+    out.who = match to { .Some(x) => match x.fwd() { .Some(f) => Author.of(f.from_id, .None).id, .None => author(d, there, x).id }, .None => named.id }
+    if to is .Some(x) { if d.unavailable(x).is_empty() && transfer.has_small(x) { out.picture = .Some((there, id)) } }
+    else if transfer.brought(m) is .Some(x) { if transfer.has_small(x) {
+        out.picture = .Some((peer, m.id))
+        out.is_brought = true
+    } }
+    if to is .Some(x) { if d.unavailable(x).is_empty() { if part_of(x, h) is .Some((text, sign)) {
+        out.text = chatlist.line_of(parts.text.plain(text))
+        out.signs = [sign]
+        return .Some(move out)
+    } } }
+    if !quote.text.is_empty() && (to is .None || (h.is_quote() && (match to { .Some(x) => d.unavailable(x).is_empty(), .None => true }))) {
+        out.text = move quote
+        return .Some(move out)
+    }
+    let p = match to {
+        .Some(x) => in_reply(d, pack, there, x, now),
+        .None => {
+            let .Some(x) = transfer.brought(m) else { return .Some(move out) }
+            chatlist.preview(d, pack, peer, x, chatlist.Options { hide_sender: true, hide_caption: true, ignore_group: true })
+        },
+    }
+    out.text = p.text.clone()
+    out.signs = p.signs.clone()
+    .Some(move out)
+}
+/// The words that were chosen, without blocks and links.
+fn quoted(h: tl.d.MessageReplyHeader) -> parts.text.Rich {
+    let .Some(text) = h.quote_text else { return parts.text.Rich {} }
+    let none: Vec<tl.MessageEntity> = []
+    let t = match h.quote_entities { .Some(all) => parts.text.received(text.shown(), all), .None => parts.text.received(text.shown(), none) }
+    t.marks.retain({ m => m.kind is .Bold | .Italic | .Underline | .Strike | .Spoiler })
+    t
+}
+
+/// `Reply::setLinkFrom`
+pub fn way(d: data.Store, peer: data.PeerId, m: data.Message) -> Option<Way> {
+    let .Some(more) = m.more.get() else { return .None }
+    let .Some(.MessageReplyHeader(h)) = more.reply_to.get() else { return .None }
+    if h.is_reply_to_scheduled() || h.is_reply_to_ephemeral() { return .None }
+    let place: Option<data.PeerId> = match h.reply_to_peer_id { .Some(p) => .Some(data.PeerId.of(p)), .None => .None }
+    let (there, id) = (place ?? peer, (h.reply_to_msg_id ?? 0).to_i64())
+    // `HistoryMessageReply::updateData`: words that the server chose are not looked for.
+    let (quote, quote_at): (str, i32) = match h.quote_text { .Some(t) if h.is_quote() => (t.shown(), h.quote_offset ?? 0), _ => ("", 0) }
+    if d.shows(there, id) { return .Some(.Message { peer: there, id, quote, quote_at }) }
+    let is_channel = place is .Some(p) && p.is_channel()
+    let is_external = place.is_some() || (match h.reply_from.get() { .Some(f) => f.from_id.is_some() || f.from_name.is_some() || f.saved_from_peer.is_some(), .None => false })
+    if !is_external || (id != 0 && !(is_channel && d.is_missing(there, id))) { return .None }
+    if !is_channel { return .Some(.Closed(lng.reply_from_private_chat)) }
+    if d.about(there).is_forbidden { return .Some(.Closed(if d.about(there).kind == .Channel { lng.channel_not_accessible } else { lng.group_not_accessible })) }
+    .Some(if id != 0 { .Message { peer: there, id, quote, quote_at } } else { .Page(there) })
+}
+
+const BAR: f32 = 3.0
+const QUOTE_X: f32 = 10.0
+const QUOTE_Y: f32 = 4.0
+/// `historyReplyPreview`
+const PICTURE: f32 = 32.0
+const PICTURE_GAP: f32 = 8.0
+/// Words beside a picture have at least so much room, or there is no picture.
+const LEAST_WORDS: f32 = 40.0
+/// `kNonExpandedLinesLimit`
+const LINES: u64 = 5
+
+/// `Element::isTopicRootReply`, `elementHideReply`: in a group with topics it only says which topic the message is in, and below a post
+/// that it is a comment.
+fn names_topic(d: data.Store, f: Frame, m: data.Message) -> bool {
+    let is_forum = d.about(f.peer).is_forum
+    if !is_forum && f.root == 0 { return false }
+    let .Some(more) = m.more.get() else { return false }
+    let .Some(.MessageReplyHeader(h)) = more.reply_to.get() else { return false }
+    let .Some(id) = h.reply_to_msg_id else { return false }
+    if h.is_quote() { return false }
+    let .Some(p) = h.reply_to_peer_id else { return id.to_i64() == if is_forum { m.topic() } else { f.root } }
+    // Somebody has answered the post itself, and not its copy.
+    !is_forum && d.message(f.peer, f.root) is .Some(first) && d.original_of(f.peer, first) == .Some((data.PeerId.of(p), id.to_i64()))
+}
+
+/// `is_open`: a long quote shows all its lines. The width comes later, with that of the bubble.
+fn answer_box(d: data.Store, pack: lng.Pack, f: Frame, m: data.Message, most: f32, is_open: bool) -> Option<Answer> needs { parts.text.Shaper } {
+    if names_topic(d, f, m) { return .None }
+    let said = answers(d, pack, f.peer, m, f.now)?
+    let room = std.num.max(most - 2.0 * QUOTE_X, 20.0)
+    // `_previewHidden`
+    let has_picture = said.picture.is_some() && room >= PICTURE + PICTURE_GAP + LEAST_WORDS
+    // The picture says it better.
+    if has_picture { said.signs = [] }
+    let beside: f32 = if has_picture { PICTURE + PICTURE_GAP } else { 0.0 }
+    room -= beside
+    let title = parts.text.plain(said.name)
+    title.mark(0, title.text.len(), .Bold)
+    let name = parts.text.short(f.host, title, TEXT, if said.is_quote { std.num.max(room - SIGN, 0.0) } else { room })
+    let ahead: f32 = if said.signs.is_empty() { 0.0 } else { SIGN + 4.0 }
+    let (words, can_open) = if said.is_long { cut_long(f, said.text, room - ahead, if is_open { std.u64.MAX } else { LINES }) } else { (parts.text.short(f.host, said.text, TEXT, room - ahead), false) }
+    let w = std.num.max(name.laid.w + if said.is_quote { SIGN + 4.0 } else { 0.0 }, words.laid.w + ahead) + beside + 2.0 * QUOTE_X
+    let h = LINE + std.num.max(words.laid.h, LINE) + 2.0 * QUOTE_Y
+    .Some(Answer { said: move said, name: move name, words: move words, at: ui.Rect { x: 0.0, y: 0.0, w: std.num.min(w, most), h }, leads: can_open || way(d, f.peer, m).is_some(), can_open, has_picture })
+}
+/// The words in at most so many lines, and whether there are more.
+fn cut_long(f: Frame, t: parts.text.Rich, room: f32, lines: u64) -> (parts.text.Short, bool) needs { parts.text.Shaper } {
+    let all = parts.text.Short { text: t.clone(), laid: parts.text.lay(f.host, t, TEXT, room) }
+    if all.laid.lines.len() <= lines { return (move all, false) }
+    if lines == 0 { return (parts.text.Short {}, true) }
+    let from = all.laid.shaped.byte(all.laid.lines[lines - 1].from)
+    let rest = t.slice(from, t.text.len())
+    rest.text = rest.text.replace("\n", " ")
+    let cut = t.slice(0, from)
+    cut.splice(from, from, parts.text.short(f.host, rest, TEXT, room).text)
+    let laid = parts.text.lay(f.host, cut, TEXT, room)
+    (parts.text.Short { text: move cut, laid: move laid }, true)
+}
+
+/// That of its author, or in an own bubble the one of links.
+fn Answer.color(x: Answer, a: app.State, d: data.Store, is_mine: bool) -> ui.Color {
+    match x.said.who { .Some(id) => if is_mine { a.look.tint(.Link) } else { parts.pictures.avatar_color(d.about(id).color) }, .None => a.look.tint(.Link) }
+}
+fn Answer.draw(x: Answer, a: app.State, d: data.Store, is_mine: bool, bubble: ui.Color, mut v: ui.View<app.Msg>) {
+    let t = a.look.colors()
+    let own = if x.said.is_blank { t.muted } else { x.color(a, d, is_mine) }
+    boxed(x.at, bubble, own, mut v)
+    let words = parts.text.readable(own, boxed_ground(bubble, own), t.text)
+    let ink = parts.text.Ink { link: words, ..a.look.ink() }
+    let (left, top) = (x.at.x + QUOTE_X + if x.has_picture { PICTURE + PICTURE_GAP } else { 0.0 }, x.at.y + QUOTE_Y)
+    if x.said.is_blank { return parts.text.paint(mut v, x.words.text, x.words.laid, parts.text.Ink { text: t.muted, ..ink }, parts.text.Look { x: left, y: top + LINE / 2.0 }) }
+    parts.text.paint(mut v, x.name.text, x.name.laid, parts.text.Ink { text: words, ..ink }, parts.text.Look { x: left, y: top })
+    parts.text.paint(mut v, x.words.text, x.words.laid, ink, x.look())
+}
+/// Where the words of the other message stand.
+fn Answer.look(x: Answer) -> parts.text.Look { parts.text.Look { x: x.at.x + QUOTE_X + (if x.has_picture { PICTURE + PICTURE_GAP } else { 0.0 }) + if x.said.signs.is_empty() { 0.0 } else { SIGN + 4.0 }, y: x.at.y + QUOTE_Y + LINE } }
+/// A click shows the rest of a long quote.
+pub fn Placed.has_more(p: Placed) -> bool { match p.answer { .Some(x) => x.can_open, .None => false } }
+
+/// After all that is painted.
+fn Answer.signs(x: Answer, a: app.State, at: app.At, peer: data.PeerId, m: data.Message, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let d = a.data(at)
+    let own = x.color(a, d, is_mine(m))
+    if x.has_picture { if x.said.picture is .Some((from, id)) {
+        let shown: Option<data.Message> = if x.said.is_brought { transfer.brought(m) } else { match d.message(from, id) { .Some(y) => .Some(y.to_owned()), .None => .None } }
+        if shown is .Some(y) { placed(mut v, "answered", x.at.x + QUOTE_X, x.at.y + (LINE * 2.0 + 2.0 * QUOTE_Y - PICTURE) / 2.0) { mut v => transfer.small(a, at, from, y, "picture", PICTURE, mut v, mut seen) } }
+    } }
+    if x.said.is_quote { sign(mut v, "quote", x.at.x + x.at.w - SIGN - 6.0, x.at.y + QUOTE_Y, "quote.closing", own) }
+    if !x.said.signs.is_empty() { sign(mut v, "kind", x.at.x + QUOTE_X, x.at.y + QUOTE_Y + LINE, x.said.signs[0], own) }
+    if !x.said.is_blank { transfer.emoji_of(a, at, peer, m.id, "said", x.words.text, x.words.laid, parts.text.Ink { link: own, ..a.look.ink() }, x.look(), mut v, mut seen) }
+}

@@ -1,0 +1,90 @@
+/// The photo of a message for the person who sees it: into the folder for downloads, onto the clipboard, or where the person
+/// wants it. `downloadMedia`,
+/// `copyMedia`. Unlike a file it is not in the list of downloads, and saved twice it is there twice.
+namespace transfer
+
+@derive(Eq, Show) pub enum Goal { Folder, Clipboard, Place(str) }
+/// `file` is its number for `Errand`, once all of it is here.
+struct Grab { peer: data.PeerId, message: i64, photo: i64, goal: Goal, win: app.Win, task: u64 = 0, file: u64 = 0 }
+
+/// One that vanishes is for nobody to keep: `forbidsSaving`.
+pub fn has_photo(m: data.Message) -> bool { m.lasts() == 0 && photo_in(m).is_some() }
+
+/// Most often it comes from the cache at once. Whether it may leave the chat is for the caller to know. `win` hears how it went.
+pub fn State.grab(mut s: State, d: data.Store, peer: data.PeerId, message: i64, goal: Goal, win: app.Win, mut out: app.Out) {
+    let .Some(m) = d.message(peer, message) else { return }
+    if !has_photo(m) { return }
+    let .Some(.Photo(p)) = photo_here(m) else { return }
+    let .Some(whole) = large(p) else { return }
+    if s.holds(peer, message, p.id, goal, win, out) { return }
+    if goal == .Folder && out.kept(ASKS_PLACE) { return s.save_as(d, peer, message, win, mut out) }
+    s.bring_grab(p, whole, Grab { peer, message, photo: p.id, goal: goal.clone(), win }, mut out)
+}
+/// It is on its way already, or there is no folder for it.
+fn State.holds(mut s: State, peer: data.PeerId, message: i64, photo: i64, goal: Goal, win: app.Win, out: app.Out) -> bool {
+    if s.grabs.any({ x => (x.peer, x.message, x.photo) == (peer, message, photo) && x.goal == goal }) { return true }
+    if goal != .Folder || !out.saving.path.is_empty() { return false }
+    s.grabbed.push((win, .Broken { why: .Other, is_placed: false }))
+    true
+}
+fn State.bring_grab(mut s: State, p: tl.d.Photo, whole: Shape, g: Grab, mut out: app.Out) {
+    match file_of(p, whole, s.fresh.get_cloned(p.id) ?? p.file_reference.clone()) {
+        .Bytes(bytes) => s.hand_over(g, bytes, mut out),
+        .File { dc, place, size, name } => {
+            // First, because a file from the cache may come at once.
+            s.grabs.push(Grab { task: s.last + 1, ..g.clone() })
+            let _ = s.load(dc, place.clone(), size, size, name, mut out)
+        },
+        .Disk(_) => {},
+    }
+}
+fn State.hand_over(mut s: State, g: Grab, bytes: Vec<u8>, mut out: app.Out) {
+    if g.goal == .Clipboard && bytes.is_empty() { return s.grabbed.push((g.win, .Unfit)) }
+    if g.goal == .Clipboard { return out.effects.push(.Copy { at: out.at, what: mac.Copied { picture: bytes.clone() } }) }
+    let (account, file) = (out.at.account, out.ticket())
+    s.grabs.push(Grab { task: 0, file, ..g.clone() })
+    let first: Errand = match g.goal { .Place(path) => .CreateAt { file, path: path.clone() }, _ => create_in(file, photo_name(out), out) }
+    let all: Vec<Errand> = [move first, .Write { file, at: 0, bytes: bytes.clone() }, .Finish { file }]
+    for order in all { out.effects.push(.Fetch { account, order: order.clone() }) }
+}
+
+/// `filedialogDefaultName`
+fn photo_name(out: app.Out) -> str { "photo_${stamp(out)}.jpg" }
+
+/// What became of a photo.
+enum Grabbed {
+    There { path: str }
+    Broken { why: Why, is_placed: bool }
+    /// There is nothing in it to copy.
+    Unfit
+}
+
+fn State.grab_by(mut s: State, task: u64, file: u64) -> Option<Grab> {
+    let .Some(i) = s.grabs.find_index({ x => (x.task, x.file) == (task, file) }) else { return .None }
+    s.grabs.try_remove(i)
+}
+/// The thread has written it, or could not.
+fn State.grab_done(mut s: State, file: u64, path: str) {
+    let .Some(g) = s.grab_by(0, file) else { return }
+    // Who chose the place knows where it is.
+    if g.goal == .Folder { s.grabbed.push((g.win, .There { path: path.clone() })) }
+}
+fn State.grab_failed(mut s: State, file: u64, why: Why) {
+    let .Some(g) = s.grab_by(0, file) else { return }
+    s.grabbed.push((g.win, .Broken { why, is_placed: g.goal != .Folder }))
+}
+
+/// `showSaveMsgToast`
+fn State.tell_grabbed(mut s: State, pack: lng.Pack, mut out: app.Out) {
+    for (win, x) in move std.mem.take(mut s.grabbed) {
+        let note = match move x {
+            .Unfit => app.Note { text: lng.bad_photo.now(pack).to_owned() },
+            .There { path } => app.Note { text: lng.MediaviewSavedTo { downloads: lng.mediaview_downloads.now(pack).to_owned() }.now(pack), key: "photo", button: .Some((lng.context_show_in_finder.now(pack).to_owned(), .Transfer(out.at, .Reveal { path: move path }))) },
+            .Broken { why, is_placed } => {
+                let r = Refused { peer: data.PeerId { raw: 0 }, message: 0, has_begun: false, is_placed, why }
+                app.Note { text: r.says(pack), key: "photo", ms: if why == .Other { 4000 } else { LONG_MS }, button: if r.needs_folder() { .Some(to_folder(pack, out)) } else { .None } }
+            },
+        }
+        out.effects.push(.Note { win, note: move note })
+    }
+}

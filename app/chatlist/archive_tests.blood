@@ -1,0 +1,146 @@
+namespace chatlist
+
+fn to_folder(d: app.Drive) -> Option<(i64, i32)> {
+    let .Some((_, q)) = d.asked<tl.rpc.folders.EditPeerFolders>() else { return .None }
+    if q.folder_peers[0].peer is .InputPeerUser(u) { .Some((u.user_id, q.folder_peers[0].folder_id)) } else { .None }
+}
+fn moved_ok(mut d: app.Drive) -> bool needs { parts.text.Shaper } {
+    d.answer { q: tl.rpc.folders.EditPeerFolders =>
+        let there: Vec<tl.FolderPeer> = []
+        for p in q.folder_peers { if p.peer is .InputPeerUser(u) { there.push(tl.FolderPeer { peer: app.fake.peer(u.user_id), folder_id: p.folder_id }) } }
+        tl.Updates.UpdateShort(tl.d.UpdateShort { update: .UpdateFolderPeers(tl.d.UpdateFolderPeers { folder_peers: move there, pts: 0, pts_count: 0 }), date: 1_700_002_000 })
+    }
+}
+fn last_note(d: app.Drive) -> str { if d.s.notes.all.is_empty() { "" } else { d.s.notes.all[d.s.notes.all.len() - 1].note.text.clone() } }
+/// The archive with these in it, and nothing else on the server.
+fn archived(mut d: app.Drive, peers: Vec<i64>) needs { parts.text.Shaper } {
+    for p in peers {
+        act(mut d, person(p), .Archive)
+        assert moved_ok(mut d)
+    }
+    d.s.accounts[0].data.archived.list.is_whole = true
+    d.wait(6000)
+}
+const ARCHIVE: data.PeerId = data.ARCHIVE
+
+test "archiving from the menu, and the way there and back" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(14)
+    defer d.close()
+    assert offers(d, person(3)).contains(.Archive) && !offers(d, person(3)).contains(.Unarchive)
+    act(mut d, person(3), .Archive)
+    assert to_folder(d) == .Some((3, 1)) && moved_ok(mut d)
+    // Only the first time.
+    assert last_note(d).starts_with("Chat archived.\n") && top(d, 3) == [ARCHIVE.raw, 1, 2]
+    d.save(.Main, "archive-hint-dark")
+    act(mut d, person(1), .Archive)
+    assert moved_ok(mut d) && last_note(d) == "Chat archived" && top(d, 3) == [ARCHIVE.raw, 2, 4]
+    d.save(.Main, "archive-row-dark")
+    // The keys reach it like a chat.
+    d.wait(6000)
+    d.key(.Main, ui.engine.HOST_KEY_DOWN)
+    assert d.s.chatlist.marked == .Some(ARCHIVE)
+    d.key(.Main, 13)
+    assert d.s.chatlist.is_archive && top(d, 2) == [1, 3] && open(d) == 0
+    d.save(.Main, "archive-open-dark")
+    assert offers(d, person(3)).contains(.Unarchive) && !offers(d, person(3)).contains(.Archive)
+    act(mut d, person(3), .Unarchive)
+    assert to_folder(d) == .Some((3, 0)) && last_note(d) == "" && moved_ok(mut d) && last_note(d) == "Chat restored from your archive."
+    d.key(.Main, 27)
+    assert !d.s.chatlist.is_archive && top(d, 4) == [ARCHIVE.raw, 2, 3, 4]
+    // Cmd+9, and out again by itself when the last chat goes.
+    d.key(.Main, 0x39, app.CMD)
+    assert d.s.chatlist.is_archive
+    act(mut d, person(1), .Unarchive)
+    assert moved_ok(mut d) && !d.s.chatlist.is_archive && top(d, 3) == [1, 2, 3]
+    d.key(.Main, 0x39, app.CMD)
+    assert !d.s.chatlist.is_archive
+} }
+
+test "a click opens the archive, and the list comes back where it was" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(40)
+    defer d.close()
+    d.light()
+    archived(mut d, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+    d.save(.Main, "archive-row-light")
+    d.click(.Main, 100, app.TOP + 80)
+    assert d.s.chatlist.is_archive
+    d.save(.Main, "archive-open-light")
+    d.click(.Main, 28, app.TOP + 66)
+    assert !d.s.chatlist.is_archive
+    d.say(.Chatlist(at(), .Scrolled { by: 300.0 }))
+    d.key(.Main, 0x39, app.CMD)
+    assert d.s.chatlist.is_archive && d.s.chatlist.scroll == 0.0
+    d.say(.Chatlist(at(), .Back))
+    assert d.s.chatlist.scroll == 300.0
+    // Keys that go from chat to chat know nothing of the archive.
+    d.say(.Chatlist(at(), .Chosen(person(12))))
+    d.key(.Main, ui.engine.HOST_KEY_UP, app.OPT)
+    assert open(d) == 12 && !d.s.chatlist.is_archive
+} }
+
+test "more of the archive is asked for when its end is near" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = app.Drive.with_chats(30)
+    defer d.close()
+    for p in 1..=25 { act(mut d, person(p.to_i64()), .Archive) }
+    while moved_ok(mut d) {}
+    // The list itself is still on its way. The archive comes by itself only after it.
+    d.s.accounts[0].data.list = data.ListState { ticket: 1_000_000, has_pins: true }
+    assert d.asked<tl.rpc.messages.GetDialogs>().is_none()
+    d.say(.Chatlist(at(), .Chosen(ARCHIVE)))
+    assert d.asked<tl.rpc.messages.GetDialogs>() is .Some((_, q)) && q.folder_id == .Some(1)
+    // A long one is not asked for as a whole.
+    assert d.answer { _q: tl.rpc.messages.GetDialogs => app.fake.dialogs_slice(31, 200) }
+    d.wait(100)
+    assert store(d).archive.len() == 225 && d.asked<tl.rpc.messages.GetDialogs>().is_none()
+    d.say(.Chatlist(at(), .Scrolled { by: 200.0 * ROW }))
+    assert d.asked<tl.rpc.messages.GetDialogs>().is_some()
+} }
+
+test "a refused page of the archive waits for the person" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = app.Drive.with_chats(6)
+    defer d.close()
+    for p in 1..=3 { act(mut d, person(p.to_i64()), .Archive) }
+    while moved_ok(mut d) {}
+    d.say(.Chatlist(at(), .Chosen(ARCHIVE)))
+    assert d.refuse<tl.rpc.messages.GetDialogs>(400, "INPUT_FETCH_ERROR")
+    // Drawing it again and again asks nothing.
+    for _ in 0..5 { d.wait(1000) }
+    assert d.asked<tl.rpc.messages.GetDialogs>().is_none()
+    d.say(.Chatlist(at(), .Scrolled { by: 10.0 }))
+    assert d.refuse<tl.rpc.messages.GetDialogs>(400, "INPUT_FETCH_ERROR")
+    d.wait(1000)
+    assert d.asked<tl.rpc.messages.GetDialogs>().is_none()
+    // Another visit.
+    d.say(.Chatlist(at(), .Back))
+    d.say(.Chatlist(at(), .Chosen(ARCHIVE)))
+    assert d.answer { _q: tl.rpc.messages.GetDialogs => app.fake.dialogs(0) }
+    d.wait(1000)
+    assert store(d).archived.list.is_whole && d.asked<tl.rpc.messages.GetDialogs>().is_none()
+} }
+
+test "what the row of the archive says" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(12)
+    archived(mut d, [2])
+    let row = archive_row(store(d), d.s.pack)
+    assert row.name == "Archived chats" && row.last.text.text == "Person 2" && row.last.text.marks.is_empty() && !row.waits.is_unread
+    archived(mut d, [1, 3])
+    // Whoever has written something new stands out.
+    let row = archive_row(store(d), d.s.pack)
+    assert row.last.text.text == "Person 1, Person 2, Person 3" && row.waits.count == 1 && row.waits.is_muted
+    assert row.last.text.marks.len() == 1 && row.last.text.marks[0].from == 0 && row.last.text.marks[0].to == 8 && row.last.text.marks[0].kind == .Link
+    archived(mut d, [4, 5, 6, 7, 8, 9])
+    // One more would be as long as the name, so there are two.
+    assert archive_row(store(d), d.s.pack).last.text.text == "Person 1, Person 2, Person 3, Person 4, Person 5, Person 6, Person 7 and 2 more chats"
+} }
+
+test "the archive says its own limit of pins" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = app.Drive.with_chats(8)
+    defer d.close()
+    d.s.accounts[0].data.config.values = Map.new<str, tl.JSONValue>()
+    let _ = d.s.accounts[0].data.config.values.insert("dialogs_folder_pinned_limit_default", app.fake.json_number(1.0))
+    archived(mut d, [1, 2])
+    act(mut d, person(1), .Pin)
+    assert d.s.chatlist.full == .None
+    act(mut d, person(2), .Pin)
+    assert d.s.chatlist.full == .Pins(.Archive) && Full.Pins(.Archive).text(store(d), d.s.pack).contains(" 1 ")
+} }

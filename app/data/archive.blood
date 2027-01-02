@@ -1,0 +1,318 @@
+/// The archive: a second list of chats, with pins and pages of its own. In the first list it is one row, `ARCHIVE`.
+/// Still to come: the stories of those who are hidden, which also keep the row in the list.
+namespace data
+
+/// Which of the two lists has the chat. A chat is in none before the server has told us.
+@derive(Copy, Eq, Show) pub enum Place { Unknown, List, Archive }
+
+/// Stands for the archive in the list and among its pins. The server gives nobody such an id.
+pub const ARCHIVE: PeerId = PeerId { raw: 0xff_0000_0000_0001 }
+/// `Data::Folder::kId`
+const FOLDER: i32 = 1
+/// `kLoadedChatsMinCount`
+const ENOUGH: u64 = 20
+
+pub struct Archived {
+    pub list: ListState = ListState {}
+    /// How many chats the server has there.
+    size: i32 = 0
+    /// What nobody has read in those that are not here yet: `_cloudUnreadState` without what we know ourselves.
+    rest: i32 = 0
+    rest_messages: i32 = 0
+    /// The place of the archive among the pins of the list.
+    pin: u32 = 0
+    /// The server has said what is in there.
+    is_told: bool = false
+    wants_entry: bool = false
+    ticket: u64 = 0
+    moves: Vec<Move> = []
+    back: Option<Back> = .None
+    backs: u64 = 0
+}
+/// Chats on their way to the other list. `peers`: those that nobody has moved again since.
+struct Move { ticket: u64, all: Vec<PeerId>, peers: Vec<PeerId>, to: Place, was_pinned: bool, then: Moved }
+/// What follows when the server has done it.
+enum Moved { Nothing, Say(str), Pins(Vec<PeerId>) }
+/// What "Undo" brings back, with the pins as they were.
+struct Back { id: u64, peers: Vec<PeerId>, pins: Vec<PeerId> }
+
+pub enum ArchiveThen {
+    Dialogs(net.For<tl.messages.Dialogs>)
+    Pinned(net.For<tl.messages.PeerDialogs>)
+    Row(net.For<tl.messages.PeerDialogs>)
+    Moved(net.For<tl.Updates>)
+}
+
+fn Place.folder(p: Place) -> i32 { if p == .Archive { FOLDER } else { 0 } }
+fn list_of(folder: i32) -> Place { if folder == FOLDER { .Archive } else { .List } }
+
+// -- The two lists
+
+fn Store.put_row(mut d: Store, r: Row, p: Place) {
+    if p != .Archive {
+        let _ = try d.order.insert(row_at(d.order, r), r)
+        return
+    }
+    let _ = try d.archive.insert(row_at(d.archive, r), r)
+    if d.archive.len() > 1 { return }
+    // `registerOne`: the first one brings the row.
+    d.put_row(Row { sort: std.i64.MAX, peer: ARCHIVE }, .List)
+    if !d.archived.is_told { d.archived.wants_entry = true }
+}
+fn Store.take_row(mut d: Store, r: Row, p: Place) {
+    if p != .Archive {
+        let _ = d.order.try_remove(row_at(d.order, r))
+        return
+    }
+    let _ = d.archive.try_remove(row_at(d.archive, r))
+    if d.archive.is_empty() { d.take_row(Row { sort: std.i64.MAX, peer: ARCHIVE }, .List) }
+}
+
+/// `History::setFolderPointer`: a chat that goes to the other list is no longer pinned.
+fn Store.set_place(mut d: Store, i: u64, to: Place) {
+    let c = d.chats.items[i]
+    let (peer, was, sort, old) = (c.id, c.place, c.sort, c.was_sort)
+    if was == to { return }
+    d.chats.items[i].pin = 0
+    if sort != 0 {
+        d.take_row(Row { sort, peer }, was)
+        d.chats.items[i].sort = 0
+        d.comings += 1
+        if !is_pin(sort) { d.chats.items[i].was_sort = sort }
+    }
+    d.chats.items[i].place = to
+    d.sort_chat(i)
+    d.chats.items[i].was_sort = old
+}
+pub fn Store.is_archived(d: Store, peer: PeerId) -> bool { match d.chats.get(peer) { .Some(c) => c.place == .Archive, .None => false } }
+
+/// Every chat of both lists, as a search and a box to choose from go through them.
+pub fn Store.listed(d: Store) -> Vec<PeerId> {
+    let all: Vec<PeerId> = []
+    for k in 0..d.order.len() {
+        let peer = d.order[d.order.len() - 1 - k].peer
+        if peer != ARCHIVE { all.push(peer) }
+    }
+    for k in 0..d.archive.len() { all.push(d.archive[d.archive.len() - 1 - k].peer) }
+    all
+}
+
+// -- Loading
+
+/// `requestDialogs(folder)`: the next page.
+pub fn Store.load_archive(mut d: Store, mut out: app.Out) {
+    if d.archived.list.ticket != 0 || d.archived.list.is_whole || d.archived.list.is_refused { return }
+    let q = d.next_page(d.archived.list, FOLDER)
+    d.archived.list.ticket = out.ask(q) { f => .Data(.Archive(.Dialogs(f))) }
+    if !d.archived.list.has_pins { d.ask_pins_of(.Archive, mut out) }
+}
+/// The person goes on in the archive, so a refused page is worth another question.
+pub fn Store.retry_archive(mut d: Store) { d.archived.list.is_refused = false }
+/// `Histories::requestDialogEntry` for the folder
+fn Store.ask_archive(mut d: Store, mut out: app.Out) {
+    if !d.archived.wants_entry { return }
+    d.archived.wants_entry = false
+    if !d.archived.is_told { d.ask_archive_row(mut out) }
+}
+fn Store.ask_archive_row(mut d: Store, mut out: app.Out) {
+    if d.archived.ticket != 0 { return }
+    d.archived.ticket = out.ask(tl.rpc.messages.GetPeerDialogs { peers: [d.dialog(ARCHIVE)] }) { f => .Data(.Archive(.Row(f))) }
+}
+/// `Folder::applyDialog`, `MainList::updateCloudUnread`
+fn Store.told_archive(mut d: Store, g: tl.d.DialogFolder, mut out: app.Out) {
+    d.archived.is_told = true
+    let first = PeerId.of(g.peer)
+    if first.raw == 0 {
+        for r in d.archive.clone() { if d.chats.find(r.peer) is .Some(i) { d.set_place(i, .Unknown) } }
+        d.archived.list = ListState {}
+        d.archived.rest = 0
+        d.archived.rest_messages = 0
+        d.archived.size = 0
+        return
+    }
+    d.set_place(d.ensure(first), .Archive)
+    if !d.archived.list.is_whole {
+        let (chats, messages) = d.unread_archived()
+        d.archived.rest = std.num.max(std.i32.saturating_sub(std.i32.saturating_add(g.unread_muted_peers_count, g.unread_unmuted_peers_count), chats), 0)
+        d.archived.rest_messages = std.num.max(std.i32.saturating_sub(std.i32.saturating_add(g.unread_muted_messages_count, g.unread_unmuted_messages_count), messages), 0)
+    }
+    if d.archive.len() < ENOUGH { d.load_archive(mut out) }
+}
+/// Is one of `rest` here now? The server counted a group with topics by its own number, and those come later.
+fn Store.met(mut d: Store, i: u64) {
+    let c = d.chats.items[i]
+    if c.place != .Archive || c.unread <= 0 { return }
+    d.archived.rest = std.num.max(d.archived.rest - 1, 0)
+    d.archived.rest_messages = std.num.max(d.archived.rest_messages - c.unread, 0)
+}
+fn Store.archive_loaded(mut d: Store, size: i32) {
+    d.archived.size = size
+    if d.archived.list.is_whole {
+        d.archived.rest = 0
+        d.archived.rest_messages = 0
+    }
+}
+
+fn Store.got_archive(mut d: Store, then: ArchiveThen, a: net.Answer, mut out: app.Out) {
+    match then {
+        .Dialogs(f) => {
+            d.archived.list.ticket = 0
+            match move try a.read(f) {
+                .Ok(.Dialogs(x)) => {
+                    d.archived.list.is_whole = true
+                    d.add_dialogs(x.dialogs, x.messages, x.users, x.chats, true, mut out, .Archive)
+                    d.archive_loaded(x.dialogs.len().to_i32())
+                    d.load_more(mut out)
+                },
+                .Ok(.DialogsSlice(x)) => {
+                    d.archived.list.is_whole = !d.archived.list.go_on(x.dialogs, x.messages)
+                    d.add_dialogs(x.dialogs, x.messages, x.users, x.chats, true, mut out, .Archive)
+                    d.archive_loaded(x.count)
+                    d.load_more(mut out)
+                },
+                _ => d.archived.list.is_refused = true,
+            }
+        },
+        .Pinned(f) => {
+            d.archived.list.pins = 0
+            if move (try a.read(f)).ok() is .Some(x) { d.got_pins(.Archive, x, mut out) }
+        },
+        .Row(f) => {
+            d.archived.ticket = 0
+            if move (try a.read(f)).ok() is .Some(x) { d.add_dialogs(x.dialogs, x.messages, x.users, x.chats, false, mut out) }
+        },
+        .Moved(f) => d.moved(f.id, (try a.read(f)).ok(), mut out),
+    }
+}
+
+// -- What waits there
+
+/// The chats that are here with something unread, and their messages. A chat with only the mark counts, too, but has no message.
+fn Store.unread_archived(d: Store) -> (i32, i32) {
+    let (chats, messages) = (0i32, 0i32)
+    for r in d.archive { if d.chats.get(r.peer) is .Some(c) { if !c.is_cleared {
+        let w = d.waiting(r.peer, 0)
+        chats += w.chats
+        messages += w.messages
+    } } }
+    (chats, messages)
+}
+/// `Folder::chatListBadgesState`: it counts chats and not messages, and nothing in it is loud.
+pub fn Store.archive_badges(d: Store) -> Badges {
+    let out = Badges { count: d.archived.rest + d.unread_archived().0, is_muted: true }
+    for r in d.archive { if d.chats.get(r.peer) is .Some(c) { if !c.is_cleared {
+        let w = d.waiting(r.peer, 0)
+        out.count += w.marks
+        out.mention = out.mention || w.mention
+        out.reaction = out.reaction || w.reaction
+        out.votes = out.votes || w.votes
+    } } }
+    out.is_unread = out.count > 0
+    out
+}
+/// Unread messages in archived chats that are not here yet.
+pub fn Store.unseen(d: Store) -> i32 { d.archived.rest_messages }
+/// All unread messages in it.
+pub fn Store.unread_away(d: Store) -> i32 { d.unseen() + d.unread_archived().1 }
+pub fn Store.read_archive(mut d: Store, mut out: app.Out) { d.read_rows(d.archive.clone(), mut out) }
+/// How many chats are in there, also those that are not here yet: `_fullListSize`.
+pub fn Store.archive_size(d: Store) -> u64 { std.num.max(d.archive.len(), if d.archived.list.is_whole { 0 } else { d.archived.size.to_u64() }) }
+
+// -- Moving
+
+/// `CanArchive`
+pub fn Store.can_archive(d: Store, peer: PeerId) -> bool { d.is_archived(peer) || (peer != d.me && peer != NOTIFICATIONS) }
+
+/// `ArchiveChats`. The server hears of it at once, and the note offers the way back. With `hint` it says
+/// that instead: the first time a person has to learn where the chat went.
+pub fn Store.to_archive(mut d: Store, peers: Vec<PeerId>, hint: Option<str>, pack: lng.Pack, mut out: app.Out) {
+    if peers.is_empty() { return }
+    // One note at a time offers to take something back.
+    d.carry_out(mut out)
+    let pins = d.pins()
+    d.move_chats(peers, .Archive, .Nothing, mut out)
+    if hint is .Some(text) {
+        d.archived.back = .None
+        return out.note_with(app.Note { key: "undo", text: text.clone(), ms: UNDO })
+    }
+    d.archived.backs += 1
+    let id = d.archived.backs
+    d.archived.back = .Some(Back { id, peers: peers.clone(), pins: move pins })
+    let text = if peers.len() == 1 { lng.undo_archived.now(pack).to_owned() } else { lng.UndoArchivedMany { count: lng.Count.of(peers.len().to_i64()) }.now(pack) }
+    out.note_with(app.Note { key: "undo", text: move text, ms: UNDO, button: .Some((lng.undo_action.now(pack).to_owned(), .Data(out.at, .Unarchive(id)))), has_countdown: true })
+}
+/// The button of the note.
+fn Store.take_back(mut d: Store, id: u64, mut out: app.Out) {
+    let .Some(b) = move std.mem.replace(mut d.archived.back, .None) else { return }
+    if b.id != id { return }
+    let peers = [p for p in b.peers if d.is_archived(p) && match d.chats.get(p) { .Some(c) => c.sort != 0, .None => false }]
+    d.move_chats(peers, .List, .Pins(b.pins.clone()), mut out)
+}
+/// `ToggleHistoryArchived`, the other way. `text` is said when the server has done it.
+pub fn Store.from_archive(mut d: Store, peers: Vec<PeerId>, text: str, mut out: app.Out) { d.move_chats(peers, .List, .Say(text.clone()), mut out) }
+
+/// `ApiWrap::toggleHistoriesArchived`
+fn Store.move_chats(mut d: Store, peers: Vec<PeerId>, to: Place, move then: Moved, mut out: app.Out) {
+    if peers.is_empty() { return }
+    let list = Vec.with_capacity<tl.InputFolderPeer>(peers.len())
+    let was_pinned = false
+    for p in peers {
+        if d.chats.items[d.ensure(p)].pin != 0 { was_pinned = true }
+        list.push(tl.InputFolderPeer { peer: d.input(p), folder_id: to.folder() })
+    }
+    let after: u64 = 0
+    for m in d.archived.moves { if !m.peers.is_empty() { after = std.num.max(after, m.ticket) } }
+    let ticket = out.ask(tl.rpc.folders.EditPeerFolders { folder_peers: move list }, { f => .Data(.Archive(.Moved(f))) }, after)
+    for k in 0..d.archived.moves.len() { d.archived.moves[k].peers.retain({ p => !peers.contains(p) }) }
+    for p in peers { d.set_place(d.ensure(p), to) }
+    d.archived.moves.push(Move { ticket, all: peers.clone(), peers: peers.clone(), to, was_pinned, then: move then })
+}
+fn Store.moved(mut d: Store, ticket: u64, move x: Option<tl.Updates>, mut out: app.Out) {
+    let .Some(k) = d.archived.moves.find_index({ m => m.ticket == ticket }) else { return }
+    let .Some(m) = move d.archived.moves.try_remove(k) else { return }
+    let is_done = x.is_some()
+    if move x is .Some(u) { d.apply(without(move u, [p for p in m.all if d.is_archived(p) != (m.to == .Archive)]), mut out) }
+    if m.peers.is_empty() { return }
+    if !is_done {
+        for p in m.peers { if d.is_archived(p) == (m.to == .Archive) {
+            d.set_place(d.ensure(p), if m.to == .Archive { .List } else { .Archive })
+            d.refresh(p)
+        } }
+        if m.was_pinned { d.ask_pins_of(if m.to == .Archive { .List } else { .Archive }, mut out) }
+        return
+    }
+    match m.then {
+        .Nothing => {},
+        .Say(text) => out.note(text),
+        .Pins(order) => d.restore_pins(m.all, order, mut out),
+    }
+}
+/// `RestorePins`
+fn Store.restore_pins(mut d: Store, peers: Vec<PeerId>, order: Vec<PeerId>, mut out: app.Out) {
+    let all = d.pins()
+    let is_changed = false
+    for i in 0..order.len() {
+        let p = order[i]
+        let is_free = match d.chats.get(p) { .Some(c) => c.place == .List && c.sort != 0 && c.pin == 0, .None => false }
+        if !is_free || !peers.contains(p) || all.len() >= d.pin_limit() { continue }
+        let _ = try all.insert(std.num.min(i, all.len()), p)
+        d.set_pins(all)
+        is_changed = true
+    }
+    if is_changed { d.save_pins(.List, mut out) }
+}
+
+/// `FilterArchiveUpdates`: chats that were moved back since stay where they are.
+fn without(move u: tl.Updates, gone: Vec<PeerId>) -> tl.Updates {
+    if gone.is_empty() { return move u }
+    match u {
+        .UpdateShort(x) => .UpdateShort(tl.d.UpdateShort { update: stripped(x.update, gone), date: x.date }),
+        .Updates(x) => .Updates(tl.d.Updates { updates: [stripped(e, gone) for e in x.updates], users: x.users.clone(), chats: x.chats.clone(), date: x.date, seq: x.seq }),
+        .UpdatesCombined(x) => .UpdatesCombined(tl.d.UpdatesCombined { updates: [stripped(e, gone) for e in x.updates], users: x.users.clone(), chats: x.chats.clone(), date: x.date, seq_start: x.seq_start, seq: x.seq }),
+        _ => u.clone(),
+    }
+}
+fn stripped(u: tl.Update, gone: Vec<PeerId>) -> tl.Update {
+    let .UpdateFolderPeers(f) = u else { return u.clone() }
+    .UpdateFolderPeers(tl.d.UpdateFolderPeers { folder_peers: [p for p in f.folder_peers if !gone.contains(PeerId.of(p.peer))], pts: f.pts, pts_count: f.pts_count })
+}

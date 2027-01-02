@@ -1,0 +1,120 @@
+namespace reactions
+
+/// Reactions as (emoji, how many), and who gave them as far as the server sends it along.
+fn from(xs: [(str, i32)], who: [(i64, str)]) -> tl.MessageReactions {
+    tl.MessageReactions {
+        flags: tl.MessageReactions.CAN_SEE_LIST, results: [tl.ReactionCount { reaction: sign_of(x.0), count: x.1 } for x in xs]
+        recent_reactions: if who.is_empty() { .None } else { .Some([given_by(x.0, x.1) for x in who]) }
+    }
+}
+fn given_by(id: i64, s: str) -> tl.MessagePeerReaction { tl.MessagePeerReaction { peer_id: app.fake.peer(id), date: 1, reaction: sign_of(s) } }
+/// As "👍 1 2, 🔥 9" with the people, or "👍 5" with "#" before a number.
+fn shown(d: app.Drive, id: i64) -> str {
+    let s = d.s.open[0].s
+    let i = s.rows.find_index({ r => r.id == id }) ?? return "no row"
+    let .Some(p) = s.placed(i) else { return "not placed" }
+    std.text.join(["${name(c.what)} ${if c.faces.is_empty() { "#${c.count}" } else { std.text.join(["${x.bare()}" for x in c.faces], " ") }}" for c in p.reactions.chips], ", ")
+}
+fn wide(d: app.Drive, id: i64, k: u64) -> f32 {
+    let s = d.s.open[0].s
+    let assert .Some(i) = s.rows.find_index({ r => r.id == id })
+    let assert .Some(p) = s.placed(i)
+    p.reactions.chips[k].at.w
+}
+/// Moves the pointer to the middle of a reaction.
+fn point_at(mut d: app.Drive, id: i64, k: u64) needs { ui.WindowHost, parts.text.Shaper } {
+    let assert .Some((x, y)) = d.middle(.Main, row_of(id))
+    let s = d.s.open[0].s
+    let assert .Some(p) = s.placed(s.rows.find_index({ r => r.id == id }) ?? 0)
+    let r = p.reactions.chips[k].at
+    d.point(.Main, (x.to_f32() - s.size.w / 2.0 + p.reactions_x + r.x + r.w / 2.0).to_i32(), (y.to_f32() - p.h / 2.0 + p.reactions_y + r.y + r.h / 2.0).to_i32())
+}
+
+test "few reactions show who gave them, and many a number" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = talk([
+        said(1, 1, "three", .Some(from([("👍", 2), ("🔥", 1)], [(1, "👍"), (2, "🔥"), (9, "👍")])))
+        said(2, 1, "four", .Some(from([("👍", 2), ("🔥", 2)], [(1, "👍"), (2, "👍"), (1, "🔥"), (2, "🔥")])))
+        said(3, 1, "one is missing", .Some(from([("👍", 1), ("🔥", 1)], [(1, "👍")])))
+        said(4, 1, "too many", .Some(from([("👍", 1)], [(1, "👍"), (2, "👍")])))
+        said(5, 1, "somebody new", .Some(from([("👍", 1)], [(500, "👍")])))
+    ])
+    defer d.close()
+    assert shown(d, 1) == "👍 1 9, 🔥 2" && shown(d, 2) == "👍 #2, 🔥 #2" && shown(d, 3) == "👍 #1, 🔥 #1" && shown(d, 4) == "👍 1" && shown(d, 5) == "👍 500"
+    // The first two of one are as wide as the next one, and nothing moves when we hear the name or the picture of somebody.
+    let was = wide(d, 5, 0)
+    assert was == wide(d, 4, 0) && wide(d, 1, 0) == was + FACE_STEP
+    d.s.accounts[0].data.add_people([app.fake.user(500, "Somebody New")], [])
+    for _ in 0..3 { let _ = d.turn() }
+    assert wide(d, 5, 0) == was
+    // One more, and there are numbers.
+    hear(mut d, 1, from([("👍", 3), ("🔥", 1)], [(1, "👍"), (2, "🔥"), (9, "👍"), (3, "👍")]))
+    for _ in 0..3 { let _ = d.turn() }
+    assert shown(d, 1) == "👍 #3, 🔥 #1"
+} }
+
+test "between two people both are always known" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    defer d.close()
+    d.s.accounts[0].data.add_people([app.fake.user(1, "Ann"), app.fake.me(ME, "Me")], [])
+    let mine = tl.MessageReactions { flags: 0, results: [tl.ReactionCount { reaction: sign_of("👍"), count: 2, chosen_order: .Some(0) }, tl.ReactionCount { reaction: sign_of("🔥"), count: 1, chosen_order: .Some(1) }, tl.ReactionCount { reaction: sign_of("🎉"), count: 1 }] }
+    d.say(.Chatlist(at(), .Chosen(data.PeerId.user(1))))
+    let _ = d.answer { _q: tl.rpc.users.GetFullUser => app.fake.full(1) }
+    assert d.answer { _q: tl.rpc.messages.GetHistory => tl.messages.Messages.Messages(tl.d.messages.Messages { messages: [said(1, 1, "hello", .Some(mine.clone()), app.fake.peer(1))], topics: [], chats: [], users: [] }) }
+    for _ in 0..3 { let _ = d.turn() }
+    // The number without ours decides the order.
+    assert shown(d, 1) == "👍 1 9, 🎉 1, 🔥 9"
+} }
+
+test "the list of who reacted fills in those that are missing, for a while" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let r = from([("👍", 2)], [(1, "👍")])
+    let d = talk([said(1, 1, "hello", .Some(r.clone()))])
+    defer d.close()
+    assert shown(d, 1) == "👍 #2"
+    // A list that does not fit the message says nothing.
+    for (one, other, count, fits) in [(1i64, 0i64, 1i32, false), (1, 1, 2, false), (2, ME, 2, false), (2, 1, 2, true)] {
+        let who = [given_by(x, "👍") for x in [one, other] if x != 0]
+        d.say(.Actions(at(), .Open(actions.Ask { peer: GROUP, id: 1, x: 0.0, y: 0.0 })))
+        assert d.answer { _q: tl.rpc.messages.GetMessageReactionsList => tl.messages.MessageReactionsList { count, reactions: who.clone(), chats: [], users: [] } }
+        d.key(.Main, 27)
+        for _ in 0..3 { let _ = d.turn() }
+        assert shown(d, 1) == if fits { "👍 2 1" } else { "👍 #2" }
+    }
+    // The same again from the server, at once and after the time of a round.
+    hear(mut d, 1, r)
+    for _ in 0..3 { let _ = d.turn() }
+    assert shown(d, 1) == "👍 2 1"
+    d.wait(21_000)
+    hear(mut d, 1, r)
+    for _ in 0..3 { let _ = d.turn() }
+    assert shown(d, 1) == "👍 #2"
+} }
+
+test "pointing at a short number shows the whole one" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = talk([
+        said(1, 1, "The whole team is in the picture now", .Some(from([("👍", 1234567), ("❤", 45678), ("🔥", 12)], [])))
+        said(2, 2, "Lunch at one?", .Some(from([("👍", 2), ("🎉", 1)], [(1, "👍"), (2, "👍"), (3, "🎉")])))
+        said(3, ME, "Yes, the usual place", .Some(from([("❤", 3)], [(2, "❤"), (1, "❤"), (3, "❤")])))
+    ])
+    defer d.close()
+    assert shown(d, 1) == "👍 #1234567, ❤ #45678, 🔥 #12"
+    point_at(mut d, 1, 0)
+    assert d.s.open[0].s.hint.id == 1 && !d.s.open[0].s.hint.is_shown
+    d.wait(1100)
+    assert d.s.open[0].s.hint.is_shown
+    d.save(.Main, "faces-dark")
+    d.light()
+    d.save(.Main, "faces-light")
+    // The next one waits again, and one that says it all has none.
+    point_at(mut d, 1, 1)
+    assert d.s.open[0].s.hint.at == .Reaction(1) && !d.s.open[0].s.hint.is_shown
+    point_at(mut d, 1, 2)
+    assert d.s.open[0].s.hint.id == 0
+    d.wait(1100)
+    assert !d.s.open[0].s.hint.is_shown
+    // The pictures are a part of the reaction: a click there gives it, too.
+    let (x, y) = place_of(d, 2, 0)
+    let at_end = (x + wide(d, 2, 0) / 2.0 - FACE_PAD - FACE / 2.0, y)
+    down(mut d, at_end)
+    up(mut d, at_end)
+    assert sent(mut d, from([("👍", 3), ("🎉", 1)], [])) == "👍" && d.s.actions.people is .None
+} }

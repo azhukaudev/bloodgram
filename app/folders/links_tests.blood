@@ -1,0 +1,309 @@
+namespace folders
+
+const CLUB: str = "https://t.me/addlist/WbCdEfWm12345678"
+fn group_input(id: i64) -> tl.InputPeer { .InputPeerChannel(tl.d.InputPeerChannel { channel_id: id, access_hash: id * 7 }) }
+/// One's own channel and group, a public one of others, a private one of others, and a person.
+fn club_peers() -> Vec<tl.InputPeer> { [group_input(301), group_input(302), group_input(303), group_input(304), known_input(1)] }
+fn club(peers: Vec<tl.InputPeer>, links: bool = false) -> tl.DialogFilter {
+    let title = tl.TextWithEntities { text: tl.Str.of("Club"), entities: [] }
+    if links { return .DialogFilterChatlist(tl.d.DialogFilterChatlist { flags: tl.d.DialogFilterChatlist.HAS_MY_INVITES, id: 6, title: move title, emoticon: .Some(tl.Str.of("")), pinned_peers: [], include_peers: peers.clone() }) }
+    .DialogFilter(tl.d.DialogFilter { flags: 0, id: 6, title: move title, emoticon: .Some(tl.Str.of("")), pinned_peers: [], include_peers: peers.clone(), exclude_peers: [] })
+}
+fn with_club(links: bool = false) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(12)
+    let public = match app.fake.group(303, "City News", tl.d.Channel.BROADCAST) { .Channel(x) => tl.Chat.Channel(tl.d.Channel { username: .Some(tl.Str.of("city")), participants_count: .Some(12_345), ..x.clone() }), x => x }
+    d.s.accounts[0].data.add_people([], [app.fake.group(301, "Club News", tl.d.Channel.BROADCAST | tl.d.Channel.CREATOR), app.fake.group(302, "Club Chat", tl.d.Channel.MEGAGROUP | tl.d.Channel.CREATOR), public, app.fake.group(304, "Closed Circle", tl.d.Channel.BROADCAST)])
+    hear(mut d, [work(), club(club_peers(), links)])
+    d
+}
+fn exported(url: str, ids: Vec<i64>, title: str = "") -> tl.ExportedChatlistInvite { tl.ExportedChatlistInvite { title: tl.Str.of(title), url: tl.Str.of(url), peers: [channel(i) for i in ids] } }
+/// The box of the folder is open, and the server has told these links.
+fn with_links(all: Vec<tl.ExportedChatlistInvite>) -> app.Drive needs { parts.text.Shaper } {
+    let d = with_club(true)
+    say(mut d, .Edit(6))
+    assert d.answer { q: tl.rpc.chatlists.GetExportedInvites =>
+        assert q.chatlist.filter_id == 6
+        tl.chatlists.ExportedInvites { invites: all.clone(), chats: [], users: [] }
+    }
+    d
+}
+fn wants_link(d: app.Drive) -> bool { d.asked<tl.rpc.chatlists.ExportChatlistInvite>().is_some() }
+/// The server makes the link.
+fn make_link(mut d: app.Drive, id: i32, want: Vec<i64>) needs { parts.text.Shaper } {
+    assert d.answer { q: tl.rpc.chatlists.ExportChatlistInvite =>
+        assert q.chatlist.filter_id == id && q.title.shown() == "" && joined_ids(q.peers) == want
+        let filter = match club(if id == 6 { club_peers() } else { q.peers.clone() }, true) { .DialogFilterChatlist(x) => tl.DialogFilter.DialogFilterChatlist(tl.d.DialogFilterChatlist { id, title: tl.TextWithEntities { text: tl.Str.of(if id == 6 { "Club" } else { "Mine" }), entities: [] }, ..x.clone() }), x => x }
+        tl.chatlists.ExportedChatlistInvite { filter, invite: exported(CLUB, want) }
+    }
+}
+fn share_row() -> ui.Id { panel().child("rows").child("share").child("add") }
+fn link_part(name: str) -> ui.Id { link_panel().child("buttons").child(name) }
+fn chat_row(id: i64) -> ui.Id { link_panel().child("rows").child("c${data.PeerId.channel(id).raw}") }
+/// `+` chosen, `-` not, `x` cannot be.
+fn link_rows(d: app.Drive) -> str {
+    let .Some(b) = d.s.folders.link else { return "" }
+    std.text.join(["${if b.chosen.contains(q) { "+" } else if b.can(d.s.data(HOME), q) { "-" } else { "x" }}${q.bare()}" for q in b.chats], " ")
+}
+fn link_names(d: app.Drive) -> str { match d.s.folders.edit { .Some(e) => std.text.join(["${link_name(l)}:${l.chats.len()}" for l in e.links], "|"), .None => "" } }
+fn taken(mut d: app.Drive) -> str {
+    let i = d.s.out.effects.find_index({ e => e is .Copy { .. } }) ?? return ""
+    match move d.s.out.effects.try_remove(i) { .Some(.Copy { what, .. }) => if what.picture.is_empty() { what.text } else { "a picture" }, _ => "" }
+}
+
+test "a folder gets its first link when the server has the folder" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_club()
+    defer d.close()
+    say(mut d, .Edit(6))
+    // Nothing to load: it has no links.
+    assert d.asked<tl.rpc.chatlists.GetExportedInvites>().is_none()
+    let _ = d.turn()
+    d.save(.Main, "none-dark")
+    assert d.press(.Main, share_row())
+    assert sent(d) is .Some(f) && f.id == 6 && !wants_link(d)
+    // Once is enough.
+    say(mut d, .Link(.Make))
+    assert d.answer { _q: tl.rpc.messages.UpdateDialogFilter => true }
+    assert d.asked<tl.rpc.messages.UpdateDialogFilter>().is_none()
+    // Without the private one of others and the person.
+    make_link(mut d, 6, [301, 302, 303])
+    std.test.assert_eq("rows", link_rows(d), "+301 +302 +303 x304 x1")
+    assert store(d).folder(6) is .Some(f) && f.is_shared && f.has_links
+    let _ = d.turn()
+    d.save(.Main, "made-dark")
+    assert d.press(.Main, chat_row(304)) && note(d).contains("private channel")
+    say(mut d, .Link(.Pressed(person(1))))
+    assert note(d) == "Private chats can't be shared."
+    // With a change Esc does not throw it away.
+    assert d.press(.Main, chat_row(303))
+    std.test.assert_eq("one less", link_rows(d), "+301 +302 -303 x304 x1")
+    d.key(.Main, 27)
+    assert d.s.folders.link.is_some()
+    let _ = d.turn()
+    d.save(.Main, "changed-dark")
+    assert d.press(.Main, link_panel().child("head").child("all")) && link_rows(d) == "+301 +302 +303 x304 x1"
+    assert d.press(.Main, link_panel().child("head").child("all")) && link_rows(d) == "-301 -302 -303 x304 x1"
+    assert d.press(.Main, link_part("save")) && d.asked<tl.rpc.chatlists.EditExportedInvite>().is_none()
+    assert d.press(.Main, chat_row(302)) && d.press(.Main, link_part("save"))
+    assert d.answer { q: tl.rpc.chatlists.EditExportedInvite =>
+        assert q.chatlist.filter_id == 6 && q.slug.shown() == CLUB && q.title.is_none() && q.peers is .Some(p) && joined_ids(p) == [302]
+        exported(CLUB, [302])
+    }
+    // Back in the box of the folder, which has the keyboard.
+    assert d.s.folders.link.is_none() && is_open(d) && link_names(d) == "t.me/addlist/WbCdEfWm12345678:1"
+    d.key(.Main, 27)
+    assert !is_open(d)
+} }
+
+test "the links of a folder: what the menu of one does" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_links([exported("https://t.me/addlist/One", [301, 302]), exported("https://t.me/addlist/Two", [301], "For friends")])
+    defer d.close()
+    d.light()
+    let _ = d.turn()
+    std.test.assert_eq("names", link_names(d), "t.me/addlist/One:2|For friends:1")
+    d.save(.Main, "links-light")
+    let row = panel().child("rows").child("l0")
+    let assert .Some((x, y)) = d.middle(.Main, row)
+    // The right button.
+    d.click(.Main, x, y, chatlist.RIGHT)
+    let _ = d.turn()
+    d.save(.Main, "menu-light")
+    // It has the keyboard: down to "Copy", and Enter.
+    d.key(.Main, ui.engine.HOST_KEY_DOWN)
+    d.key(.Main, 13)
+    assert taken(mut d) == "https://t.me/addlist/One" && note(d) == "Invite link copied to clipboard."
+    say(mut d, .Link(.Do { url: "https://t.me/addlist/One", deed: .Code }))
+    let _ = d.turn()
+    d.save(.Main, "code-light")
+    assert d.press(.Main, ask_panel("code").child("buttons").child("copy")) && taken(mut d) == "a picture"
+    d.key(.Main, 27)
+    assert d.s.folders.link_ask.is_none() && is_open(d)
+    say(mut d, .Link(.Do { url: "https://t.me/addlist/One", deed: .Name }))
+    d.typed(.Main, "Everybody")
+    let _ = d.turn()
+    d.save(.Main, "name-light")
+    d.key(.Main, 13)
+    std.test.assert_eq("named", link_names(d), "Everybody:2|For friends:1")
+    assert d.answer { q: tl.rpc.chatlists.EditExportedInvite =>
+        assert q.slug.shown() == "https://t.me/addlist/One" && q.title is .Some(t) && t.shown() == "Everybody" && q.peers.is_none()
+        exported("https://t.me/addlist/One", [301, 302], "Everybody")
+    }
+    say(mut d, .Link(.Do { url: "https://t.me/addlist/One", deed: .Delete }))
+    let _ = d.turn()
+    d.save(.Main, "delete-light")
+    // Enter is on "Cancel".
+    d.key(.Main, 13)
+    assert link_names(d).contains("Everybody") && d.asked<tl.rpc.chatlists.DeleteExportedInvite>().is_none()
+    assert d.press(.Main, row) && link_rows(d) == "+301 +302 -303 x304 x1"
+    let _ = d.turn()
+    d.save(.Main, "open-light")
+    assert d.press(.Main, link_panel().child("line").child("dotrash")) && d.press(.Main, ask_panel("sure").child("buttons").child("ok"))
+    // The box of the link goes with it.
+    assert d.s.folders.link.is_none() && link_names(d) == "For friends:1"
+    assert d.answer { q: tl.rpc.chatlists.DeleteExportedInvite =>
+        assert q.chatlist.filter_id == 6 && q.slug.shown() == "https://t.me/addlist/One"
+        true
+    }
+} }
+
+test "a link goes to several chats with a comment" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_links([exported(CLUB, [301])])
+    defer d.close()
+    say(mut d, .Link(.Open { url: CLUB }))
+    say(mut d, .Link(.Do { url: CLUB, deed: .Share }))
+    d.say(.Choose(HOME, .CopyLink { is_private: false }))
+    assert taken(mut d) == CLUB
+    d.say(.Choose(HOME, .Pressed(.Chat(person(2)))))
+    d.say(.Choose(HOME, .Pressed(.Chat(person(3)))))
+    d.say(.Choose(HOME, .Comment(.Text { text: "Look here" })))
+    let _ = d.turn()
+    d.save(.Main, "share-dark")
+    d.say(.Choose(HOME, .Done))
+    let got: Vec<str> = []
+    for _i in 0..2 {
+        assert d.asked<tl.rpc.messages.SendMessage>() is .Some((_, q)) && q.message.shown() == "$CLUB\nLook here"
+        got.push("x")
+        assert d.refuse<tl.rpc.messages.SendMessage>(400, "TEST")
+    }
+    assert got.len() == 2 && d.asked<tl.rpc.messages.SendMessage>().is_none()
+    // The box of the link is still there and has the keyboard, also when nothing is sent.
+    assert d.s.folders.link.is_some()
+    assert d.press(.Main, link_panel().child("line").child("doarrowshape.turn.up.right"))
+    d.key(.Main, 27)
+    assert d.s.folders.link.is_some() && d.s.choose.placed(HOME).is_none()
+    d.key(.Main, 13)
+    assert d.s.folders.link.is_none() && is_open(d)
+} }
+
+test "without a comment only the link goes out" { provide { parts.text.Shaper.Fixed } {
+    let d = with_links([exported(CLUB, [301])])
+    say(mut d, .Link(.Do { url: CLUB, deed: .Share }))
+    d.say(.Choose(HOME, .Done))
+    assert d.asked<tl.rpc.messages.SendMessage>().is_none()
+    d.say(.Choose(HOME, .Pressed(.Chat(person(2)))))
+    d.say(.Choose(HOME, .Done))
+    assert d.asked<tl.rpc.messages.SendMessage>() is .Some((_, q)) && q.message.shown() == CLUB && note(d) == "Done!"
+} }
+
+test "what cannot be shared" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_club()
+    defer d.close()
+    // It has kinds of chats and leaves some out.
+    say(mut d, .Edit(2))
+    say(mut d, .Link(.Make))
+    assert note(d).starts_with("You can’t share folders") && sent(d).is_none()
+    say(mut d, .Closed)
+    // Nobody in it can be shared.
+    say(mut d, .New { peers: [person(1), data.PeerId.channel(304)] })
+    type_over(mut d, "Mine")
+    say(mut d, .Link(.Make))
+    assert sent(d).is_none() && link_rows(d) == "x1 x304"
+    let _ = d.turn()
+    d.save(.Main, "nobody-dark")
+    d.key(.Main, 13)
+    assert d.s.folders.link.is_none() && is_open(d)
+    // Without a name it is no folder yet.
+    type_over(mut d, " ")
+    say(mut d, .Link(.Make))
+    assert d.s.folders.link.is_none() && d.s.folders.edit is .Some(e) && e.is_wrong
+} }
+
+test "a new folder is made before its link" { provide { parts.text.Shaper.Fixed } {
+    let d = with_club()
+    say(mut d, .New { peers: [data.PeerId.channel(301)] })
+    type_over(mut d, "Mine")
+    say(mut d, .Link(.Make))
+    assert sent(d) is .Some(f) && f.id == 3 && !wants_link(d)
+    assert d.answer { _q: tl.rpc.messages.UpdateDialogFilter => true }
+    make_link(mut d, 3, [301])
+    assert link_rows(d) == "+301" && store(d).folder(3) is .Some(f) && f.has_links
+    say(mut d, .Link(.Closed))
+    // Saving it now changes that one, and makes no other.
+    say(mut d, .Save)
+    assert !is_open(d) && d.asked<tl.rpc.messages.UpdateDialogFilter>() is .Some((_, q)) && q.id == 3 && q.filter.get() is .Some(.DialogFilterChatlist(_))
+} }
+
+test "on the page of the folders all of it is saved before the link" { provide { parts.text.Shaper.Fixed } {
+    let d = with_club()
+    d.say(.Settings(HOME, .Chosen("folders")))
+    say(mut d, .Remove(2))
+    say(mut d, .New { peers: [data.PeerId.channel(301)] })
+    type_over(mut d, "Mine")
+    say(mut d, .Link(.Make))
+    assert d.asked<tl.rpc.messages.UpdateDialogFilter>() is .Some((_, q)) && q.id == 2 && q.filter.get().is_none()
+    assert d.answer { _q: tl.rpc.messages.UpdateDialogFilter => true }
+    assert !wants_link(d) && sent(d) is .Some(f) && f.id == 3
+    assert d.answer { _q: tl.rpc.messages.UpdateDialogFilter => true }
+    make_link(mut d, 3, [301])
+    // The page goes on, and has nothing left to save.
+    assert on_page(d) && store(d).has_folder_plan() && [r.folder.id for r in store(d).folder_plan_rows()] == [6, 3]
+    say(mut d, .Link(.Closed))
+    say(mut d, .Save)
+    d.say(.Settings(HOME, .Closed))
+    assert d.asked<tl.rpc.messages.UpdateDialogFilter>().is_none()
+} }
+
+test "when the server says no" { provide { parts.text.Shaper.Fixed } {
+    let d = with_club()
+    say(mut d, .Edit(6))
+    for (what, words) in [("INVITES_TOO_MUCH", "more than 3 invite links"), ("CHATLISTS_TOO_MUCH", "more than 2 shareable folders"), ("CHANNELS_TOO_MUCH", "500"), ("USER_CHANNELS_TOO_MUCH", "one of its admins"), ("SOMETHING_ELSE", "SOMETHING_ELSE")] {
+        say(mut d, .Link(.Make))
+        assert d.answer { _q: tl.rpc.messages.UpdateDialogFilter => true }
+        assert d.refuse<tl.rpc.chatlists.ExportChatlistInvite>(400, what)
+        assert note(d).contains(words) && d.s.folders.link.is_none() && is_open(d)
+    }
+    // The folder itself.
+    say(mut d, .Link(.Make))
+    assert d.refuse<tl.rpc.messages.UpdateDialogFilter>(400, "FILTER_TITLE_EMPTY")
+    assert !wants_link(d) && note(d) == "FILTER_TITLE_EMPTY" && d.s.folders.edit is .Some(e) && !e.is_sharing && e.folder.id == 6
+    // A new one is still a new one.
+    say(mut d, .New { peers: [data.PeerId.channel(301)] })
+    type_over(mut d, "Mine")
+    say(mut d, .Link(.Make))
+    assert d.refuse<tl.rpc.messages.UpdateDialogFilter>(400, "FILTER_TITLE_EMPTY")
+    assert d.s.folders.edit is .Some(e) && e.folder.id == 0
+    // Who has closed the box wants no link any more.
+    say(mut d, .Edit(6))
+    say(mut d, .Link(.Make))
+    say(mut d, .Closed)
+    while d.answer({ _q: tl.rpc.messages.UpdateDialogFilter => true }) {}
+    assert !wants_link(d)
+} }
+
+test "other chats for a link are refused, and nothing is lost" { provide { parts.text.Shaper.Fixed } {
+    let d = with_links([exported(CLUB, [301])])
+    say(mut d, .Link(.Open { url: CLUB }))
+    say(mut d, .Link(.Pressed(data.PeerId.channel(302))))
+    say(mut d, .Link(.Save))
+    assert d.refuse<tl.rpc.chatlists.EditExportedInvite>(400, "CHATLISTS_TOO_MUCH")
+    assert link_rows(d) == "+301 +302 -303 x304 x1" && note(d).contains("shareable")
+    say(mut d, .Link(.Save))
+    say(mut d, .Link(.Closed))
+    // Closed, and the server does it all the same.
+    assert d.answer { _q: tl.rpc.chatlists.EditExportedInvite => exported(CLUB, [301, 302]) }
+    assert link_names(d) == "t.me/addlist/WbCdEfWm12345678:2"
+    // Another device deletes it while it is open.
+    say(mut d, .Link(.Open { url: CLUB }))
+    say(mut d, .Edit(6))
+    assert d.answer { _q: tl.rpc.chatlists.GetExportedInvites => tl.chatlists.ExportedInvites { invites: [], chats: [], users: [] } }
+    assert d.s.folders.link.is_none() && link_names(d) == ""
+} }
+
+test "a small window, long names and a folder full of chats" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_links([exported("https://t.me/addlist/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789", [301]), exported("https://t.me/addlist/B", [302, 303], "Donaudampfschiffahrtsgesellscha"), exported("https://t.me/addlist/C", [], "مرحبا 🎉")])
+    defer d.close()
+    d.say(.Shell(.Sized { win: .Main, w: 380.0, h: 520.0 }))
+    let _ = d.turn()
+    say(mut d, .Scrolled { by: 1000.0 })
+    let _ = d.turn()
+    d.save(.Main, "links-small")
+    d.s.accounts[0].data.add_people([], [app.fake.group(400 + i, "Eine sehr lange Gruppe mit einem sehr langen Namen $i", tl.d.Channel.MEGAGROUP | tl.d.Channel.CREATOR) for i in 0i64..40])
+    if d.s.folders.edit is .Some(_) { say(mut d, .Chosen { is_in: true, items: [.Chat(data.PeerId.channel(400 + i)) for i in 0i64..40] }) }
+    say(mut d, .Link(.Open { url: "https://t.me/addlist/B" }))
+    say(mut d, .Link(.All))
+    say(mut d, .Link(.Scrolled { by: 300.0 }))
+    let _ = d.turn()
+    d.save(.Main, "open-small")
+    say(mut d, .Link(.Do { url: "https://t.me/addlist/B", deed: .Code }))
+    let _ = d.turn()
+    d.save(.Main, "code-small")
+} }

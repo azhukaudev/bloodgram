@@ -1,0 +1,132 @@
+/// `tools/codegen/compare/tl.py` gives every constructor to this reader and to the C++ one.
+namespace tl
+
+fn read<T: Object>(b: std.bytes.Bytes) -> T fails { Bad } {
+    let r = In.new(b.view_of().to_vec())
+    T.read(mut r)?
+}
+
+test "a value comes back" {
+    let w = Out.new()
+    let m = User.UserEmpty(d.UserEmpty { id: 5000000001 })
+    m.write(mut w)
+    assert w.b.len() == 12
+    assert read<User>(w.b)? is .UserEmpty(x) && x.id == 5000000001
+}
+
+test "a string that is not UTF-8 keeps its bytes" {
+    let w = Out.new()
+    w.bytes([0x61u8, 0xff, 0x62])
+    let s = read<Str>(w.b)?
+    assert s.shown() == "a\u{fffd}b" && s.bytes() == [0x61u8, 0xff, 0x62]
+    let again = Out.new()
+    s.write(mut again)
+    assert std.slice.eq(again.b.view_of(), w.b.view_of())
+}
+
+test "an unknown constructor and a cut value fail" {
+    let w = Out.new()
+    w.u32(1)
+    assert (try read<User>(w.b)).is_err()
+    let cut = Out.new()
+    cut.u32(0xd3bc4b7a)
+    assert (try read<User>(cut.b)).is_err()
+}
+
+test "the id of an empty type is not looked at" {
+    let w = Out.new()
+    w.u32(1)
+    assert (try read<True>(w.b)).is_ok()
+}
+
+test "a count larger than the input fails before memory is taken" {
+    let w = Out.new()
+    w.u32(0x1cb5c415)
+    w.u32(0xffffffff)
+    assert (try read<Vec<i32>>(w.b)).is_err()
+}
+
+test "a request comes back, and its id is not looked at" {
+    let w = Out.new()
+    let ask = rpc.InvokeWithLayer { layer: 200, query: rpc.help.GetNearestDc {} }
+    Object.write(ask, mut w)
+    assert read<rpc.InvokeWithLayer<rpc.help.GetNearestDc>>(w.b)?.layer == 200
+    let other = Out.new()
+    other.u32(1)
+    assert (try read<rpc.help.GetNearestDc>(other.b)).is_ok()
+}
+
+/// fixtures/dump.cpp makes the packet.
+test "the text of a packet" {
+    provide { std.sys.SystemFs } {
+        let file = std.sys.Fs.read_text("pkg/tl/fixtures/dump.txt")?
+        let end = file.find("\n")?
+        let packet: Vec<u8> = []
+        for i in 0..end / 2 { packet.push(std.num.parse_u64_radix(file[i * 2..i * 2 + 2], 16)?.to_u8()) }
+        // The original prints the type of the elements with a sign.
+        let want = file[end + 1..].clone().replace("0x-1>", "0xffffffff>")
+        assert dump(packet) == want
+    }
+}
+
+fn unhex(s: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(s)? }
+
+/// Every line of fixtures/offsets.txt is a text of the server, how the original shows it, and stretches of it: offset and
+/// length in UTF-16 units, start and end in bytes. For another seed: `OFFSETS_REF=/tmp/7.txt blood test pkg/tl -k offsets`.
+test "offsets of the server and places in a text" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let seen: u64 = 0
+        for line in std.sys.Fs.read_text(std.sys.Env.var("OFFSETS_REF") ?? "pkg/tl/fixtures/offsets.txt")?.lines() {
+            let f = line.split(" ")
+            let text = Str.of_bytes(unhex(f[0])?).shown()
+            std.test.assert_eq("text of ${f[0]}", std.enc.hex_str(std.bytes.of_str(text)), f[1])
+            let asked: Vec<Units> = []
+            let want: Vec<Span> = []
+            for one in f[2..] {
+                let n = one.split(",")
+                asked.push(Units { offset: std.num.parse_i64(n[0])?.to_i32(), length: std.num.parse_i64(n[1])?.to_i32() })
+                want.push(Span { from: std.num.parse_u64(n[2])?, to: std.num.parse_u64(n[3])? })
+            }
+            let got = spans(text, asked)
+            for i in 0..want.len() {
+                std.test.assert_eq("${asked[i].offset},${asked[i].length} in ${f[0]}", "${got[i].from},${got[i].to}", "${want[i].from},${want[i].to}")
+                assert std.text.is_char_boundary(text, got[i].from) && std.text.is_char_boundary(text, got[i].to)
+            }
+            let back = units(text, got)
+            assert spans(text, back) == got
+            seen += want.len()
+        }
+        assert seen > 1000
+    }
+}
+
+test "a stretch that lies outside of the text is cut" {
+    let whole = Units { offset: 0, length: 3 }
+    assert units("a\u{1f600}", [Span { from: 0, to: 5 }]) == [whole]
+    assert spans("a\u{1f600}", [Units { offset: -5, length: 100 }, Units { offset: 2147483647, length: 2147483647 }, Units { offset: 1, length: -1 }]) == [Span { from: 0, to: 5 }, Span { from: 5, to: 5 }, Span { from: 1, to: 1 }]
+}
+
+/// A text, bold so many times, as the server writes it.
+fn bold(times: u64) -> In {
+    let w = std.bytes.Bytes.new()
+    for _ in 0..times { w.push_u32_le(0x6724abc4) }
+    w.push_u32_le(0xdc3d824f)
+    In.new(std.bytes.Bytes.into_vec(move w))
+}
+
+test "values in values end somewhere" {
+    for (times, is_fine) in [(0u64, true), (1, true), (127, true), (128, false), (5_000_000, false)] {
+        let r = bold(times)
+        std.test.assert_eq("$times", (try RichText.read(mut r)).is_ok(), is_fine)
+    }
+    // Beside each other there may be any number.
+    let w = Out.new()
+    let all: Vec<JSONValue> = []
+    for _ in 0..1000 { all.push(.JsonArray(d.JsonArray { value: [.JsonNull] })) }
+    JSONValue.JsonArray(d.JsonArray { value: move all }).write(mut w)
+    let r = In.new(std.bytes.Bytes.into_vec(move w.b))
+    assert (try JSONValue.read(mut r)).is_ok() && r.left() == 0
+    // One that was too deep leaves nothing behind.
+    let r = bold(200)
+    assert (try RichText.read(mut r)).is_err() && r.deep == 0
+}

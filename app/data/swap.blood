@@ -1,0 +1,157 @@
+/// Another file in a message that is sent: `ApiWrap::editMedia`, `Api::EditMessageWithUploadedMedia`. It goes up like any other, see
+/// `files.blood`. Meanwhile the message shows it, and keeps what the others still see.
+namespace data
+
+/// `HistoryMessageSavedMediaData`
+struct Kept { media: tl.Opt<tl.MessageMedia>, text: parts.text.Rich, is_above: bool }
+
+/// Which files a message takes: `ComputeAlbumType`. In an album the new one has to go with the others.
+@derive(Copy, Eq, Show) pub enum Fits { Any, Seen, Song, File }
+
+/// `allowsEditMedia`, for the message that is changed in this field. `.None`: it takes no file.
+pub fn Store.fits(d: Store, field: Field) -> Option<Fits> { d.message(field.room.peer, d.edited(field))?.fits() }
+/// It has a file already.
+pub fn Store.has_file(d: Store, field: Field) -> bool { match d.message(field.room.peer, d.edited(field)) { .Some(m) => m.has_caption(), .None => false } }
+fn Message.fits(m: Message) -> Option<Fits> {
+    if m.more.get() is .Some(x) { if x.is_estimated { return .None } }
+    let is_alone = m.group() == 0
+    match m.media() {
+        .None | .Some(.MessageMediaEmpty) | .Some(.MessageMediaWebPage(_)) => .Some(.Any),
+        .Some(.MessageMediaPhoto(x)) => if x.ttl_seconds.is_some() { .None } else if is_alone { .Some(.Any) } else { .Some(.Seen) },
+        .Some(.MessageMediaDocument(x)) => {
+            let .Some(.Document(f)) = x.document.get() else { return .None }
+            if x.ttl_seconds.is_some() || x.is_round() || f.attributes.any({ a => a is .DocumentAttributeSticker(_) || (a is .DocumentAttributeAudio(s) && s.is_voice()) }) { return .None }
+            if is_alone { return .Some(.Any) }
+            if f.attributes.any({ a => a is .DocumentAttributeAudio(_) }) { return .Some(.Song) }
+            .Some(if m.part() == .Picture { .Seen } else { .File })
+        },
+        _ => .None,
+    }
+}
+/// Whether its picture is under a spoiler, and whether its words stand above.
+pub fn Store.how_it_looks(d: Store, field: Field) -> (bool, bool) { match d.message(field.room.peer, d.edited(field)) { .Some(m) => (m.is_hidden(), m.is_above()), .None => (false, false) } }
+fn Message.is_hidden(m: Message) -> bool { match m.media() { .Some(.MessageMediaPhoto(x)) => x.is_spoiler(), .Some(.MessageMediaDocument(x)) => x.is_spoiler(), _ => false } }
+fn Message.is_above(m: Message) -> bool { m.flags & ABOVE != 0 }
+const ABOVE: u32 = 0x800_0000
+
+/// The file is not on the server, whoever the message belongs to.
+pub fn Message.has_own_file(m: Message) -> bool { m.is_local() || m.is_swapped() }
+fn Message.is_swapped(m: Message) -> bool { match m.more.get() { .Some(x) => x.kept.get().is_some(), .None => false } }
+
+/// The message that is changed in this field gets this file and this text, and the change is over. False if it is gone.
+pub fn Store.replace_file(mut d: Store, field: Field, x: Attached, is_above: bool, mut out: app.Out) -> bool {
+    let peer = field.room.peer
+    if d.message(peer, d.edited(field)) is .None { return false }
+    let edits = d.edit_key(field)
+    d.line_up(field.room, 0, x, .None, Manner {}, is_above, mut out)
+    let last = d.outgoing.len() - 1
+    d.outgoing[last].edits = edits
+    d.outgoing[last].desk = field.desk
+    d.end_edit(field, mut out)
+    true
+}
+
+/// Where the message of this file stands. `.None`: it is gone, or nobody has made it yet.
+fn Store.seat_of(d: Store, x: Outgoing) -> Option<i64> {
+    if x.edits == 0 { return .Some(d.on_its_way(x.random)?.id) }
+    let id = if x.desk == .Plans { d.planned(x.peer, x.edits.to_i32())? } else { x.edits }
+    if d.message(x.peer, id).is_some() { .Some(id) } else { .None }
+}
+fn Store.is_gone(d: Store, x: Outgoing) -> bool { if x.desk == .Plans { d.planned(x.peer, x.edits.to_i32()) is .None } else { d.is_missing(x.peer, x.edits) } }
+fn Store.is_in_album(d: Store, x: Outgoing) -> bool { match d.message(x.peer, d.seat_of(x) ?? 0) { .Some(m) => m.group() != 0, .None => false } }
+/// The file that goes up for this message.
+fn Store.outgoing_of(d: Store, peer: PeerId, id: i64) -> Option<u64> {
+    if d.outgoing.is_empty() { return .None }
+    if d.sendings.find_index({ x => x.id == id && x.peer == peer }) is .Some(k) { return d.outgoing_at(d.sendings[k].random) }
+    let number = server_id(id)?.to_i64()
+    d.outgoing.find_index({ x => x.edits == number && x.peer == peer && (x.desk == .Plans) == is_plan(id) })
+}
+
+/// `change` gets the message in the chat or among the plans.
+fn Store.alter(mut d: Store, peer: PeerId, id: i64, change: |mut Message| -> ()) {
+    if is_plan(id) {
+        let .Some(c) = d.plans.find(peer) else { return }
+        if place_in(d.plans.items[c].items, id) is .Some(n) { change(mut d.plans.items[c].items[n]) }
+        return d.say_plans(peer)
+    }
+    let .Some(c) = d.chats.find(peer) else { return }
+    if d.chats.items[c].find(id) is .Some(n) { change(mut d.chats.items[c].messages[n]) }
+    d.news.push(.Changed { peer, id })
+}
+/// `savePreviousMedia`, and the new file is shown. False if the message is gone.
+fn Store.swap_in(mut d: Store, x: Outgoing) -> bool {
+    let .Some(id) = d.seat_of(x) else { return false }
+    d.alter(x.peer, id) { mut m =>
+        let kept = Kept { media: match m.media() { .Some(x) => tl.Opt.of(x.to_owned()), .None => .None }, text: m.text.clone(), is_above: m.is_above() }
+        m.show(x.media, x.text, x.is_above, tl.Opt.of(move kept))
+    }
+    true
+}
+fn Message.show(mut m: Message, media: tl.Opt<tl.MessageMedia>, text: parts.text.Rich, is_above: bool, move kept: tl.Opt<Kept>) {
+    let more = match m.more.get() { .Some(x) => x.to_owned(), .None => More {} }
+    m.more = tl.Opt.of(More { media: media.clone(), kept: move kept, ..move more })
+    m.text = text.clone()
+    m.flags = if is_above { m.flags | ABOVE } else { m.flags & ~ABOVE }
+}
+/// The server says something new about a message whose file is replaced. It shows the new file all the same: `updatingSavedLocalEdit`.
+fn Message.goes_on(mut m: Message, was: Message) {
+    if !was.is_swapped() { return }
+    let kept = Kept { media: match m.media() { .Some(x) => tl.Opt.of(x.to_owned()), .None => .None }, text: m.text.clone(), is_above: m.is_above() }
+    m.show(match was.media() { .Some(x) => tl.Opt.of(x.to_owned()), .None => .None }, was.text, was.is_above(), tl.Opt.of(move kept))
+}
+/// `returnSavedMedia`, and `clearSavedMedia` if `is_done`.
+fn Store.swap_out(mut d: Store, x: Outgoing, is_done: bool) {
+    let .Some(id) = d.seat_of(x) else { return }
+    d.alter(x.peer, id) { mut m =>
+        let .Some(more) = m.more.get() else { return }
+        let .Some(kept) = more.kept.get() else { return }
+        let (old, media) = (kept.to_owned(), more.media.clone())
+        if is_done { m.show(media, m.text.clone(), m.is_above(), .None) } else { m.show(old.media, old.text, old.is_above, .None) }
+    }
+}
+
+/// `EditMessageWithUploadedMedia`. A page of a link goes when a file comes.
+fn Store.send_swap(mut d: Store, i: u64, media: tl.InputMedia, mut out: app.Out) {
+    let x = d.outgoing[i].clone()
+    let plan: Option<(i32, Option<i32>)> = if x.desk == .Chat { .None } else { match d.seat_of(x) { .Some(id) => match d.message(x.peer, id) { .Some(m) => .Some((m.date, m.every())), .None => .None }, .None => .None } }
+    // Somebody has deleted it.
+    if d.is_gone(x) {
+        let _ = d.outgoing.try_remove(i)
+        return
+    }
+    let entities = d.entities(x.text)
+    d.outgoing[i].is_asked = true
+    let _ = out.ask(tl.rpc.messages.EditMessage {
+        flags: tl.rpc.messages.EditMessage.NO_WEBPAGE | if x.is_above { tl.rpc.messages.EditMessage.INVERT_MEDIA } else { 0 }
+        peer: d.input(x.peer), id: x.edits.to_i32(), message: .Some(tl.Str.of(x.text.text)), media: tl.Opt.of(media.clone()), entities: if entities.is_empty() { .None } else { .Some(move entities) }
+        schedule_date: match plan { .Some(p) => .Some(p.0), .None => .None }, schedule_repeat_period: match plan { .Some(p) => p.1, .None => .None }
+    }) { f => .Data(.Swapped(f, x.random)) }
+}
+fn Store.swapped(mut d: Store, f: net.For<tl.Updates>, random: i64, a: net.Answer, mut out: app.Out) {
+    let .Some(i) = d.outgoing_at(random) else { return }
+    let .Some(x) = move d.outgoing.try_remove(i) else { return }
+    match move try a.read(f) {
+        .Ok(u) => {
+            d.swap_out(x, true)
+            d.apply(move u, mut out)
+        },
+        .Err(e) => {
+            d.swap_out(x, false)
+            if e.what != "MESSAGE_NOT_MODIFIED" { d.news.push(.NotSent { peer: x.peer, why: e.what.clone() }) }
+        },
+    }
+}
+
+/// `cancelUploadLayer`: the message has its old file again. What the server does not have goes altogether.
+pub fn Store.stop_uploads(mut d: Store, peer: PeerId, ids: Vec<i64>, mut out: app.Out) {
+    for id in ids {
+        if d.message(peer, id) is .Some(m) { if m.is_local() { if !m.is_told() { d.forsake(peer, id, mut out) }; continue } }
+        let .Some(i) = d.outgoing_of(peer, id) else { continue }
+        if d.outgoing[i].is_asked { continue }
+        let .Some(x) = move d.outgoing.try_remove(i) else { continue }
+        d.file_stopped(x, mut out)
+        x.clear(mut out)
+        out.cancel(x.upload)
+        d.swap_out(x, false)
+    }
+}

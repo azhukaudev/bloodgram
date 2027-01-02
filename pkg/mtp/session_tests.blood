@@ -1,0 +1,488 @@
+/// fixtures/session.txt holds what the original's sessions do with the same server, clock, random bytes and network,
+/// see fixtures/session.cpp. After every step all that a session remembers is compared, not only what it sends.
+namespace mtp
+
+/// The number of a connection in the file.
+@derive(Copy)
+struct TestLink { dc: i32, worker: u64, link: u64, http: bool, needs_http_wait: bool = false, closed: bool = false }
+
+/// What stands around the sessions: the threads and the connections. All run on this one, in the order posted.
+struct Rig {
+    h: Hub
+    o: Office
+    /// The oldest first. A worker that was told to finish stays until that job comes.
+    workers: Vec<Worker> = []
+    wires: Vec<TestLink> = []
+    proxy: ProxyData = ProxyData {}
+    try_ipv6: bool = false
+    said: Vec<str> = []
+    shown: std.Map<i32, str> = std.Map.new<i32, str>()
+    /// The file has everything written out, not only hashes.
+    full: bool = false
+}
+
+fn options_for(proxy: ProxyData, try_ipv6: bool) -> SessionOptions {
+    SessionOptions.of(std.bytes.of_str("en-US"), std.bytes.of_str("de"), std.bytes.of_str("tdesktop"), proxy, try_ipv6)
+}
+
+fn Rig.brief(r: Rig, d: [u8]) -> str needs { native.crypto.Sys } { if r.full { show(d) } else { std.enc.hex_str(native.crypto.sha256(d)[0..8]) } }
+
+/// Links in new jobs get the next numbers.
+fn Rig.number_links(mut r: Rig, from: u64) {
+    for i in from..r.h.net.posts.len() {
+        if r.h.net.posts[i] is .Work { dc, worker, job: .Open { link, protocol, .. } } {
+            r.wires.push(TestLink { dc, worker, link, http: protocol == .Http })
+        }
+    }
+}
+
+fn Rig.wire(r: Rig, dc: i32, worker: u64, link: u64) -> u64 {
+    for i in 0..r.wires.len() { if r.wires[i].dc == dc && r.wires[i].worker == worker && r.wires[i].link == link { return i } }
+    r.wires.len()
+}
+
+fn Rig.adopt(mut r: Rig) { r.workers.append_move(std.mem.replace(mut r.h.born, Vec.new<Worker>())) }
+
+/// Runs `f` on a worker and does what it asks for at once.
+fn Rig.with_worker(mut r: Rig, id: u64, u: UnixTime, f: (mut Worker, mut Net, mut SessionData) -> ()) -> bool
+    needs { std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys } fails { native.crypto.CryptoFailed } {
+    r.adopt()
+    let .Some(j) = r.workers.find_index({ w => w.id == id }) else { return false }
+    let .Some(home) = r.h.homes.find(id) else { return false }
+    let .Some(at) = r.h.data.find(r.h.homes.values[home].session) else { return false }
+    let from = r.h.net.posts.len()
+    f(mut r.workers[j], mut r.h.net, mut r.h.data.values[at])
+    r.number_links(from)
+    let ops = std.mem.replace(mut r.workers[j].ops, Vec.new<LinkOp>())
+    let dc = r.workers[j].dc
+    for op in ops { r.do_op(dc, id, op)? }
+    if r.workers[j].starts_key {
+        let keys = r.h.net.options.keys_for(bare_dc_id(dc)).to_vec()
+        let a = r.workers[j].start_key(keys, u)
+        return r.with_worker(id, u, { mut w, mut n, mut d => w.arrived(a.clone(), false, mut n, mut d, u) })?
+    }
+    true
+}
+
+fn Rig.do_op(mut r: Rig, dc: i32, worker: u64, op: LinkOp) needs { native.crypto.Sys } fails { native.crypto.CryptoFailed } {
+    match op {
+        .Send { link, packet } => r.said.push("send ${r.wire(dc, worker, link) + 1} ${r.brief(packet)}"),
+        .Seal { link, key, plain } => {
+            let packet = seal(key, plain)?
+            r.said.push("seal ${r.wire(dc, worker, link) + 1} ${std.enc.hex_str(native.crypto.sha256(packet)[0..8])} ${r.brief(plain)}")
+        },
+        // `HttpConnection` has no `timedOut`.
+        .TimedOut { link } => {
+            let i = r.wire(dc, worker, link)
+            if !r.wires[i].http { r.said.push("timeout ${i + 1}") }
+        },
+        .Close { link } => {
+            let i = r.wire(dc, worker, link)
+            r.wires[i].closed = true
+            r.said.push("close ${i + 1}")
+        },
+    }
+}
+
+fn reply(p: Response) -> str needs { native.crypto.Sys } {
+    "${p.outer_msg_id} ${if p.body.len() > 2048 { sha(p.body) } else { show(p.body) }}"
+}
+
+/// Runs what was posted until nothing is left.
+fn Rig.drain(mut r: Rig, u: UnixTime) needs { std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys } fails { native.crypto.CryptoFailed } {
+    while !r.h.net.posts.is_empty() {
+        let posts = std.mem.replace(mut r.h.net.posts, Vec.new<Post>())
+        for p in posts { r.do_post(p, u)? }
+    }
+}
+
+/// Says what the original's instance is told, and lets the program do it.
+fn Rig.do_post(mut r: Rig, p: Post, u: UnixTime) needs { std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys } fails { native.crypto.CryptoFailed } {
+    if p is .Work { dc, worker, job } { return r.do_job(dc, worker, job, u)? }
+    let destroyed = false
+    match p {
+        .RequestConfig => r.said.push("config"),
+        .RequestConfigIfOld => r.said.push("config-old"),
+        .RequestCdnConfig => r.said.push("config-cdn"),
+        .RestartedByTimeout { dc } => r.said.push("restarted $dc"),
+        .TemporaryKeyChanged { dc } => r.said.push("temporary $dc"),
+        .PersistentKeyChanged { dc, key } => r.said.push("persistent $dc ${key_id_of(key)}"),
+        .KeyDestroyedOnServer { dc, key_id } => {
+            r.said.push("destroyed $dc $key_id")
+            destroyed = true
+        },
+        .KeyPossiblyDestroyed { dc } => r.said.push("possibly $dc"),
+        .SyncHttpTime => return r.said.push("sync"),
+        .BadConfiguration { proxy } => r.said.push("bad-proxy ${show(proxy.host)}"),
+        .DestroySessions => for x in r.o.seats { if x.s.is_killed { assert !r.h.homes.values.any { home => home.session == x.session } } },
+        _ => {},
+    }
+    let .Some(e) = r.o.receive(p, mut r.h, u) else { return }
+    match e {
+        .StateChanged { dc, state, .. } => r.said.push("state $dc $state"),
+        .SessionReset { dc } => r.said.push("reset $dc"),
+        .Received { responses, .. } => for x in responses {
+            r.said.push(if x.request_id != 0 { "answer ${x.request_id} ${reply(x)}" } else { "update ${reply(x)}" })
+        },
+        .PersistentKeyChanged { dc, key } => if destroyed { r.said.push("persistent $dc ${key_id_of(key)}") },
+        _ => {},
+    }
+}
+
+fn Rig.do_job(mut r: Rig, dc: i32, worker: u64, job: Job, u: UnixTime) needs { std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys } fails { native.crypto.CryptoFailed } {
+    match job {
+        .Open { link, protocol, ip, port, secret, protocol_dc_id, check_for_key, proxy } => {
+            let i = r.wire(dc, worker, link)
+            if r.wires[i].closed { return }
+            r.said.push("open ${i + 1} ${if protocol == .Http { "http" } else { "tcp" }} ${if ip.is_empty() { "-" } else { ip.clone() }} $port ${show(secret)} $protocol_dc_id ${bit(check_for_key)} ${proxy_number(proxy.kind)}")
+        },
+        .Finish => {
+            let _ = r.with_worker(worker, u, { mut w, mut n, mut d => w.finish(mut n, mut d) })?
+            r.workers = r.workers.filter { w => w.id != worker }
+            r.h.forget_worker(worker)
+        },
+        _ => { let _ = r.with_worker(worker, u, { mut w, mut n, mut d => w.run(job, mut n, mut d, u) })? },
+    }
+}
+
+fn bit(b: bool) -> str { if b { "1" } else { "0" } }
+
+const PROXIES: [ProxyType; 5] = [.None, .Socks5, .Http, .Mtproto, .Web]
+
+fn proxy_number(k: ProxyType) -> u64 {
+    let i: u64 = 0
+    while PROXIES[i] != k { i += 1 }
+    i
+}
+
+fn dc_type_number(k: DcType) -> str { match k { .Regular => "0", .Temporary => "1", .MediaCluster => "2", .Cdn => "3" } }
+fn creating_number(k: CreatingKeyType) -> str { match k { .None => "0", .Persistent => "1", .TemporaryRegular => "2", .TemporaryMediaCluster => "3" } }
+
+fn list(name: str, parts: Vec<str>) -> str { "$name[${std.text.join(parts, ",")}]" }
+
+fn ids(name: str, d: [u64]) -> str {
+    let r = Vec.new<str>()
+    for x in d { r.push("$x") }
+    list(name, r)
+}
+
+fn pairs(name: str, d: Flat<i32>) -> str {
+    let r = Vec.new<str>()
+    for i in 0..d.len() { r.push("${d.keys[i]}:${d.values[i]}") }
+    list(name, r)
+}
+
+/// The line of `describe` in session.cpp.
+fn describe(s: Session, d: SessionData, workers: Vec<Worker>) -> str {
+    let f = Vec.new<str>()
+    for v in [s.send_call, s.wait] { f.push("$v") }
+    f.push(bit(s.ping))
+    f.push(creating_number(d.creation))
+    let sending = Vec.new<str>()
+    for i in 0..d.to_send.len() { sending.push("${d.to_send.keys[i]}:${d.to_send.values[i].msg_id}") }
+    f.push(list("send", sending))
+    let sent = Vec.new<str>()
+    for i in 0..d.have_sent.len() {
+        let q = d.have_sent.values[i].clone()
+        sent.push("${d.have_sent.keys[i]}:${q.request_id}:${q.last_sent_time}:${q.last_state_check_time}${if q.delivered { "d" } else { "" }}")
+    }
+    f.push(list("sent", sent))
+    let at: Option<u64> = .None
+    for i in 0..workers.len() { if s.worker != 0 && workers[i].id == s.worker { at = .Some(i) } }
+    let .Some(i) = at else {
+        f.push("none")
+        return std.text.join(f, " ")
+    }
+    let w = workers[i].clone()
+    f.push("${w.state}")
+    f.push("${if d.state_of == w.id { d.retry_will_finish } else { 0 }}")
+    f.push("${w.retry_timeout}")
+    for b in [w.transport_flood, w.old_connection] { f.push(bit(b)) }
+    f.push(dc_type_number(w.real_type))
+    f.push(dc_type_number(w.current_type))
+    for b in [w.needs_session_reset, w.destroy_answer_queued] { f.push(bit(b)) }
+    for v in [w.started_connecting_at, w.attempt_started_at, w.wait_for_received, w.allow_fast_check_at, w.wait_for_connected, w.first_sent_at] { f.push("$v") }
+    for v in [w.ping_id, w.ping_id_to_send] { f.push("$v") }
+    f.push("${w.ping_send_at}")
+    for v in [w.ping_msg_id, w.generation, w.key_id, w.session_id, w.salt, w.messages_counter.to_u64()] { f.push("$v") }
+    f.push(bit(w.is_started))
+    f.push("${w.bind_msg_id}")
+    f.push("${w.bind_sent}")
+    f.push(match w.creator { .Some(c) => if c.persistent.is_some() { "2" } else { "1" }, .None => "0" })
+    f.push("tests${w.tests.len()}")
+    f.push(ids("ack", w.to_ack))
+    f.push(ids("lost", w.to_resend))
+    f.push(ids("ask", w.to_ask_state.keys))
+    f.push(pairs("again", w.resending))
+    f.push(pairs("acked", w.acked))
+    f.push(ids("states", w.state_requests.keys))
+    let containers = Vec.new<str>()
+    for j in 0..w.containers.len() {
+        let c = "${w.containers.keys[j]}:${w.containers.values[j].sent}"
+        for m in w.containers.values[j].messages { c.push(":$m") }
+        containers.push(move c)
+    }
+    f.push(list("containers", containers))
+    f.push("timers ${s.sender.next}")
+    for t in w.timers { f.push("${t.next}") }
+    std.text.join(f, " ")
+}
+
+fn Rig.show(mut r: Rig, id: i32, text: str) needs { native.crypto.Sys } {
+    if r.shown.lookup(id) is .Some(was) { if was == text { return } }
+    r.shown.insert(id, text.clone())
+    r.said.push("is $id ${if r.full { text.clone() } else { r.brief(std.bytes.of_str(text)) }}")
+}
+
+fn Rig.dump(mut r: Rig, draws: str, shift: i64) needs { native.crypto.Sys } {
+    r.adopt()
+    for i in 0..r.o.seats.len() {
+        if !r.o.seats[i].s.is_killed { r.show(r.o.seats[i].s.dc, describe(r.o.seats[i].s, r.h.data.values[r.o.data(i, r.h)], r.workers)) }
+    }
+    for i in 0..r.h.net.dcenters.len() {
+        let dc = r.h.net.dcenters.values[i].clone()
+        r.show(-dc.id, "${key_id_of(dc.persistent)} ${key_id_of(dc.temporary[0])} ${key_id_of(dc.temporary[1])} ${bit(dc.creating[0])}${bit(dc.creating[1])}${bit(dc.connection_inited)}")
+    }
+    r.show(0, "$draws $shift ${r.h.net.fast_request}")
+}
+
+/// The timer that comes first: of two together that of the older session, then in the order of the members.
+fn Rig.next_timer(r: Rig) -> Option<(i32, i64, i64)> {
+    let best: Option<(i32, i64, i64)> = .None
+    for x in r.o.seats {
+        if x.s.is_killed { continue }
+        let sender = x.s.next_timer()
+        if sender != 0 && earlier(sender, best) { best = .Some((x.s.dc, -1, sender)) }
+        for w in r.workers {
+            let next = w.next_timer()
+            if w.id != x.s.worker || next == 0 || !earlier(next, best) { continue }
+            let i: u64 = 0
+            while w.timers[i].next != next { i += 1 }
+            best = .Some((x.s.dc, i.to_i64(), next))
+        }
+    }
+    best
+}
+
+fn earlier(next: i64, best: Option<(i32, i64, i64)>) -> bool { match best { .Some((_, _, b)) => next < b, .None => true } }
+
+/// `Body` of session.cpp, or hex.
+fn request_body(s: str) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    if !s.starts_with("*") { return hex(s)? }
+    let f = s.split("*")
+    let seed = number(f[1])?.to_u32()
+    let r = Vec.new<u8>()
+    r.push_u32_le(0x0a000000 + seed)
+    r.push_bytes(generate(4 * (number(f[2])? - 1), seed))
+    r
+}
+
+fn int(s: str) -> i64 fails { std.Malformed, std.Overflow } { std.num.parse_i64(s)? }
+
+/// Does one line that starts with ">". True if the original then ran what was posted.
+fn Rig.input(mut r: Rig, f: [str], u: UnixTime, at: Shared<Mutex<Moment>>, label: str)
+    -> bool needs { std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, std.test.Asserts } fails { native.crypto.CryptoFailed, std.Malformed, std.Overflow } {
+    let dc: i32 = if f.len() > 2 { ((try int(f[2])).ok() ?? 0).to_i32() } else { 0 }
+    let i = r.o.find(dc) ?? 0
+    match f[1] {
+        "address" => {
+            let e = Endpoint { flags: number(f[3])?.to_u32(), ip: f[4].clone(), port: int(f[5])?.to_i32(), secret: hex(f[6])? }
+            if e.secret.len() > 0 { e.flags = e.flags | OPTION_SECRET }
+            let _ = r.h.net.options.add(dc, move e)
+            return false
+        },
+        "proxy" => {
+            r.proxy = ProxyData { kind: PROXIES[number(f[2])?], host: hex(f[3])?, port: number(f[4])?.to_u32(), user: hex(f[5])?, password: hex(f[6])? }
+            r.o.options = options_for(r.proxy, r.try_ipv6)
+            return false
+        },
+        "key" => {
+            let key = AuthKey.new(.ReadFromFile, dc, array256(generate(256, number(f[3])?.to_u32())))
+            let _ = r.h.net.dcenters.insert(dc_key(dc), Dcenter.new(dc, .Some(move key)))
+            return false
+        },
+        "cdn-keys" => {
+            r.h.net.options.cdn_keys = Flat.new<Vec<RsaPublicKey>>()
+            let _ = r.h.net.options.cdn_keys.insert(dc_key(dc), [RsaPublicKey.from_pem(SERVER_PEM)?])
+            r.o.cdn_config_changed(mut r.h)
+        },
+        "start" => {
+            // Every case says itself which data centres there are.
+            assert r.o.find(dc).is_none()
+            r.o.start(dc, mut r.h)
+        },
+        "request" => {
+            let id = int(f[3])?.to_i32()
+            if f[7] == "1" { let _ = r.h.net.callbacks.insert(id) }
+            let q = Request.new(request_body(f[8])?)
+            q.request_id = id
+            q.after = int(f[5])?.to_i32()
+            q.needs_layer = f[6] == "1"
+            r.o.send(dc, move q, int(f[4])?, mut r.h)
+        },
+        "cancel" => r.o.cancel(dc, int(f[3])?.to_i32(), mut r.h),
+        "restart" => r.o.restart_at(i, mut r.h),
+        "init" => {
+            r.o.prepare_re_init(i, mut r.h)
+            if f[3] == "1" {
+                r.h.net.dcenters.values[r.h.net.dc(r.h.data.values[r.o.data(i, r.h)].dcenter)].connection_inited = false
+                r.o.restart_at(i, mut r.h)
+            }
+        },
+        "ping" => r.o.ping(dc, mut r.h),
+        "anything" => r.o.send_anything(dc, int(f[3])?, mut r.h),
+        "stop" => {
+            r.o.stop(dc, mut r.h)
+            return f[3] == "1"
+        },
+        "kill" => r.o.kill(dc, mut r.h),
+        "check" => r.o.check_connections(mut r.h),
+        "options" => r.o.options_changed(dc, mut r.h),
+        "pause" => {
+            r.o.is_paused = f[2] == "1"
+            if !r.o.is_paused { r.o.unpaused(mut r.h) }
+        },
+        "ask" => {
+            let state = match r.o.request_state(dc, int(f[3])?.to_i32(), r.h) { .Sent => 0, .Connecting => 1, .Sending => 2, .Waiting { ms } => ms }
+            r.said.push("asked ${r.o.state(dc, r.h)} $state")
+            return false
+        },
+        "at" => {
+            let ticks = number(f[3])?
+            Shared.with_mutex(at, { mut m => m.ticks = ticks })
+            let unixtime = int(f[2])?
+            Shared.with_mutex(at, { mut m => m.unixtime = unixtime })
+            return false
+        },
+        "timer" => {
+            let ticks = number(f[5])?
+            let unixtime = int(f[4])?
+            let .Some((who, index, next)) = r.next_timer() else {
+                std.test.fail_msg("no timer runs")
+                return false
+            }
+            let want = (ticks - 24_000_000_000) / 24_000
+            // An answer of the server takes 20 ms, so a timer can be late.
+            same(label, "$who $index ${std.num.max(next, now())}", "${f[2]} ${f[3]} $want")
+            Shared.with_mutex(at, { mut m => m.ticks = ticks })
+            Shared.with_mutex(at, { mut m => m.unixtime = unixtime })
+            if index < 0 {
+                r.o.run_timer(i, mut r.h)
+            } else {
+                let _ = r.with_worker(r.o.seats[i].s.worker, u, { mut w, mut n, mut d => w.run_timer(mut n, mut d, u) })?
+            }
+        },
+        _ => return r.network(f, u)?,
+    }
+    true
+}
+
+/// The lines about a connection.
+fn Rig.network(mut r: Rig, f: [str], u: UnixTime) -> bool
+    needs { std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, std.test.Asserts } fails { native.crypto.CryptoFailed, std.Malformed, std.Overflow } {
+    let at = number(f[2])? - 1
+    if at >= r.wires.len() {
+        std.test.fail_msg("no connection ${f[2]}")
+        return false
+    }
+    let c = r.wires[at]
+    match f[1] {
+        "http" => {
+            r.wires[at].needs_http_wait = f[3] == "1"
+            return false
+        },
+        "connected" => {
+            let ping = int(f[3])?
+            let answer: Option<tl.ResPQ> = if f[4] == "-" { .None } else { read_all<tl.ResPQ>(hex(f[4])?) }
+            let _ = r.with_worker(c.worker, u, { mut w, mut n, mut d => w.connected(c.link, ping, answer.clone(), mut n, mut d, u) })?
+        },
+        "lost" => { let _ = r.with_worker(c.worker, u, { mut w, mut n, mut d => w.disconnected(c.link, mut n, mut d, u) })? },
+        "error" => {
+            let code = int(f[3])?.to_i32()
+            let _ = r.with_worker(c.worker, u, { mut w, mut n, mut d => w.failed(c.link, code, mut n, mut d, u) })?
+        },
+        "flood" => { let _ = r.with_worker(c.worker, u, { mut w, mut _n, mut _d => w.flood_received(c.link) })? },
+        "some" => { let _ = r.with_worker(c.worker, u, { mut w, mut _n, mut _d => w.some_received(c.link) })? },
+        "in" => {
+            let packet = hex(f[3])?
+            let _ = r.with_worker(c.worker, u, { mut w, mut n, mut d =>
+                w.some_received(c.link)
+                let keys = n.options.keys_for(bare_dc_id(w.dc)).to_vec()
+                let a = w.unpack(c.link, packet.clone(), keys, u)
+                w.arrived(move a, c.needs_http_wait, mut n, mut d, u)
+            })?
+        },
+        _ => std.test.fail_msg("unknown line ${f[1]}"),
+    }
+    true
+}
+
+fn session_cases(file: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let r = Vec.new<Vec<str>>()
+    for line in std.sys.Fs.read_text("pkg/mtp/fixtures/$file")?.lines() {
+        if line.starts_with("> case ") { r.push(Vec.new<str>()) }
+        r[r.len() - 1].push(line.clone())
+    }
+    r
+}
+
+fn replay_session(lines: [str], name: str) needs { native.crypto.Sys, std.test.Asserts } fails { native.crypto.CryptoFailed, std.Malformed, std.Overflow } {
+    let h = lines[0].split(" ")
+    let at = Shared.new_mutex(Moment { unixtime: 1_800_000_000, ticks: number(h[9])? })
+    defer { Shared.release_mutex(move at) }
+    let draws = script(number(h[3])?, [])
+    defer { Shared.release_mutex(move draws) }
+    let zone = int(h[8])?
+    provide { ZoneClock(at.share(), zone), Replay(draws.share()) } {
+        let u = UnixTime.new(random_part())
+        defer { UnixTime.release(move u) }
+        let app = AppInfo {
+            api_id: 17349, device_model: std.bytes.of_str("Some Mac"), system_version: std.bytes.of_str("macOS 27.3"), app_version: std.bytes.of_str("7.6 arm64"),
+        }
+        let r = Rig { h: Hub.new(Net.new(DcOptions.new(), move app), 8, 0), o: Office.new(options_for(ProxyData {}, h[6] == "1"), 8) }
+        r.h.net.options.keys.push(RsaPublicKey.from_pem(SERVER_PEM)?)
+        r.h.net.is_test_mode = h[4] == "1"
+        r.h.net.is_keys_destroyer = h[5] == "1"
+        r.try_ipv6 = h[6] == "1"
+        r.h.net.prefer_ipv6 = h[7] == "1"
+        for line in lines { if line.starts_with("is ") && line.split(" ").len() > 3 { r.full = true } }
+        let k: u64 = 1
+        while k < lines.len() {
+            if lines[k].starts_with("end ") { return }
+            let first = k
+            let f = lines[k].split(" ")
+            assert f[0] == ">"
+            r.said.clear()
+            let label = "$name, step $first (${std.text.join(f[1..std.num.min(f.len(), 4)].to_vec(), " ")})"
+            if r.input(f, u, at, label)? {
+                r.drain(u) catch { native.crypto.CryptoFailed => std.test.fail_msg("$label: sealing failed after ${std.text.join(r.said, "\n")}") }
+                let used = Shared.with_mutex(draws, { mut s => "${s.count} ${s.bytes}" })
+                let unixtime = Shared.with_mutex(at, { mut m => m.unixtime })
+                r.dump(used, u.now().to_i64() - unixtime)
+            }
+            let want = Vec.new<str>()
+            k += 1
+            while k < lines.len() && !lines[k].starts_with("> ") && !lines[k].starts_with("end ") {
+                want.push(lines[k].clone())
+                k += 1
+            }
+            same(label, std.text.join(r.said, "\n"), std.text.join(want, "\n"))
+        }
+    }
+}
+
+test "sessions: every message, timer and thought of the original" {
+    provide { std.sys.SystemFs, native.crypto.Sys } {
+        let cases = session_cases("session.txt")?
+        assert cases.len() == 266
+        for i in 0..cases.len() { replay_session(cases[i], "${cases[i][0].split(" ")[2]} ($i)")? }
+    }
+}
+
+/// The same with steps that nobody chose. fixtures/seeds.sh runs it with other seeds.
+test "sessions: random steps" {
+    provide { std.sys.SystemFs, native.crypto.Sys } {
+        let cases = session_cases("random.txt")?
+        for i in 0..cases.len() { replay_session(cases[i], "${cases[i][0].split(" ")[2]} ($i)")? }
+    }
+}

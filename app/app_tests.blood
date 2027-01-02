@@ -1,0 +1,214 @@
+namespace app
+
+fn main_at() -> At { At {} }
+fn person(id: u64) -> data.PeerId { data.PeerId { raw: id } }
+
+test "a chat opens, loads and scrolls" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = Drive.with_chats(20)
+    defer d.close()
+    d.click(.Main, 150, TOP + 70)
+    assert d.answer { q: tl.rpc.messages.GetHistory => fake.page(q, 1, 1000) }
+    d.save(.Main, "chat")
+    d.wheel(.Main, 500, 300, -2800)
+    assert d.answer { q: tl.rpc.messages.GetHistory => fake.page(q, 1, 1000) }
+    assert d.s.accounts[0].data.chats.items[0].messages.len() == 77
+    d.save(.Main, "scrolled")
+} }
+
+test "a second click asks nothing, and data comes even when its window is gone" { provide { parts.text.Shaper.Fixed } {
+    let d = Drive.with_chats(20)
+    d.say(.Chatlist(main_at(), .Opened(person(1))))
+    d.say(.Chatlist(main_at(), .Opened(person(1))))
+    // Its messages, the full info of the person, whether the person is a stranger, and what goes out later.
+    assert d.waits() == 4 && d.asked<tl.rpc.messages.GetScheduledHistory>() is .Some(_) && d.answer { _q: tl.rpc.users.GetFullUser => fake.full(1) }
+    d.say(.Shell(.Closed(.Chat(1))))
+    d.say(.Shell(.Closed(.Chat(2))))
+    assert d.s.open.is_empty()
+    assert d.answer { q: tl.rpc.messages.GetHistory => fake.page(q, 1, 1000) }
+    assert d.s.accounts[0].data.chats.items[0].messages.len() == 27
+} }
+
+test "another account keeps its data, and the search is gone" { provide { parts.text.Shaper.Fixed } {
+    let d = Drive.with_chats(20, 2)
+    d.say(.Search(main_at(), .Typed { text: "ann" }))
+    d.wait(900)
+    // Messages and people.
+    assert d.waits() == 2
+    d.say(.Account { index: 1 })
+    assert d.waits() == 0 && d.s.search.query.is_empty()
+    assert d.s.accounts[0].data.order.len() == 20 && d.s.accounts[1].data.order.len() == 20
+} }
+
+test "a timer is replaced by name and goes with its place" { provide { parts.text.Shaper.Fixed } {
+    let d = Drive.with_chats(1)
+    d.s.out.at = At {}
+    d.s.out.later("a", 100, .Chatlist(main_at(), .Scrolled { by: 1.0 }))
+    d.s.out.later("a", 200, .Chatlist(main_at(), .Scrolled { by: 10.0 }))
+    d.wait(150)
+    assert d.s.chatlist.scroll == 0.0
+    d.wait(50)
+    assert d.s.chatlist.scroll == 10.0
+    d.s.out.later("a", 100, .Chatlist(main_at(), .Scrolled { by: 10.0 }))
+    d.s.out.leave(main_at())
+    d.wait(1000)
+    assert d.s.chatlist.scroll == 10.0
+} }
+
+test "a window stops the timer that it started for its account, and no other" { provide { parts.text.Shaper.Fixed } {
+    let d = Drive.with_chats(1, 2)
+    d.s.out.timers.clear()
+    for account in 0..2 {
+        d.s.out.at = At { account }
+        d.s.out.later("a", 100, .Data(d.s.out.at, .Wanted))
+    }
+    d.s.out.at = At {}
+    d.s.out.later("b", 100, .Data(d.s.out.at, .Wanted))
+    d.s.out.at = At { window: 3 }
+    d.s.out.later("a", 100, .Woke)
+    d.s.out.at = At {}
+    d.s.out.never("a")
+    let left = [(t.at.account, t.at.window, t.name.clone()) for t in d.s.out.timers]
+    assert left == [(1, std.u64.MAX, "a"), (0, std.u64.MAX, "b"), (0, 3, "a")]
+} }
+
+test "closing the main window hides it, or quits when nobody is signed in" { provide { parts.text.Shaper.Fixed } {
+    let d = Drive.open(1)
+    d.say(.Shell(.Closed(.Main)))
+    assert d.s.shell.is_hidden && !d.s.out.is_over
+    let e = Drive.signed_out()
+    e.say(.Shell(.Closed(.Main)))
+    assert e.s.out.is_over
+} }
+
+/// The program with real files in `folder`, until it quits. Returns the values it began with.
+fn life(folder: str, msgs: Vec<Msg>) -> disk.Values needs { Machine, ui.desktop.Host }
+    fails { std.os.Errno, std.sys.IoError, disk.Refused } {
+    let r = ui.app.Runner.open_headless<Win, Msg>()
+    defer r.close()
+    let w = net.Wire.new(5, ground(mtp.DcOptions.new(), lng.Locale {}, 2, "Mac", "macOS"))?
+    defer net.Wire.close(move w)
+    let (d, start) = disk.open(folder, w.number())?
+    let values = start.values.clone()
+    let s = State.new()
+    for i in 0..msgs.len() { s.out.later("$i", 20, msgs[i].clone()) }
+    s.out.later("quit", 50, .Shell(.Quit))
+    provide { mac.Others.Memory(false), mac.Clipboard.Own(folder), voice.Ear.Nobody } { run(mut r, mut s, mut w, mut d, move start) }
+    disk.Disk.close(move d, mut s.out.values)
+    assert s.out.is_over && s.out.timers.is_empty() && s.out.date > 1_700_000_000
+    values
+}
+test "the program runs until the person quits, and finds the place of its window again" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let first = life(folder, [.Shell(.Sized { win: .Main, w: 640.0, h: 500.0 }), .Shell(.Moved { x: 40.0, y: 50.0 })])?
+        assert std.json.encode(first.get(shell.PLACE, 0)) == "{\"w\":900.0,\"h\":600.0,\"at\":null}"
+        for _ in 0..2 {
+            let next = life(folder, [])?
+            assert std.json.encode(next.get(shell.PLACE, 0)) == "{\"w\":640.0,\"h\":500.0,\"at\":{\"x\":40.0,\"y\":50.0}}"
+        }
+    }
+}
+
+test "what the command line says" {
+    // Only the program of the person knows their downloads: nothing is saved with `--folder`.
+    let own = Launch { folder: "/Users/a/Library/Application Support/Bloodgram", downloads: "/Users/a/Downloads/Bloodgram", logs: "/Users/a/Library/Logs/Bloodgram" }
+    assert Launch.of([], "/Users/a") == .Some(own) && Launch.of(["--folder", "/tmp/x"], "/Users/a") == .Some(Launch { folder: "/tmp/x" })
+    // Never the real one by mistake, and never another server for the accounts of the person.
+    for bad in ["--folder", "--server 127.0.0.1:80 --server-key k", "--folder f --server", "--folder f --server h:80", "--folder f --server h:x --server-key k"] {
+        assert Launch.of(bad.split(" "), "/Users/a").is_none()
+    }
+    assert Launch.of([], "").is_none()
+    assert Launch.of(["--folder", "f", "--server", "127.0.0.1:80", "--server-key", "k"], "") == .Some(Launch { folder: "f", server: "127.0.0.1", port: 80, key: "k" })
+}
+
+test "the key of the program is two lines, or it is none" {
+    let hash = "0123456789abcdef0123456789abcdef"
+    assert net.Api.read("123456\n$hash\n") == .Some(net.Api { id: 123456, hash: hash.clone() })
+    for bad in ["", "123456", hash.clone(), "0\n$hash", "-1\n$hash", "9999999999\n$hash", "123456\n${hash}0", "123456\nX${hash[1..32]}", "123456\n$hash\nmore", "123456 $hash"] {
+        assert net.Api.read(bad) is .None
+    }
+    // Tests and tools have the pair for tests.
+    assert State.new().out.api == net.Api {} && net.Api {}.id == net.API_ID && net.Api {}.hash == net.API_HASH
+    assert ground(mtp.DcOptions.new(), lng.Locale {}, 2, "Mac", "macOS", 123456).info.api_id == 123456
+}
+
+test "a kept value is one for all, and each account has its own" { provide { parts.text.Shaper.Fixed } {
+    let mine = disk.Kept { name: "mine", of: disk.Of.Account, first: 7u64 }
+    let d = Drive.open(2)
+    d.s.out.at = At { account: 1, window: 3 }
+    d.s.out.keep(LOOK, Look { is_light: true })
+    d.s.out.keep(mine, 8)
+    d.say(.Woke)
+    assert d.s.look.is_light && d.s.out.kept(mine) == 8
+    d.s.out.at = At { account: 0 }
+    assert d.s.out.kept(LOOK).is_light && d.s.out.kept(mine) == 7
+} }
+
+test "a second window shows a chat" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = Drive.with_chats(20, 2)
+    defer d.close()
+    d.say(.Chatlist(main_at(), .Opened(person(3))))
+    d.save(.Chat(1), "second-new")
+    assert d.answer { q: tl.rpc.messages.GetHistory => fake.page(q, 3, 998) }
+    d.save(.Chat(1), "second")
+} }
+
+test "the version" { assert VERSION == "0.0.1" }
+
+test "a field gets the keyboard, also one that is not drawn yet" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = Drive.with_chats(3)
+    defer d.close()
+    let field = search.field_id()
+    d.s.out.focus(.Main, root().child("nowhere"))
+    d.s.out.focus(.Main, field)
+    // A window that is gone is not waited for.
+    d.s.out.focus(.Chat(9), field)
+    d.typed(.Main, "an")
+    assert d.s.search.query == "an"
+    assert d.s.out.effects.find_index({ e => e is .Focus { .. } }).is_none()
+} }
+
+test "another program opens an address, or the person hears that none did" { provide { parts.text.Shaper.Fixed, ui.desktop.Host.Memory } {
+    for (takes, url, says) in [(true, "steam://run/1", ""), (false, "steam://run/1", "Telegram can't open this link."), (true, "file:///etc/passwd", "Telegram can't open this link.")] { provide { mac.Others.Memory(takes) } {
+        let d = Drive.with_chats(1)
+        d.s.out.effects.push(.OpenOther { win: .Main, url: url.clone(), allowed: ["steam", "file"] })
+        assert d.s.browse() == !says.is_empty()
+        assert std.text.join(mac.OthersSeen.opened(), "|") == if says.is_empty() { url } else { "" }
+        assert std.text.join([x.note.text.clone() for x in d.s.notes.all], "|") == says
+        // It asks once.
+        assert !d.s.browse() && d.s.out.effects.find_index({ e => e is .OpenOther { .. } }).is_none()
+    } }
+} }
+
+test "a folder that cannot be opened" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = Drive.signed_out()
+    defer d.close()
+    d.s.trouble = why_not(std.sys.io(.Denied, "/Users/a/Library/Application Support/Bloodgram"), "")
+    d.save(.Main, "trouble")
+    d.key(.Main, 13)
+    assert d.s.out.is_over
+} }
+
+test "what is wrong with the folder of the program" { provide { std.sys.SystemFs } {
+    // Nobody writes there, and macOS says so with its own words.
+    let e = (try std.sys.Fs.create_dir_mode("/System/Bloodgram", 448)).err() ?? std.sys.io(.NotFound, "")
+    assert why_not(e, "") == "Bloodgram can't write here:\n\n/System/Bloodgram"
+    assert why_not(std.sys.io_of(std.os.ENOSPC, "/a"), "open Bloodgram again") == "The disk is full. Make some room and open Bloodgram again."
+    assert why_not(std.sys.io(.NotDir, "/a"), "").starts_with("Bloodgram can't use this:\n\n/a\n\n")
+} }
+
+test "an account that is gone leaves nothing, and the one shown last comes" { provide { parts.text.Shaper.Fixed } {
+    let d = Drive.with_chats(3, 3)
+    d.say(.Account { index: 2 })
+    d.say(.Account { index: 1 })
+    d.say(.Chatlist(At { account: 1 }, .Opened(person(1))))
+    d.take(.SignedOut { account: 1 })
+    assert d.s.active == 2 && d.s.open.is_empty() && d.s.accounts[1].data.order.is_empty() && d.waits() == 0
+    d.take(.SignedOut { account: 0 })
+    assert d.s.active == 2
+    d.take(.SignedOut { account: 2 })
+    assert d.s.active == 3 && d.s.accounts[3].stage == .New && d.s.shown() == 0
+    assert d.s.out.effects.find_index({ e => match e { .Connect { account, like } => account == 3 && like == 2, _ => false } }).is_some()
+} }

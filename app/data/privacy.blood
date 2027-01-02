@@ -1,0 +1,120 @@
+/// `Api::GlobalPrivacy`: rules that the server follows for the whole account. They go out all together, so nothing is changed
+/// before they are known: the others would be lost.
+/// Still to come: who may write for stars, and which gifts are taken, with the settings of an account.
+namespace data
+
+pub struct Privacy {
+    ticket: u64 = 0
+    /// The server refused to tell the rules, and nobody has asked again yet.
+    pub has_failed: bool = false
+    /// With what was changed here.
+    rules: tl.Opt<tl.GlobalPrivacySettings> = .None
+    /// What the server had before it. None: it has the same.
+    was: tl.Opt<tl.GlobalPrivacySettings> = .None
+    /// Somebody waits for `show_read_time`, and hears this when it is done.
+    showing: str = ""
+}
+pub enum PrivacyThen {
+    Known(net.For<tl.GlobalPrivacySettings>)
+    Changed(net.For<tl.GlobalPrivacySettings>)
+}
+@derive(Copy, Eq, Show) pub enum Rule {
+    /// Chats stay in the archive when somebody writes, muted or not.
+    KeepUnmuted
+    /// The same for those that are in a folder, too.
+    KeepInFolders
+    /// New chats with strangers go into the archive, muted.
+    HideStrangers
+    /// Nobody sees when we read, and we do not see it of others.
+    HideReadTime
+}
+/// What the original knows of them. The server sets the others itself.
+const RULES: u32 = tl.GlobalPrivacySettings.ARCHIVE_AND_MUTE_NEW_NONCONTACT_PEERS | tl.GlobalPrivacySettings.KEEP_ARCHIVED_UNMUTED | tl.GlobalPrivacySettings.KEEP_ARCHIVED_FOLDERS | tl.GlobalPrivacySettings.HIDE_READ_MARKS | tl.GlobalPrivacySettings.NEW_NONCONTACT_PEERS_REQUIRE_PREMIUM | tl.GlobalPrivacySettings.DISPLAY_GIFTS_BUTTON
+
+fn Rule.flag(r: Rule) -> u32 {
+    match r {
+        .KeepUnmuted => tl.GlobalPrivacySettings.KEEP_ARCHIVED_UNMUTED,
+        .KeepInFolders => tl.GlobalPrivacySettings.KEEP_ARCHIVED_FOLDERS,
+        .HideStrangers => tl.GlobalPrivacySettings.ARCHIVE_AND_MUTE_NEW_NONCONTACT_PEERS,
+        .HideReadTime => tl.GlobalPrivacySettings.HIDE_READ_MARKS,
+    }
+}
+
+/// `reload`
+pub fn Store.load_privacy(mut d: Store, mut out: app.Out) {
+    if d.privacy.ticket != 0 { return }
+    d.privacy.has_failed = false
+    d.privacy.ticket = out.ask(tl.rpc.account.GetGlobalPrivacySettings {}) { f => .Data(.Privacy(.Known(f))) }
+}
+/// `.None`: not known yet.
+pub fn Store.rule(d: Store, r: Rule) -> Option<bool> { match d.privacy.rules.get() { .Some(x) => .Some(x.flags & r.flag() != 0), .None => .None } }
+/// `showArchiveAndMute`
+pub fn Store.can_hide_strangers(d: Store) -> bool { d.about(d.me).is_premium || d.config.flag("autoarchive_setting_available", false) || d.rule(.HideStrangers) == .Some(true) }
+
+/// `updateUnarchiveOnNewMessage`, `updateArchiveAndMute`
+pub fn Store.set_rule(mut d: Store, r: Rule, is_on: bool, mut out: app.Out) {
+    let .Some(old) = d.privacy.rules.get() else { return }
+    let x = old.to_owned()
+    x.flags = if is_on { x.flags | r.flag() } else { x.flags & ~r.flag() }
+    d.send_rules(move x, mut out)
+}
+/// `updateHideReadTime({})`, also when the rules are not known yet.
+pub fn Store.show_read_time(mut d: Store, pack: lng.Pack, mut out: app.Out) {
+    d.privacy.showing = lng.readtime_shown_toast.now(pack).to_owned()
+    if d.privacy.rules.is_some() { d.set_rule(.HideReadTime, false, mut out) } else { d.load_privacy(mut out) }
+}
+/// `update`
+fn Store.send_rules(mut d: Store, move x: tl.GlobalPrivacySettings, mut out: app.Out) {
+    out.cancel(d.privacy.ticket)
+    let q = x.clone()
+    q.flags &= RULES
+    if !d.about(d.me).is_premium && !d.config.flag("new_noncontact_peers_require_premium_without_ownpremium", false) { q.flags &= ~tl.GlobalPrivacySettings.NEW_NONCONTACT_PEERS_REQUIRE_PREMIUM }
+    q.noncontact_peers_paid_stars = .Some(q.noncontact_peers_paid_stars ?? 0)
+    if !q.disallowed_gifts.is_some() { q.disallowed_gifts = tl.Opt.of(tl.DisallowedGiftsSettings {}) }
+    d.privacy.ticket = out.ask(tl.rpc.account.SetGlobalPrivacySettings { settings: move q }) { f => .Data(.Privacy(.Changed(f))) }
+    let old = std.mem.replace(mut d.privacy.rules, tl.Opt.of(move x))
+    if !d.privacy.was.is_some() { d.privacy.was = move old }
+}
+
+fn Store.got_privacy(mut d: Store, then: PrivacyThen, a: net.Answer, mut out: app.Out) {
+    d.privacy.ticket = 0
+    match then {
+        .Known(f) => {
+            if move (try a.read(f)).ok() is .Some(x) { d.know_rules(move x) } else {
+                d.privacy.showing = ""
+                d.privacy.has_failed = !d.privacy.rules.is_some()
+            }
+            if !d.privacy.showing.is_empty() { d.set_rule(.HideReadTime, false, mut out) }
+        },
+        .Changed(f) => match move try a.read(f) {
+            .Ok(x) => {
+                d.know_rules(move x)
+                if !d.privacy.showing.is_empty() { out.note(std.mem.replace(mut d.privacy.showing, "")) }
+            },
+            .Err(e) => {
+                let .Some(old) = d.privacy.rules.get() else { return }
+                let x = old.to_owned()
+                if e.what != "PREMIUM_ACCOUNT_REQUIRED" {
+                    return d.take_rules_back()
+                }
+                // It is no longer theirs to ask for, and the rest is sent once more without it.
+                if x.flags & PAID == 0 && (x.noncontact_peers_paid_stars ?? 0) == 0 && !x.disallowed_gifts.is_some() {
+                    return d.take_rules_back()
+                }
+                d.send_rules(tl.GlobalPrivacySettings { flags: x.flags & ~PAID }, mut out)
+            },
+        },
+    }
+}
+/// The server does not want them.
+fn Store.take_rules_back(mut d: Store) {
+    d.privacy.rules = std.mem.replace(mut d.privacy.was, .None)
+    d.privacy.showing = ""
+}
+const PAID: u32 = tl.GlobalPrivacySettings.NEW_NONCONTACT_PEERS_REQUIRE_PREMIUM | tl.GlobalPrivacySettings.DISPLAY_GIFTS_BUTTON
+/// `apply`. Who keeps all chats keeps those in folders.
+fn Store.know_rules(mut d: Store, move x: tl.GlobalPrivacySettings) {
+    if x.is_keep_archived_unmuted() { x.flags |= tl.GlobalPrivacySettings.KEEP_ARCHIVED_FOLDERS }
+    d.privacy.rules = tl.Opt.of(move x)
+    d.privacy.was = .None
+}

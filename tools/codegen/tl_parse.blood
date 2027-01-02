@@ -1,0 +1,201 @@
+namespace gen.tl
+
+pub enum Ty {
+    Int
+    Long
+    Double
+    Str
+    Bytes
+    I128
+    I256
+    Bool
+    True
+    Vec(Ty)
+    BareVec(Ty)
+    /// A type by its TL name: the constructor id is on the wire.
+    Named(str)
+    /// A constructor by its TL name: no id on the wire.
+    Bare(str)
+    /// `!X`
+    Query
+    /// The result `X` of a generic call.
+    Any
+}
+
+pub struct Param {
+    pub name: str
+    pub ty: Ty
+    /// Bit in the flags word (32.. is the second word), or -1.
+    pub bit: i64
+}
+
+pub struct Ctor {
+    pub tl: str
+    pub id: u32
+    pub params: Vec<Param>
+    pub result: Ty
+    pub is_fn: bool
+    pub flags: bool
+    /// How many `params` come before the flags word on the wire.
+    pub flags_at: u64
+    pub wide: bool
+    pub generic: bool
+    /// The fields as the scheme has them, with one space between them.
+    pub text: str
+}
+
+const RENAME_FROM: str = "passwordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow"
+
+const SKIP: [str; 8] = [
+    "int ? = Int;", "long ? = Long;", "double ? = Double;", "string ? = String;", "vector {t:Type} # [ t ] = Vector t;",
+    "int128 4*[ int ] = Int128;", "int256 8*[ int ] = Int256;", "vector#1cb5c415 {t:Type} # [ t ] = Vector t;"
+]
+
+const ID_EXCEPTIONS: [str; 6] = [
+    "channel#c88974ac", "ipPortSecret#37982646", "accessPointRule#4679b65f", "help.configSimple#5a592a6c",
+    "messageReplies#81834865", "payments.starGiftOnchainFixedSalePayload#c08bc82e"
+]
+
+priv fn last_part(name: str) -> str {
+    let (_, tail) = gen.split_ns(name)
+    tail
+}
+
+priv fn is_upper(name: str) -> bool {
+    let c = last_part(name).byte(0)
+    c >= 'A' && c <= 'Z'
+}
+
+pub fn parse_ty(t: str) -> Ty {
+    if t.ends_with(">") && (t.starts_with("Vector<") || t.starts_with("vector<")) {
+        let inner = parse_ty(t[7..t.len() - 1].clone())
+        return if t.starts_with("V") { Ty.Vec(move inner) } else { Ty.BareVec(move inner) }
+    }
+    match t {
+        "int" => .Int
+        "long" => .Long
+        "double" => .Double
+        "string" => .Str
+        "bytes" => .Bytes
+        "int128" => .I128
+        "int256" => .I256
+        "Bool" => .Bool
+        "true" => .True
+        "!X" => .Query
+        "X" => .Any
+        _ => if is_upper(t) { Ty.Named(t.clone()) } else { Ty.Bare(t.clone()) }
+    }
+}
+
+/// The CRC32 the original generator recomputes for every line.
+priv fn count_id(name: str, params: Vec<str>, result: str) -> u32 {
+    let s = name.clone()
+    s.push(" ")
+    for p in params {
+        if p.ends_with("?true") && (p.contains(":flags.") || p.contains(":flags2.")) { continue }
+        s.push(p)
+        s.push(" ")
+    }
+    s.push("= ")
+    s.push(result)
+    let c = s.replace("<", " ").replace(">", " ").replace("  ", " ")
+    if c.ends_with(" ") { c = c[0..c.len() - 1].clone() }
+    c = c.replace(":bytes ", ":string ").replace("?bytes ", "?string ").replace("{", "").replace("}", "")
+    std.hash.crc32(c)
+}
+
+priv fn parse_hex(s: str) -> u32 {
+    let v: u32 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let d: u8 = if c <= '9' { c - '0' } else { c - 'a' + 10 }
+        v = (v << 4) | d.to_u32()
+    }
+    v
+}
+
+/// Parses one schema file. Lines whose id does not match their CRC are dropped, as the original does.
+pub fn parse(text: str, mut out: Vec<Ctor>, mut dropped: Vec<str>) fails { gen.Bad } {
+    let in_fns = false
+    for raw in text.lines() {
+        let line = raw.clone()
+        let cut = line.find("//") ?? line.len()
+        line = line[0..cut].trim()
+        if line == "---functions---" {
+            in_fns = true
+            continue
+        }
+        if line == "---types---" {
+            in_fns = false
+            continue
+        }
+        if line.is_empty() { continue }
+        let skip = false
+        for s in SKIP {
+            if s == line { skip = true }
+        }
+        if skip { continue }
+        if !line.ends_with(";") { fail gen.Bad { at: line, why: "no ;" } }
+        let eq = line.find("=") catch { NotFound => fail gen.Bad { at: line.clone(), why: "no =" } }
+        let result = line[eq + 1..line.len() - 1].trim()
+        let lhs: str = line[0..eq].clone()
+        let words: Vec<str> = [w.clone() for w in lhs.split(" ") if w.len() > 0]
+        let head = words[0].clone()
+        let tail: Vec<str> = [w.clone() for w in words[1..]]
+        let hash = head.find("#") ?? head.len()
+        let name = head[0..hash].clone()
+        let counted = count_id(name, tail, result)
+        let id = counted
+        if hash < head.len() {
+            id = parse_hex(head[hash + 1..])
+            if id != counted {
+                let known = false
+                for e in ID_EXCEPTIONS {
+                    let (en, eh) = split_hash(e)
+                    if en == name && parse_hex(eh) == id { known = true }
+                }
+                if !known {
+                    dropped.push(line)
+                    continue
+                }
+            }
+        }
+        let c = Ctor {
+            tl: if name == RENAME_FROM { "passwordKdfAlgoModPow" } else { name },
+            id, params: [], result: parse_ty(result), is_fn: in_fns, flags: false, flags_at: 0, wide: false, generic: false, text: ""
+        }
+        for w in tail {
+            if w.starts_with("{") {
+                c.generic = true
+                continue
+            }
+            c.text.push(if c.text.is_empty() { "" } else { " " })
+            c.text.push(w)
+            let colon = w.find(":") catch { NotFound => fail gen.Bad { at: line.clone(), why: "no :" } }
+            let pname = w[0..colon].clone()
+            let pty = w[colon + 1..].clone()
+            if pty == "#" {
+                if c.flags { c.wide = true } else {
+                    c.flags = true
+                    c.flags_at = c.params.len()
+                }
+                continue
+            }
+            let bit: i64 = -1
+            let q = pty.find("?") ?? 0
+            if q > 0 {
+                let dot = pty.find(".") ?? 0
+                let n = std.num.parse_i64(pty[dot + 1..q]) catch { _ => fail gen.Bad { at: line.clone(), why: "bad bit" } }
+                bit = if pty.starts_with("flags2.") { n + 32 } else { n }
+                pty = pty[q + 1..].clone()
+            }
+            c.params.push(Param { name: pname, ty: parse_ty(pty), bit })
+        }
+        out.push(c)
+    }
+}
+
+priv fn split_hash(s: str) -> (str, str) {
+    let parts = s.split("#")
+    (parts[0].clone(), parts[1].clone())
+}

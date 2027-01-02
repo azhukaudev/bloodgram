@@ -1,0 +1,519 @@
+/// The emoji tables, as codegen_emoji makes them: data.cpp, data_read.cpp, replaces.cpp and generator.cpp there.
+///
+/// An `Input` is a list of characters. The original packs a surrogate pair into one number where this has the
+/// character itself. An id is the text without U+FE0F ("bare") unless the name says otherwise.
+namespace gen.emoji
+
+const DIR: str = "pkg/emoji/gen"
+
+const POSTFIX: u32 = 0xfe0f
+const JOINER: u32 = 0x200d
+/// The five skin tones. Templates use the first one, and the second one where a second person has another tone.
+const COLORS: [u32; 5] = [0x1f3fb, 0x1f3fc, 0x1f3fd, 0x1f3fe, 0x1f3ff]
+/// ♀ and ♂
+const GENDERS: [u32; 2] = [0x2640, 0x2642]
+/// Emoji only with U+FE0F after them: ™ © ®
+const POSTFIX_REQUIRED: [str; 3] = ["\u{2122}", "\u{a9}", "\u{ae}"]
+/// (alias, original): Clipperton looks like France.
+const FLAG_ALIASES: [(str, str); 1] = [("\u{1f1e8}\u{1f1f5}", "\u{1f1eb}\u{1f1f7}")]
+/// `Replaces` in data.cpp: what turns into an emoji while the user types.
+const SMILEYS: [(str, str); 25] = [
+    (":-)", "\u{1f60a}"), ("8-)", "\u{1f60d}"), ("<3", "\u{2764}"), (":-*", "\u{1f61a}"), ("B-)", "\u{1f60e}"),
+    (":-D", "\u{1f603}"), (";-)", "\u{1f609}"), (";-P", "\u{1f61c}"), (":-p", "\u{1f60b}"), ("3(", "\u{1f614}"),
+    (":-(", "\u{1f61e}"), (":]", "\u{1f60f}"), (":'(", "\u{1f622}"), (":_(", "\u{1f62d}"), (":((", "\u{1f629}"),
+    (":|", "\u{1f610}"), ("3-)", "\u{1f60c}"), (">(", "\u{1f620}"), (">((", "\u{1f621}"), ("O:)", "\u{1f607}"),
+    (";o", "\u{1f630}"), ("8|", "\u{1f633}"), ("8o", "\u{1f632}"), (":X", "\u{1f637}"), ("}:)", "\u{1f608}"),
+]
+
+struct Double { original: Vec<u32>, same: Vec<u32>, different: Vec<u32> }
+struct InputData { colored: Vec<Vec<u32>>, double: Vec<Double>, categories: Vec<Vec<Vec<u32>>>, other: Vec<Vec<u32>> }
+
+/// `text` has U+FE0F inside where the picture's name has it. `original` is the uncoloured emoji plus one.
+struct One { text: str, postfixed: bool, variated: bool, colored: bool }
+
+struct Data {
+    list: Vec<One> = []
+    /// From a bare id or an alias to the index in `list`.
+    map: Map<str, u64> = Map.new()
+    /// From a bare id to its aliases.
+    aliases: Map<str, Vec<str>> = Map.new()
+    aliases_added: Set<str> = Set.new()
+    categories: Vec<Vec<u64>> = []
+}
+
+priv fn bad(why: str) -> gen.Bad { gen.Bad { at: "emoji.txt", why: why.clone() } }
+
+priv fn text_of(id: Vec<u32>) -> str {
+    let out: str = ""
+    for c in id { out.push_char(std.text.Char(c)) }
+    out
+}
+priv fn bare(id: Vec<u32>) -> str { text_of(id.filter { c => c != POSTFIX }) }
+priv fn input(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let x: u32 = c
+        out.push(x)
+    }
+    out
+}
+priv fn last(id: Vec<u32>) -> u32 { if id.is_empty() { 0 } else { id[id.len() - 1] } }
+priv fn count(id: Vec<u32>, c: u32) -> u64 { id.filter { x => x == c }.len() }
+priv fn painted(id: Vec<u32>, first: u32, second: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in id { out.push(if c == COLORS[0] { first } else if c == COLORS[1] { second } else { c }) }
+    out
+}
+
+/// Sections, divided by a line of `-` or `=`; in them parts, divided by an empty line; in them lines of quoted emoji.
+priv fn read_file(text: str) -> Vec<Vec<Vec<Vec<str>>>> fails { gen.Bad } {
+    let file: Vec<Vec<Vec<Vec<str>>>> = []
+    let section: Vec<Vec<Vec<str>>> = []
+    let part: Vec<Vec<str>> = []
+    let n: u64 = 0
+    for raw in text.lines() {
+        n += 1
+        let rule = raw.contains("--------") || raw.contains("========")
+        if (rule || raw.is_empty()) && !part.is_empty() { section.push(std.mem.take(mut part)) }
+        if rule {
+            if !section.is_empty() { file.push(std.mem.take(mut section)) }
+            continue
+        }
+        let line: Vec<str> = []
+        for entry in raw.split(",") {
+            let p = entry.split("\"")
+            if p.len() != 1 && p.len() != 3 { fail gen.Bad { at: "emoji.txt:$n", why: "expected one quoted emoji per comma-separated entry" } }
+            if p.len() == 3 && !p[1].is_empty() { line.push(p[1].clone()) }
+        }
+        if !line.is_empty() { part.push(move line) }
+    }
+    if !part.is_empty() { section.push(move part) }
+    if !section.is_empty() { file.push(move section) }
+    file
+}
+
+/// The line of the first section that starts with `s`.
+priv fn colored_line(pickers: Vec<Vec<Vec<str>>>, s: str, len: u64) -> Vec<str> fails { gen.Bad } {
+    for part in pickers {
+        for line in part {
+            if line[0] == s {
+                if line.len() != len { fail bad("$s has ${line.len()} variants and not $len") }
+                return line.clone()
+            }
+        }
+    }
+    fail bad("coloured emoji not found: $s")
+}
+
+/// `ReadData`
+priv fn read_data(text: str) -> InputData fails { gen.Bad } {
+    let file = read_file(text)?
+    if file.len() < 3 || file[0].len() != 8 || file[1].len() > 8 { fail bad("wrong parts") }
+    let out = InputData { colored: [], double: [], categories: Vec.filled(7, []), other: [] }
+    for line in file[2][0] { for s in line { out.colored.push(input(colored_line(file[0], s, 6)?[1])) } }
+    if file[2].len() > 1 {
+        for line in file[2][1] {
+            for s in line {
+                let l = colored_line(file[0], s, 26)?
+                out.double.push(Double { original: input(l[0]), same: input(l[1]), different: input(l[2]) })
+            }
+        }
+    }
+    let used: u64 = 0
+    for i in 0..8 {
+        let part = file[0][i].clone()
+        // The second section has shorter lists for the picker: without the coloured forms.
+        for r in file[1] {
+            if r[0][0] == file[0][i][0][0] {
+                part = r.clone()
+                used += 1
+                break
+            }
+        }
+        let to = std.num.min(i, 6)
+        for line in part { for s in line { out.categories[to].push(input(s)) } }
+    }
+    if used != file[1].len() { fail bad("a list without colours belongs to no category") }
+    if file.len() > 3 { for part in file[3] { for line in part { for s in line { out.other.push(input(s)) } } } }
+    out
+}
+
+priv fn Data.alias(mut d: Data, original: str, aliased: str) {
+    let list = d.aliases.lookup(original) ?? []
+    if !list.contains(aliased) { list.push(aliased.clone()) }
+    d.aliases.insert(original.clone(), move list)
+}
+
+/// `FillVariatedIds`
+priv fn variated_ids(input: InputData) -> Set<str> fails { gen.Bad } {
+    let out: Set<str> = Set.new()
+    for row in input.colored {
+        if row.len() < 2 || row[1] != COLORS[0] || count(row, COLORS[0]) != 1 { fail bad("the colour must be the second character") }
+        out.insert(bare(row.filter { c => c != COLORS[0] }))
+    }
+    out
+}
+
+/// `FillDoubleVariatedIds`: the two templates of every emoji with two people, and aliases for the forms with one tone.
+priv fn double_ids(mut d: Data, input: InputData) -> Map<str, (Vec<u32>, Vec<u32>)> fails { gen.Bad } {
+    let out: Map<str, (Vec<u32>, Vec<u32>)> = Map.new()
+    for x in input.double {
+        if count(x.same, COLORS[0]) == 1 {
+            // `same` is the original with a colour, `different` spells both people out.
+            if x.same.len() < 2 || x.same[1] != COLORS[0] || x.same[0] == POSTFIX { fail bad("the colour must be the second character") }
+            if text_of(x.same.filter { c => c != COLORS[0] }) != text_of(x.original) { fail bad("a coloured pair does not match its original") }
+            let joiners = count(x.different, JOINER)
+            let fine = if x.different.len() == 5 { joiners == 1 && x.different[2] == JOINER } else { x.different.len() >= 7 && joiners == 2 }
+            if !fine { fail bad("a pair with two colours has an unknown form") }
+            for c in COLORS { d.alias(bare(painted(x.same, c, c)), bare(painted(x.different, c, c))) }
+        } else {
+            if x.different.len() < 7 || x.different[1] != COLORS[0] || last(x.different) != COLORS[1] { fail bad("a pair with two colours has an unknown form") }
+            if text_of(painted(x.different, COLORS[0], COLORS[0])) != text_of(x.same) { fail bad("the two forms of a pair differ in more than the colour") }
+            if x.original.len() == 1 { for c in COLORS { d.alias(bare([x.original[0], c]), bare(painted(x.same, c, c))) } }
+        }
+        let same: Vec<u32> = if x.original.len() == 1 { [x.original[0], COLORS[0]] } else { x.same.clone() }
+        if !out.contains(bare(x.original)) { out.insert(bare(x.original), (move same, x.different.clone())) }
+    }
+    out
+}
+
+/// What `CheckOldInCurrent` adds: an old coloured emoji without a gender that now exists only with one is an alias.
+/// Its other checks only print errors, and are not here.
+priv fn old_genders(mut d: Data, now: InputData, text: str) fails { gen.Bad } {
+    let current: Set<str> = Set.new()
+    for row in now.colored { current.insert(text_of(row)) }
+    let old: Vec<Vec<u32>> = []
+    let on = false
+    let all: Vec<Vec<Vec<u32>>> = []
+    for line in text.lines() {
+        if line.contains(".colored = ") {
+            on = true
+        } else if line.starts_with("\t") {
+            if on { all.push(std.mem.take(mut old)) }
+            on = false
+        } else if on {
+            let row: Vec<u32> = []
+            for p in line.split("0x") {
+                if !p.contains("U,") { continue }
+                let c = std.num.parse_u64_radix(p[0..p.find("U,") ?? 0], 16) catch { _ => { fail gen.Bad { at: "data_old.cpp", why: "bad number: $line" } } }
+                row.push((if c > 0xffff { 0x10000 + (((c >> 16) - 0xd800) << 10) + ((c & 0xffff) - 0xdc00) } else { c }).to_u32())
+            }
+            old.push(move row)
+        }
+    }
+    if all.len() != 2 { fail gen.Bad { at: "data_old.cpp", why: "expected two old lists" } }
+    for list in all {
+        let had: Set<str> = Set.new()
+        for row in list { had.insert(text_of(row)) }
+        for row in list {
+            if current.contains(text_of(row)) { continue }
+            let other = COLORS.len()
+            for g in [1u64, 0] { if had.contains("${text_of(row)}${text_of([JOINER, GENDERS[g], POSTFIX])}") { other = g } }
+            if other == COLORS.len() { fail bad("an old coloured emoji is gone") }
+            let real = row.clone()
+            for c in [JOINER, GENDERS[1 - other], POSTFIX] { real.push(c) }
+            if !current.contains(text_of(real)) || row[1] != COLORS[0] { fail bad("an old coloured emoji is gone") }
+            for c in COLORS { d.alias(bare(painted(real, c, COLORS[1])), bare(painted(row, c, COLORS[1]))) }
+        }
+    }
+}
+
+/// Returns the index of the emoji, new or not.
+priv fn Data.add(mut d: Data, id: str, one: One) -> u64 fails { gen.Bad } {
+    if d.map.lookup(id) is .Some(i) {
+        if d.list[i].postfixed != one.postfixed || d.list[i].text != one.text { fail bad("the same emoji with and without U+FE0F: $id") }
+        return i
+    }
+    let i = d.list.len()
+    d.map.insert(id.clone(), i)
+    d.list.push(one.clone())
+    if d.aliases.lookup(id) is .Some(more) {
+        d.aliases_added.insert(id.clone())
+        for a in more {
+            if d.map.contains(a) { fail bad("an alias is an emoji already: $a") }
+            d.map.insert(a.clone(), i)
+        }
+    }
+    i
+}
+
+/// `appendCategory`
+priv fn Data.category(mut d: Data, list: Vec<Vec<u32>>, variated: Set<str>, double: Map<str, (Vec<u32>, Vec<u32>)>) fails { gen.Bad } {
+    let out: Vec<u64> = []
+    for id in list {
+        if id.is_empty() || bare(id).is_empty() { fail bad("an empty emoji") }
+        for c in COLORS { if id.contains(c) { fail bad("a coloured emoji in a category") } }
+        let postfixed = id.len() == 2 && id[1] == POSTFIX
+        let shown: Vec<u32> = if postfixed { [id[0]] } else { id.clone() }
+        let index = d.add(bare(id), One { text: text_of(shown), postfixed, variated: false, colored: false })?
+        if variated.contains(bare(id)) {
+            d.list[index].variated = true
+            if id[0] == POSTFIX { fail bad("an emoji starts with U+FE0F") }
+            // Some have two U+FE0F, their coloured forms only the last one.
+            let from: u64 = if count(shown, POSTFIX) == 2 && shown[1] == POSTFIX { 2 } else { 1 }
+            for c in COLORS {
+                let form: Vec<u32> = [shown[0], c]
+                for i in from..shown.len() { form.push(shown[i]) }
+                d.add(bare(form), One { text: text_of(form), postfixed: false, variated: false, colored: true })?
+            }
+        } else if double.lookup(bare(id)) is .Some((same, different)) {
+            for a in COLORS {
+                for b in COLORS {
+                    let text = bare(if a == b { painted(same, a, b) } else { painted(different, a, b) })
+                    let end = if a == b { last(same) } else { last(different) }
+                    d.add(text, One { text: text.clone(), postfixed: end == POSTFIX, variated: false, colored: false })?
+                }
+            }
+        }
+        out.push(index)
+    }
+    d.categories.push(move out)
+}
+
+/// `PrepareData`
+priv fn prepare(src: str) -> Data needs { std.sys.Fs } fails { gen.Bad, std.sys.IoError, std.Malformed } {
+    let input = read_data(std.sys.Fs.read_text("$src/lib_ui/emoji.txt")?)?
+    let d = Data {}
+    let variated = variated_ids(input)?
+    let double = double_ids(mut d, input)?
+    old_genders(mut d, input, std.sys.Fs.read_text("$src/codegen/codegen/emoji/data_old.cpp")?)?
+    for (alias, original) in FLAG_ALIASES { d.alias(original, alias) }
+    for c in input.categories { d.category(c, variated, double)? }
+    d.category(input.other, variated, double)?
+    if d.aliases_added.len() != d.aliases.len() { fail bad("an alias of no emoji") }
+    d
+}
+
+struct Replacement { emoji: u64, text: str, words: Vec<str> }
+
+/// `ReplacementWords`: sorted. `-` and `+` count only before a digit.
+priv fn words_of(code: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: str = ""
+    for i in 0..code.len() {
+        let c = code.byte(i)
+        let next: u8 = if i + 1 < code.len() { code.byte(i + 1) } else { 0 }
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || ((c == '-' || c == '+') && next >= '0' && next <= '9') {
+            word.push(code[i..i + 1])
+        } else if !word.is_empty() {
+            out.push(std.mem.take(mut word))
+        }
+    }
+    out.sort()
+    out
+}
+
+/// `RegExpCode`
+priv fn is_code(s: str) -> bool {
+    if s.len() < 3 || !s.starts_with(":") || !s.ends_with(":") { return false }
+    for i in 1..s.len() - 1 {
+        let c = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '+' || c == '-') { return false }
+    }
+    true
+}
+
+const MALE: str = "\u{200d}\u{2642}\u{fe0f}"
+const FEMALE: str = "\u{200d}\u{2640}\u{fe0f}"
+/// `ConvertMap`
+const CONVERT: [(str, str); 20] = [
+    ("\u{1f926}", "\u{1f926}\u{200d}\u{2642}\u{fe0f}"), ("\u{1f937}", "\u{1f937}\u{200d}\u{2640}\u{fe0f}"),
+    ("\u{1f938}", "\u{1f938}\u{200d}\u{2642}\u{fe0f}"), ("\u{1f939}", "\u{1f939}\u{200d}\u{2642}\u{fe0f}"),
+    ("\u{1f93c}", "\u{1f93c}\u{200d}\u{2642}\u{fe0f}"), ("\u{1f93d}", "\u{1f93d}\u{200d}\u{2642}\u{fe0f}"),
+    ("\u{1f93e}", "\u{1f93e}\u{200d}\u{2640}\u{fe0f}"),
+    ("\u{1f469}\u{200d}\u{2764}\u{fe0f}\u{200d}\u{1f48b}\u{200d}\u{1f468}", "\u{1f48f}"),
+    ("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f466}", "\u{1f46a}"),
+    ("\u{1f469}\u{200d}\u{2764}\u{fe0f}\u{200d}\u{1f468}", "\u{1f491}"),
+    // Flags that look the same: ac sh, bv no, cp fr, dg io, ea es, hm au, mf fr, sj no, ta sh, um us.
+    ("\u{1f1e6}\u{1f1e8}", "\u{1f1f8}\u{1f1ed}"), ("\u{1f1e7}\u{1f1fb}", "\u{1f1f3}\u{1f1f4}"),
+    ("\u{1f1e8}\u{1f1f5}", "\u{1f1eb}\u{1f1f7}"), ("\u{1f1e9}\u{1f1ec}", "\u{1f1ee}\u{1f1f4}"),
+    ("\u{1f1ea}\u{1f1e6}", "\u{1f1ea}\u{1f1f8}"), ("\u{1f1ed}\u{1f1f2}", "\u{1f1e6}\u{1f1fa}"),
+    ("\u{1f1f2}\u{1f1eb}", "\u{1f1eb}\u{1f1f7}"), ("\u{1f1f8}\u{1f1ef}", "\u{1f1f3}\u{1f1f4}"),
+    ("\u{1f1f9}\u{1f1e6}", "\u{1f1f8}\u{1f1ed}"), ("\u{1f1fa}\u{1f1f2}", "\u{1f1fa}\u{1f1f8}"),
+]
+
+/// `NotSupported`: parts of emoji that are no emoji themselves.
+priv fn unsupported(id: Vec<u32>) -> bool {
+    if id.len() == 1 { return COLORS.to_vec().contains(id[0]) || (id[0] >= 0x1f1e6 && id[0] <= 0x1f1ff) }
+    id.len() == 2 && id[1] == POSTFIX && (id[0] == '#' || id[0] == '*' || (id[0] >= '0' && id[0] <= '9') || id[0] == 0x2640 || id[0] == 0x2642 || id[0] == 0x2695)
+}
+
+/// `PrepareReplaces`: pairs of an id, here with U+FE0F, and a code.
+priv fn read_codes(src: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { gen.Bad, std.sys.IoError, std.Malformed } {
+    let file = "emoji_autocomplete.json"
+    let json = std.sys.Fs.read("$src/lib_ui/emoji_suggestions/$file")?
+    let rows: Map<str, (str, str, str)> = Map.new()
+    try {
+        let c = std.json.Cursor.new(json)
+        while c.next_field()? is .Some(f) {
+            let v = f.value
+            rows.insert(std.text.from_utf8_slice(f.key_raw)?, (v.field("output")?.as_str()?, v.field("alpha_code")?.as_str()?, v.field("aliases")?.as_str()?))
+        }
+    } catch {
+        std.json.Bad { .. } => fail gen.Bad { at: file, why: "not the expected json" }
+        std.Malformed { at } => fail std.Malformed { at }
+    }
+    // A QJsonObject is sorted by key.
+    let keys = rows.keys_view().to_vec()
+    keys.sort()
+    let out: Vec<(str, str)> = []
+    for k in keys {
+        let .Some((output, code, more)) = rows.lookup(k) else { continue }
+        let id: Vec<u32> = []
+        for p in output.split("-") { id.push((std.num.parse_u64_radix(p, 16) catch { _ => { fail gen.Bad { at: file, why: "bad output of $k" } } }).to_u32()) }
+        let codes: Vec<str> = [code.clone()]
+        for a in more.split("|") { if !a.is_empty() && a != ":shrug:" { codes.push(a.clone()) } }
+        for c in codes { if !is_code(c) { fail gen.Bad { at: file, why: "bad code $c" } } }
+        // `_tone[0-9]`
+        let tone = code.split("_tone")
+        let toned = false
+        for i in 1..tone.len() { if !tone[i].is_empty() && tone[i].byte(0) >= '0' && tone[i].byte(0) <= '9' { toned = true } }
+        if toned || unsupported(id) { continue }
+        let text = text_of(id)
+        for (from, to) in CONVERT {
+            if from == text {
+                text = to.clone()
+                break
+            }
+        }
+        for c in codes { out.push((text.clone(), c.clone())) }
+    }
+    for (id, code) in [("\u{1f44d}", ":like:"), ("\u{1f44e}", ":dislike:"), ("\u{1f914}", ":hmm:"), ("\u{1f973}", ":party:")] { out.push((id.clone(), code.clone())) }
+    out
+}
+
+priv fn Data.find(d: Data, id: str) -> Option<u64> {
+    let at = d.map.lookup(id)
+    if at.is_some() { at } else { d.map.lookup(id.replace("\u{fe0f}", "")) }
+}
+
+/// `CheckAndConvertReplaces`: finds the emoji of every code and sorts the codes as the emoji are in the categories.
+priv fn replacements(d: Data, codes: Vec<(str, str)>) -> Vec<Replacement> fails { gen.Bad } {
+    let sorted: Map<u64, Vec<str>> = Map.new()
+    for (id, code) in codes {
+        let at = d.find(id)
+        if at.is_none() {
+            if id.ends_with(MALE) { at = d.find(id[0..id.len() - MALE.len()].clone()) }
+            else if id.ends_with(FEMALE) { at = d.find(id[0..id.len() - FEMALE.len()].clone()) }
+            // The original looks here for ids that hold U+FE0F, and no key of its map does. So it always goes on to the woman.
+            else { at = d.find("$id$FEMALE") }
+        }
+        let .Some(i) = at else { fail bad("no emoji for $code") }
+        let list = sorted.lookup(i) ?? []
+        list.push(code.clone())
+        sorted.insert(i, move list)
+    }
+    let out: Vec<Replacement> = []
+    for category in d.categories {
+        for i in category {
+            let .Some(list) = sorted.remove(i) else { continue }
+            // QMultiMap gives the last one first.
+            list.reverse()
+            for code in list { out.push(Replacement { emoji: i, text: code.clone(), words: words_of(code) }) }
+        }
+    }
+    if out.len() != codes.len() { fail bad("a code belongs to an emoji of no category") }
+    out
+}
+
+/// The dictionary of `Find`. Nodes lie level by level, so the children of one are neighbours, sorted by `unit`.
+@derive(Copy) struct Node { unit: u16, value: u64, first: u64, count: u64 }
+
+priv fn trie(map: Map<str, u64>) -> Vec<Node> {
+    let keys: Vec<(Vec<u16>, u64)> = []
+    for k in map.keys_view() { keys.push((std.utf16.utf8_to_utf16(k), map.lookup(k) ?? 0)) }
+    keys.sort_by { a, b => std.slice.cmp(a.0.view_of(), b.0.view_of()) }
+    let nodes: Vec<Node> = [Node { unit: 0, value: 0, first: 0, count: 0 }]
+    // The keys below each node, and its depth.
+    let below: Vec<(u64, u64, u64)> = [(0, keys.len(), 0)]
+    let n: u64 = 0
+    while n < nodes.len() {
+        let (from, to, depth) = below[n]
+        let i = from
+        if i < to && keys[i].0.len() == depth {
+            nodes[n].value = keys[i].1 + 1
+            i += 1
+        }
+        nodes[n].first = nodes.len()
+        while i < to {
+            let unit = keys[i].0[depth]
+            let start = i
+            while i < to && keys[i].0[depth] == unit { i += 1 }
+            nodes.push(Node { unit, value: 0, first: 0, count: 0 })
+            below.push((start, i, depth + 1))
+            nodes[n].count += 1
+        }
+        n += 1
+    }
+    nodes
+}
+
+/// Keeps characters that a reader cannot see as escapes.
+priv fn quote(s: str) -> str { s.replace("\u{200d}", "\\u{200d}").replace("\u{fe0f}", "\\u{fe0f}") }
+
+/// Rows of numbers.
+priv fn numbers(mut w: gen.Writer, list: Vec<u64>) {
+    let row: Vec<str> = []
+    for x in list {
+        row.push("$x")
+        if row.len() == 24 { w.line("    ${std.text.join(std.mem.take(mut row), ", ")},") }
+    }
+    if !row.is_empty() { w.line("    ${std.text.join(row, ", ")},") }
+}
+
+pub fn run(src: str) -> gen.Output needs { std.sys.Fs } fails { gen.Bad, std.sys.IoError, std.Malformed } {
+    let d = prepare(src)?
+    let w = gen.Writer.single(DIR, "table", "namespace emoji")
+    w.line("/// Every emoji.")
+    w.line("const ITEMS: [Def; ${d.list.len()}] = [")
+    let original: u64 = 0
+    let i: u64 = 0
+    for one in d.list {
+        i += 1
+        if one.variated { original = i }
+        let more: str = ""
+        if one.colored { more.push(", original: $original") }
+        if one.postfixed { more.push(", postfixed: true") }
+        if one.variated { more.push(", variated: true") }
+        w.line("    Def { id: \"${quote(one.text)}\"$more },")
+    }
+    w.line("]")
+    for (name, n) in [("PEOPLE", 0u64), ("NATURE", 1), ("FOOD", 2), ("ACTIVITY", 3), ("TRAVEL", 4), ("OBJECTS", 5), ("SYMBOLS", 6)] {
+        w.line("\nconst $name: [u16; ${d.categories[n].len()}] = [")
+        numbers(mut w, d.categories[n])
+        w.line("]")
+    }
+    let strict: Vec<str> = []
+    for id in POSTFIX_REQUIRED { strict.push("${d.map.lookup(id) ?? fail bad("no emoji for $id")}") }
+    w.line("\nconst POSTFIX_REQUIRED: [u16; ${strict.len()}] = [${std.text.join(strict, ", ")}]")
+    w.line("\n/// What the user types and the emoji it turns into, last text first.")
+    w.line("const SMILEYS: [Smiley; ${SMILEYS.len()}] = [")
+    let smileys: Vec<(str, u64)> = []
+    for (text, id) in SMILEYS {
+        let .Some(at) = d.map.lookup(id) else { fail bad("no emoji for $text") }
+        smileys.push((text.clone(), at))
+    }
+    smileys.sort_by { a, b => b.0.cmp(a.0) }
+    for (text, at) in smileys { w.line("    Smiley { text: \"$text\", emoji: $at },") }
+    w.line("]")
+    let codes = replacements(d, read_codes(src)?)?
+    w.line("\n/// Codes such as `:joy:`, sorted as their emoji are in the sections.")
+    w.line("const CODES: [Code; ${codes.len()}] = [")
+    for c in codes {
+        w.line("    Code { emoji: ${c.emoji}, text: \"${c.text}\", words: \"${std.text.join(c.words, " ")}\" },")
+    }
+    w.line("]")
+    let nodes = trie(d.map)
+    let t = gen.Writer.single(DIR, "trie", "namespace emoji")
+    t.line("/// The dictionary of `find`: four numbers for each node, with the root first. They are the unit that leads to it,\n/// the emoji that ends here plus one, the first child and the number of children, which are sorted by unit.")
+    t.line("const TRIE: [u16; ${nodes.len() * 4}] = [")
+    let all: Vec<u64> = []
+    for n in nodes { for x in [n.unit.to_u64(), n.value, n.first, n.count] { all.push(x) } }
+    if nodes.len() > 0xffff { fail bad("too many nodes for 16 bits") }
+    numbers(mut t, all)
+    t.line("]")
+    let files: Vec<gen.File> = []
+    w.finish(mut files)
+    t.finish(mut files)
+    gen.Output { dirs: [DIR], files: move files, note: "${d.list.len()} emoji, ${codes.len()} codes" }
+}

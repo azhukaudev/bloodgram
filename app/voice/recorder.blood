@@ -1,0 +1,231 @@
+/// The thread that records. The window never waits for a microphone, which can take a second to open: it says what it wants with `Effect.Voice` and hears
+/// of it with `Input.Voice`. `Instance` of the original's `Media::Capture`.
+namespace voice
+
+/// The microphone of the Mac, or that of a test.
+pub shareable service Ear {
+    /// The number of a device that listens now, or 0.
+    fn open() -> u64
+    /// What it has heard since the last time. None: it is gone.
+    fn read(id: u64) -> Option<Vec<i16>>
+    fn close(id: u64)
+}
+/// The one that the person has chosen for the whole Mac.
+pub layer Ear.Live: Ear needs { native.audio.Sys } {
+    fn open() -> u64 { match try native.audio.Capture.start("", RATE.to_i32(), ROOM) { .Ok(c) => std.hot.box_new_shared<native.audio.Capture>(c), .Err(_) => 0 } }
+    fn read(id: u64) -> Option<Vec<i16>> { (move try std.hot.with_box<native.audio.Capture, native.audio.Capture>(id) { c => c }.read()).ok() }
+    fn close(id: u64) {
+        let c = std.hot.box_into_inner<native.audio.Capture>(id)
+        c.stop()
+        c.free()
+    }
+}
+/// For a program that must not hear anybody: a test.
+pub layer Ear.Nobody: Ear {
+    fn open() -> u64 { 0 }
+    fn read(_id: u64) -> Option<Vec<i16>> { .None }
+    fn close(_id: u64) {}
+}
+/// Samples that wait in the device: a fifth of a second.
+const ROOM: i32 = 9600
+
+pub enum Call {
+    /// Whatever was recorded before is gone.
+    Start
+    /// The microphone is off then.
+    Pause
+    GoOn
+    /// Gives `Told.Done`.
+    Finish
+    Drop
+}
+@derive(Copy, Eq, Show) pub enum Why { Asked, Full, Lost }
+pub enum Told {
+    /// So many samples are there, and this was the loudest one since the last time.
+    Level { samples: u64, level: u32 }
+    /// It stands still, and can go on unless it is full.
+    Held { take: Take, why: Why }
+    /// Nothing for less than a second.
+    Done(Option<Take>)
+    /// There is no microphone, or no file can be made. It is over unless the microphone was only gone at `GoOn`.
+    Failed { is_over: bool }
+}
+
+/// 100 minutes: `kMaxSamples`
+pub const MOST: u64 = 100 * 60 * RATE
+/// `kCaptureUpdateDelta`
+const TELL: u64 = RATE / 10
+/// The timer of the original.
+const POLL: u64 = 50_000_000
+/// A device that was pulled out says nothing at all, not even silence. After three seconds of that nobody waits for it.
+const DEAF: u64 = 60
+
+struct Recording {
+    id: u64
+    tape: Tape
+    /// The device, or 0.
+    ear: u64
+    start: Start = Start {}
+    /// Samples when `Told.Level` was said last, and the loudest since then.
+    told: u64 = 0
+    level: u32 = 0
+    /// So many times in a row nothing came.
+    idle: u64 = 0
+}
+
+fn Recording.open(id: u64) -> Option<Recording> needs { Ear, native.media.Sys } {
+    let ear = Ear.open()
+    if ear == 0 { return .None }
+    let .Ok(tape) = try Tape.open() else {
+        Ear.close(ear)
+        return .None
+    }
+    .Some(Recording { id, tape, ear })
+}
+fn Recording.is_on(r: Recording) -> bool { r.ear != 0 }
+fn Recording.shut(mut r: Recording) needs { Ear } { if r.ear != 0 { Ear.close(std.mem.replace(mut r.ear, 0)) } }
+fn Recording.free(mut r: Recording) needs { Ear, native.media.Sys } {
+    r.shut()
+    r.tape.free()
+}
+
+/// `process`: what the device has heard goes into the file. Says something when it is time to, or when it is over.
+fn Recording.listen(mut r: Recording) -> Option<Told> needs { Ear, native.media.Sys } fails { NoTape } {
+    if r.ear == 0 { return .None }
+    let .Some(samples) = Ear.read(r.ear) else { return .Some(r.hold(.Lost)?) }
+    r.idle = if samples.is_empty() { r.idle + 1 } else { 0 }
+    if r.idle >= DEAF { return .Some(r.hold(.Lost)?) }
+    let left = MOST - std.num.min(r.tape.heard(), MOST)
+    let is_full = samples.len() >= left
+    if is_full { samples.truncate(left) }
+    r.start.correct(mut samples)
+    for x in samples { r.level = std.num.max(r.level, loud(x)) }
+    r.tape.add(samples)?
+    if is_full { return .Some(r.hold(.Full)?) }
+    if r.tape.heard() - r.told <= TELL { return .None }
+    r.told = r.tape.heard()
+    .Some(.Level { samples: r.told, level: std.mem.replace(mut r.level, 0) })
+}
+fn Recording.hold(mut r: Recording, why: Why) -> Told needs { Ear, native.media.Sys } fails { NoTape } {
+    r.shut()
+    .Held { take: r.tape.held()?, why }
+}
+/// False without a microphone. The original leaves it open and throws away what it hears; here it is off, and begins anew.
+fn Recording.go_on(mut r: Recording) -> bool needs { Ear } {
+    if r.ear != 0 { return true }
+    r.ear = Ear.open()
+    r.start = Start {}
+    r.idle = 0
+    r.ear != 0
+}
+
+pub linear struct Recorder {
+    calls: std.sync.Channel<(u64, Call)>
+    /// A channel closes with its last sink.
+    sink: std.sync.Sink<(u64, Call)>
+    told: std.sync.Channel<(u64, Told)>
+    back: std.sync.Sink<(u64, Told)>
+    /// Empty if the system gave none: then nothing is recorded.
+    thread: Vec<std.sys.Thread<()>>
+    bell: u64
+}
+linear struct Bench { calls: std.sync.Receiver<(u64, Call)>, back: std.sync.Sink<(u64, Told)>, bell: u64 }
+
+/// `bell` is `Wire.number`: it wakes the loop, which calls `take` then.
+pub fn Recorder.start(bell: u64) -> Recorder needs { std.sys.Threads, Ear, native.media.Sys, mtp.MainThread } {
+    let calls = std.sync.Channel.unbounded<(u64, Call)>()
+    let told = std.sync.Channel.unbounded<(u64, Told)>()
+    let back = told.sink()
+    let thread = Vec.new_linear<std.sys.Thread<()>>()
+    calls.with_receiver { r =>
+        match std.sys.Thread.spawn(Bench { calls: r.share(), back: back.share(), bell }, { move b => work(move b) }) {
+            .Ok(t) => thread.push_linear(move t),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                Bench.release(move arg)
+            },
+        }
+    }
+    let sink = calls.sink()
+    Recorder { calls: move calls, sink: move sink, told: move told, back: move back, thread: move thread, bell }
+}
+/// `id` is a new number for each recording. Everything that is said about it has that number.
+pub fn Recorder.hear(r: Recorder, id: u64, move c: Call) needs { mtp.MainThread } {
+    let is_start = c is .Start
+    if r.thread.len_linear() > 0 && r.sink.try_send((id, move c)).is_ok() { return }
+    if is_start && r.back.try_send((id, .Failed { is_over: true })).is_ok() { mtp.MainThread.notify(r.bell) }
+}
+pub fn Recorder.take(r: Recorder) -> Option<(u64, Told)> { (move r.told.try_recv()).ok() }
+/// The program ends, and what is not sent is gone.
+pub fn Recorder.stop(move r: Recorder) {
+    let Recorder { calls, sink, told, back, thread, .. } = move r
+    calls.close()
+    std.sync.Sink.release(move sink)
+    Vec.drain_with(move thread, { move t => std.sys.Thread.join(move t) })
+    std.sync.Channel.close_drain(move calls) { move _x => {} }
+    std.sync.Sink.release(move back)
+    std.sync.Channel.close_drain(move told) { move _x => {} }
+}
+
+fn Bench.release(move b: Bench) {
+    let Bench { calls, back, .. } = move b
+    std.sync.Receiver.release(move calls)
+    std.sync.Sink.release(move back)
+}
+fn Bench.tell(b: Bench, id: u64, move x: Told) needs { mtp.MainThread } { if b.back.try_send((id, move x)).is_ok() { mtp.MainThread.notify(b.bell) } }
+
+fn work(move b: Bench) needs { Ear, native.media.Sys, mtp.MainThread } {
+    let now: Option<Recording> = .None
+    loop {
+        let is_on = match now { .Some(r) => r.is_on(), .None => false }
+        let next: Option<(u64, Call)> = .None
+        if is_on {
+            match move b.calls.recv_timeout(POLL) {
+                .Ok(x) => next = .Some(move x),
+                .Err(.Timeout) => {},
+                .Err(_) => break,
+            }
+        } else {
+            let .Ok(x) = try b.calls.recv() else { break }
+            next = .Some(move x)
+        }
+        let .Some(r) = std.mem.take(mut now) else {
+            // Only a start means anything now.
+            if next is .Some((id, call)) { if call is .Start { match Recording.open(id) { .Some(r) => now = .Some(r), .None => b.tell(id, .Failed { is_over: true }) } } }
+            continue
+        }
+        let r = r
+        let told = if next is .Some((id, call)) { r.heed(id, call) } else { r.next() }
+        if told.1 is .Some(x) { b.tell(r.id, x) }
+        if told.0 { now = .Some(r) } else { r.free() }
+        if next is .Some((id, call)) { if call is .Start { match Recording.open(id) { .Some(r) => now = .Some(r), .None => b.tell(id, .Failed { is_over: true }) } } }
+    }
+    if now is .Some(r) {
+        let r = r
+        r.free()
+    }
+    Bench.release(move b)
+}
+/// Does what the person wants. False: this recording is over.
+fn Recording.heed(mut r: Recording, id: u64, call: Call) -> (bool, Option<Told>) needs { Ear, native.media.Sys } {
+    if call is .Start { return (false, .None) }
+    if id != r.id { return (true, .None) }
+    match call {
+        .Start | .Drop => (false, .None),
+        .Pause => if !r.is_on() { (true, .None) } else { match try r.pause() { .Ok(x) => (true, .Some(move x)), .Err(_) => (false, .Some(.Failed { is_over: true })) } },
+        .GoOn => if r.go_on() { (true, .None) } else { (true, .Some(.Failed { is_over: false })) },
+        .Finish => match try r.finish() { .Ok(x) => (false, .Some(.Done(move x))), .Err(_) => (false, .Some(.Failed { is_over: true })) },
+    }
+}
+/// The same without a word from the person.
+fn Recording.next(mut r: Recording) -> (bool, Option<Told>) needs { Ear, native.media.Sys } { match try r.listen() { .Ok(x) => (true, move x), .Err(_) => (false, .Some(.Failed { is_over: true })) } }
+/// With the last of what the device has heard. It may be full or gone just now.
+fn Recording.pause(mut r: Recording) -> Told needs { Ear, native.media.Sys } fails { NoTape } {
+    if r.listen()? is .Some(x) { if x is .Held { .. } { return x } }
+    r.hold(.Asked)?
+}
+fn Recording.finish(mut r: Recording) -> Option<Take> needs { Ear, native.media.Sys } fails { NoTape } {
+    let _ = r.listen()?
+    r.shut()
+    r.tape.end()?
+}

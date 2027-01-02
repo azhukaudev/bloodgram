@@ -1,0 +1,150 @@
+/// A proxy of type "Web" with real sessions. The page is a stand-in, but its streams end at a real server.
+namespace app
+
+const PAGE: proxies.Proxy = proxies.Proxy { kind: .Web, host: "proxy.example.com", port: 443, user: "way/in", password: SECRET }
+
+/// A program, its server, and what the page of the proxy does.
+linear struct Webbed { l: Life, h: mtp.Host, r: mtp.Relay, opened: Vec<str> = [] }
+
+fn Webbed.start(folder: str, first: proxies.Settings) -> Webbed needs { Machine, ui.desktop.Host }
+    fails { std.os.Errno, std.sys.IoError, disk.Refused, native.crypto.CryptoFailed } {
+    let (d, start) = disk.open(folder, 0)?
+    let v = move start.values
+    v.set(proxies.PROXIES, 0, first, 0)
+    disk.Disk.close(move d, mut v)
+    let h = mtp.Host.start(mtp.Rules { is_town: true })?
+    errdefer { let _ = mtp.Host.stop(move h) }
+    h.town { mut t => t.secret = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff] }
+    let r = mtp.Relay.new(h.port)
+    errdefer mtp.Relay.release(move r)
+    r.w.proxy = PAGE.data()
+    let l = Life.start(folder, h)?
+    Webbed { l: move l, h: move h, r: move r }
+}
+fn Webbed.end(move x: Webbed) needs { Machine, ui.desktop.Host, std.test.Asserts } {
+    let Webbed { l, h, r, .. } = move x
+    Life.quit(move l)
+    std.test.assert_eq("the page", std.text.join(r.faults, ", "), "")
+    mtp.Relay.release(move r)
+    std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+}
+/// One turn. Without `works` the Mac has no page to give.
+fn Webbed.step(mut x: Webbed, works: bool = true) needs { Machine, ui.desktop.Host } {
+    let _ = x.l.step()
+    for e in x.l.s.out.effects { if e is .Browse { url } { x.opened.push(url.clone()) } }
+    for op in std.mem.take(mut x.l.w.bridge.wants) {
+        if op is .Open { page, .. } {
+            if !works {
+                x.l.w.bridge.page.not_opened(page)
+                continue
+            }
+            x.l.w.bridge.open.push((page, page + 700))
+        }
+        x.r.do_page(op)
+    }
+    x.r.read_all()
+    for (page, text, from) in x.r.take_said() { x.l.w.page_said(page + 700, .Said { text: text.clone(), from: from.clone() }) }
+}
+fn Webbed.until(mut x: Webbed, what: str, works: bool, is_done: (State, Ways) -> bool) needs { Machine, ui.desktop.Host, std.test.Asserts } {
+    let end = mtp.now() + 20000
+    while !is_done(x.l.s, ways(x.h)) {
+        if mtp.now() > end { return std.test.fail_msg("still no $what") }
+        x.step(works)
+    }
+}
+fn State.page_is(s: State, state: mtp.WebProxyState) -> bool { match s.proxies.web { .Some(w) => w.1 == state && w.0 == PAGE, .None => state == .Idle } }
+
+test "one page carries all accounts, and keys that have to die" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let x = Webbed.start(folder, proxies.Settings { use: .Nothing })?
+        x.l.sign_in("6620001")
+        let _ = x.l.s.add_account()
+        on(mut x.l.s, .Account { index: 1 })
+        x.l.sign_in("6620002")
+        assert x.r.pages == 0
+        let (before, after) = x.l.go_through(x.h, .Some(PAGE))
+        x.until("way of both", true, { s, w => s.page_is(.Connected) && w.relayed >= before.relayed + 2 && s.accounts[0].is_online && s.accounts[1].is_online })
+        // The server is told of the proxy.
+        x.l.s.ask_something()
+        x.until("word of the proxy", true, { _s, w => w.begun > before.begun })
+        assert begun(x.h, after.begun).view_of().all({ b => b == "proxy.example.com:443" })
+        x.l.s.out.effects.push(.SignOut { account: 1 })
+        let end = mtp.now() + 20000
+        let dead: u64 = 0
+        while dead == 0 && mtp.now() < end {
+            x.step()
+            x.h.town { mut t => dead = t.dead.len() }
+        }
+        assert dead == 1 && x.r.pages == 1 && ways(x.h).direct == after.direct
+        // Who is gone has no streams. The other account has some.
+        while !x.l.w.reapers.is_empty() && mtp.now() < end { x.step() }
+        for s in x.l.w.bridge.page.streams.values { assert s.name.account == x.l.w.lines[0].guest || s.name.account == x.l.w.lines[1].guest }
+        assert x.l.w.bridge.page.streams.len() > 0
+        let (before, _) = x.l.go_through(x.h, .None)
+        x.until("straight way", true, { s, w => s.page_is(.Idle) && w.direct > before.direct && s.accounts[0].is_online })
+        assert x.l.w.bridge.page.streams.len() == 0
+        Webbed.end(move x)
+    }
+}
+
+test "the first connection waits for the page, and nobody goes past it" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let x = Webbed.start(folder, proxies.Settings { use: .Own, chosen: .Some(PAGE), list: [PAGE] })?
+        x.until("connection", true, { s, _w => s.accounts[0].is_online && s.page_is(.Connected) })
+        let page = x.l.w.bridge.open[0].0
+        // WebKit lost it.
+        x.l.w.page_said(page + 700, .Failed("gone"))
+        x.r.hang_up()
+        x.until("another page", true, { s, _w => s.page_is(.Connecting) })
+        x.until("connection again", true, { s, _w => s.accounts[0].is_online && s.page_is(.Connected) })
+        assert x.r.pages == 2 && ways(x.h).direct == 0 && !x.l.s.proxies.is_asking() && x.opened.is_empty()
+        Webbed.end(move x)
+    }
+}
+
+test "without a page the person is asked, and the browser carries the connections" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let x = Webbed.start(folder, proxies.Settings { use: .Own, chosen: .Some(PAGE), list: [PAGE] })?
+        x.until("question", false, { s, _w => s.proxies.asks_browser && s.page_is(.NeedsBrowser) })
+        assert x.opened.is_empty()
+        on(mut x.l.s, .Proxies(At {}, .Browse))
+        assert !x.l.s.proxies.is_asking()
+        let end = mtp.now() + 20000
+        while x.opened.is_empty() && mtp.now() < end { x.step(false) }
+        assert x.opened.len() == 1 && x.opened[0].starts_with("http://127.0.0.1:")
+        x.r.browse(x.opened[0])
+        x.until("connection", false, { s, _w => s.accounts[0].is_online && s.page_is(.Connected) })
+        assert ways(x.h).direct == 0
+        // The person closes the tab.
+        x.r.close_tab()
+        x.r.hang_up()
+        x.until("question again", false, { s, _w => s.proxies.asks_browser && s.page_is(.NeedsBrowser) })
+        // Another proxy, and there is nothing to ask any more.
+        let _ = x.l.go_through(x.h, .None)
+        x.until("end of the question", false, { s, _w => !s.proxies.is_asking() && s.page_is(.Idle) })
+        Webbed.end(move x)
+    }
+}
+
+test "the program wakes up in time for the page" {
+    provide { std.sys.SystemEnv, Machine } {
+        let w = net.Wire.new(5, ground(one_server("127.0.0.1", 1, mtp.SERVER_PEM)?, lng.Locale {}, 2, "Mac", "macOS"))?
+        assert w.deadline(1000) == 0
+        w.bridge.page.use_proxy(PAGE.data())
+        // Something to do at once.
+        assert w.deadline(1000) == 1000
+        w.bridge.page.ops.clear()
+        let at = w.deadline(1000)
+        assert at > 1000 && at <= 1000 + 3_000_000_000
+        net.Wire.close(move w)
+    }
+}

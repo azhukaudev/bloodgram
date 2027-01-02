@@ -1,0 +1,132 @@
+/// The people one writes to most (`Data::TopPeers`), and what the disk keeps of somebody to show them before the server has said a
+/// word.
+namespace data
+
+@derive(std.Json) pub struct Remembered { pub peer: u64, name: str, hash: i64, kind: u64 }
+const KINDS: [PeerKind; 6] = [.Person, .Bot, .Group, .Supergroup, .Channel, .Monoforum]
+
+/// `Serialize::writePeer`
+pub fn Store.told(d: Store, id: PeerId) -> Remembered {
+    let kind = d.about(id).kind
+    Remembered { peer: id.raw, name: d.name(id).to_owned(), hash: d.hash_of(id) ?? 0, kind: KINDS.find_index({ k => k == kind }) ?? 0 }
+}
+/// `Serialize::readPeer`: what we have heard since counts more.
+pub fn Store.meet(mut d: Store, x: Remembered) -> PeerId {
+    let id = PeerId { raw: x.peer }
+    if d.peers.find(id).is_none() { d.put_person(Peer { id, name: x.name.clone(), access_hash: x.hash, about: About { kind: KINDS[std.num.min(x.kind, 5)], color: color_of(id.bare(), .None) } }) }
+    id
+}
+
+@derive(Copy) struct Rated { peer: PeerId, rating: f64 }
+pub struct Top {
+    all: Vec<Rated> = []
+    /// The person does not want such a list.
+    pub is_off: bool = false
+    is_read: bool = false
+    was_asked: bool = false
+    /// The request for the list, or 0.
+    ticket: u64 = 0
+    /// `_lastReceivedDate`
+    date: i32 = 0
+    /// Own messages that `settle_top` has still to count.
+    sent: Vec<(PeerId, i32)> = []
+}
+/// `rating` in millionths: `SerializeRating`.
+@derive(std.Json) struct KeptRated { who: Remembered, rating: u64 }
+@derive(std.Json) struct KeptTop { is_off: bool, all: Vec<KeptRated> }
+const TOP: disk.Kept<KeptTop> = disk.Kept { name: "top", of: .Account, first: KeptTop { is_off: false, all: [] } }
+/// `kLimit`
+const TOP_MOST: u64 = 64
+const MILLION: f64 = 1_000_000.0
+
+pub fn Store.top_people(d: Store) -> Vec<PeerId> { [x.peer for x in d.top.all if !d.about(x.peer).is_deleted] }
+
+/// `readSearchSuggestions`. The original does it late, so the first request usually says that nothing is known.
+pub fn Store.read_top(mut d: Store, out: app.Out) {
+    if d.top.is_read { return }
+    d.top.is_read = true
+    if d.top.date != 0 { return }
+    let was = out.kept(TOP)
+    d.top.is_off = was.is_off
+    for x in was.all { d.top.all.push(Rated { peer: d.meet(x.who), rating: x.rating.to_f64() / MILLION }) }
+}
+fn Store.keep_top(d: Store, mut out: app.Out) {
+    let all: Vec<KeptRated> = []
+    for x in d.top.all { if all.len() < TOP_MOST { all.push(KeptRated { who: d.told(x.peer), rating: (std.num.clamp(x.rating, 0.0, MILLION) * MILLION).round().to_u64() }) } }
+    out.keep(TOP, KeptTop { is_off: d.top.is_off, all })
+}
+
+/// `TopPeers::increment`
+fn Store.count_top(mut d: Store, peer: PeerId, date: i32) -> bool {
+    if d.top.is_off || date <= d.top.date || peer.raw >> 48 != 0 || d.about(peer).kind != .Person { return false }
+    let i = d.top.all.find_index({ x => x.peer == peer }) ?? d.top.all.len()
+    if i == d.top.all.len() { d.top.all.push(Rated { peer, rating: 0.0 }) }
+    let x = d.top.all[i]
+    x.rating += std.f64.exp((date.to_i64() - d.top.date.to_i64()).to_f64() / d.config.decay.to_f64())
+    while i > 0 && x.rating >= d.top.all[i - 1].rating {
+        d.top.all[i] = d.top.all[i - 1]
+        i -= 1
+    }
+    d.top.all[i] = x
+    true
+}
+/// `TopPeers::remove`. The server hears it even when we do not know the person here.
+pub fn Store.remove_top(mut d: Store, peer: PeerId, mut out: app.Out) {
+    d.read_top(out)
+    let n = d.top.all.len()
+    d.top.all.retain({ x => x.peer != peer })
+    if d.top.all.len() != n { d.keep_top(mut out) }
+    let _ = out.ask(tl.rpc.contacts.ResetTopPeerRating { category: .TopPeerCategoryCorrespondents, peer: d.input(peer) }) { f => .Data(.Told(f)) }
+}
+/// `TopPeers::toggleDisabled`. Whoever turns it off loses the list.
+pub fn Store.toggle_top(mut d: Store, is_on: bool, mut out: app.Out) {
+    d.read_top(out)
+    d.top.is_off = !is_on
+    if !is_on { d.top.all = [] }
+    d.keep_top(mut out)
+    let _ = out.ask(tl.rpc.contacts.ToggleTopPeers { enabled: is_on }) { f => .Data(.Toggled(f)) }
+}
+/// Behind everything else that happens now.
+fn Store.settle_top(mut d: Store, mut out: app.Out) {
+    if !d.top.sent.is_empty() {
+        d.read_top(out)
+        let has_changed = false
+        for (peer, date) in move std.mem.take(mut d.top.sent) { if d.count_top(peer, date) { has_changed = true } }
+        if has_changed { d.keep_top(mut out) }
+    }
+    // `chatsListLoadedEvents`
+    if d.top.was_asked || !d.list.is_whole || !d.list.has_pins { return }
+    d.top.was_asked = true
+    d.ask_top(mut out)
+}
+/// `HashUpdate`
+fn hashed(hash: u64, x: u64) -> u64 {
+    let h = hash ^ hash >> 21
+    h ^= h << 35
+    h ^= h >> 4
+    h.wrapping_add(x)
+}
+/// `TopPeers::request`
+fn Store.ask_top(mut d: Store, mut out: app.Out) {
+    if d.top.ticket != 0 { return }
+    let hash: u64 = 0
+    for i in 0..std.num.min(d.top.all.len(), TOP_MOST) { hash = hashed(hash, d.top.all[i].peer.bare().cast_unsigned()) }
+    d.top.ticket = out.ask(tl.rpc.contacts.GetTopPeers { flags: tl.rpc.contacts.GetTopPeers.CORRESPONDENTS, offset: 0, limit: TOP_MOST.to_i32(), hash: hash.cast_signed() }) { f => .Data(.Top(f)) }
+}
+fn Store.got_top(mut d: Store, x: tl.contacts.TopPeers, mut out: app.Out) {
+    // The time of the answer.
+    d.top.date = out.date
+    match x {
+        .TopPeersNotModified => return,
+        .TopPeersDisabled => {
+            d.top.is_off = true
+            d.top.all = []
+        },
+        .TopPeers(x) => {
+            d.top.is_off = false
+            d.add_people(x.users, x.chats)
+            for c in x.categories { if c.category is .TopPeerCategoryCorrespondents { d.top.all = [Rated { peer: PeerId.of(p.peer), rating: p.rating } for p in c.peers] } }
+        },
+    }
+    d.keep_top(mut out)
+}

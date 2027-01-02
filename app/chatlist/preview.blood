@@ -1,0 +1,338 @@
+/// A message in one line, as `HistoryItem::toPreview` says it.
+namespace chatlist
+
+@derive(Copy) pub struct Options {
+    pub hide_sender: bool = false
+    pub hide_caption: bool = false
+    /// Of an album only this message.
+    pub ignore_group: bool = false
+    /// Leaves out what stands in the text before this byte, for a search that has found something behind it.
+    pub from: u64 = 0
+}
+
+/// `text` has a mark `.Link` over the parts that stand out: the sender and "Photo".
+@derive(Eq, Show, std.Default) pub struct Preview {
+    pub text: parts.text.Rich = parts.text.Rich {}
+    /// Symbols of the system to show in front of the text.
+    pub signs: Vec<str> = []
+}
+
+/// More than a line can show.
+const LONGEST: u64 = 300
+
+/// `now` is the server's time. Only a note of the service needs it.
+pub fn preview(d: data.Store, pack: lng.Pack, peer: data.PeerId, m: data.Message, o: Options = Options {}, now: i32 = 0) -> Preview {
+    let out = Preview {}
+    if m.is_service() {
+        out.text = line_of(message.service(d, pack, peer, m, now))
+        if !out.text.text.is_empty() { out.text.mark(0, out.text.text.len(), .Link) }
+        if is_gift(m) { out.signs.push("gift.fill") }
+        return out
+    }
+    out.text = body(d, pack, peer, m, o, mut out.signs)
+    if !m.is_out() {
+        if peer == data.NOTIFICATIONS { hide_code(mut out.text, 5) }
+        if peer == data.VERIFY_CODES { hide_code(mut out.text, 4) }
+    }
+    if m.fwd() is .Some(f) { if !from_sender(d, peer, f) || is_twice(f) { let _ = try out.signs.insert(0, "arrowshape.turn.up.right.fill") } }
+    if o.hide_sender { return out }
+    let from = sender(d, pack, peer, m)
+    if from.is_empty() { return out }
+    let head = loud(lng.DialogsTextFromWrapped { r#from: from }.now(pack))
+    out.text = joined(lng.DialogsTextWithFrom { from_part: "\u{1}", message: "\u{2}" }.now(pack), head, out.text)
+    out
+}
+
+/// `MediaGiftBox`
+fn is_gift(m: data.Message) -> bool {
+    let .Some(x) = m.more.get() else { return false }
+    match x.action {
+        .Some(a) => match a {
+            .MessageActionGiftPremium(_) | .MessageActionGiftCode(_) | .MessageActionGiftStars(_) | .MessageActionGiftTon(_) | .MessageActionPrizeStars(_) | .MessageActionStarGift(_) | .MessageActionStarGiftUnique(_)
+                | .MessageActionStarGiftPurchaseOffer(_) | .MessageActionStarGiftOnchainOffer(_) | .MessageActionSuggestBirthday(_) => true,
+            .MessageActionSetChatTheme(t) => t.theme is .ChatThemeUniqueGift(_),
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+/// What was begun and not sent.
+fn begun(pack: lng.Pack, x: tl.d.DraftMessage) -> Preview {
+    let none: Vec<tl.MessageEntity> = []
+    let text = line_of(match x.entities { .Some(e) => parts.text.received(x.message.shown(), e), .None => parts.text.received(x.message.shown(), none) })
+    let head = loud(lng.DialogsTextFromWrapped { r#from: words(pack, lng.from_draft) }.now(pack))
+    let out = Preview { text: joined(lng.DialogsTextWithFrom { from_part: "\u{1}", message: "\u{2}" }.now(pack), head, text) }
+    if x.reply_to.is_some() { out.signs.push("arrowshape.turn.up.left.fill") }
+    out
+}
+
+/// `showForwardsFromSender`
+fn from_sender(d: data.Store, peer: data.PeerId, f: tl.MessageFwdHeader) -> bool { peer == d.me || peer.is_replies() || peer == data.VERIFY_CODES || f.is_imported() }
+/// `forwardOfForward`
+fn is_twice(f: tl.MessageFwdHeader) -> bool { f.saved_from_id.is_some() || f.saved_from_name.is_some() }
+
+fn sender(d: data.Store, pack: lng.Pack, peer: data.PeerId, m: data.Message) -> str {
+    let a = d.about(peer)
+    // `isPostHidingAuthor`
+    if a.kind == .Channel && !a.has_signature_profiles { return "" }
+    let is_group = peer.is_channel() || peer.raw >> 48 == 1
+    let f = m.fwd()
+    if is_group {
+        // `discussionPostOriginalSender`
+        if f is .Some(f) { if a.kind == .Supergroup { if f.saved_from_peer is .Some(p) { if data.PeerId.of(p).is_channel() { return d.sender(pack, data.PeerId.of(p)) } } } }
+        if f is .Some(f) { if from_sender(d, peer, f) { return origin(d, pack, f, m) } }
+        return d.sender(pack, m.from)
+    }
+    if peer == d.me || peer == data.VERIFY_CODES { if f is .Some(f) { return origin(d, pack, f, m) } }
+    ""
+}
+/// Who wrote it first, or who has forwarded it to the one who forwarded it.
+fn origin(d: data.Store, pack: lng.Pack, f: tl.MessageFwdHeader, m: data.Message) -> str {
+    if f.saved_from_id is .Some(p) { return d.sender(pack, data.PeerId.of(p)) }
+    if f.saved_from_name is .Some(n) { return n.shown() }
+    if f.from_id is .Some(p) { return d.sender(pack, data.PeerId.of(p)) }
+    if f.from_name is .Some(n) { return n.shown() }
+    d.sender(pack, m.from)
+}
+
+fn body(d: data.Store, pack: lng.Pack, peer: data.PeerId, m: data.Message, o: Options, mut signs: Vec<str>) -> parts.text.Rich {
+    let reason = line_of(parts.text.plain(d.unavailable(m)))
+    if !reason.text.is_empty() {
+        reason.mark(0, reason.text.len(), .Italic)
+        return reason
+    }
+    let caption = if o.hide_caption { parts.text.plain("") } else if o.from == 0 { line_of(m.text) } else { joined("…\u{1}\u{2}", line_of(m.text.slice(o.from, m.text.text.len())), parts.text.plain("")) }
+    let .Some(media) = m.media() else { return caption }
+    if !o.ignore_group && m.group() != 0 { if album(d, pack, peer, m) is .Some(x) { return x } }
+    let what: str = match media {
+        .MessageMediaPhoto(x) => {
+            if x.ttl_seconds.is_some() { return loud(words(pack, lng.in_dlg_photo_ttl)) }
+            words(pack, lng.in_dlg_photo)
+        },
+        .MessageMediaDocument(x) => {
+            let f = File.of(x)
+            if f.is_sticker { return loud(if f.emoji.is_empty() { words(pack, lng.in_dlg_sticker) } else { lng.InDlgStickerEmoji { emoji: f.emoji }.now(pack) }) }
+            if f.sign(m) is .Some(s) { signs.push(s.clone()) }
+            let text = f.name(pack, x.ttl_seconds.is_some())
+            if x.ttl_seconds.is_some() { return loud(text) }
+            text
+        },
+        .MessageMediaContact(_) => {
+            signs.push("person.crop.circle")
+            words(pack, lng.in_dlg_contact)
+        },
+        .MessageMediaGeo(_) => return place(pack, lng.maps_point, "", mut signs),
+        .MessageMediaVenue(x) => return place(pack, lng.maps_point, x.title.shown(), mut signs),
+        .MessageMediaGeoLive(_) => return place(pack, lng.live_location, "", mut signs),
+        .MessageMediaWebPage(x) => return if caption.text.is_empty() { match x.webpage { .WebPage(w) => loud(w.url.shown()), _ => caption } } else { caption },
+        .MessageMediaGame(x) => return line_of(parts.text.plain("🎮 ${x.game.title.shown()}")),
+        .MessageMediaInvoice(x) => {
+            signs.push("creditcard")
+            return line_of(parts.text.plain(x.title.shown()))
+        },
+        .MessageMediaPaidMedia(x) => {
+            signs.push("star.fill")
+            let n = Counts {}
+            for e in x.extended_media { match e {
+                .MessageExtendedMediaPreview(p) => if p.video_duration.is_some() { n.videos += 1 } else { n.photos += 1 },
+                .MessageExtendedMedia(y) => if y.media is .MessageMediaPhoto(_) { n.photos += 1 } else { n.videos += 1 },
+            } }
+            n.text(pack)
+        },
+        .MessageMediaPoll(x) => {
+            signs.push("chart.bar.fill")
+            x.poll.question.text.shown()
+        },
+        .MessageMediaToDo(x) => {
+            signs.push("checklist")
+            x.todo.title.text.shown()
+        },
+        .MessageMediaDice(x) => return parts.text.plain(x.emoticon.shown()),
+        .MessageMediaStory(x) => {
+            signs.push("circle.dashed")
+            let (is_gone, text) = match x.story.get() {
+                .Some(s) => match s { .StoryItemDeleted(_) => (true, ""), .StoryItem(s) => (false, match s.caption { .Some(c) => c.shown(), .None => "" }), _ => (false, "") },
+                .None => (false, ""),
+            }
+            return with_caption(pack, words(pack, if is_gone { lng.in_dlg_story_expired } else { lng.in_dlg_story }), line_of(parts.text.plain(text)))
+        },
+        .MessageMediaGiveaway(x) => {
+            signs.push("gift.fill")
+            return parts.text.plain(lng.PrizesTitle { count: lng.Count.of(x.quantity.to_i64()) }.now(pack))
+        },
+        .MessageMediaGiveawayResults(x) => {
+            signs.push("gift.fill")
+            return loud(words(pack, if x.winners_count == 1 { lng.prizes_results_title_one } else { lng.prizes_results_title }))
+        },
+        .MessageMediaWidget(_) => words(pack, lng.in_dlg_widget),
+        // `UnsupportedMessageText` sends people to a newer version of the original. These are the words of the message itself.
+        .MessageMediaUnsupported => words(pack, lng.unsupported_message_title),
+        .MessageMediaVideoStream(_) => {
+            signs.push("dot.radiowaves.left.and.right")
+            words(pack, lng.video_stream_live)
+        },
+        .MessageMediaEmpty => return caption,
+    }
+    with_caption(pack, what, caption)
+}
+
+fn place(pack: lng.Pack, what: lng.Key, title: str, mut signs: Vec<str>) -> parts.text.Rich {
+    signs.push("mappin.and.ellipse")
+    with_caption(pack, words(pack, what), line_of(parts.text.plain(title)))
+}
+
+/// `WithCaptionNotificationText`: "Photo, by the sea".
+fn with_caption(pack: lng.Pack, what: str, caption: parts.text.Rich) -> parts.text.Rich {
+    let one = line_of(parts.text.plain(what)).text
+    if caption.text.is_empty() { return loud(one) }
+    joined(lng.DialogsTextMedia { media_part: "\u{1}", caption: "\u{2}" }.now(pack), loud(lng.DialogsTextMediaWrapped { media: one }.now(pack)), caption)
+}
+
+/// Puts two texts into a phrase, where it has the signs 1 and 2.
+fn joined(phrase: str, a: parts.text.Rich, b: parts.text.Rich) -> parts.text.Rich {
+    let out = parts.text.plain(phrase)
+    let (i, k) = (phrase.find("\u{1}") ?? return b.clone(), phrase.find("\u{2}") ?? return a.clone())
+    // The later one first, or the other place would move.
+    if i < k {
+        out.splice(k, k + 1, b)
+        out.splice(i, i + 1, a)
+    } else {
+        out.splice(i, i + 1, a)
+        out.splice(k, k + 1, b)
+    }
+    out
+}
+
+fn words(pack: lng.Pack, k: lng.Key) -> str { k.now(pack).to_owned() }
+fn loud(text: str) -> parts.text.Rich {
+    let t = parts.text.plain(text)
+    t.mark(0, t.text.len(), .Link)
+    t
+}
+
+/// `DialogsPreviewText`: one line without links.
+fn line_of(t: parts.text.Rich) -> parts.text.Rich {
+    let from: u64 = 0
+    while from < t.text.len() && t.text.byte(from) <= ' ' { from += 1 }
+    let to = if t.text.len() - from > LONGEST { t.text.floor_char_boundary(from + LONGEST) } else { t.text.len() }
+    let out = t.slice(from, to)
+    out.marks.retain({ m => m.kind is .Spoiler || m.kind is .Strike || m.kind is .Underline || m.kind is .Italic || m.kind is .Emoji { .. } })
+    // Marks count bytes, and these are as long as a space.
+    out.text = out.text.replace("\n", " ").replace("\t", " ")
+    out
+}
+
+/// `SpoilerLoginCode`: `(?<![\w\-#])(\d[\d\-]{min-2,6}\d)(?!\w\-)`
+fn hide_code(mut t: parts.text.Rich, min: u64) {
+    let s = t.text.clone()
+    let i: u64 = 0
+    while i < s.len() {
+        if is_digit(s, i) && (i == 0 || !(is_word(s, i - 1) || s.byte(i - 1) == '-' || s.byte(i - 1) == '#')) {
+            let end = i
+            while end < s.len() && end < i + 8 && (is_digit(s, end) || s.byte(end) == '-') { end += 1 }
+            while end >= i + min {
+                if is_digit(s, end - 1) && !(is_word(s, end) && end + 1 < s.len() && s.byte(end + 1) == '-') {
+                    for m in t.marks { if m.from < i && m.to > i { return } }
+                    return t.mark(i, end, .Spoiler)
+                }
+                end -= 1
+            }
+        }
+        i += 1
+    }
+}
+fn is_digit(s: str, i: u64) -> bool { i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' }
+fn is_word(s: str, i: u64) -> bool { i < s.len() && (std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '_') }
+
+/// What a document is: `DocumentData::setattributes`.
+@derive(std.Default) struct File {
+    is_sticker: bool = false
+    emoji: str = ""
+    is_round: bool = false
+    is_animation: bool = false
+    is_video: bool = false
+    is_voice: bool = false
+    is_audio: bool = false
+    title: str = ""
+    performer: str = ""
+    file: str = ""
+}
+fn File.of(x: tl.d.MessageMediaDocument) -> File {
+    let f = File { is_voice: x.is_voice(), is_round: x.is_round(), is_video: x.is_video() }
+    let .Some(d) = x.document.get() else { return f }
+    let .Document(d) = d else { return f }
+    f.is_audio = d.mime_type.text.starts_with("audio/")
+    for a in d.attributes { match a {
+        .DocumentAttributeSticker(s) => {
+            f.is_sticker = true
+            f.emoji = s.alt.shown()
+        },
+        .DocumentAttributeAnimated => f.is_animation = true,
+        .DocumentAttributeVideo(v) => {
+            f.is_video = true
+            f.is_round = f.is_round || v.is_round_message()
+        },
+        .DocumentAttributeAudio(s) => if s.is_voice() { f.is_voice = true } else {
+            f.is_audio = true
+            f.title = match s.title { .Some(t) => t.shown(), .None => "" }
+            f.performer = match s.performer { .Some(t) => t.shown(), .None => "" }
+        },
+        .DocumentAttributeFilename(n) => f.file = n.file_name.shown(),
+        _ => {},
+    } }
+    f
+}
+/// `MediaFile::toPreview`
+fn File.name(f: File, pack: lng.Pack, is_once: bool) -> str {
+    if f.is_round { return words(pack, if is_once { lng.in_dlg_video_message_ttl } else { lng.in_dlg_video_message }) }
+    if f.is_animation { return "GIF" }
+    if f.is_video { return words(pack, if is_once { lng.in_dlg_video_ttl } else { lng.in_dlg_video }) }
+    if f.is_voice { return words(pack, if is_once { lng.in_dlg_voice_message_ttl } else { lng.in_dlg_audio }) }
+    // `FormatSongNameFor`
+    if !f.title.is_empty() { return if f.performer.is_empty() { f.title.clone() } else { "${f.performer} – ${f.title}" } }
+    if !f.file.is_empty() { return f.file.clone() }
+    words(pack, if f.is_audio { lng.in_dlg_audio_file } else { lng.in_dlg_file })
+}
+fn File.sign(f: File, m: data.Message) -> Option<str> {
+    if f.is_round || f.is_animation || f.is_video { return .None }
+    // `isUnreadMedia`: a dot in place of the microphone.
+    if f.is_voice { return if m.is_unplayed() { .Some("circle.fill") } else { .None } }
+    .Some(if f.is_audio { "music.note" } else { "doc.fill" })
+}
+
+@derive(std.Default) struct Counts { photos: i64 = 0, videos: i64 = 0, audios: i64 = 0, files: i64 = 0 }
+/// `ComputeAlbumCountsString`
+fn Counts.text(n: Counts, pack: lng.Pack) -> str {
+    if n.photos > 0 && n.videos > 0 { return lng.InDlgMediaCount { count: lng.Count.of(n.photos + n.videos) }.now(pack) }
+    if n.photos > 1 { return lng.InDlgPhotoCount { count: lng.Count.of(n.photos) }.now(pack) }
+    if n.videos > 1 { return lng.InDlgVideoCount { count: lng.Count.of(n.videos) }.now(pack) }
+    if n.photos + n.videos == 0 && n.audios > 1 { return lng.InDlgAudioCount { count: lng.Count.of(n.audios) }.now(pack) }
+    if n.photos + n.videos + n.audios == 0 && n.files > 1 { return lng.InDlgFileCount { count: lng.Count.of(n.files) }.now(pack) }
+    words(pack, if n.photos > 0 { lng.in_dlg_photo } else if n.videos > 0 { lng.in_dlg_video } else if n.audios > 0 { lng.in_dlg_audio } else if n.files > 0 { lng.in_dlg_file } else { lng.in_dlg_album })
+}
+
+/// `toGroupPreview`: the only caption of an album, or how much is in it. None when the rest of it is not here.
+fn album(d: data.Store, pack: lng.Pack, peer: data.PeerId, m: data.Message) -> Option<parts.text.Rich> {
+    let all = d.album(peer, m.id)
+    if all.len() < 2 { return .None }
+    let n = Counts {}
+    let captions: u64 = 0
+    let text = parts.text.plain("")
+    for id in all {
+        let .Some(x) = d.message(peer, id) else { continue }
+        if !x.text.text.is_empty() {
+            captions += 1
+            if captions == 1 { text = line_of(x.text) }
+        }
+        if x.media() is .Some(media) { match media {
+            .MessageMediaPhoto(_) => n.photos += 1,
+            .MessageMediaDocument(y) => {
+                let f = File.of(y)
+                if f.is_video && !f.is_animation { n.videos += 1 } else if f.is_audio && !f.is_voice { n.audios += 1 } else { n.files += 1 }
+            },
+            _ => {},
+        } }
+    }
+    .Some(if captions == 1 { move text } else { loud(n.text(pack)) })
+}

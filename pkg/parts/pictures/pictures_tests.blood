@@ -1,0 +1,271 @@
+/// The page of all parts is drawn in a window that is never shown. `PICTURE=/tmp/parts.png blood test pkg/parts -k page`
+/// keeps it, and a light one beside it.
+namespace parts.pictures
+
+const HERE: str = "pkg/parts/pictures/fixtures"
+
+fn flat(w: u32, h: u32, r: u8, g: u8, b: u8) -> native.image.Picture {
+    let rgba = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4)
+    for _ in 0..w.to_u64() * h.to_u64() { rgba.push_bytes([r, g, b, 255u8]) }
+    native.image.Picture { width: w, height: h, opaque: true, rgba: move rgba }
+}
+
+test "the tiny picture becomes the file the original makes of it" {
+    provide { std.sys.SystemFs, native.image.Sys } {
+        let bytes = std.sys.Fs.read("$HERE/tiny.bin")?
+        let .Some(file) = tiny_file(bytes) else { assert false; return }
+        assert file == std.sys.Fs.read("$HERE/tiny.jpg")?
+        let .Some(p) = tiny(bytes) else { assert false; return }
+        assert p.width == 160 && p.height == 120 && p.opaque
+        assert tiny_file(bytes[0..2]) is .None && tiny_file([2u8, 30, 40, 0]) is .None
+    }
+}
+
+test "a damaged tiny picture gives a picture or nothing" (seed: u64) {
+    provide { std.sys.SystemFs, native.image.Sys } {
+        let random = std.rand.seeded(seed)
+        let whole = std.sys.Fs.read("$HERE/tiny.bin")?
+        for _ in 0..20 {
+            let bytes = whole[0..3 + random.below(whole.len() - 2)].to_vec()
+            for _ in 0..1 + random.below(4) { bytes[1 + random.below(bytes.len() - 1)] = random.below(256).to_u8() }
+            if tiny(bytes) is .Some(p) { assert p.rgba.len() == p.width.to_u64() * p.height.to_u64() * 4 }
+        }
+    }
+}
+
+test "softening leaves an even picture even" {
+    let p = soft(flat(3, 2, 200, 10, 90), 4, 3)
+    assert p.width == 12 && p.height == 8
+    for i in 0..96u64 { assert p.rgba[i * 4..i * 4 + 4] == [200u8, 10, 90, 255] }
+}
+
+test "letters of a name" {
+    for x in [("Anna Maria Berg", "AB"), ("anna", "A"), ("Jean-Luc", "JL"), ("Jean-Luc Picard", "JP"), ("  éa  ", "É"), ("🐱 Tom 🐭", "T"), ("🐱", ""), ("", ""), ("- (7) -", "7"), ("Анна Берг", "АБ"), ("e\u{301}tienne", "E\u{301}")] {
+        assert initials(x.0) == x.1
+    }
+}
+
+test "values of a waveform come back" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let count = 1 + random.below(120)
+    let values = Vec.new<u8>()
+    let bytes = Vec.filled((count * 5 + 7) / 8, 0u8)
+    for i in 0..count {
+        let x = random.below(32).to_u8()
+        values.push(x)
+        for bit in 0..5u64 {
+            let at = i * 5 + bit
+            if x >> bit.to_u8() & 1 == 1 { bytes[at / 8] = bytes[at / 8] | 1u8 << (at % 8).to_u8() }
+        }
+    }
+    let got = waveform_values(bytes)
+    // The last byte may have room for one more.
+    assert got.len() - count <= 1 && got[0..count] == values[0..count]
+    let some = 1 + random.below(250)
+    let b = bars(values, some)
+    assert b.len() == some
+    for x in b { assert x >= 0.0 && x <= 1.0 }
+}
+
+test "sizes of pictures" {
+    let box = ui.Size { w: 100.0, h: 100.0 }
+    assert cover(400, 200, box) == ui.Size { w: 200.0, h: 100.0 }
+    assert fit(400, 200, box, 2.0) == ui.Size { w: 100.0, h: 50.0 }
+    assert fit(40, 20, box, 2.0) == ui.Size { w: 20.0, h: 10.0 }
+    assert side_for(400, 200, box, 2.0) == 400 && side_for(0, 0, box, 2.0) == 200
+}
+
+/// A window with a real renderer that nobody sees. `Window.headless` takes no pictures.
+fn in_window(body: |mut ui.Window| -> ()) needs { ui.WindowHost } {
+    let r = ui.app.Runner.open_headless<Win, Msg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    r.set_idle_wait_ms(0)
+    let none: u64 = 0
+    let _ = r.next(mut none, { _s, mut sh => { sh.window(.Page, "Page", 100.0, 100.0) } }, { _w, _s, mut _v => {} }, { mut _s, move _m, mut _c => {} })
+    let called = false
+    let _ = r.with_window(.Page) { mut w =>
+        called = true
+        body(mut w)
+    }
+    assert called
+}
+
+test "a better picture replaces a worse one, which stays below until the new one has faded in" {
+    provide { ui.WindowHost } { in_window { mut w =>
+        let s = Shelf.new<u64>(1000000)
+        assert s.get(7) is .None
+        assert s.put(mut w, 7, flat(4, 4, 1, 1, 1), .Tiny, 0)
+        assert s.put(mut w, 7, flat(8, 8, 1, 1, 1), .Whole, 1000)
+        assert !s.put(mut w, 7, flat(4, 4, 1, 1, 1), .Part, 2000)
+        assert s.get(7) is .Some(a) && a.count == 2 && a.fades && a.stage == .Whole && a.width == 8
+        assert s.bytes_used() == 64 + 256
+        s.sweep(mut w, [7u64], 3000)
+        assert s.bytes_used() == 64 + 256
+        s.sweep(mut w, [7u64], 1000 + FADE_NS)
+        assert s.get(7) is .Some(b) && b.count == 1 && !b.fades && b.first == 1
+        assert s.bytes_used() == 256
+        for k in 0..6u32 { assert s.put(mut w, 7, flat(2, 2 + k, 1, 1, 1), .Whole, 9000) }
+        assert s.get(7) is .Some(c) && c.count == LAYERS && c.height == 7
+        s.remove(mut w, 7)
+        assert s.bytes_used() == 0 && s.len() == 0 && s.get(7) is .None
+    } }
+}
+
+test "the shelf keeps what is on the screen and drops the oldest first" (seed: u64) {
+    provide { ui.WindowHost } { in_window { mut w =>
+        let random = std.rand.seeded(seed)
+        let s = Shelf.new<u64>(40000)
+        for turn in 1..80u64 {
+            for _ in 0..random.below(4) {
+                assert s.put(mut w, random.below(60), flat(1 + random.below(40).to_u32(), 1 + random.below(40).to_u32(), 9, 9, 9), .Whole, turn * 100000000)
+            }
+            let from = random.below(50)
+            let seen: Vec<u64> = [k for k in from..from + random.below(10)]
+            let there: Vec<u64> = [k for k in seen if s.get(k) is .Some(_)]
+            let before: Vec<(u64, u64)> = [(k, s.kept.values_view()[s.kept.index_of(k) ?? 0].seen) for k in s.kept.keys()]
+            s.sweep(mut w, seen, turn * 100000000)
+            for gone in before { if s.get(gone.0) is .None { for b in before { if s.get(b.0) is .Some(_) && !seen.contains(b.0) { assert gone.1 <= b.1 } } } }
+            for k in there { assert s.get(k) is .Some(_) }
+            let sum: u64 = 0
+            let pictures: u64 = 0
+            for k in s.kept.values_view() {
+                for l in 0..k.shown.count { sum += k.bytes[l] }
+                pictures += k.shown.count
+            }
+            assert sum == s.bytes && pictures == s.pictures
+            assert s.bytes <= 40000 || s.len() <= there.len()
+        }
+    } }
+}
+
+test "more pictures than a window takes" {
+    provide { ui.WindowHost } { in_window { mut w =>
+        let s = Shelf.new<u64>(1 << 30)
+        for k in 0..1300u64 {
+            assert s.put(mut w, k, flat(2, 2, 1, 1, 1), .Whole, k * FADE_NS)
+            s.sweep(mut w, [0u64, k], k * FADE_NS)
+        }
+        assert s.len() == MOST && s.get(0) is .Some(_) && s.get(1299) is .Some(_) && s.get(1) is .None
+    } }
+}
+
+@derive(Copy, Eq) enum Win { Page }
+@derive(Copy, Eq) enum Msg { None }
+
+struct Page { shelf: Shelf<u64>, dark: bool = true, busy: f32 = 0.3 }
+
+fn page(s: Page, mut v: ui.View<Msg>) {
+    let ink = if s.dark { ui.Color.srgb(94, 168, 255, 1.0) } else { ui.Color.srgb(30, 120, 220, 1.0) }
+    let grey = ui.Color.srgb(128, 128, 128, 0.6)
+    let root = v.style(ui.Style { bg: .Some(if s.dark { ui.Color.srgb(24, 27, 32, 1.0) } else { ui.Color.srgb(255, 255, 255, 1.0) }), pad: ui.Insets.all(20.0) })
+    v.col("page", ui.Box { h: .Fill, gap: 20.0, style: root }) { mut v =>
+        v.row("photos", ui.Box { gap: 16.0 }) { mut v =>
+            photo(mut v, "wide", ui.Size { w: 240.0, h: 180.0 }, ui.CornerRadii.new(16.0, 16.0, 4.0, 16.0), s.shelf.get(1))
+            photo(mut v, "cut", ui.Size { w: 120.0, h: 180.0 }, ui.CornerRadii.new(16.0, 16.0, 16.0, 16.0), s.shelf.get(1), .Play)
+            photo(mut v, "tiny", ui.Size { w: 240.0, h: 180.0 }, ui.CornerRadii.new(16.0, 16.0, 16.0, 16.0), s.shelf.get(2), .Busy { done: s.busy })
+            photo(mut v, "none", ui.Size { w: 120.0, h: 180.0 }, ui.CornerRadii.new(16.0, 16.0, 16.0, 16.0), .None, .Load)
+        }
+        v.row("people", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            for i in 0..7u64 { avatar(mut v, "a$i", 48.0, ["Anna Berg", "Tom", "Jean-Luc", "Анна Б", "7 of 9", "🐱", "Q X"][i], i, .None) }
+            avatar(mut v, "p", 48.0, "Photo", 0, s.shelf.get(1))
+            avatar(mut v, "s1", 56.0, "One", 1, s.shelf.get(1), Stories { count: 1, unread: 1 })
+            avatar(mut v, "s5", 56.0, "Five", 2, .None, Stories { count: 5, unread: 2 })
+            avatar(mut v, "s50", 56.0, "Many", 3, .None, Stories { count: 90, unread: 90 })
+        }
+        let values: Vec<u8> = [((i * 7 % 13) * (i % 31 + 5) / 12 % 32).to_u8() for i in 0..100u64]
+        waveform(mut v, "voice", ui.Size { w: 300.0, h: 32.0 }, values, 0.4, ink, grey)
+        waveform(mut v, "silent", ui.Size { w: 300.0, h: 32.0 }, [], 0.0, ink, grey)
+    }
+}
+
+fn turn(mut r: ui.app.Runner<Win, Msg>, mut s: Page) needs { ui.WindowHost } {
+    r.invalidate(.Page)
+    r.wake_now()
+    let _ = r.next(mut s, { _s, mut sh => { sh.window(.Page, "Page", 860.0, 420.0) } }, { _w, s, mut v => page(s, mut v) }, { mut _s, move _m, mut _c => {} })
+}
+
+/// Red, green and blue at a point of the page. The picture is 2 pixels to a point.
+fn pixel(px: [u8], x: u64, y: u64) -> (u8, u8, u8) {
+    let i = (y * 2 * 1720 + x * 2) * 4
+    (px[i + 2], px[i + 1], px[i])
+}
+
+test "the page of all parts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ui.WindowHost, native.image.Sys } {
+        let r = ui.app.Runner.open_headless<Win, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        let s = Page { shelf: Shelf.new<u64>(1 << 26) }
+        for _ in 0..3u64 { turn(mut r, mut s) }
+        let .Some(tiny) = tiny(std.sys.Fs.read("$HERE/tiny.bin")?) else { assert false; return }
+        // Left third red, middle green, right third blue.
+        let stripes = flat(90, 60, 0, 200, 0)
+        for y in 0..60u64 { for x in 0..90u64 {
+            let i = (y * 90 + x) * 4
+            if x < 30 { stripes.rgba[i] = 200; stripes.rgba[i + 1] = 0 }
+            if x >= 60 { stripes.rgba[i + 2] = 200; stripes.rgba[i + 1] = 0 }
+        } }
+        let _ = r.with_window(.Page) { mut w =>
+            assert s.shelf.put(mut w, 1, stripes, .Whole, 0)
+            assert s.shelf.put(mut w, 2, tiny, .Tiny, 0)
+            s.shelf.sweep(mut w, [1u64, 2], FADE_NS)
+        }
+        let px = Vec.filled(1720 * 840 * 4, 0u8)
+        for dark in [true, false] {
+            s.dark = dark
+            for _ in 0..4u64 { turn(mut r, mut s) }
+            let _ = r.with_window(.Page) { mut w =>
+                let _ = w.read_pixels(mut px)
+                if std.sys.Env.var("PICTURE") is .Some(path) { let _ = w.screenshot(if dark { path } else { path.replace(".png", "-light.png") }) }
+            }
+            // 240x180 shows 270x180 of the picture, so 15 points are gone on each side.
+            assert pixel(px, 24, 100) == (200u8, 0u8, 0u8) && pixel(px, 90, 100) == (200u8, 0u8, 0u8)
+            assert pixel(px, 100, 100) == (0u8, 200u8, 0u8) && pixel(px, 250, 100) == (0u8, 0u8, 200u8)
+            // A round corner shows the page.
+            assert pixel(px, 20, 20) == if dark { (24u8, 27u8, 32u8) } else { (255u8, 255u8, 255u8) }
+            // The narrow box shows the middle: 15 points of red, then green.
+            assert pixel(px, 286, 100) == (200u8, 0u8, 0u8) && pixel(px, 300, 40) == (0u8, 200u8, 0u8)
+        }
+    }
+}
+
+test "a better picture comes without a flicker" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<Win, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        let s = Page { shelf: Shelf.new<u64>(1 << 26) }
+        for _ in 0..3u64 { turn(mut r, mut s) }
+        let _ = r.with_window(.Page) { mut w =>
+            assert s.shelf.put(mut w, 1, flat(4, 3, 100, 100, 100), .Tiny, 0)
+            s.shelf.sweep(mut w, [1u64], FADE_NS)
+        }
+        for _ in 0..3u64 { turn(mut r, mut s) }
+        let _ = r.with_window(.Page) { mut w => assert s.shelf.put(mut w, 1, flat(40, 30, 200, 200, 200), .Whole, 0) }
+        let px = Vec.filled(1720 * 840 * 4, 0u8)
+        let last: u8 = 100
+        let between: u64 = 0
+        let end = std.perf.now_ns() + 5000000000
+        while std.perf.now_ns() < end {
+            turn(mut r, mut s)
+            let _ = r.with_window(.Page) { mut w => { let _ = w.read_pixels(mut px) } }
+            let now = pixel(px, 100, 100).0
+            assert now >= last && now <= 200
+            if now > 100 && now < 200 { between += 1 }
+            last = now
+            if now == 200 { break }
+        }
+        assert last == 200 && between > 0
+        // The lower one goes and nothing changes.
+        let _ = r.with_window(.Page) { mut w => s.shelf.sweep(mut w, [1u64], FADE_NS) }
+        assert s.shelf.len() == 1 && s.shelf.bytes_used() == 40 * 30 * 4
+        for _ in 0..3u64 {
+            turn(mut r, mut s)
+            let _ = r.with_window(.Page) { mut w => { let _ = w.read_pixels(mut px) } }
+            assert pixel(px, 100, 100).0 == 200
+        }
+    }
+}

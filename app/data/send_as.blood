@@ -1,0 +1,98 @@
+/// In whose name we write in a group or a channel (`main/session/send_as_peers.cpp`): as ourselves, as the chat itself when we are
+/// a hidden admin, or as a channel of ours. The server keeps the choice for each chat.
+/// Still to come: the same for calls, and for reactions with stars, whose list is asked for and not kept.
+namespace data
+
+/// `SendAsPeer`
+@derive(Copy, Eq, Show) pub struct SendAs { pub peer: PeerId, pub needs_premium: bool = false }
+
+struct SendAsList {
+    /// Empty as long as there is no choice.
+    all: Vec<SendAs> = []
+    /// `_chosen`: none is `Store.first_send_as`.
+    chosen: Option<PeerId> = .None
+    /// When it was asked for, and what the chat was like then.
+    at: Option<u64> = .None
+    looks: Looks = Looks {}
+}
+/// With another one of these there is another list.
+@derive(Copy, Eq) struct Looks { is_hidden: bool = false, is_public: bool = false, has_signatures: bool = false, has_profiles: bool = false }
+
+/// `kRequestEach`
+const SEND_AS_AGAIN: u64 = 30_000 * MS
+
+/// `amAnonymous`
+fn Store.am_anonymous(d: Store, peer: PeerId) -> bool {
+    let a = d.about(peer)
+    match a.kind { .Channel => !a.has_signature_profiles, .Supergroup | .Monoforum => a.rights.is_anonymous, _ => false }
+}
+fn Store.looks(d: Store, peer: PeerId) -> Looks {
+    let a = d.about(peer)
+    Looks { is_hidden: d.am_anonymous(peer), is_public: a.is_public, has_signatures: a.has_signatures, has_profiles: a.has_signature_profiles }
+}
+fn Store.send_as_at(mut d: Store, peer: PeerId) -> u64 { d.send_as.find(peer) ?? d.send_as.put(peer, SendAsList {}) }
+
+/// A chat is opened: `refresh`.
+pub fn Store.want_send_as(mut d: Store, peer: PeerId, mut out: app.Out) {
+    if !peer.is_channel() { return }
+    let i = d.send_as_at(peer)
+    if d.send_as.items[i].at is .Some(at) { if out.now < at + SEND_AS_AGAIN { return } }
+    d.ask_send_as(i, peer, mut out)
+}
+fn Store.ask_send_as(mut d: Store, i: u64, peer: PeerId, mut out: app.Out) {
+    d.send_as.items[i].at = .Some(out.now)
+    d.send_as.items[i].looks = d.looks(peer)
+    // The original always asks for both.
+    for is_paid in [false, true] {
+        let _ = out.ask(tl.rpc.channels.GetSendAs { flags: if is_paid { tl.rpc.channels.GetSendAs.FOR_PAID_REACTIONS } else { 0 }, peer: d.input(peer) }) { f => .Data(.SendAs(f, peer, is_paid)) }
+    }
+}
+/// What we know of the chat is something else now. Its list is asked for at the end of this turn.
+fn Store.note_looks(mut d: Store, peer: PeerId) {
+    if d.send_as.get(peer) is .Some(x) { if x.at is .Some(_) && x.looks != d.looks(peer) && !d.send_as_stale.contains(peer) { d.send_as_stale.push(peer) } }
+}
+fn Store.check_send_as(mut d: Store, mut out: app.Out) {
+    for peer in std.mem.take(mut d.send_as_stale) { d.ask_send_as(d.send_as_at(peer), peer, mut out) }
+}
+fn Store.got_send_as(mut d: Store, f: net.For<tl.channels.SendAsPeers>, peer: PeerId, is_paid: bool, a: net.Answer) {
+    let .Some(x) = (try a.read(f)).ok() else { return }
+    d.add_people(x.users, x.chats)
+    if is_paid { return }
+    let all = [SendAs { peer: PeerId.of(s.peer), needs_premium: s.is_premium_required() } for s in x.peers if PeerId.of(s.peer) == d.me || d.knows(PeerId.of(s.peer))]
+    let i = d.send_as_at(peer)
+    d.send_as.items[i].all = if all.len() > 1 { move all } else { [] }
+}
+
+/// Who we are there without a choice.
+fn Store.first_send_as(d: Store, peer: PeerId) -> PeerId { if d.am_anonymous(peer) { peer } else { d.me } }
+/// `setChosen`
+fn Store.set_send_as(mut d: Store, peer: PeerId, who: Option<PeerId>) {
+    let i = d.send_as_at(peer)
+    d.send_as.items[i].chosen = if who == .Some(d.first_send_as(peer)) { .None } else { who }
+}
+/// `resolveChosen`. Without a choice the original always says that it is us.
+pub fn Store.sends_as(d: Store, peer: PeerId) -> PeerId {
+    let .Some(x) = d.send_as.get(peer) else { return d.me }
+    let who = x.chosen ?? d.first_send_as(peer)
+    if x.all.is_empty() { d.me } else if x.all.any({ s => s.peer == who }) { who } else { x.all[0].peer }
+}
+/// Those one can choose from: `shouldChoose`. Empty if there is nothing to choose.
+pub fn Store.send_as_in(d: Store, room: Room) -> Vec<SendAs> {
+    let .Some(x) = d.send_as.get(room.peer) else { return [] }
+    let a = d.about(room.peer)
+    if d.closed_in(room) is .Some(_) || (a.kind == .Channel && !a.has_signatures && !a.has_signature_profiles) { [] } else { x.all.clone() }
+}
+/// What a request that sends from this chat says of it. None: there is no choice, and the server knows.
+pub fn Store.names(d: Store, room: Room) -> Option<PeerId> { if d.send_as_in(room).is_empty() { .None } else { .Some(d.sends_as(room.peer)) } }
+/// `saveChosen`
+pub fn Store.choose_send_as(mut d: Store, peer: PeerId, who: PeerId, mut out: app.Out) {
+    let _ = out.ask(tl.rpc.messages.SaveDefaultSendAs { peer: d.input(peer), send_as: d.input(who) }) { f => .Data(.Told(f)) }
+    d.set_send_as(peer, .Some(who))
+}
+
+/// For a request.
+fn Store.input_send_as(d: Store, m: Manner) -> tl.Opt<tl.InputPeer> { match m.send_as { .Some(p) => tl.Opt.of(d.input(p)), .None => .None } }
+/// `NewMessageFromId`: who stands above a message of ours before the server has it.
+fn Store.writes_as(d: Store, peer: PeerId, m: Manner) -> PeerId {
+    if d.about(peer).kind == .Channel && d.am_anonymous(peer) { peer } else { m.send_as ?? d.first_send_as(peer) }
+}

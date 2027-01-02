@@ -1,0 +1,135 @@
+/// Muting a chat or a topic, and what is told to the server about it.
+/// Still to come: communities, whose settings go by names of their own.
+namespace data
+
+/// `MuteValue`
+@derive(Copy, Eq, Show) pub enum Mute {
+    /// Seconds.
+    For(i64)
+    Forever
+    Off
+}
+/// The two times that were used last, the shorter one first.
+pub const MUTED_FOR: disk.Kept<Vec<i64>> = disk.Kept { name: "mute.times", of: .Account, first: [] }
+
+/// `kNotifySettingSaveTimeout`
+const SAVE_AFTER: u64 = 1000
+
+/// `MuteValue::until`
+fn Mute.until(m: Mute, now: i32) -> i32 {
+    match m { .Off => 0, .Forever => std.i32.MAX, .For(s) => std.num.min(now.to_i64() + s, std.i32.MAX.to_i64()).to_i32() }
+}
+
+/// `Filler::addToggleMuteSubmenu`: our own chat makes no sound, and a group with topics is muted topic by topic.
+pub fn Store.can_mute(d: Store, peer: PeerId) -> bool { peer != d.me && !d.has_parts(peer) }
+
+/// `NotifySettings::update`. The other settings of the chat stay as they are.
+pub fn Store.mute(mut d: Store, peer: PeerId, m: Mute, mut out: app.Out) { d.mute_in(Room.whole(peer), m, mut out) }
+pub fn Store.mute_in(mut d: Store, room: Room, m: Mute, mut out: app.Out) {
+    let until = m.until(out.date)
+    let s = d.own_in(room)
+    if s.mute_until == .Some(until) { return }
+    s.mute_until = .Some(until)
+    d.set_own(room, move s)
+    d.watch_mutes(mut out)
+    d.save_notify(room, mut out)
+}
+/// What was set for this chat or this topic alone.
+fn Store.own_in(d: Store, room: Room) -> tl.PeerNotifySettings {
+    match room.part {
+        .Whole => match d.chats.get(room.peer) { .Some(c) => c.entry.own(), .None => tl.PeerNotifySettings {} },
+        .Topic(root) => match d.topic(room.peer, root) { .Some(t) => match t.notify.get() { .Some(x) => x.to_owned(), .None => tl.PeerNotifySettings {} }, .None => tl.PeerNotifySettings {} },
+        .With(_) => tl.PeerNotifySettings {},
+    }
+}
+fn Store.set_own(mut d: Store, room: Room, move s: tl.PeerNotifySettings) {
+    match room.part {
+        .Whole => {
+            let i = d.ensure(room.peer)
+            d.chats.items[i].entry.notify = tl.Opt.of(move s)
+        },
+        .Topic(root) => if d.topic_at(room.peer, root.to_i32()) is .Some((i, k)) { d.forums.items[i].topics[k].notify = tl.Opt.of(move s) },
+        .With(_) => {},
+    }
+}
+
+/// `NotifySettings::sound`: false when messages of the room come without a sound. A topic without a tone of its own has that of its group.
+pub fn Store.has_sound_in(d: Store, room: Room) -> bool { !(d.tone(room).get() is .Some(x) && x is .NotificationSoundNone) }
+fn Store.tone(d: Store, room: Room) -> tl.Opt<tl.NotificationSound> {
+    let peer = room.peer
+    if room.part is .Topic(root) { if d.topic(peer, root) is .Some(t) { if tone_of(t.notify) is .Some(x) { return tl.Opt.of(x.to_owned()) } } }
+    if d.chats.get(peer) is .Some(c) { if tone_of(c.entry.notify) is .Some(x) { return tl.Opt.of(x.to_owned()) } }
+    if tone_of(d.default_of(d.notify_kind(peer)).settings) is .Some(x) { return tl.Opt.of(x.to_owned()) }
+    .None
+}
+fn tone_of(s: tl.Opt<tl.PeerNotifySettings>) -> Option<view tl.NotificationSound> from { s } { match s.get() { .Some(x) => x.other_sound.get(), .None => .None } }
+
+/// `toggleSound` of `FillMuteMenu`: the tone of a chat is there again when its sound comes back.
+pub fn Store.set_sound(mut d: Store, room: Room, is_on: bool, mut out: app.Out) {
+    if d.has_sound_in(room) == is_on { return }
+    let kept = if is_on { tl.Opt<tl.NotificationSound>.None } else { d.tone(room) }
+    let s = d.own_in(room)
+    let back = d.swap_tone(room, move kept)
+    s.other_sound = if !is_on { tl.Opt.of(tl.NotificationSound.NotificationSoundNone) } else if back.is_some() { move back } else { tl.Opt.of(tl.NotificationSound.NotificationSoundDefault) }
+    d.set_own(room, move s)
+    d.save_notify(room, mut out)
+}
+/// Keeps the tone that was there before the silence, and gives the one that was kept.
+fn Store.swap_tone(mut d: Store, room: Room, move x: tl.Opt<tl.NotificationSound>) -> tl.Opt<tl.NotificationSound> {
+    match room.part {
+        .Whole => {
+            let i = d.ensure(room.peer)
+            std.mem.replace(mut d.chats.items[i].entry.tone, move x)
+        },
+        .Topic(root) => if d.topic_at(room.peer, root.to_i32()) is .Some((i, k)) { std.mem.replace(mut d.forums.items[i].topics[k].tone, move x) } else { .None },
+        .With(_) => .None,
+    }
+}
+/// `silentPostsUnknown`: whether the bell of a channel can be shown.
+pub fn Store.knows_silence(d: Store, peer: PeerId) -> bool {
+    let .Some(c) = d.chat(peer) else { return false }
+    c.entry.has_notify && (c.entry.own().silent is .Some(_) || d.default_of(d.notify_kind(peer)).settings.is_some())
+}
+/// `SilentToggle`: whether the posts of a channel come without a sound.
+pub fn Store.set_silent(mut d: Store, peer: PeerId, is_on: bool, mut out: app.Out) {
+    let i = d.ensure(peer)
+    let s = d.chats.items[i].entry.own()
+    if s.silent == .Some(is_on) { return }
+    s.silent = .Some(is_on)
+    d.chats.items[i].entry.notify = tl.Opt.of(move s)
+    d.save_notify(Room.whole(peer), mut out)
+}
+fn Entry.own(e: Entry) -> tl.PeerNotifySettings { match e.notify.get() { .Some(x) => x.to_owned(), .None => tl.PeerNotifySettings {} } }
+
+/// `updateNotifySettingsDelayed`: a chat that waits already does not put it off.
+fn Store.save_notify(mut d: Store, room: Room, mut out: app.Out) {
+    if d.unsaved.contains(room) { return }
+    d.unsaved.push(room)
+    d.save_notify_soon(mut out)
+}
+fn Store.save_notify_soon(d: Store, mut out: app.Out) { out.later("notify", SAVE_AFTER, .Data(out.at, .Entry(.SaveNotify))) }
+/// `sendNotifySettingsUpdates`
+fn Store.send_notify(mut d: Store, mut out: app.Out) {
+    for room in std.mem.replace(mut d.unsaved, []) {
+        // It was deleted before we could say it.
+        if room.part is .Topic(root) { if d.topic(room.peer, root) is .None { continue } }
+        let to: tl.InputNotifyPeer = match room.part {
+            .Whole | .With(_) => .InputNotifyPeer(tl.d.InputNotifyPeer { peer: d.input(room.peer) }),
+            .Topic(root) => .InputNotifyForumTopic(tl.d.InputNotifyForumTopic { peer: d.input(room.peer), top_msg_id: root.to_i32() }),
+        }
+        let ticket = out.ask(tl.rpc.account.UpdateNotifySettings { peer: move to, settings: input_settings(d.own_in(room)) }) { f => .Data(.Entry(.Heard(f))) }
+        d.owe(ticket, out)
+    }
+    d.send_kinds(mut out)
+}
+/// `NotifyPeerSettingsValue::serialize`: all that is known, not only what has changed.
+fn input_settings(s: tl.PeerNotifySettings) -> tl.InputPeerNotifySettings {
+    tl.InputPeerNotifySettings { show_previews: s.show_previews, silent: s.silent, mute_until: s.mute_until, sound: s.other_sound.clone(), stories_muted: s.stories_muted }
+}
+
+/// `SessionSettings::addMutePeriod`
+pub fn add_time(all: Vec<i64>, seconds: i64) -> Vec<i64> {
+    if all.is_empty() { return [seconds] }
+    let last = all[all.len() - 1]
+    if last == seconds { all.clone() } else { [std.num.min(last, seconds), std.num.max(last, seconds)] }
+}

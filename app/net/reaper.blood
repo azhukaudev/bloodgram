@@ -1,0 +1,97 @@
+/// Keys that the server has to forget: `MTP::Instance::Mode::KeysDestroyer`. Each one has a session of its own, which sends
+/// `auth.logOut` and then `destroy_auth_key`. What is not done when the program ends goes on at the next start.
+namespace net
+
+linear struct Reaper { account: u64, s: mtp.Sessions, guest: u64, doomed: Vec<Doomed>, last: i32 }
+
+struct Doomed {
+    /// The session of this key.
+    at: i32
+    key: disk.DcKey
+    is_out: bool = false
+    /// The request that waits for an answer.
+    id: i32 = 0
+    /// When to ask again, in milliseconds of `mtp.now`, or 0, and how many seconds the last wait took.
+    again: i64 = 0
+    delay: i64 = 0
+}
+
+fn Reaper.new(account: u64, move s: mtp.Sessions, guest: u64) -> Reaper needs { Engine } {
+    s.change { mut _o, mut h => h.net.is_keys_destroyer = true }
+    Reaper { account, s: move s, guest, doomed: [], last: 0 }
+}
+fn Reaper.close(move r: Reaper) needs { Engine } {
+    let Reaper { s, .. } = move r
+    mtp.Sessions.close(move s)
+}
+
+fn Reaper.add(mut r: Reaper, keys: Vec<disk.DcKey>) needs { Engine } {
+    for k in keys {
+        let .Some(b) = bytes_of(k) else { continue }
+        let at: i32 = 0
+        r.s.change { mut _o, mut h => at = h.add_dying_key(k.dc, b) }
+        r.doomed.push(Doomed { at, key: k.clone() })
+        r.ask(r.doomed.len() - 1)
+    }
+}
+
+/// `scheduleKeyDestroy`, `performKeyDestroy`
+fn Reaper.ask(mut r: Reaper, i: u64) needs { Engine } {
+    r.last += 1
+    let id = r.last
+    r.doomed[i].id = id
+    r.s.change { mut _o, mut h => { let _ = h.net.callbacks.insert(id) } }
+    r.s.send(r.doomed[i].at, request(id, call_of(if r.doomed[i].is_out { tl.rpc.DestroyAuthKey.ID } else { tl.rpc.auth.LogOut.ID })), 0)
+}
+
+fn Reaper.next_timer(r: Reaper) -> i64 {
+    let t = r.s.next_timer()
+    for x in r.doomed { t = sooner(t, x.again) }
+    t
+}
+
+/// Returns the keys that are dead now.
+fn Reaper.hear(mut r: Reaper, mut b: Bridge) -> Vec<disk.DcKey> needs { Engine } {
+    if r.s.next_timer() != 0 && r.s.next_timer() <= mtp.now() { r.s.run_timers() }
+    for i in 0..r.doomed.len() { if r.doomed[i].again != 0 && r.doomed[i].again <= mtp.now() {
+        r.doomed[i].again = 0
+        r.ask(i)
+    } }
+    let dead = Vec.new<disk.DcKey>()
+    while r.s.next_event() is .Some(e) { match e {
+        .Received { responses, .. } => for x in responses {
+            let id = x.request_id
+            if id == 0 { continue }
+            r.s.change { mut _o, mut h => { let _ = h.net.callbacks.remove(id) } }
+            let .Some(i) = r.doomed.find_index({ d => d.id == id }) else { continue }
+            if r.doomed[i].is_out { r.finish(i, mut dead) } else { r.logged_out(i, x.body) }
+        },
+        // The server does not know it any more.
+        .KeyPossiblyDestroyed { dc } => if r.doomed.find_index({ d => d.at == dc }) is .Some(i) { r.finish(i, mut dead) },
+        .Stream { name, what } => b.ask(r.guest, name, what),
+        _ => {},
+    } }
+    dead
+}
+
+/// The answer to `auth.logOut`. Most errors say that nobody was signed in with this key.
+fn Reaper.logged_out(mut r: Reaper, i: u64, body: Vec<u8>) needs { Engine } {
+    if (try Answer.new(body.clone()).read(For<tl.auth.LoggedOut> { id: 0 })).err() is .Some(e) {
+        // `IsDefaultHandledError`
+        let wait: Option<i64> = if e.code < 0 || e.code >= 500 { .Some(std.num.clamp(r.doomed[i].delay * 2, 1, 64)) } else { mtp.flood_seconds(e.what) }
+        if wait is .Some(seconds) {
+            r.doomed[i].delay = seconds
+            r.doomed[i].again = mtp.now() + seconds * 1000 + 10
+            return
+        }
+    }
+    r.doomed[i].is_out = true
+    r.ask(i)
+}
+
+/// `completedKeyDestroy`. The number of the session is not used again.
+fn Reaper.finish(mut r: Reaper, i: u64, mut dead: Vec<disk.DcKey>) needs { Engine } {
+    let at = r.doomed[i].at
+    r.s.change { mut o, mut h => o.kill(at, mut h) }
+    if r.doomed.try_remove(i) is .Some(x) { dead.push(x.key.clone()) }
+}

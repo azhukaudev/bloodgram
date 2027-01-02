@@ -1,0 +1,130 @@
+/// What the server decides for all programs: limits, sites, switches (`main/main_app_config.cpp`). A value is asked for by its
+/// name, with what the original takes when the server does not say:
+///
+///     d.config.int("quote_length_max", 1024)
+///
+/// Nothing of it is on the disk, as in the original: until the first answer the defaults count.
+namespace data
+
+pub struct Config {
+    values: Map<str, tl.JSONValue> = Map.new<str, tl.JSONValue>()
+    hash: i32 = 0
+    ticket: u64 = 0
+    /// Something changed while a request was on its way.
+    is_old: bool = false
+    frozen_at: u64 = 0
+    /// `autologin_token` of `help.getConfig`: signs the person in to Telegram's own sites. Nobody else may see it.
+    pub login: str = ""
+    /// `revokePrivateInbox`, `revokePrivateTimeLimit`: a private chat can be deleted for the other person, too, however old it is.
+    revokes: bool = false
+    /// `reactionDefaultEmoji`, `reactionDefaultCustom`: the reaction that comes first.
+    pub favourite: tl.Reaction = emoji_of("👍")
+    /// `_saveFaveRequestId`. What the server says in between is older than what the person chose.
+    favourite_ticket: u64 = 0
+    /// `rating_e_decay`, in seconds: see `Top`.
+    decay: i32 = DECAY
+    /// `internalLinksDomain`: links to messages begin with it.
+    site: str = SITE
+    /// `chatSizeMax`: a group with more members is large.
+    most_in_group: i32 = 200
+    /// `editTimeLimit`, `revokeTimeLimit`, `revokePrivateTimeLimit`: how old a message may be, in seconds.
+    pub edit_limit: i32 = 172_800
+    revoke_limit: i32 = 172_800
+    revoke_private_limit: i32 = 172_800
+    /// `revokePrivateInbox`: also what the other person wrote.
+    revokes_private: bool = false
+    /// `channelsReadMediaPeriod`: for so many seconds a channel or a large group knows what nobody has listened to.
+    unheard_for: i32 = 604_800
+    /// `gifSearchUsername`: the bot that finds GIFs.
+    gif_bot: str = GIF_BOT
+}
+
+const GIF_BOT: str = "gif"
+const SITE: str = "https://t.me/"
+/// `ratingDecay`
+const DECAY: i32 = 2_419_200
+/// `kRefreshTimeout`, in milliseconds
+const CONFIG_EVERY: u64 = 3_600_000
+
+/// What `help.getConfig` says beside the servers.
+pub fn Config.fill(mut c: Config, x: tl.Config) {
+    c.login = match x.autologin_token { .Some(t) => t.shown(), .None => "" }
+    c.revokes = x.is_revoke_pm_inbox() && x.revoke_pm_time_limit == std.i32.MAX
+    c.decay = if x.rating_e_decay > 0 { x.rating_e_decay } else { DECAY }
+    // `ValidatedInternalLinksDomain`
+    let site = x.me_url_prefix.shown()
+    let start = std.text.ascii_lower_str(site)
+    c.site = if (start.starts_with("https://") || start.starts_with("http://")) && site.ends_with("/") { site } else { SITE }
+    c.most_in_group = x.chat_size_max
+    c.edit_limit = x.edit_time_limit
+    c.unheard_for = x.channels_read_media_period
+    c.revoke_limit = x.revoke_time_limit
+    c.revoke_private_limit = x.revoke_pm_time_limit
+    c.revokes_private = x.is_revoke_pm_inbox()
+    c.gif_bot = match x.gif_search_username() { .Some(name) if !name.text.is_empty() => name.shown(), _ => GIF_BOT }
+    if c.favourite_ticket == 0 { c.favourite = match x.reactions_default() { .Some(.ReactionEmpty) | .None => emoji_of("👍"), .Some(r) => r.to_owned() } }
+}
+
+/// `AppConfig::refresh`. `is_old`: the server said that there is something new.
+pub fn Store.ask_config(mut d: Store, mut out: app.Out, is_old: bool = false) {
+    if d.config.ticket != 0 {
+        if is_old { d.config.is_old = true }
+        return
+    }
+    d.config.is_old = false
+    d.config.ticket = out.ask(tl.rpc.help.GetAppConfig { hash: d.config.hash }) { f => .Data(.Config(f)) }
+}
+
+/// `mtpMainSessionValue`: another main data centre is asked, and what the old one says does not count.
+pub fn Store.ask_config_again(mut d: Store, mut out: app.Out) {
+    out.cancel(d.config.ticket)
+    d.config.ticket = 0
+    d.ask_config(mut out)
+}
+
+/// `Session::frozen`: we can read, and that is all.
+pub fn Store.is_frozen(d: Store) -> bool { d.config.int("freeze_since_date", 0) != 0 }
+/// When the account is deleted, and where a person can speak against it.
+pub fn Store.frozen_until(d: Store) -> i64 { d.config.int("freeze_until_date", 0) }
+pub fn Store.appeal(d: Store) -> str { match d.config.values.get_view("freeze_appeal_url") { .Some(.JsonString(x)) => x.value.shown(), _ => "" } }
+
+/// The server refused something because the account is frozen, and `freeze_since_date` does not say so yet.
+pub fn Store.heard_frozen(mut d: Store, mut out: app.Out) {
+    let was = d.config.frozen_at
+    if d.is_frozen() || (was != 0 && out.now <= was + CONFIG_EVERY * 1_000_000) { return }
+    d.config.frozen_at = out.now
+    d.ask_config(mut out)
+}
+
+fn Store.got_config(mut d: Store, x: Option<tl.help.AppConfig>, mut out: app.Out) {
+    d.config.ticket = 0
+    if x is .Some(.AppConfig(c)) {
+        d.config.hash = c.hash
+        if c.config is .JsonObject(all) {
+            let ignored = d.ignored()
+            d.config.values = Map.new<str, tl.JSONValue>()
+            for v in all.value { let _ = d.config.values.insert(v.key.shown(), v.value.clone()) }
+            d.ignore_others(ignored)
+        }
+    }
+    if d.config.is_old { d.ask_config(mut out) } else { out.later("config", CONFIG_EVERY, .Data(out.at, .Config)) }
+}
+
+/// A getter for another kind of value goes beside these, with the first section that needs one.
+pub fn Config.int(c: Config, name: str, default: i64) -> i64 {
+    match c.values.get_view(name) { .Some(.JsonNumber(x)) => whole(x.value) ?? default, _ => default }
+}
+pub fn Config.flag(c: Config, name: str, default: bool) -> bool {
+    match c.values.get_view(name) { .Some(.JsonBool(x)) => x.value, _ => default }
+}
+pub fn Config.text(c: Config, name: str) -> str { match c.values.get_view(name) { .Some(.JsonString(x)) => x.value.shown(), _ => "" } }
+/// One value of another kind among them, and the default counts.
+pub fn Config.texts(c: Config, name: str, default: [str]) -> Vec<str> {
+    let .Some(.JsonArray(all)) = c.values.get_view(name) else { return default.to_vec() }
+    let out: Vec<str> = []
+    for x in all.value { if x is .JsonString(s) { out.push(s.value.shown()) } else { return default.to_vec() } }
+    out
+}
+
+/// `base::SafeRound`. A number that no `i64` can be is none.
+fn whole(x: f64) -> Option<i64> { if x > -9.0e18 && x < 9.0e18 { .Some(std.f64.round(x).to_i64()) } else { .None } }

@@ -1,0 +1,190 @@
+namespace links
+
+const HASH: str = "AbC_d-123"
+const LINK: str = "https://t.me/+AbC_d-123"
+
+fn invitation(flags: u32, count: i32 = 0, people: Vec<tl.User> = [], about: str = "") -> tl.d.ChatInvite {
+    let x = tl.d.ChatInvite { flags, title: tl.Str.of("The club"), photo: .PhotoEmpty(tl.d.PhotoEmpty { id: 0 }), participants_count: count, color: 3 }
+    if !about.is_empty() { x.about = .Some(tl.Str.of(about)) }
+    if !people.is_empty() { x.participants = .Some(people.clone()) }
+    x
+}
+/// A click on the invitation, and this answer.
+fn invited(mut d: app.Drive, x: tl.ChatInvite, at: app.At = HOME) needs { parts.text.Shaper } {
+    say(mut d, click(LINK), at)
+    assert d.answer { q: tl.rpc.messages.CheckChatInvite =>
+        assert q.hash.shown() == HASH
+        x.clone()
+    }
+}
+/// What the card says, or nothing.
+fn card_of(d: app.Drive, at: app.At = HOME) -> str {
+    let .Some(i) = d.s.links.invited(at) else { return "" }
+    let x = d.s.links.invites[i].s
+    "${x.title}, ${x.status}, ${x.people.len()}${if x.is_request { ", asks" } else { "" }}${match x.price { .Some(n) => ", costs $n", .None => "" }}"
+}
+fn joined(id: i64) -> tl.messages.ChatInviteJoinResult {
+    let updates = tl.Updates.Updates(tl.d.Updates { updates: [], users: [], chats: [named(id, "club", tl.d.Channel.MEGAGROUP)], date: 1, seq: 0 })
+    .ChatInviteJoinResultOk(tl.d.messages.ChatInviteJoinResultOk { updates })
+}
+const GROUP: u32 = tl.d.ChatInvite.CHANNEL | tl.d.ChatInvite.MEGAGROUP
+const CHANNEL: u32 = tl.d.ChatInvite.CHANNEL | tl.d.ChatInvite.BROADCAST
+
+test "an invitation shows the chat, and only the button joins it" { provide { parts.text.Shaper.Fixed } {
+    let d = world()
+    invited(mut d, .ChatInvite(invitation(GROUP, 1234, [person(60, "bo"), person(61, "cy")])))
+    assert card_of(d) == "The club, 1,234 members, among them:, 2"
+    assert d.asked<tl.rpc.messages.ImportChatInvite>().is_none()
+    // Twice on the button joins once.
+    d.say(.Links(HOME, .Join))
+    d.say(.Links(HOME, .Join))
+    assert d.answer { q: tl.rpc.messages.ImportChatInvite =>
+        assert q.hash.shown() == HASH
+        joined(700)
+    }
+    assert d.asked<tl.rpc.messages.ImportChatInvite>().is_none()
+    assert here(d) == "The club 0" && card_of(d) == "" && d.s.links.joins.is_empty()
+} }
+
+test "what comes with a chat that one joins is there, also while the difference is on its way" { provide { parts.text.Shaper.Fixed } {
+    let d = world()
+    invited(mut d, .ChatInvite(invitation(GROUP)))
+    d.take(.Reset { account: 0 })
+    assert d.asked<tl.rpc.updates.GetDifference>().is_some()
+    d.say(.Links(HOME, .Join))
+    let first = tl.Message.Message(tl.d.Message { id: 5, from_id: .Some(app.fake.peer(1)), peer_id: data.PeerId.channel(700).tl(), date: 1_700_002_000, message: tl.Str.of("Welcome") })
+    assert d.answer { _q: tl.rpc.messages.ImportChatInvite => tl.messages.ChatInviteJoinResult.ChatInviteJoinResultOk(tl.d.messages.ChatInviteJoinResultOk { updates: .Updates(tl.d.Updates {
+        updates: [.UpdateNewChannelMessage(tl.d.UpdateNewChannelMessage { message: first.clone(), pts: 2, pts_count: 1 })], users: [], chats: [named(700, "club", tl.d.Channel.MEGAGROUP)], date: 1, seq: 0
+    }) }) }
+    assert d.s.accounts[0].data.message(data.PeerId.channel(700), 5).is_some()
+} }
+
+test "what an invitation says of its chat" { provide { parts.text.Shaper.Fixed } {
+    let cases: Vec<(tl.d.ChatInvite, str)> = [
+        (invitation(GROUP), "The club, group, 0"), (invitation(CHANNEL), "The club, channel, 0")
+        (invitation(GROUP, 1), "The club, 1 member, 0"), (invitation(CHANNEL, 12345), "The club, 12,345 subscribers, 0")
+        // Everybody is known.
+        (invitation(GROUP, 1, [person(60, "bo")]), "The club, 1 member, 1")
+        (invitation(GROUP, 9, [person(60 + i, "p$i") for i in 0i64..7]), "The club, 9 members, among them:, 4")
+        (invitation(CHANNEL | tl.d.ChatInvite.REQUEST_NEEDED, 5), "The club, 5 subscribers, 0, asks")
+        (invitation(GROUP, -5), "The club, group, 0")
+    ]
+    for (x, says) in cases {
+        let d = world()
+        invited(mut d, .ChatInvite(x.clone()))
+        assert card_of(d) == says
+    }
+} }
+
+test "an invitation that costs stars cannot be taken here" { provide { parts.text.Shaper.Fixed } {
+    let price = tl.StarsSubscriptionPricing { period: 2592000, amount: 250 }
+    let d = world()
+    let x = invitation(CHANNEL, 10)
+    x.subscription_pricing = .Some(price)
+    // Without a form there is nothing to pay (`CheckChatInvite`).
+    invited(mut d, .ChatInvite(x.clone()))
+    assert card_of(d) == "" && note(mut d) == lng.confirm_phone_link_invalid.now(d.s.pack)
+    x.subscription_form_id = .Some(7)
+    invited(mut d, .ChatInvite(x.clone()))
+    assert card_of(d) == "The club, 10 subscribers, 0, costs 250"
+    d.say(.Links(HOME, .Join))
+    assert d.asked<tl.rpc.messages.ImportChatInvite>().is_none() && d.s.links.joins.is_empty()
+    // It is paid already.
+    x.flags = x.flags | tl.d.ChatInvite.CAN_REFULFILL_SUBSCRIPTION
+    invited(mut d, .ChatInvite(x))
+    assert card_of(d) == "The club, 10 subscribers, 0"
+    d.say(.Links(HOME, .Join))
+    assert d.asked<tl.rpc.messages.ImportChatInvite>().is_some()
+} }
+
+test "a chat that we are in, or may look at, opens at once" { provide { parts.text.Shaper.Fixed } {
+    let d = world()
+    invited(mut d, .ChatInviteAlready(tl.d.ChatInviteAlready { chat: named(700, "club") }))
+    assert here(d) == "The club 0"
+    invited(mut d, .ChatInvitePeek(tl.d.ChatInvitePeek { chat: named(701, "open"), expires: 2_000_000_000 }))
+    assert here(d) == "The open 0"
+    invited(mut d, .ChatInviteAlready(tl.d.ChatInviteAlready { chat: .ChatEmpty(tl.d.ChatEmpty { id: 5 }) }))
+    assert here(d) == "The open 0" && card_of(d) == ""
+} }
+
+test "an invitation that is over, and a chat that takes nobody" { provide { parts.text.Shaper.Fixed } {
+    let d = world()
+    let p = d.s.pack.clone()
+    for (code, what, says) in [(400i32, "INVITE_HASH_EXPIRED", lng.group_invite_bad_link.now(p)), (420, "FLOOD_WAIT_30", lng.flood_error.now(p)), (500, "INTERNAL", "")] {
+        say(mut d, click(LINK))
+        assert d.refuse<tl.rpc.messages.CheckChatInvite>(code, what)
+        assert note(mut d) == says
+        assert d.s.links.finds.is_empty()
+        d.wait(6000)
+    }
+    for (flags, what, says) in [(GROUP, "INVITE_REQUEST_SENT", lng.group_request_sent.now(p)), (CHANNEL, "INVITE_REQUEST_SENT", lng.group_request_sent_channel.now(p)), (GROUP, "USERS_TOO_MUCH", lng.group_invite_no_room.now(p)), (GROUP, "INVITE_HASH_EXPIRED", lng.group_invite_bad_link.now(p))] {
+        invited(mut d, .ChatInvite(invitation(flags, 3)))
+        d.say(.Links(HOME, .Join))
+        assert d.refuse<tl.rpc.messages.ImportChatInvite>(400, what)
+        assert note(mut d) == says
+        assert card_of(d) == "" && here(d) == ""
+        d.wait(6000)
+    }
+    invited(mut d, .ChatInvite(invitation(GROUP, 3)))
+    d.say(.Links(HOME, .Join))
+    assert d.refuse<tl.rpc.messages.ImportChatInvite>(400, "CHANNELS_TOO_MUCH")
+    assert asked(d) == "You are a member of *500* groups and channels. Please leave some before joining a new one."
+    // The web app of a bot asks first, and we have none.
+    invited(mut d, .ChatInvite(invitation(GROUP, 3)))
+    d.say(.Links(HOME, .Join))
+    assert d.answer { _q: tl.rpc.messages.ImportChatInvite => tl.messages.ChatInviteJoinResult.ChatInviteJoinResultWebView(tl.d.messages.ChatInviteJoinResultWebView { bot_id: 1, query_id: 2, users: [] }) }
+    assert note(mut d) == lng.intro_qr_step1.now(p) && here(d) == ""
+} }
+
+test "a window that goes away while the account joins" { provide { parts.text.Shaper.Fixed } {
+    let d = world(2)
+    let own = app.At { window: 1 }
+    say(mut d, click("https://t.me/news?tdesktop_target=blank"))
+    invited(mut d, .ChatInvite(invitation(GROUP, 3)), own)
+    assert card_of(d, own) != "" && card_of(d) == ""
+    d.say(.Links(own, .Join))
+    d.say(.Shell(.Closed(.Chat(1))))
+    assert d.s.links.invites.is_empty() && d.s.links.joins.is_empty()
+    assert d.answer { _q: tl.rpc.messages.ImportChatInvite => joined(700) }
+    // The account is in the chat, and nothing opens.
+    assert d.s.accounts[0].data.has_peer(data.PeerId.channel(700)) && d.s.open.is_empty() && note(mut d) == ""
+    // Another account comes while the first one joins.
+    invited(mut d, .ChatInvite(invitation(GROUP, 3)))
+    d.say(.Links(HOME, .Join))
+    d.say(.Account { index: 1 })
+    assert card_of(d) == "" && d.answer({ _q: tl.rpc.messages.ImportChatInvite => joined(701) })
+    assert d.s.active == 1 && d.s.open.is_empty() && !d.s.accounts[1].data.has_peer(data.PeerId.channel(701))
+    // It signs out before the answer.
+    d.say(.Account { index: 0 })
+    invited(mut d, .ChatInvite(invitation(GROUP, 3)))
+    d.say(.Links(HOME, .Join))
+    d.take(.SignedOut { account: 0 })
+    assert d.s.links.joins.is_empty() && d.s.links.invites.is_empty() && d.asked<tl.rpc.messages.ImportChatInvite>().is_none()
+} }
+
+test "Enter does not join, and the card in pictures" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = world()
+    defer d.close()
+    let people: Vec<tl.User> = [person(60, "Alexandria-Maximiliane"), person(61, "bo"), person(62, "cy"), person(63, "\u{645}\u{62d}\u{645}\u{62f}")]
+    invited(mut d, .ChatInvite(invitation(GROUP, 1234, people, "Every Thursday at eight.")))
+    d.save(.Main, "invite")
+    d.key(.Main, 13)
+    assert card_of(d) == "" && d.asked<tl.rpc.messages.ImportChatInvite>().is_none()
+    invited(mut d, .ChatInvite(invitation(CHANNEL | tl.d.ChatInvite.REQUEST_NEEDED | tl.d.ChatInvite.VERIFIED, 5)))
+    assert d.press(.Main, card().child("buttons").child("join"))
+    assert d.asked<tl.rpc.messages.ImportChatInvite>().is_some()
+    d.light()
+    d.save(.Main, "invite-asks-light")
+    d.key(.Main, 27)
+    assert card_of(d) == ""
+    let x = invitation(CHANNEL | tl.d.ChatInvite.SCAM, 2_147_483_647, [], "line\n".repeat(50))
+    x.title = tl.Str.of("A-title-without-a-space-".repeat(6))
+    x.subscription_pricing = .Some(tl.StarsSubscriptionPricing { period: 2592000, amount: std.i64.MAX })
+    x.subscription_form_id = .Some(1)
+    d.light(false)
+    invited(mut d, .ChatInvite(x))
+    d.save(.Main, "invite-worst")
+    assert d.clean(.Main) == ""
+    assert d.press(.Main, card().child("buttons").child("cancel"))
+    assert card_of(d) == ""
+} }

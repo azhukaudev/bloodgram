@@ -1,0 +1,103 @@
+/// New terms of service of an account that is signed in: `Controller::checkLockByTerms`, `showTermsDecline`,
+/// `showTermsDelete`. Until they are agreed to, they stand where the account would be, in all its windows.
+namespace intro
+
+/// What `draw` needs. The terms themselves are in the store.
+pub struct Lock {
+    /// Of `data.NewTerms`, or 0.
+    version: u64 = 0
+    terms: Terms = Terms {}
+    page: LockPage = .Terms
+    is_old_enough: bool = false
+    is_age_wrong: bool = false
+    /// Where to go after agreeing.
+    mention: str = ""
+}
+@derive(Copy, Eq, Show) enum LockPage { Terms, Sorry, Warning }
+
+@derive(Copy) pub enum LockMsg { Link(u32), Age, Agree, Decline, Back, Delete }
+
+pub fn on_lock(mut l: Lock, mut d: data.Store, m: LockMsg, mut out: app.Out) {
+    if d.terms.now.is_none() { return }
+    match m {
+        .Link(mark) => if l.terms.sheet.text.marks.get_view(mark.to_u64()) is .Some(k) && k.kind is .Mention {
+            l.mention = l.terms.sheet.text.text[k.from..k.to].clone()
+        } else { l.terms.sheet.open(mark, mut out) },
+        .Age => {
+            l.is_old_enough = !l.is_old_enough
+            l.is_age_wrong = false
+        },
+        .Agree => {
+            if l.page != .Terms { return }
+            if l.terms.age.is_some() && !l.is_old_enough {
+                l.is_age_wrong = true
+                return
+            }
+            d.agree_to_terms(mut out)
+            if d.terms.now.is_none() && !l.mention.is_empty() { out.open(links.Click { url: "tg://resolve?domain=${l.mention[1..]}", is_mention: true }) }
+        },
+        .Decline => l.page = if l.page == .Terms { .Sorry } else { .Warning },
+        .Back => if d.terms.leaving == 0 { l.page = .Terms },
+        // Only behind both questions.
+        .Delete => if l.page == .Warning { d.delete_for_terms(mut out) },
+    }
+}
+
+/// `window` is the room in the smallest window that shows them. True when they have just come.
+pub fn settle_lock(mut a: app.Account, host: u64, windows: Vec<ui.Size>) -> bool needs { parts.text.Shaper } {
+    let is_new = false
+    let version = if a.data.terms.now.is_some() { a.data.terms.version } else { 0 }
+    if a.lock.version != version {
+        a.lock = Lock { version }
+        is_new = version != 0
+        if a.data.terms.now is .Some(x) { a.lock.terms = Terms.new(x) }
+    }
+    if version != 0 { a.lock.terms.sheet.fit(host, windows) }
+    is_new
+}
+
+pub fn draw_lock(l: Lock, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let p = a.pack
+    let theme = a.look.kit()
+    let t = a.data(at).terms
+    v.stack("lock", ui.Box.fill()) { mut v =>
+        ui.kit.dialog(mut v, "terms", true, lng.terms_header.now(p), theme, .Lock(at, .Back)) { mut v =>
+            match l.page {
+                .Terms => l.terms.sheet.draw(a, mut v) { m => .Lock(at, .Link(m)) },
+                .Sorry => v.text_box("sorry", lng.terms_update_sorry.now(p), .Fill, .Hug, ui.StyleId.none()),
+                .Warning => v.text_box("warning", lng.terms_delete_warning.now(p), .Fill, .Hug, ui.StyleId.none()),
+            }
+            if l.page == .Terms {
+                if l.terms.age is .Some(n) { age_box(n, l.is_old_enough, l.is_age_wrong, .Lock(at, .Age), a, mut v) }
+                if !l.mention.is_empty() { v.text_box("mention", lng.TermsAgreeToProceed { bot: l.mention.clone() }.now(p), .Fill, .Hug, v.style(ui.Style { color: .Some(a.look.colors().muted) })) }
+                v.key(.Enter, ui.Mods {}, .Lock(at, .Agree))
+            }
+            if l.page == .Warning && t.refused is .Some(e) {
+                v.text_box("refused", refusal(e, a.accounts[at.account].phone, a), .Fill, .Hug, v.style(ui.Style { color: .Some(a.look.tint(.Danger)) }))
+                v.describe_live_polite()
+            }
+            v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v => match l.page {
+                .Terms => {
+                    ui.kit.button(mut v, "decline", lng.terms_decline.now(p), ui.kit.ButtonStyle {}, theme, .Lock(at, .Decline))
+                    ui.kit.button(mut v, "agree", lng.terms_agree.now(p), ui.kit.ButtonStyle { kind: .Primary }, theme, .Lock(at, .Agree))
+                },
+                .Sorry => {
+                    ui.kit.button(mut v, "decline", lng.terms_decline_and_delete.now(p), ui.kit.ButtonStyle { kind: .Danger }, theme, .Lock(at, .Decline))
+                    ui.kit.button(mut v, "back", lng.terms_back.now(p), ui.kit.ButtonStyle {}, theme, .Lock(at, .Back))
+                },
+                .Warning => {
+                    let disabled = t.leaving != 0
+                    ui.kit.button(mut v, "delete", lng.terms_delete_now.now(p), ui.kit.ButtonStyle { kind: .Danger, disabled }, theme, .Lock(at, .Delete))
+                    ui.kit.button(mut v, "back", lng.cancel.now(p), ui.kit.ButtonStyle { disabled }, theme, .Lock(at, .Back))
+                },
+            } }
+        }
+    }
+}
+
+/// Why the account is still there. The original says nothing.
+fn refusal(e: net.Error, phone: str, a: app.State) -> str {
+    if e.what.starts_with(RESET_WAIT) { return reset_wait((try std.num.parse_i64(e.what[RESET_WAIT.len()..])).ok() ?? 0, if phone.is_empty() { "" } else { number_of(phone, a) }, a.pack) }
+    if e.what == "2FA_RECENT_CONFIRM" { return lng.signin_reset_cancelled.now(a.pack).to_owned() }
+    if is_flood(e) { lng.flood_error.now(a.pack).to_owned() } else { e.what.clone() }
+}

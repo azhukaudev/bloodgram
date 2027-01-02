@@ -1,0 +1,343 @@
+/// Files to the server, for one account: `Storage::Uploader`. They go one after the other, in parts, over up to eight
+/// connections.
+namespace transfer
+
+/// `kMaxUploadPerSession`: so much may wait for an answer in a session.
+const MOST_SENT: u64 = 1048576
+/// `kAcceptAsFastIfTotalAtLeast`
+const FAST_AMOUNT: u64 = 524288
+/// `kFastRequestThreshold`, `kSlowRequestThreshold`, `kWaitForNormalizeTimeout`
+const FAST_MS: u64 = 1000
+const STEADY_MS: u64 = 8000
+/// `kUploadRequestInterval`
+const NEXT_MS: u64 = 250
+/// `kPhotoUploadPartSize`
+const SMALL_PART: u64 = 32768
+/// `kDocumentMaxPartsCountDefault`
+const MOST_FILE_PARTS: u64 = 4000
+/// `kUseBigFilesFrom`: above it the server wants no MD5.
+const BIG_FILE: u64 = 31457280
+
+pub struct Thumb { pub name: str, pub bytes: Vec<u8> }
+
+/// A file for the server.
+pub enum Parcel {
+    /// The bytes are a JPEG.
+    Photo { name: str, bytes: Vec<u8> }
+    File { name: str, bytes: Vec<u8>, thumb: Option<Thumb> }
+    /// Read while it is sent. It has this size.
+    Disk { name: str, path: str, size: u64, thumb: Option<Thumb> }
+}
+
+/// Sends a file. `then` gets what goes into the next request, like an answer of the server: the file, and behind it its
+/// thumbnail if it has one. An error if that did not work. `app.Out.cancel` stops it.
+pub fn send(mut out: app.Out, move file: Parcel, then: |net.For<Vec<tl.InputFile>>| -> app.Then) -> u64 {
+    let ticket = out.expect(then(net.For { id: out.last + 1 }))
+    out.effects.push(.SendFile { account: out.at.account, ticket, file: move file })
+    ticket
+}
+
+/// One file as the server knows it.
+struct Run {
+    id: i64 = 0
+    name: str = ""
+    /// Empty, and so is `bytes`, if it is on the disk.
+    path: str = ""
+    bytes: Vec<u8> = []
+    size: u64 = 0
+    /// How long a part is, and how many there are.
+    part: u64 = SMALL_PART
+    count: u64 = 0
+    /// Parts that went out, and those of them that have no answer.
+    next: u64 = 0
+    waiting: u64 = 0
+    /// Bytes that the server has.
+    done: u64 = 0
+    md5: str = ""
+}
+
+/// `Entry`: a photo has only `small`, and for a file that is the thumbnail.
+struct Sending { ticket: u64, small: Run = Run {}, file: Run = Run {} }
+
+/// `Request`. `queued` is what the session had to answer before it.
+@derive(Copy) struct SentPart { ticket: u64, owner: u64, session: u64, bytes: u64, queued: u64, at: u64, is_small: bool, is_delayed: bool = false }
+
+struct Uploads {
+    queue: Vec<Sending> = []
+    /// In the order in which they went out.
+    parts: Vec<SentPart> = []
+    /// Bytes that wait for an answer in each session. Those from `active` on get nothing new.
+    amounts: Vec<u64> = []
+    active: u64 = 0
+    /// Sessions that were quick since the last one was added.
+    fast: Vec<u64> = []
+    /// In milliseconds of `now_ms`.
+    added_at: u64 = 0
+    removed_at: u64 = 0
+    is_paused: bool = false
+    /// Files that the server has a part more of, and how many percent that is.
+    went: Vec<(u64, i32)> = []
+    /// The timers that run.
+    has_next: bool = false
+    has_stop: bool = false
+}
+
+fn parts_of(size: u64, part: u64) -> u64 { (size + part - 1) / part }
+
+/// `setDocSize`
+fn part_size(size: u64) -> u64 {
+    if size < 1048576 { return SMALL_PART }
+    if size <= 33554432 { return 2 * SMALL_PART }
+    let part = 4 * SMALL_PART
+    while part < 16 * SMALL_PART && parts_of(size, part) > MOST_FILE_PARTS { part *= 2 }
+    part
+}
+
+fn Run.of(id: i64, name: str, move bytes: Vec<u8>, part: u64) -> Run {
+    let size = bytes.len()
+    Run { id, name: name.clone(), size, part, count: parts_of(size, part), md5: if size <= BIG_FILE { md5(bytes) } else { "" }, bytes: move bytes }
+}
+fn Run.thumb(id: i64, thumb: Option<Thumb>) -> Run {
+    match thumb {
+        .Some(t) => Run.of(id, t.name, t.bytes.clone(), SMALL_PART),
+        .None => Run {},
+    }
+}
+fn md5(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.md5(bytes)) }
+
+fn Run.has_more(r: Run) -> bool { r.next < r.count }
+fn Run.is_done(r: Run) -> bool { !r.has_more() && r.waiting == 0 }
+/// Of the next part.
+fn Run.length(r: Run) -> u64 { std.num.min(r.part, r.size - r.next * r.part) }
+fn Run.input(r: Run) -> tl.InputFile {
+    if r.size > BIG_FILE { return .InputFileBig(tl.d.InputFileBig { id: r.id, parts: r.count.to_i32(), name: tl.Str.of(r.name) }) }
+    .InputFile(tl.d.InputFile { id: r.id, parts: r.count.to_i32(), name: tl.Str.of(r.name), md5_checksum: tl.Str.of(r.md5) })
+}
+
+/// Takes new files from `out`, and gives up those that nobody waits for any more.
+fn State.follow_uploads(mut s: State, mut out: app.Out) {
+    let account = out.at.account
+    while out.effects.find_index({ e => match e { .SendFile { account: a, .. } => a == account, _ => false } }) is .Some(i) {
+        if move out.effects.try_remove(i) is .Some(.SendFile { ticket, file, .. }) { s.begin(ticket, move file, out.random(), out.random(), mut out) }
+    }
+    let gone = [x.ticket for x in s.up.queue if !out.waiting.contains(x.ticket)]
+    for ticket in gone { s.give_up(ticket, mut out) }
+    s.settle(mut out)
+}
+
+/// `upload`. The ids are random numbers.
+fn State.begin(mut s: State, ticket: u64, move file: Parcel, id: i64, thumb_id: i64, mut out: app.Out) {
+    let x = match move file {
+        .Photo { name, bytes } => {
+            // The server looks at the end of the name.
+            let name = if std.text.ascii_lower_str(name).ends_with(".jpg") { name } else { "$name.jpg" }
+            Sending { ticket, small: Run.of(id, name, move bytes, SMALL_PART) }
+        },
+        .File { name, bytes, thumb } => {
+            let part = part_size(bytes.len())
+            Sending { ticket, small: Run.thumb(thumb_id, thumb), file: Run.of(id, name, move bytes, part) }
+        },
+        .Disk { name, path, size, thumb } => {
+            let part = part_size(size)
+            Sending { ticket, small: Run.thumb(thumb_id, thumb), file: Run { id, name, path, size, part, count: parts_of(size, part) } }
+        },
+    }
+    if x.small.count + x.file.count == 0 { return out.reply(ticket, not_sent()) }
+    s.up.queue.push(move x)
+    if !s.up.has_next { s.send_parts(mut out) }
+}
+
+fn not_sent() -> net.Answer { net.Answer.failed(400, "UPLOAD_FAILED") }
+
+/// From 0 to 1. `ticket` is what `send` gave.
+priv fn sent(s: State, ticket: u64) -> f32 {
+    let .Some(i) = s.up.queue.find_index({ x => x.ticket == ticket }) else { return 0.0 }
+    let x = s.up.queue[i]
+    let r = if x.file.count > 0 { x.file } else { x.small }
+    r.done.to_f32() / r.size.to_f32()
+}
+
+/// How much of the file of this message has gone, from 0 to 1. None if nothing goes. What has to be packed first counts for itself.
+pub fn going(a: app.State, at: app.At, peer: data.PeerId, id: i64) -> Option<f32> {
+    if a.data(at).packing_of(peer, id) is .Some(part) { return .Some(part) }
+    match a.data(at).upload_of(peer, id) { .Some(ticket) => .Some(sent(a.accounts[at.account].transfer, ticket)), .None => .None }
+}
+
+/// The same for a new photo of this chat.
+pub fn portrait_going(a: app.State, at: app.At, peer: data.PeerId) -> Option<f32> { match a.data(at).portrait_of(peer) { .Some(ticket) => .Some(sent(a.accounts[at.account].transfer, ticket)), .None => .None } }
+
+/// Nothing new goes out while the person is asked whether to cancel.
+pub fn State.hold(mut s: State, is_on: bool, mut out: app.Out) { if is_on { pause(mut s) } else if s.up.is_paused { resume(mut s, mut out) } }
+priv fn pause(mut s: State) { s.up.is_paused = true }
+priv fn resume(mut s: State, mut out: app.Out) {
+    s.up.is_paused = false
+    s.send_parts(mut out)
+    s.settle(mut out)
+}
+
+/// `cancelAll`, for an account that signs out.
+pub fn State.give_up_all(mut s: State, mut out: app.Out) {
+    while !s.up.queue.is_empty() { s.give_up(s.up.queue[0].ticket, mut out) }
+    while !s.clips.is_empty() { s.end_clip(s.clips[0].player, mut out) }
+    s.cancel_saves(mut out)
+    s.stop_sessions(mut out)
+    s.up.has_stop = false
+    resume(mut s, mut out)
+}
+
+/// `failed`
+fn State.give_up(mut s: State, ticket: u64, mut out: app.Out) {
+    if s.up.queue.find_index({ x => x.ticket == ticket }) is .Some(i) {
+        if !s.up.queue[i].file.path.is_empty() { out.effects.push(.Fetch { account: out.at.account, order: .Close { file: ticket } }) }
+        let _ = s.up.queue.try_remove(i)
+        out.reply(ticket, not_sent())
+    }
+    let mine = [x.ticket for x in s.up.parts if x.owner == ticket]
+    for t in mine {
+        // First, because the other one may close the connection.
+        out.cancel(t)
+        let _ = s.finish_part(t, mut out)
+    }
+    s.finish_front(mut out)
+    s.late.push(.Parts)
+}
+
+/// `maybeSend`
+fn State.send_parts(mut s: State, mut out: app.Out) {
+    if s.up.queue.is_empty() {
+        if !s.up.has_stop { s.stop_later(mut out) }
+        s.up.is_paused = false
+        return
+    }
+    if s.up.is_paused { return }
+    s.up.has_stop = false
+    let used = Vec.new<u64>()
+    while s.up.choose(used, now_ms(out)) is .Some(session) {
+        let .Some(i) = s.up.queue.find_index({ x => x.small.has_more() || x.file.has_more() }) else { return }
+        if !s.send_part(i, session, mut out) { return }
+        if s.up.amounts[session] >= FAST_AMOUNT { used.push(session) }
+    }
+    s.up.has_next = !used.is_empty()
+    if s.up.has_next { out.later("transfer.parts", NEXT_MS, .Transfer(out.at, .Parts)) }
+}
+
+/// `chooseDcIndexForNextRequest`
+fn Uploads.choose(mut u: Uploads, used: Vec<u64>, now: u64) -> Option<u64> {
+    for i in 0..u.active { if u.amounts[i] == 0 && !used.contains(i) { return .Some(i) } }
+    if u.active < MOST_SESSIONS && u.active == u.amounts.len() && u.active == u.fast.len() {
+        u.active += 1
+        u.amounts.push(0)
+        u.fast.clear()
+        u.added_at = now
+        return .Some(u.active - 1)
+    }
+    let best: Option<u64> = .None
+    for i in 0..u.active { if !used.contains(i) && match best { .Some(b) => u.amounts[i] < u.amounts[b], .None => true } { best = .Some(i) } }
+    best
+}
+
+/// `sendSlicedPart`, `sendDocPart`. False if the session has no room.
+fn State.send_part(mut s: State, i: u64, session: u64, mut out: app.Out) -> bool {
+    let ticket = s.up.queue[i].ticket
+    let is_small = s.up.queue[i].small.has_more()
+    let r = if is_small { s.up.queue[i].small } else { s.up.queue[i].file }
+    let (bytes, queued) = (r.length(), s.up.amounts[session])
+    // The original has it like this.
+    if is_small && queued + bytes >= MOST_SENT || !is_small && queued + r.part > MOST_SENT { return false }
+    let dc = mtp.upload_dc_id(0, session.to_i32())
+    let from = r.next * r.part
+    let part = Part { file: r.id, index: r.next, count: r.count, is_big: r.size > BIG_FILE }
+    let id = out.expect(.Transfer(.Part(net.For { id: out.last + 1 })), dc)
+    if r.path.is_empty() { out.call(id, part.call(r.bytes[from..from + bytes])) } else {
+        out.effects.push(.Fetch { account: out.at.account, order: .Read { ticket: id, file: ticket, path: r.path.clone(), size: r.size, from, bytes, part } })
+    }
+    if is_small { s.up.queue[i].small.went() } else { s.up.queue[i].file.went() }
+    s.up.amounts[session] += bytes
+    s.up.parts.push(SentPart { ticket: id, owner: ticket, session, bytes, queued, at: now_ms(out), is_small })
+    true
+}
+fn Run.went(mut r: Run) {
+    r.next += 1
+    r.waiting += 1
+}
+fn Run.came(mut r: Run, bytes: u64) {
+    r.waiting -= 1
+    r.done += bytes
+}
+
+/// `partLoaded`, `partFailed`
+fn State.part_done(mut s: State, ticket: u64, is_good: bool, mut out: app.Out) {
+    let .Some(x) = s.finish_part(ticket, mut out) else { return }
+    let .Some(i) = s.up.queue.find_index({ q => q.ticket == x.owner }) else { return }
+    if !is_good { return s.give_up(x.owner, mut out) }
+    if s.up.classify(x, now_ms(out)) {
+        let last = s.up.active
+        if s.up.amounts[last] == 0 { s.retire(last, mut out) }
+    }
+    if x.is_small { s.up.queue[i].small.came(x.bytes) } else { s.up.queue[i].file.came(x.bytes) }
+    let f = s.up.queue[i].file
+    s.up.went.push((x.owner, if f.size == 0 { 0 } else { (f.done * 100 / f.size).to_i32() }))
+    if i == 0 { s.finish_front(mut out) }
+    s.send_parts(mut out)
+}
+
+/// `finishRequest`
+fn State.finish_part(mut s: State, ticket: u64, mut out: app.Out) -> Option<SentPart> {
+    let .Some(i) = s.up.parts.find_index({ x => x.ticket == ticket }) else { return .None }
+    let x = s.up.parts[i]
+    let _ = s.up.parts.try_remove(i)
+    s.up.amounts[x.session] -= x.bytes
+    if x.session >= s.up.active && s.up.amounts[x.session] == 0 { s.retire(x.session, mut out) }
+    .Some(x)
+}
+
+/// `classifyRequest`: true if there is one active session less now.
+fn Uploads.classify(mut u: Uploads, x: SentPart, now: u64) -> bool {
+    if x.is_delayed || x.session >= u.active { return false }
+    if now - x.at < FAST_MS {
+        if x.at > u.added_at && x.queued + x.bytes >= FAST_AMOUNT && !u.fast.contains(x.session) { u.fast.push(x.session) }
+        return false
+    }
+    u.fast.clear()
+    if now - x.at < STEADY_MS || now - u.removed_at < STEADY_MS || u.active == 1 { return false }
+    u.removed_at = now
+    u.active -= 1
+    true
+}
+
+/// `retireDcIndex`
+fn State.retire(mut s: State, session: u64, mut out: app.Out) {
+    out.effects.push(.Idle { account: out.at.account, dc: mtp.upload_dc_id(0, session.to_i32()) })
+    while s.up.amounts.len() > s.up.active && s.up.amounts[s.up.amounts.len() - 1] == 0 { let _ = s.up.amounts.try_pop() }
+}
+
+/// `maybeFinishFront`
+fn State.finish_front(mut s: State, mut out: app.Out) {
+    while !s.up.queue.is_empty() && s.up.queue[0].small.is_done() && s.up.queue[0].file.is_done() {
+        if move s.up.queue.try_remove(0) is .Some(x) { out.reply(x.ticket, net.Answer.of([r.input() for r in [x.file, x.small] if r.count > 0])) }
+    }
+}
+
+fn State.stop_later(mut s: State, mut out: app.Out) {
+    s.up.has_stop = true
+    out.later("transfer.stop", IDLE_MS, .Transfer(out.at, .Stop))
+}
+/// `stopSessions`
+fn State.stop_sessions(mut s: State, mut out: app.Out) {
+    if s.up.amounts.find_index({ x => x != 0 }).is_some() { return s.stop_later(mut out) }
+    for i in 0..s.up.amounts.len() { out.effects.push(.Idle { account: out.at.account, dc: mtp.upload_dc_id(0, i.to_i32()) }) }
+    s.up.amounts.clear()
+    s.up.active = 0
+    s.up.fast.clear()
+}
+
+/// A part that a thread has read.
+fn State.was_read(mut s: State, ticket: u64, move call: Vec<u8>, md5: str, mut out: app.Out) {
+    let .Some(k) = s.up.parts.find_index({ p => p.ticket == ticket }) else { return }
+    let owner = s.up.parts[k].owner
+    if call.is_empty() { s.give_up(owner, mut out) } else {
+        if s.up.queue.find_index({ q => q.ticket == owner }) is .Some(i) { s.up.queue[i].file.md5 = md5.clone() }
+        out.call(ticket, move call)
+    }
+    s.settle(mut out)
+}

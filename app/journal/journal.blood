@@ -1,0 +1,113 @@
+/// What was slow on the way to Telegram, in a file that a person can send to somebody. An `Event` has no room for a name, a text, an
+/// address or the number of somebody, so none of them can get into the file.
+namespace journal
+
+/// A request is slow from here on, in milliseconds.
+pub const SLOW: i64 = 700
+/// So many bytes one run may write, and so many of the runs before are kept.
+const MOST: u64 = 65_536
+/// For the owner alone.
+const PRIVATE: u32 = 384
+
+pub const TITLE: str = "What was slow on the way to Telegram, the newest at the end. No names, no texts and no addresses are in here."
+
+@derive(Copy, Eq, Show) pub struct Way { pub is_http: bool = false, pub is_v6: bool = false, pub is_through: bool = false }
+
+/// All times are in milliseconds.
+@derive(Copy, Eq, Show) pub enum Event {
+    /// An answer came late. `call`: the number of the kind of the request. `stood`: until it went out the last time, `answer`: until the
+    /// answer was there, `lay`: until the program took it. `code`: of an error, or 0. `way`: nobody knows it while the connection is lost.
+    Slow { call: u32, stood: i64, answer: i64, lay: i64, code: i32, is_main: bool, way: Option<Way> }
+    /// An update came too early. What was missing came by itself, or the difference was asked for.
+    Gap { ms: u64, is_asked: bool, is_channel: bool }
+    Began
+    Ended { ms: u64, is_channel: bool, has_failed: bool }
+    /// `kind`: what the server sent, `part`: the kind in it that nobody knows, or 0 if it is something else.
+    Unread { kind: u32, part: u32 }
+    Connected { is_main: bool, way: Way }
+    Lost
+    /// From the press on a button of a bot until something in the chat changed.
+    Bot { ms: u64 }
+}
+
+fn Way.says(w: Way) -> str {
+    "${if w.is_http { "HTTP" } else { "TCP" }}/${if w.is_v6 { "IPv6" } else { "IPv4" }}${if w.is_through { ", through a proxy" } else { "" }}"
+}
+fn side(is_main: bool) -> str { if is_main { "main" } else { "files" } }
+fn kind_of(id: u32) -> str {
+    let name = tl.name_of(id)
+    if name.is_empty() { number(id) } else { name }
+}
+/// Four letters are no kind, but a piece of a text that was read at the wrong place.
+fn number(id: u32) -> str {
+    let is_text = true
+    for k in 0..4u32 {
+        let b = id >> (k * 8) & 0xff
+        is_text = is_text && b >= 32 && b < 127
+    }
+    if is_text { "?" } else { "0x${std.enc.hex_str([(id >> 24).to_u8(), (id >> 16 & 0xff).to_u8(), (id >> 8 & 0xff).to_u8(), (id & 0xff).to_u8()])}" }
+}
+
+pub fn Event.says(e: Event) -> str {
+    match e {
+        .Slow { call, stood, answer, lay, code, is_main, way } => {
+            let out = "slow ${kind_of(call)}: went out after $stood ms, answer after $answer ms, taken after $lay ms, ${side(is_main)}"
+            if way is .Some(w) { out.push(", ${w.says()}") }
+            if code != 0 { out.push(", error $code") }
+            out
+        },
+        .Gap { ms, is_asked, is_channel } => "gap${if is_channel { " in a channel" } else { "" }}: $ms ms, ${if is_asked { "then the difference" } else { "closed by itself" }}",
+        .Began => "difference begins",
+        .Ended { ms, is_channel, has_failed } => "difference${if is_channel { " of a channel" } else { "" }} ${if has_failed { "failed" } else { "ends" }}: $ms ms",
+        .Unread { kind, part } => "cannot read ${kind_of(kind)}${if part == 0 { "" } else { ", in it ${number(part)}" }}",
+        .Connected { is_main, way } => "connected ${side(is_main)}: ${way.says()}",
+        .Lost => "connection lost",
+        .Bot { ms } => "a bot changed the chat $ms ms after the press",
+    }
+}
+
+/// The file. Without a path nothing is written.
+pub struct Book { pub path: str = "", left: u64 = 0 }
+
+fn moment(t: std.time.Timestamp) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: t.ns / 1_000_000 * 1_000_000 }) }
+
+/// `logs`: the folder, or nothing in a test. `about`: the version and the system.
+pub fn Book.open(logs: str, about: str) -> Book needs { std.sys.Fs, std.sys.Clock } {
+    if logs.is_empty() { return Book {} }
+    let b = Book { path: "$logs/network.txt", left: MOST }
+    if (try b.begin(logs, about)).is_err() { Book {} } else { b }
+}
+fn Book.begin(b: Book, logs: str, about: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(logs)?
+    let old = (try std.sys.Fs.read_text(b.path)).ok() ?? ""
+    let _ = try std.sys.Fs.remove(b.path)
+    let f = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(b.path), .CreateNew, PRIVATE)?
+    defer std.sys.Fs.close_quiet(move f)
+    std.sys.Fs.write_all(f, std.bytes.of_str("$TITLE\n${kept(old)}${moment(std.sys.Clock.wall())} $about\n"))?
+}
+/// The end of what the runs before have written, in whole lines and without the title.
+fn kept(old: str) -> str {
+    let lines = [x.clone() for x in old.lines() if x != TITLE]
+    let (from, size) = (lines.len(), 0u64)
+    while from > 0 && size + lines[from - 1].len() < MOST {
+        from -= 1
+        size += lines[from].len() + 1
+    }
+    let out = ""
+    for x in lines[from..] { out.push("$x\n") }
+    out
+}
+
+/// What `path` gets for them, or nothing. The thread of `disk.Disk` writes it: when the line to Telegram is slow there is much to say, and no turn waits for a file.
+pub fn Book.lines(mut b: Book, events: Vec<Event>) -> str needs { std.sys.Clock } {
+    if b.left == 0 || events.is_empty() { return "" }
+    let now = moment(std.sys.Clock.wall())
+    let all = ""
+    for e in events { all.push("$now ${e.says()}\n") }
+    if all.len() >= b.left {
+        all = "$now no more of this run\n"
+        b.left = all.len()
+    }
+    b.left -= all.len()
+    all
+}

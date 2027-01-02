@@ -1,0 +1,313 @@
+/// Messages that the server sends later (`data/components/scheduled_messages.cpp`). They are not in the chat: nothing here counts as
+/// read, unread, newest or known, and `News` has words of its own for them.
+/// The server numbers them apart from the messages of the chat, so the same number can be in both. Here the id of a plan is its time
+/// and that number in one, `time << 32 | number`: it is never the id of a message, and a list by id is a list by time. A plan with
+/// another time has another id.
+/// Still to come: articles, and videos that the server converts first.
+namespace data
+
+/// `IsScheduledMsgId`: from here on.
+pub const PLANS: i64 = 0x1_0000_0000
+/// For `Store.members`.
+pub const ALL_PLANS: Range = Range { from: PLANS, till: std.i64.MAX }
+/// The server has no number for it yet.
+const UNSENT: i64 = 0x8000_0000
+/// `kRequestTimeLimit`, in milliseconds
+const PLANS_AGAIN: u64 = 60_000
+
+pub struct Plans {
+    /// By id.
+    pub items: Vec<Message> = []
+    ticket: u64 = 0
+    /// When the server gave the whole list. 0: never, or it refused.
+    at: u64 = 0
+}
+
+pub enum PlanMsg {
+    /// `sendScheduledMessages`: without waiting for their time.
+    SendNow { peer: PeerId, ids: Vec<i64> }
+    Drop { peer: PeerId, ids: Vec<i64> }
+    /// `RescheduleMessage`: `manner` has the new time. It says nothing about sound, the server does not take that here.
+    Move { peer: PeerId, ids: Vec<i64>, manner: Manner }
+}
+pub enum PlanThen {
+    List(net.For<tl.messages.Messages>, PeerId)
+    Done(net.For<tl.Updates>)
+    SentNow(net.For<tl.Updates>, PeerId)
+}
+
+pub fn is_plan(id: i64) -> bool { id >= PLANS }
+/// Of two plans.
+pub fn is_same_time(a: i64, b: i64) -> bool { a >> 32 == b >> 32 }
+fn plan_id(at: i32, number: i64) -> i64 { at.to_i64() << 32 | number }
+/// What a request names this message by, a plan as well as a message of the chat. `.None`: the server does not have it.
+pub fn server_id(id: i64) -> Option<i32> {
+    if id <= 0 || id == END { return .None }
+    if id < END { return .Some(id.to_i32()) }
+    if !is_plan(id) || id & UNSENT != 0 { .None } else { .Some((id & END).to_i32()) }
+}
+
+/// `Data::ScheduledMessages::list`, the first to go out at the front.
+pub fn Store.plans_of(d: Store, peer: PeerId) -> [Message] from { d } { match d.plans.find(peer) { .Some(i) => d.plans.items[i].items.view_of(), .None => d.nothing.view_of() } }
+fn Store.plan(d: Store, peer: PeerId, id: i64) -> Option<view Message> {
+    let p = d.plans.get(peer)?
+    p.items.get_view(place_in(p.items, id)?)
+}
+/// The plan that the server knows by this number.
+fn Store.planned(d: Store, peer: PeerId, number: i32) -> Option<i64> {
+    for m in d.plans_of(peer) { if server_id(m.id) == .Some(number) { return .Some(m.id) } }
+    .None
+}
+/// The last one that we have sent and the server has not named yet, or 0.
+pub fn Store.newest_plan(d: Store, peer: PeerId) -> i64 {
+    let last: i64 = 0
+    for m in d.plans_of(peer) { if m.is_local() && !m.has_failed() && (last == 0 || m.id & END > last & END) { last = m.id } }
+    last
+}
+/// `allowsSendNow`, and nearly `allowsReschedule`
+pub fn Store.can_send_now(d: Store, peer: PeerId, id: i64) -> bool { is_plan(id) && server_id(id).is_some() && match d.plan(peer, id) { .Some(m) => !m.is_service() && !m.is_swapped(), .None => false } }
+/// `AddRescheduleAction`, for one message or its album.
+pub fn Store.can_move(d: Store, peer: PeerId, id: i64) -> bool {
+    let a = d.about(peer)
+    d.can_send_now(peer, id) && (a.kind != .Channel || a.can_edit || (d.plan(peer, id) is .Some(m) && m.is_out()))
+}
+/// How often it goes out, in seconds.
+pub fn Message.every(m: Message) -> Option<i32> { match m.more.get() { .Some(x) => x.every, .None => .None } }
+/// They have changed.
+fn Store.say_plans(mut d: Store, peer: PeerId) {
+    if !d.news.is_empty() { if d.news[d.news.len() - 1] is .Plans { peer: last } && last == peer { return } }
+    d.news.push(.Plans { peer })
+}
+/// `itemRemoved`: nobody changes a plan that is gone.
+fn Store.check_plan_edit(mut d: Store, peer: PeerId) {
+    let field = Room.whole(peer).plans()
+    if d.edit_key(field) != 0 && d.edited(field) == 0 && d.edits.remove(field) is .Some(_) { d.news.push(.Draft { field }) }
+}
+
+/// `HasScheduledDate`
+fn waits(date: i32, now: i32) -> bool { date != UNTIL_ONLINE && date > now }
+
+/// `appendSending`, and `append` for one of the server. It takes the place of the one with the same number.
+fn Store.put_plan(mut d: Store, peer: PeerId, move m: Message) {
+    if server_id(m.id) is .Some(n) { if d.planned(peer, n) is .Some(was) {
+        if d.plan(peer, was) is .Some(x) { m.goes_on(x) }
+        d.drop_plan(peer, was)
+    } }
+    let i = d.plans.find(peer) ?? d.plans.put(peer, Plans {})
+    let at = seek_in(d.plans.items[i].items, m.id)
+    let _ = try d.plans.items[i].items.insert(at, move m)
+    d.say_plans(peer)
+}
+fn Store.drop_plan(mut d: Store, peer: PeerId, id: i64) {
+    let .Some(i) = d.plans.find(peer) else { return }
+    d.plans.items[i].items.retain({ m => m.id != id })
+    d.say_plans(peer)
+}
+/// `append`. `.None`: it is no plan of this chat.
+fn Store.add_plan(mut d: Store, peer: PeerId, x: tl.Message) -> Option<i64> {
+    let .Message(t) = x else { return .None }
+    if PeerId.of(t.peer_id) != peer || server_id(t.id.to_i64()) is .None { return .None }
+    let m = Message.of(x)?
+    m.id = plan_id(t.date, m.id)
+    // `PrepareMessage`
+    m.flags |= tl.d.Message.FROM_SCHEDULED.to_u32()
+    if m.more.get() is .Some(old) { m.more = tl.Opt.of(More { reactions: .None, restrictions: .None, ..old.to_owned() }) }
+    let id = m.id
+    d.learn_poll(peer, m)
+    d.put_plan(peer, move m)
+    .Some(id)
+}
+
+// -- What the server says
+
+/// `ScheduledMessages::request`, when a chat is opened.
+pub fn Store.want_plans(mut d: Store, peer: PeerId, mut out: app.Out) {
+    if d.about(peer).kind == .Channel && !d.can_write(peer) { return }
+    let i = d.plans.find(peer) ?? d.plans.put(peer, Plans {})
+    let p = d.plans.items[i]
+    if p.ticket != 0 || (p.at != 0 && out.now < p.at + PLANS_AGAIN * MS) { return }
+    let hash = hash_of(p.items).cast_signed()
+    d.plans.items[i].ticket = out.ask(tl.rpc.messages.GetScheduledHistory { peer: d.input(peer), hash }) { f => .Data(.Plans(.List(f, peer))) }
+}
+/// `countListHash`
+fn hash_of(items: Vec<Message>) -> u64 {
+    let hash: u64 = 0
+    for k in 0..items.len() {
+        let m: view Message = items[items.len() - 1 - k]
+        let .Some(id) = server_id(m.id) else { continue }
+        let edited = match m.more.get() { .Some(x) => x.edit_date ?? 0, .None => 0 }
+        for x in [id, edited, m.date] { hash = hashed(hash, x.to_i64().cast_unsigned()) }
+    }
+    hash
+}
+
+fn Store.got_plans(mut d: Store, t: PlanThen, a: net.Answer, mut out: app.Out) {
+    match t {
+        .List(f, peer) => {
+            let i = d.plans.find(peer) ?? d.plans.put(peer, Plans {})
+            d.plans.items[i].ticket = 0
+            let .Some(x) = (try a.read(f)).ok() else {
+                d.plans.items[i].at = 0
+                return
+            }
+            d.plans.items[i].at = out.now
+            match x {
+                .Messages(x) => d.fill_plans(peer, x.messages, x.users, x.chats),
+                .MessagesSlice(x) => d.fill_plans(peer, x.messages, x.users, x.chats),
+                .ChannelMessages(x) => d.fill_plans(peer, x.messages, x.users, x.chats),
+                .MessagesNotModified(_) => {},
+            }
+        },
+        // The list still shows what the server has, and the original says nothing more.
+        .Done(f) => if (move try a.read(f)).ok() is .Some(x) { d.apply(move x, mut out) },
+        .SentNow(f, peer) => match move try a.read(f) {
+            .Ok(x) => d.apply(move x, mut out),
+            .Err(e) => d.news.push(.NotSent { peer, why: e.what.clone() }),
+        },
+    }
+}
+/// `parse`. What is still on its way, or was refused, is only ours, so it stays.
+fn Store.fill_plans(mut d: Store, peer: PeerId, messages: Vec<tl.Message>, users: Vec<tl.User>, chats: Vec<tl.Chat>) {
+    d.add_people(users, chats)
+    let here = Set.new<i64>()
+    for m in messages { if d.add_plan(peer, m) is .Some(id) { let _ = here.insert(id) } }
+    if d.plans.find(peer) is .Some(i) { d.plans.items[i].items.retain({ m => server_id(m.id) is .None || here.contains(m.id) }) }
+    d.say_plans(peer)
+    d.check_plan_edit(peer)
+}
+
+/// `updateNewScheduledMessage`: a new one, or one with another time or other words.
+fn Store.heard_plan(mut d: Store, x: tl.Message) {
+    let .Some(peer) = peer_of(x) else { return }
+    if d.chat(peer).is_some() { let _ = d.add_plan(peer, x) }
+}
+/// `updateDeleteScheduledMessages`: they went out, or somebody deleted them.
+fn Store.plans_gone(mut d: Store, peer: PeerId, numbers: Vec<i32>) {
+    for n in numbers { if d.planned(peer, n) is .Some(id) { d.drop_plan(peer, id) } }
+    d.check_plan_edit(peer)
+}
+
+/// `checkEntitiesAndUpdate`: a plan for when the person is online, and they are. The server sends it at once, under the number that
+/// it had as a plan.
+fn Store.plan_came(mut d: Store, x: tl.Message, now: i32) {
+    let .Message(m) = x else { return }
+    if m.flags & tl.d.Message.FROM_SCHEDULED != 0 { return }
+    let peer = PeerId.of(m.peer_id)
+    if d.message(peer, m.id.to_i64()).is_some() { return }
+    let .Some(id) = d.planned(peer, m.id) else { return }
+    if d.plan(peer, id) is .Some(p) { if waits(p.date, now) { return } }
+    d.drop_plan(peer, id)
+    d.check_plan_edit(peer)
+}
+/// `applyConvertToScheduledOnSend`: we sent a message without a time, and the server made a plan of it, such as a video that it has to
+/// convert first. The one in the chat goes.
+fn Store.turn_to_plans(mut d: Store, all: Vec<tl.Update>) {
+    for u in all { if u is .UpdateNewScheduledMessage(x) { if Message.of(x.message) is .Some(m) {
+        for o in all { if o is .UpdateMessageID(n) { if n.id.to_i64() == m.id {
+            let .Some(s) = d.on_its_way(n.random_id) else { continue }
+            let (peer, id) = (s.peer, s.id)
+            if is_plan(id) { continue }
+            let _ = d.unsend(n.random_id)
+            d.drop_message(peer, id)
+            d.news.push(.Planned { peer, id: plan_id(m.date, m.id) })
+        } } }
+    } } }
+}
+
+// -- One of ours on its way
+
+/// `ScheduledMessages::apply(updateMessageID)`
+fn Store.plan_named(mut d: Store, peer: PeerId, was: i64, number: i64) {
+    let .Some(m) = d.plan(peer, was) else { return }
+    let new = m.to_owned()
+    d.drop_plan(peer, was)
+    let .Some(n) = server_id(number) else { return }
+    // It came by another way before.
+    if d.planned(peer, n).is_some() { return }
+    new.id = plan_id(new.date, number)
+    d.put_plan(peer, move new)
+}
+/// `sendNowSimpleMessage`: it was for when the person is online, and they are, so it is a message of the chat now. False if it still
+/// has to wait.
+fn Store.plan_went(mut d: Store, peer: PeerId, random: i64, s: tl.d.UpdateShortSentMessage, mut out: app.Out) -> bool {
+    let .Some(x) = d.on_its_way(random) else { return false }
+    let id = x.id
+    let .Some(m) = d.plan(peer, id) else { return false }
+    if waits(m.date, out.date) { return false }
+    let more = m.more.get()
+    let entities = d.entities(m.text)
+    let new = tl.d.Message {
+        flags: (m.flags & (OUT | POST)).to_u64(), id: s.id, from_id: .Some(m.from.tl()), peer_id: peer.tl(), date: s.date, message: tl.Str.of(m.text.text)
+        entities: if entities.is_empty() { .None } else { .Some(move entities) }, reply_to: match more { .Some(x) => x.reply_to.clone(), .None => .None }
+        effect: match more { .Some(x) => x.effect, .None => .None }, ttl_period: s.ttl_period
+    }
+    let _ = d.unsend(random)
+    d.drop_plan(peer, id)
+    d.add_newest(.Message(move new), true)
+    true
+}
+/// `sendMessageFail` and the `fail` of `sendMessage`: for some reasons it goes, else it stands there with a sign.
+fn Store.plan_failed(mut d: Store, peer: PeerId, id: i64, why: str) {
+    if why == "MESSAGE_EMPTY" || why == "SCHEDULE_STATUS_PRIVATE" || why == "SCHEDULE_TOO_MUCH" { return d.drop_plan(peer, id) }
+    let .Some(i) = d.plans.find(peer) else { return }
+    if place_in(d.plans.items[i].items, id) is .Some(k) { d.plans.items[i].items[k].flags |= FAILED }
+    d.say_plans(peer)
+}
+
+// -- What a person does with them
+
+fn Store.on_plans(mut d: Store, m: PlanMsg, mut out: app.Out) {
+    match m {
+        .SendNow { peer, ids } => {
+            // `ShowSendNowMessagesBox`: by their time.
+            let all = d.numbers_of(peer, ids)
+            if !all.is_empty() { let _ = out.ask(tl.rpc.messages.SendScheduledMessages { peer: d.input(peer), id: move all }) { f => .Data(.Plans(.SentNow(f, peer))) } }
+        },
+        .Drop { peer, ids } => {
+            let all = d.numbers_of(peer, ids)
+            // The others go when the server says so.
+            for id in ids { if is_plan(id) && server_id(id) is .None { d.forsake(peer, id, mut out) } }
+            if !all.is_empty() { let _ = out.ask(tl.rpc.messages.DeleteScheduledMessages { peer: d.input(peer), id: move all }) { f => .Data(.Plans(.Done(f))) } }
+        },
+        .Move { peer, ids, manner } => {
+            if manner.at == 0 { return }
+            let (at, groups) = (manner.at, Set.new<i64>())
+            for m in d.plans_of(peer).to_vec() {
+                if !ids.contains(m.id) { continue }
+                let .Some(id) = server_id(m.id) else { continue }
+                // An album moves as one.
+                if m.group() != 0 && !groups.insert(m.group()) { continue }
+                d.move_plan(peer, m, id, Manner { at, ..manner }, mut out)
+                // `Increase the scheduled date by 1s to keep the order.` There is nothing behind "until online".
+                if at < UNTIL_ONLINE { at += 1 }
+            }
+        },
+    }
+}
+/// What the server calls these plans, by their time.
+fn Store.numbers_of(d: Store, peer: PeerId, ids: Vec<i64>) -> Vec<i32> {
+    let all: Vec<i32> = []
+    for m in d.plans_of(peer) { if ids.contains(m.id) { if server_id(m.id) is .Some(n) { all.push(n) } } }
+    all
+}
+/// `EditMessage` with the words that it has.
+fn Store.move_plan(mut d: Store, peer: PeerId, m: Message, id: i32, manner: Manner, mut out: app.Out) {
+    let entities = d.entities(m.text)
+    let flags: u32 = if m.flags.to_u64() & tl.d.Message.INVERT_MEDIA != 0 { tl.rpc.messages.EditMessage.INVERT_MEDIA } else { 0 }
+    let media: tl.Opt<tl.InputMedia> = .None
+    if m.page() is .Some(p) { media = p } else { flags |= tl.rpc.messages.EditMessage.NO_WEBPAGE }
+    let q = tl.rpc.messages.EditMessage {
+        flags, peer: d.input(peer), id, message: if m.text.text.is_empty() && m.media() is .None { .None } else { .Some(tl.Str.of(m.text.text)) }
+        media: move media, entities: if entities.is_empty() { .None } else { .Some(move entities) }
+        schedule_date: .Some(manner.at), schedule_repeat_period: manner.repeats()
+    }
+    let _ = out.ask(q) { f => .Data(.Plans(.Done(f))) }
+}
+/// `WebPageDraft::FromItem`, `WebPageForMTP`. `.None`: it shows no link.
+fn Message.page(m: Message) -> Option<tl.Opt<tl.InputMedia>> {
+    let .Some(.MessageMediaWebPage(p)) = m.media() else { return .None }
+    let url = match p.webpage { .WebPage(w) => w.url.clone(), .WebPagePending(w) => w.url.clone() ?? tl.Str.of(""), .WebPageEmpty(w) => w.url.clone() ?? tl.Str.of(""), _ => tl.Str.of("") }
+    if url.text.is_empty() { return .Some(.None) }
+    let size = (if p.is_force_large_media() { tl.d.InputMediaWebPage.FORCE_LARGE_MEDIA } else { 0 }) | if p.is_force_small_media() { tl.d.InputMediaWebPage.FORCE_SMALL_MEDIA } else { 0 }
+    .Some(tl.Opt.of(tl.InputMedia.InputMediaWebPage(tl.d.InputMediaWebPage { flags: tl.d.InputMediaWebPage.OPTIONAL | size, url })))
+}

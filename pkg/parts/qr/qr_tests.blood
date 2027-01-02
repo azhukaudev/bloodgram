@@ -1,0 +1,105 @@
+/// `QR=/tmp/qr.png blood test pkg/parts -k 'qr.the drawing'` keeps the picture of a code. With `QR_REF` the first test
+/// reads another file that `fixtures/qr.cpp` wrote, such as one with random texts.
+namespace parts.qr
+
+const SETS: [str; 3] = ["0123456789", "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:", "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_=?/:"]
+const LOGIN: str = "tg://login?token=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
+const TEXTS: [str; 10] = ["1", "12", "123", "A", "AB", "a", "HTTPS://T.ME/EXAMPLE", "https://t.me/example", LOGIN, "привет 🔑"]
+
+/// The text that the C++ file makes of the same numbers.
+fn made(set: str, seed: u64, length: u64) -> str {
+    let out = ""
+    let state = seed
+    while out.len() < length {
+        state = (state * 1103515245 + 12345) & 0xFFFFFFFF
+        let at = (state >> 16) % set.len()
+        out.push(set[at..at + 1])
+    }
+    out
+}
+
+/// The original draws the code turned over its diagonal, so it goes through the squares column by column here.
+fn hash(c: Code) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for x in 0..c.size { for y in 0..c.size { h = times_prime(h ^ if c.is_dark(x, y) { 1 } else { 0 }) } }
+    h
+}
+
+@overflow(wrap)
+fn times_prime(h: u64) -> u64 { h * 0x100000001b3 }
+
+test "the codes are those of the original" { provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    let seen: u64 = 0
+    for line in std.sys.Fs.read_text(std.sys.Env.var("QR_REF") ?? "pkg/parts/qr/fixtures/qr.txt")?.lines() {
+        let x = line.split(" ")
+        let n = [std.num.parse_u64(x[0])?, std.num.parse_u64(x[2])?, std.num.parse_u64(x[3])?, std.num.parse_u64(x[4])?, std.num.parse_u64(x[5])?, std.num.parse_u64(x[6])?]
+        let text = if x[1] == "t" { TEXTS[n[1]].clone() } else { made(SETS[std.num.parse_u64(x[1])?], n[1], n[2]) }
+        assert text.len() == n[2]
+        let .Some(c) = encode(text, LEVELS[n[0]]) else { assert false; return }
+        std.test.assert_eq(line, "${c.size} ${c.middle()} ${hash(c)}", "${n[3]} ${n[4]} ${n[5]}")
+        seen += 1
+    }
+    assert seen > 20
+} }
+
+test "a text that fits no code, and an empty one" {
+    for (level, most) in [(Redundancy.Low, [7089u64, 4296, 2953]), (.Medium, [5596, 3391, 2331]), (.Quartile, [3993, 2420, 1663]), (.High, [3057, 1852, 1273])] {
+        for i in 0..3 { assert encode(made(SETS[i], 7, most[i] + 1), level) is .None }
+        assert encode("", level) is .None
+    }
+}
+
+@derive(Copy, Eq, Hash)
+enum Win { Page }
+@derive(Copy, Eq)
+enum Msg { None }
+
+test "the drawing has every dark square, and nothing in the middle but the plane" { provide { ui.WindowHost, std.sys.SystemEnv } {
+    for has_plane in [false, true] {
+        let .Some(c) = encode(LOGIN, .Quartile) else { assert false; return }
+        let r = ui.app.Runner.open_headless<Win, Msg>(.Retina2x)
+        defer r.close()
+        let _ = r.next(mut c, { _s, mut sh => { sh.window_with(.Page, "Page", ui.app.WindowSpec { theme: .Light, kind: .Standard { initial_size: ui.Size { w: 250.0, h: 250.0 } } }) } }, { _w, c, mut v => {
+            v.stack("page", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.srgb(255, 255, 255, 1.0)), pad: ui.Insets.all(22.0) }) }) { mut v =>
+                if has_plane { signed(mut v, "code", c, 5.0, "", ui.Color.srgb(0, 255, 0, 1.0)) } else { drawing(mut v, "code", c, 5.0, ui.Color.srgb(0, 0, 0, 1.0)) }
+            }
+        } }, { mut _s, move _m, mut _c => {} })
+        let px = Vec.filled(500 * 500 * 4, 0u8)
+        let _ = r.with_window(.Page) { mut w =>
+            let _ = w.read_pixels(mut px)
+            if std.sys.Env.var("QR") is .Some(path) { let _ = w.screenshot(path) }
+        }
+        let from = (c.size - c.middle()) / 2
+        for y in 0..c.size {
+            for x in 0..c.size {
+                let red = px[((49 + y * 10) * 500 + 49 + x * 10) * 4]
+                let in_middle = std.num.min(x, y) >= from && std.num.max(x, y) < c.size - from
+                // The large squares have round corners.
+                let a = std.num.min(x, c.size - 1 - x)
+                let b = std.num.min(y, c.size - 1 - y)
+                let is_round = (a == 0 || a == 6) && (b == 0 || b == 6) && !(x > 6 && y > 6)
+                if is_round || has_plane && in_middle { continue }
+                assert if c.is_dark(x, y) && !in_middle { red < 40 } else { red > 215 }
+            }
+        }
+        // The round is there, and its color.
+        let mid = (250 * 500 + 250 - 30) * 4
+        assert (px[mid] < 150 && px[mid + 1] > 200) == has_plane
+    }
+} }
+
+/// `QR_BMP=/tmp/qr.bmp` keeps the file.
+test "the picture has every square, and a white border" { provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    let .Some(c) = encode(LOGIN, .Quartile) else { assert false; return }
+    let d = c.picture()
+    if std.sys.Env.var("QR_BMP") is .Some(path) { std.sys.Fs.write(path, d)? }
+    let side = (c.size + 8) * 10
+    let row = (side + 31) / 32 * 4
+    assert d.len() == 62 + row * side && d[0] == 'B' && d[1] == 'M' && d[2].to_u64() + d[3].to_u64() * 256 + d[4].to_u64() * 65536 == d.len()
+    assert d[18].to_u64() + d[19].to_u64() * 256 == side && d[22].to_u64() + d[23].to_u64() * 256 == side
+    for y in 0..side { for x in 0..side {
+        let is_black = d[62 + (side - 1 - y) * row + x / 8] & (0x80 >> (x % 8).to_u32()).to_u8() != 0
+        let (i, j) = (x / 10, y / 10)
+        assert is_black == (i >= 4 && j >= 4 && i < c.size + 4 && j < c.size + 4 && c.is_dark(i - 4, j - 4))
+    } }
+} }

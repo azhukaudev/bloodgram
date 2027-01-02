@@ -1,0 +1,320 @@
+/// The main thread's side of all sessions: what mtp_instance.cpp does for them.
+namespace mtp
+
+struct Seat { s: Session, session: u64 }
+
+pub struct Office {
+    /// The oldest first. A killed session stays until `DestroySessions` comes.
+    seats: Vec<Seat> = []
+    /// What `Session::refreshOptions` reads from the settings.
+    pub options: SessionOptions = SessionOptions {}
+    /// Answers wait while this is true.
+    pub is_paused: bool = false
+    file_threads: u64
+    last_worker: u64 = 0
+    last_session: u64 = 0
+    names: DomainResolver = DomainResolver {}
+    /// The main data centre of the account. 0 while nobody knows it.
+    pub main_dc: i32 = 0
+    configs: Configs = Configs {}
+    /// The checks of proxies that somebody waits for.
+    checks: Vec<u64> = []
+}
+
+/// For `MTP::Instance`, in the order it happened.
+pub enum Event {
+    /// Answers, and updates from the main session of a data centre, whose `request_id` is 0.
+    Received { dc: i32, responses: Vec<Response> }
+    /// `transport`: how it is connected, as "TCP/IPv4", or nothing.
+    /// `is_through`: a proxy is in between, also one that macOS knows.
+    StateChanged { dc: i32, state: i32, transport: str, is_through: bool }
+    SessionReset { dc: i32 }
+    RequestCdnConfig
+    RestartedByTimeout { dc: i32 }
+    /// `dcPersistentKeyChanged`: the keys may have to be written. Never for a temporary data centre.
+    PersistentKeyChanged { dc: i32, key: Option<AuthKey> }
+    KeyPossiblyDestroyed { dc: i32 }
+    /// The server's settings. `Office` asks for them by itself, after the first `request_config`.
+    Config { config: tl.Config }
+    /// `Net.options` has other addresses now: write them down.
+    AddressesChanged
+    /// An HTTPS request to start or to drop. Give what comes back to `Sessions.web_answer`.
+    Web { op: WebOp }
+    /// For `WebProxy.ask`. Its answers go to `Sessions.stream_news`.
+    Stream { name: StreamName, what: StreamAsk }
+    /// Call `ProxyData.apply_ips` for all proxies of the settings, and `Office.proxy_changed` for the other accounts.
+    ProxyResolved { host: Vec<u8>, ips: Vec<Vec<u8>>, expire_at: i64 }
+    /// Call `ProxyData.prefer_ip` for all proxies of the settings.
+    GoodProxyDomain { host: Vec<u8>, ip: Vec<u8> }
+    BadConfiguration { proxy: ProxyData }
+    /// `id` is what `Sessions.check_proxy` gave.
+    ProxyChecked { id: u64, result: CheckResult }
+    TimeChanged
+}
+
+pub fn Office.new(move options: SessionOptions, file_threads: u64) -> Office { Office { options: move options, file_threads } }
+
+/// The place of the living session, if there is one.
+fn Office.find(o: Office, dc: i32) -> Option<u64> { o.seats.find_index({ x => x.s.dc == dc && !x.s.is_killed }) }
+
+/// `getDcById`: the id of the `Dcenter` for a session.
+fn dcenter_for(dc: i32, mut n: Net) -> i32 {
+    if n.dcenters.contains(dc_key(dc)) { return dc }
+    let real = real_dc_id(dc)
+    let id = if real != 0 { real } else { bare_dc_id(dc) }
+    let _ = n.dcenters.insert(dc_key(id), Dcenter.new(id, .None))
+    id
+}
+
+/// `startSession`: does nothing if it is there.
+pub fn Office.start(mut o: Office, dc: i32, mut h: Hub) requires bare_dc_id(dc) != 0 {
+    if o.find(dc).is_some() { return }
+    let dcenter = dcenter_for(dc, mut h.net)
+    o.last_session += 1
+    let _ = h.data.insert(o.last_session, SessionData.new(dc, dcenter, o.options.clone()))
+    o.seats.push(Seat { s: Session { dc }, session: o.last_session })
+    o.start_worker(o.seats.len() - 1, mut h)
+}
+
+/// The number of the session's data in `Hub.data`.
+fn Office.data(o: Office, i: u64, h: Hub) -> u64 {
+    let at = h.data.find(o.seats[i].session)
+    assert at.is_some()
+    at ?? 0
+}
+
+fn Office.start_worker(mut o: Office, i: u64, mut h: Hub) {
+    let at = o.data(i, h)
+    o.last_worker += 1
+    let id = o.last_worker
+    assert id != 0
+    let w = o.seats[i].s.start(id, h.data.values[at], mut h.net)
+    let _ = h.homes.insert(id, Home { place: place_of(o.seats[i].s.dc, o.file_threads), session: o.seats[i].session })
+    h.born.push(move w)
+}
+
+/// What a session that has no worker needs before it can send.
+fn Office.resume(mut o: Office, i: u64, mut h: Hub) {
+    o.start_worker(i, mut h)
+    let again = o.seats[i].s.resume_and_send(mut h.net)
+    assert !again
+}
+
+fn Office.send_anything(mut o: Office, dc: i32, can_wait: i64, mut h: Hub) needs { std.sys.Clock } {
+    let .Some(i) = o.find(dc) else { return }
+    if o.seats[i].s.send_anything(can_wait, mut h.net) { o.resume(i, mut h) }
+}
+
+/// `sendRequest`: with a negative `can_wait` it goes out with the next one. Starts the session if it is not there.
+pub fn Office.send(mut o: Office, dc: i32, move r: Request, can_wait: i64, mut h: Hub) {
+    o.start(dc, mut h)
+    let .Some(i) = o.find(dc) else { return }
+    let at = o.data(i, h)
+    o.seats[i].s.send_prepared(move r, can_wait, mut h.data.values[at], mut h.net)
+}
+
+pub fn Office.cancel(o: Office, dc: i32, request_id: i32, mut h: Hub) {
+    let .Some(i) = o.find(dc) else { return }
+    let at = o.data(i, h)
+    o.seats[i].s.cancel(request_id, mut h.data.values[at])
+}
+
+pub fn Office.ping(mut o: Office, dc: i32, mut h: Hub) needs { std.sys.Clock } {
+    let .Some(i) = o.find(dc) else { return }
+    if o.seats[i].s.send_ping(mut h.net) { o.resume(i, mut h) }
+}
+
+fn Office.restart_at(o: Office, i: u64, mut h: Hub) {
+    let at = o.data(i, h)
+    o.seats[i].s.restart(o.options.clone(), mut h.data.values[at], mut h.net)
+}
+
+/// `_sessions` is sorted by id. Without `dc` these are all.
+fn Office.by_dc(o: Office, dc: Option<i32>) -> Vec<u64> {
+    let m = Flat.new<u64>()
+    for i in 0..o.seats.len() {
+        let s = o.seats[i].s.dc
+        if !o.seats[i].s.is_killed && (dc.is_none() || dc == .Some(bare_dc_id(s))) { let _ = m.insert(dc_key(s), i) }
+    }
+    m.values
+}
+
+pub fn Office.restart_all(o: Office, mut h: Hub) { for i in o.by_dc(.None) { o.restart_at(i, mut h) } }
+
+/// All sessions of the data centre.
+pub fn Office.restart(o: Office, dc: i32, mut h: Hub) { for i in o.by_dc(.Some(bare_dc_id(dc))) { o.restart_at(i, mut h) } }
+
+fn Office.prepare_re_init(o: Office, i: u64, mut h: Hub) {
+    let at = o.data(i, h)
+    o.seats[i].s.prepare_re_init(o.options.clone(), mut h.data.values[at])
+}
+
+/// `initConnection` goes out again, on new connections.
+pub fn Office.re_init(o: Office, dc: i32, mut h: Hub) {
+    for i in o.by_dc(.None) {
+        let shifted = o.seats[i].s.dc
+        // The others share the mark of the data centre, but keep their connections.
+        if bare_dc_id(shifted) == dc || h.data.values[o.data(i, h)].dcenter == dc { o.prepare_re_init(i, mut h) }
+    }
+    for i in o.by_dc(.Some(dc)) {
+        h.net.dcenters.values[h.net.dc(h.data.values[o.data(i, h)].dcenter)].connection_inited = false
+        o.restart_at(i, mut h)
+    }
+}
+
+/// Requests stay, and the next one starts the session again.
+pub fn Office.stop(mut o: Office, dc: i32, mut h: Hub) { if o.find(dc) is .Some(i) { o.seats[i].s.stop(mut h.net) } }
+
+pub fn Office.kill(mut o: Office, dc: i32, mut h: Hub) {
+    let .Some(i) = o.find(dc) else { return }
+    let at = o.data(i, h)
+    o.seats[i].s.kill(mut h.data.values[at], mut h.net)
+}
+
+/// The system says that the network may have changed.
+pub fn Office.check_connections(o: Office, mut h: Hub) {
+    if h.net.is_keys_destroyer { return }
+    for x in o.seats { x.s.check_connection(mut h.net) }
+}
+
+pub fn Office.options_changed(o: Office, dc: i32, mut h: Hub) { for x in o.seats { x.s.options_changed(dc, mut h.net) } }
+
+pub fn Office.cdn_config_changed(o: Office, mut h: Hub) { for x in o.seats { x.s.cdn_config_changed(mut h.net) } }
+
+/// Call it when `is_paused` is false again.
+pub fn Office.unpaused(mut o: Office, mut h: Hub) { for i in o.by_dc(.None) { o.seats[i].s.unpaused(mut h.net) } }
+
+pub fn Office.state(o: Office, dc: i32, h: Hub) -> i32 needs { std.sys.Clock } {
+    match o.find(dc) { .Some(i) => o.seats[i].s.state(h.data.values[o.data(i, h)]), .None => DISCONNECTED }
+}
+
+pub fn Office.request_state(o: Office, dc: i32, request_id: i32, h: Hub) -> RequestState needs { std.sys.Clock } {
+    match o.find(dc) { .Some(i) => o.seats[i].s.request_state(request_id, h.data.values[o.data(i, h)]), .None => .Sent }
+}
+
+/// `refreshOptions` for all sessions, when only the addresses of the proxy changed.
+pub fn Office.proxy_changed(o: Office, mut h: Hub) {
+    for i in o.by_dc(.None) {
+        let at = o.data(i, h)
+        h.data.values[at].options = o.options.clone()
+    }
+}
+
+/// Passes on what the search for names wants and found.
+fn Office.take_names(mut o: Office, mut h: Hub) {
+    for op in std.mem.replace(mut o.names.ops, Vec.new<WebOp>()) { h.net.ask_web(op) }
+    for a in std.mem.replace(mut o.names.answers, Vec.new<NameAnswer>()) {
+        if !a.ips.is_empty() {
+            if o.options.proxy.apply_ips(a.host, a.ips, a.expire_at) { o.proxy_changed(mut h) }
+            h.net.posts.push(.ProxyResolved { host: a.host.clone(), ips: a.ips.clone(), expire_at: a.expire_at })
+        }
+        for x in o.seats { x.s.post(mut h.net, .DomainResolved { host: a.host.clone(), ips: a.ips.clone(), expire_at: a.expire_at }) }
+        for id in o.checks { h.net.posts.push(.Work { dc: 0, worker: id, job: .DomainResolved { host: a.host.clone(), ips: a.ips.clone(), expire_at: a.expire_at } }) }
+    }
+}
+
+/// What came back for the `WebRequest` with this number.
+pub fn Office.web_answer(mut o: Office, id: u64, a: WebAnswer, mut h: Hub, u: UnixTime) needs { std.sys.Clock, native.crypto.Sys } {
+    if o.names.answered(id, a) { o.take_names(mut h) } else { let _ = o.config_web_answer(id, a, mut h, u) }
+}
+
+/// When `run_timers` has something to do, or 0.
+pub fn Office.next_timer(o: Office) -> i64 {
+    let r = sooner(o.names.next_timer(), o.next_config_timer())
+    for x in o.seats { r = sooner(r, x.s.next_timer()) }
+    r
+}
+
+pub fn Office.run_timers(mut o: Office, mut h: Hub) needs { std.sys.Clock, std.sys.Random } {
+    o.names.run_timers(mut o.configs.ids.web)
+    o.take_names(mut h)
+    o.run_config_timers(mut h)
+    for i in 0..o.seats.len() {
+        let next = o.seats[i].s.next_timer()
+        if next != 0 && next <= now() { o.run_timer(i, mut h) }
+    }
+}
+
+fn Office.run_timer(mut o: Office, i: u64, mut h: Hub) { if o.seats[i].s.run_timer(mut h.net) { o.resume(i, mut h) } }
+
+fn Office.key_changed(o: Office, dc: i32, mut h: Hub) {
+    for i in 0..o.seats.len() {
+        let at = o.data(i, h)
+        o.seats[i].s.key_changed(dc, h.data.values[at], mut h.net)
+    }
+}
+
+fn Office.persistent_key_changed(o: Office, dc: i32, move key: Option<AuthKey>, mut h: Hub) -> Option<Event> {
+    o.key_changed(dc, mut h)
+    if is_temporary_dc_id(dc) { .None } else { .Some(.PersistentKeyChanged { dc, key: move key }) }
+}
+
+/// Does what was posted to the main thread, except for `Work`, which is not for it.
+fn Office.receive(mut o: Office, p: Post, mut h: Hub, u: UnixTime) -> Option<Event> needs { std.sys.Clock, std.sys.Random } {
+    match p {
+        .SendAnything { dc, can_wait } => o.send_anything(dc, can_wait, mut h),
+        .ResumeAndSend { dc } => if o.find(dc) is .Some(i) { if o.seats[i].s.resume_and_send(mut h.net) { o.resume(i, mut h) } },
+        .StateChanged { dc, state, transport, is_through } => return .Some(.StateChanged { dc, state, transport: transport.clone(), is_through }),
+        .ResetDone { dc } => return .Some(.SessionReset { dc }),
+        .TryToReceive { dc } => {
+            let .Some(i) = o.find(dc) else { return .None }
+            let at = o.data(i, h)
+            let responses = o.take_config_answers(o.seats[i].s.take_received(o.is_paused, mut h.data.values[at]), mut h, u)
+            // Updates are for the main session of a data centre only.
+            if dc != bare_dc_id(dc) { responses = responses.filter { x => x.request_id != 0 } }
+            if !responses.is_empty() { return .Some(.Received { dc, responses: move responses }) }
+        },
+        .RequestConfig => o.request_config(mut h),
+        .RequestConfigIfOld => o.request_config_if_old(mut h),
+        .RequestCdnConfig => return .Some(.RequestCdnConfig),
+        .RestartedByTimeout { dc } => return .Some(.RestartedByTimeout { dc }),
+        .TemporaryKeyChanged { dc } => o.key_changed(dc, mut h),
+        .PersistentKeyChanged { dc, key } => return o.persistent_key_changed(dc, key.clone(), mut h),
+        .KeyDestroyedOnServer { dc, key_id } => {
+            let bare = bare_dc_id(dc)
+            let e: Option<Event> = .None
+            if h.net.dcenters.find(dc_key(bare)) is .Some(i) {
+                if h.net.dcenters.values[i].destroy_confirmed_forgotten_key(key_id) { e = o.persistent_key_changed(bare, .None, mut h) }
+            }
+            o.restart(dc, mut h)
+            return e
+        },
+        .KeyPossiblyDestroyed { dc } => return .Some(.KeyPossiblyDestroyed { dc }),
+        .SyncHttpTime => o.sync_http_time(mut h, u),
+        .Config { config } => return .Some(.Config { config: config.clone() }),
+        .AddressesChanged => return .Some(.AddressesChanged),
+        .Web { op } => return .Some(.Web { op: op.clone() }),
+        .Stream { name, what } => return .Some(.Stream { name, what: what.clone() }),
+        .ProxyResolved { host, ips, expire_at } => return .Some(.ProxyResolved { host: host.clone(), ips: ips.clone(), expire_at }),
+        .ResolveProxyDomain { host } => {
+            o.names.resolve(host, mut o.configs.ids.web)
+            o.take_names(mut h)
+        },
+        .GoodProxyDomain { host, ip } => {
+            // The sessions learn it with their next options, as in the original.
+            let _ = o.options.proxy.prefer_ip(host, ip)
+            return .Some(.GoodProxyDomain { host: host.clone(), ip: ip.clone() })
+        },
+        .BadConfiguration { proxy } => return .Some(.BadConfiguration { proxy: proxy.clone() }),
+        .ProxyChecked { id, result } => if o.forget_check(id) { return .Some(.ProxyChecked { id, result }) },
+        .DestroySessions => o.destroy_killed(mut h),
+        .TimeChanged => return .Some(.TimeChanged),
+        .Work { .. } => {},
+    }
+    .None
+}
+
+fn Office.destroy_killed(mut o: Office, mut h: Hub) {
+    let i: u64 = 0
+    while i < o.seats.len() {
+        if !o.seats[i].s.is_killed {
+            i += 1
+            continue
+        }
+        let at = o.data(i, h)
+        o.seats[i].s.close(mut h.data.values[at], mut h.net)
+        h.data.values[at].closed = true
+        h.drop_unused(o.seats[i].session)
+        let _ = o.seats.try_remove(i)
+    }
+}

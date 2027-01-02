@@ -1,0 +1,141 @@
+namespace parts.text
+
+fn tag_list(field: str) -> Vec<mac.Tag> fails { std.Malformed, std.Overflow } {
+    let out: Vec<mac.Tag> = []
+    for part in field.split(";") {
+        if part.is_empty() { continue }
+        let f = part.split(",")
+        out.push(mac.Tag { at: std.num.parse_u64(f[0])?.to_u32(), len: std.num.parse_u64(f[1])?.to_u32(), id: text_of(f[2])? })
+    }
+    out
+}
+
+/// Without the numbers that keep two custom emoji apart.
+fn unnumbered(id: str) -> str {
+    std.text.join([if p.starts_with("custom-emoji://") { p.split("?")[0].clone() } else { p.clone() } for p in id.split("\\")], "\\")
+}
+
+/// For another seed: `CLIP_REF=/tmp/7.txt blood test pkg/parts -k "clipboard of the original"`.
+test "the clipboard of the original" {
+    provide { std.sys.Host } {
+        for line in std.sys.Fs.read_text(std.sys.Env.var("CLIP_REF") ?? "pkg/parts/text/fixtures/clip.txt")?.lines() {
+            let f = line.split("|")
+            if f[0] == "c" {
+                let t = marks_of(text_of(f[1])?, f[2])?
+                let c = copied(t, 1, { _ => .None })
+                std.test.assert_eq("text in $line", c.text, text_of(f[3])?)
+                // The original has HTML for a text without styles too.
+                let theirs = text_of(f[4])?
+                if !c.html.is_empty() || theirs.contains("</") && theirs.replace("</head>", "").replace("</html>", "").replace("</body>", "").contains("</") {
+                    std.test.assert_eq("html in $line", c.html.replace("&#39;", "'"), theirs)
+                }
+                let tags = tag_list(f[5])?
+                let ours = if c.marked is .Some(m) { m.tags.clone() } else { [] }
+                std.test.assert_eq("tags in $line", [mac.Tag { at: x.at, len: x.len, id: unnumbered(x.id) } for x in ours], [mac.Tag { at: x.at, len: x.len, id: unnumbered(x.id) } for x in tags])
+                std.test.assert_eq("entities in $line", bytes(nested(tagged(mac.Marked { text: t.text, tags }, 1))), f[6])
+            } else {
+                let c = mac.Copied { text: text_of(f[2])?, html: text_of(f[1])? }
+                let t = pasted(c, 1)
+                std.test.assert_eq("text of ${c.html}", t.text, text_of(f[3])?)
+                std.test.assert_eq("entities of ${c.html}", bytes(nested(t)), f[4])
+            }
+        }
+    }
+}
+
+test "a mention is good only in its own account" {
+    let t = Rich { text: "hi Ann", marks: [Mark { from: 3, to: 6, kind: .MentionName { user: 5 } }] }
+    let c = copied(t, 1, { user => if user == 5 { .Some(-2) } else { .None } })
+    assert c.text == "hi Ann" && c.html == ""
+    // As the original writes it: the hash without a sign.
+    let .Some(m) = c.marked.clone() else { assert false; return }
+    assert m.tags == [mac.Tag { at: 3, len: 3, id: "mention://5.18446744073709551614:1" }]
+    assert pasted(c, 2) == plain("hi Ann")
+    let back = pasted(c, 1)
+    assert back.marks == [Mark { from: 3, to: 6, kind: .MentionName { user: 5 }, data: "-2" }]
+    // The account may not have seen this person since it started. The hash of the copy is enough then.
+    let sent = entities(back, { _ => .None })
+    let .InputMessageEntityMentionName(e) = sent[0] else { assert false; return }
+    let .InputUser(person) = e.user_id else { assert false; return }
+    assert person.user_id == 5 && person.access_hash == -2
+    // Nobody knows the hash: no mark, and the text stays.
+    assert copied(t, 1, { _ => .None }).marked is .None
+}
+
+test "what is copied comes back" {
+    let t = Rich {
+        text: "👍👍 bold a\\b day\ncode"
+        marks: [
+            Mark { from: 0, to: 4, kind: .Emoji { id: 7 } }
+            Mark { from: 4, to: 8, kind: .Emoji { id: 7 } }
+            Mark { from: 9, to: 13, kind: .Bold }
+            Mark { from: 18, to: 21, kind: .Date { at: 1700000000, flags: 34 } }
+            Mark { from: 22, to: 26, kind: .Quote { folded: true } }
+            Mark { from: 22, to: 26, kind: .Code }
+        ]
+    }
+    assert pasted(copied(t, 1, { _ => .None }), 1) == t
+    assert pasted(copied(t, 1, { _ => .None }), 1, true) == plain(t.text)
+}
+
+test "lines of other programs" {
+    let marked = mac.Marked { text: "a\r\nb\u{2028}c\u{fffc}d\re", tags: [mac.Tag { at: 3, len: 5, id: "**" }] }
+    let t = pasted(mac.Copied { text: "no", marked: .Some(marked) }, 1)
+    assert t == Rich { text: "a\nb\ncd\ne", marks: [Mark { from: 2, to: 6, kind: .Bold }] }
+    assert pasted(mac.Copied { text: "a\r\nb\u{2029}c" }, 1) == plain("a\nb\nc")
+}
+
+test "a clipboard can hold anything" {
+    let bad: Vec<mac.Tag> = [
+        mac.Tag { at: 0, len: 2, id: "\\\\**\\" }
+        mac.Tag { at: 1, len: 1, id: "__" }
+        mac.Tag { at: 2, len: 1, id: "mention://\\mention://1\\mention://1.2\\mention://x.y:1\\custom-emoji://\\custom-emoji://0\\custom-date://-1\\internal:x" }
+        mac.Tag { at: 3, len: 1, id: "td-date-data-zz\\custom-date://5" }
+        mac.Tag { at: 4, len: 900, id: "~~" }
+    ]
+    let t = pasted(mac.Copied { marked: .Some(mac.Marked { text: "abcd", tags: bad }) }, 1)
+    assert t.text == "abcd"
+    assert t.marks == [Mark { from: 0, to: 2, kind: .Bold }, Mark { from: 3, to: 4, kind: .Date { at: 5, flags: 0 } }]
+    for s in ["<", "<b", "<b>", "</b>", "<a href=", "<a href='", "<!--", "<!", "&", "&#;", "<style", "<style>.a{", "<style>.a{b", "<b><i></b></i>x", "x<b >\u{e9}</b"] {
+        let _ = pasted(mac.Copied { text: "x", html: s.clone() }, 1)
+    }
+}
+
+test "a page with very many tags is read at once" {
+    let html = ""
+    for _ in 0..40000 { html.push("<b>a</i></u><a href=\"https://a.b\">") }
+    assert from_html(html).marks.len() == 2
+}
+
+fn so_often(part: str, times: u64) -> str {
+    let out = ""
+    for _ in 0..times { out.push(part) }
+    out
+}
+
+@timeout(ms: 20000)
+test "a page that somebody made to be slow is read at once" {
+    // Anchors without an address in each other, and the nearest one that has one counts.
+    let t = from_html("<a href=\"https://a.b/c\">${so_often("<a>x", 200_000)}")
+    assert t.text.len() == 200_000 && t.marks == [Mark { from: 0, to: 200_000, kind: .Link, data: "https://a.b/c" }]
+    // Each link that ends has the text of all that are in it.
+    assert from_html("${so_often("<a href=\"https://a.b/c\">x", 100_000)}${so_often("</a>", 100_000)}").text.len() == 100_000
+    // A very long address on very many words.
+    let words = so_often("x ", 50_000)
+    assert from_html("<a href=\"https://a.b/${so_often("c", 1_000_000)}\">$words").marks.is_empty()
+}
+
+fn link_on(from: u64, to: u64, data: str) -> Mark { Mark { from, to, kind: .Link, data: data.clone() } }
+
+test "an address is a link again when the anchors in it are closed" {
+    assert from_html("<a href=\"https://a.b\">one<a>two</a>three<a href=\"https://c.d\">four</a>five</a>six").marks == [link_on(0, 11, "https://a.b"), link_on(11, 15, "https://c.d"), link_on(15, 19, "https://a.b")]
+    assert from_html("<a>one<a>two</a></a>three").marks.is_empty()
+    // Without a mark when the text is the address.
+    assert from_html("<a href=\"https://a.b/c\">https://a.b/c</a>").marks.is_empty()
+}
+
+test "an address of 4,096 bytes is a link, and a longer one is none" {
+    let long = "https://a.b/${so_often("c", 4084)}"
+    assert long.len() == 4096 && from_html("<a href=\"$long\">one</a>").marks == [link_on(0, 3, long)]
+    assert from_html("<a href=\"${long}c\">one</a>") == plain("one")
+}

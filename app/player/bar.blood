@@ -1,0 +1,339 @@
+/// The bar over everything right of the list of chats, while something plays: `Media::Player::Widget`. A click on the name goes to the
+/// message.
+namespace player
+
+@derive(Copy) pub enum BarMsg {
+    /// Plays the last one of the chat, or the next one.
+    Stepped { by: i64 }
+    /// To the message.
+    Went
+    /// From 0 to 1.
+    Loud { volume: f32 }
+    Wheeled { by: f32 }
+    /// Without sound, and back.
+    Muted
+    /// The speed, or 1 again.
+    Paced
+    /// The slider of the speed is there.
+    Speed { to: f64 }
+    /// It stands still now.
+    Settled
+    /// A speed of the list.
+    Picked { speed: f64 }
+    /// The box with the speed opens, or closes.
+    Opened
+    Away
+    /// The speed button is held, 2 times as fast meanwhile, and moved.
+    Pressed { x: f32 }
+    Boosted
+    Pulled { x: f32 }
+    Told
+    LetGo
+    Closed
+}
+
+/// `kSpeedMin`, `kSpeedMax`
+const SLOWEST: f64 = 0.5
+const FASTEST: f64 = 2.5
+/// `FillSpeedMenu`
+const SPEEDS: [(f64, lng.Key); 6] = [(0.5, lng.voice_speed_slow), (1.0, lng.voice_speed_normal), (1.2, lng.voice_speed_medium), (1.5, lng.voice_speed_fast), (1.7, lng.voice_speed_very_fast), (2.0, lng.voice_speed_super_fast)]
+/// `kSpeedBoostValue`, `kSpeedBoostHoldDelay`, `kSpeedBoostThrottle`, `kSpeedBoostSettle`, and the way that makes it faster by 1.
+const BOOST: f64 = 2.0
+const HOLD_MS: u64 = 200
+const BOOST_EVERY: u64 = 200_000_000
+const BOOST_STILL_MS: u64 = 120
+const PER_SPEED: f64 = 300.0
+/// The player makes its sound again for every speed, so it hears only of the one where the slider stops.
+const SLIDE_MS: u64 = 200
+/// A turn of the wheel by so much is all of the volume.
+const WHEEL: f32 = 400.0
+
+fn rounded(speed: f64) -> f64 { std.f64.round(speed * 10.0) / 10.0 }
+/// `EqualSpeeds`
+fn is_same(a: f64, b: f64) -> bool { std.f64.round(a * 10.0) == std.f64.round(b * 10.0) }
+fn written(speed: f64) -> str {
+    let tenths = std.f64.round(speed * 10.0).to_u64()
+    if tenths % 10 == 0 { "${tenths / 10}x" } else { "${tenths / 10}.${tenths % 10}x" }
+}
+/// What the button says.
+fn State.speed(s: State, out: app.Out) -> f64 { if s.press is .Some(p) && p.boost is .Some(x) { x } else { s.wish ?? s.pace_now(out) } }
+fn State.pace_now(s: State, out: app.Out) -> f64 { match s.voice { .Some(t) => t.speed(out), .None => 1.0 } }
+
+fn State.say(s: State, move call: media.Call, mut out: app.Out) { if s.voice is .Some(t) { t.say(move call, mut out) } }
+/// `setVoicePlaybackSpeed`: the last speed that is not 1 is kept.
+fn State.set_speed(mut s: State, speed: f64, mut out: app.Out) {
+    let .Some(t) = s.voice else { return }
+    s.wish = .None
+    if !t.has_pace { return }
+    let is_on = !is_same(speed, 1.0)
+    let p = Pace { speed: if is_on { speed } else { t.pace(out).speed }, is_on }
+    if t.kind == .Song { out.keep(SONG_PACE, p) } else { out.keep(PACE, p) }
+    s.say(.Speed(t.speed(out)), mut out)
+}
+fn State.set_volume(s: State, volume: f64, mut out: app.Out) {
+    let v = std.num.clamp(volume, 0.0, 1.0)
+    out.keep(LOUDNESS, Loudness { volume: v, loud: if v > 0.0 { v } else { out.kept(LOUDNESS).loud } })
+    s.say(.Volume(v), mut out)
+}
+fn State.tell_boost(mut s: State, mut out: app.Out) {
+    if s.press is .Some(x) && x.boost is .Some(speed) { if speed != x.told {
+        let p = x
+        p.told = speed
+        p.since = out.now
+        s.press = .Some(p)
+        s.say(.Speed(speed), mut out)
+    } }
+}
+
+fn on_bar(mut s: State, mut accounts: Vec<app.Account>, m: BarMsg, mut out: app.Out) {
+    let .Some(t) = s.voice else { return }
+    let at = out.at
+    s.is_used = true
+    match m {
+        .Stepped { by } => go_by(mut s, mut accounts, by, mut out),
+        .Went => {
+            let there = app.At { account: t.account }
+            out.effects.push(.Say(.Account { index: t.account }))
+            out.effects.push(.Show { at: there, peer: t.room.peer, spot: app.Spot { message: t.id } })
+        },
+        .Loud { volume } => s.set_volume(volume.to_f64(), mut out),
+        .Wheeled { by } => s.set_volume(out.kept(LOUDNESS).volume + (by / WHEEL).to_f64(), mut out),
+        .Muted => {
+            let l = out.kept(LOUDNESS)
+            s.set_volume(if l.volume > 0.0 { 0.0 } else { l.loud }, mut out)
+        },
+        .Paced => {
+            let p = t.pace(out)
+            s.set_speed(if p.is_on { 1.0 } else { p.speed }, mut out)
+        },
+        .Speed { to } => {
+            s.wish = .Some(rounded(std.num.clamp(to, SLOWEST, FASTEST)))
+            out.later("voice-speed", SLIDE_MS, .Player(at, .Bar(.Settled)))
+        },
+        .Settled => if s.wish is .Some(x) { s.set_speed(x, mut out) },
+        .Picked { speed } => s.set_speed(speed, mut out),
+        .Opened => s.is_open = !s.is_open,
+        .Away => s.is_open = false,
+        .Pressed { x } => {
+            s.press = .Some(Press { x })
+            out.later("voice-hold", HOLD_MS, .Player(at, .Bar(.Boosted)))
+        },
+        .Boosted => if s.press is .Some(x) { if x.boost.is_none() {
+            let p = x
+            p.boost = .Some(BOOST)
+            p.since = out.now
+            s.press = .Some(p)
+            s.is_open = false
+            s.say(.Speed(BOOST), mut out)
+        } },
+        .Pulled { x: to } => if s.press is .Some(x) {
+            let p = x
+            if p.boost is .Some(speed) { p.boost = .Some(std.num.clamp(speed + (to - p.x).to_f64() / PER_SPEED, SLOWEST, FASTEST)) }
+            p.x = to
+            s.press = .Some(p)
+            if p.boost.is_none() || p.boost == .Some(p.told) { return }
+            if out.now - p.since >= BOOST_EVERY { s.tell_boost(mut out) } else { out.later("voice-boost", BOOST_STILL_MS, .Player(at, .Bar(.Told))) }
+        },
+        .Told => s.tell_boost(mut out),
+        .LetGo => if s.press is .Some(x) {
+            let was = x
+            s.press = .None
+            if was.boost.is_some() { s.say(.Speed(s.pace_now(out)), mut out) } else { on_bar(mut s, mut accounts, .Paced, mut out) }
+        },
+        // `closeBothPlayers`
+        .Closed => {
+            s.drop_behind(mut accounts, mut out)
+            stop(mut s, mut accounts, mut out)
+        },
+    }
+}
+
+/// `id` has the keyboard now, after a click or not, and lies in the bar or not. While the box is there nothing else can be clicked.
+pub fn State.keys_back(mut s: State, id: ui.Id, is_clicked: bool, is_over: bool) -> Option<ui.Id> {
+    // A button that goes with its click leaves the keyboard to nobody.
+    let is_gone = std.mem.replace(mut s.is_used, false) && id.is_none()
+    if id != s.keys && (is_gone || is_clicked && (is_over || s.is_open)) { return .Some(s.keys) }
+    s.keys = id
+    .None
+}
+
+// -- How it looks
+
+fn bar(at: app.At, m: BarMsg) -> app.Msg { .Player(at, .Bar(m)) }
+/// How high the bar is now.
+pub fn State.height(s: State) -> f32 { if s.voice.is_some() { BAR } else { 0.0 } }
+const BAR: f32 = 44.0
+const PAD: f32 = 8.0
+const LINE: f32 = 2.0
+const GRIP: f32 = 6.0
+const LOUD_W: f32 = 80.0
+/// From this room on the slider of the volume stands in the bar, and from that one on its button. Else they are in the box.
+const WIDE: f32 = 520.0
+const MIDDLE: f32 = 380.0
+/// With less room the speed is only in the box, or the length of what plays would be cut.
+const NARROW: f32 = 340.0
+const BUTTON: f32 = 32.0
+const BUTTON_SMALL: f32 = 26.0
+const PACE_W: f32 = 36.0
+const GAP: f32 = 4.0
+/// Beside the words.
+const WORDS_X: f32 = 6.0
+/// The second line of the words.
+const SMALL: ui.Font = ui.Font { size_pt: 11.5, tabular_digits: true }
+const BOX: f32 = 220.0
+const ROW: f32 = 28.0
+
+/// `FormatVoiceName`: who sent it, and when. Of a song: its title, and who performs it.
+fn named(a: app.State, d: data.Store, t: Track) -> (str, str) {
+    let .Some(m) = d.message(t.room.peer, t.id) else { return (lng.media_audio.now(a.pack).to_owned(), "") }
+    if t.kind == .Song { return transfer.song_name_in(m, a.pack) }
+    let is_post = d.about(t.room.peer).kind == .Channel
+    let from = m.origin(t.room.peer, is_post)
+    let who = if m.is_out() && !is_post { lng.from_you.now(a.pack).to_owned() } else { match from.from_id {
+        .Some(p) => message.called(d, a.pack, data.PeerId.of(p)),
+        .None => match from.from_name { .Some(n) => n.shown(), .None => "" },
+    } }
+    (who, date(a.pack, m.date.to_i64(), a.out.date.to_i64()))
+}
+fn day(pack: lng.Pack, at: i64) -> i64 { std.time.days_from_civil(pack.locale.moment(at).date) }
+fn date(pack: lng.Pack, at: i64, now: i64) -> str {
+    let time = pack.locale.short_time(at)
+    match day(pack, now) - day(pack, at) {
+        0 => lng.PlayerMessageToday { time }.now(pack),
+        1 => lng.PlayerMessageYesterday { time }.now(pack),
+        _ => lng.PlayerMessageDate { date: pack.day_of_month_full(at, now), time }.now(pack),
+    }
+}
+
+/// Over the window. It begins at `x`, and what is in it at `lead` behind that. The sections below it leave the room for it.
+pub fn draw_bar(a: app.State, at: app.At, x: f32, lead: f32, mut v: ui.View<app.Msg>) {
+    let .Some(t) = a.player.voice else { return }
+    let s: view State = a.player
+    let d: view data.Store = a.accounts[t.account].data
+    let (c, kit, w) = (a.look.colors(), a.look.kit(), v.width() - x)
+    let room = w - lead
+    // A short song has no speed.
+    let has_box = t.has_pace || room < MIDDLE
+    v.stack("player", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 } }) }) { mut v =>
+        v.stack("bar", ui.Box { w: .Fill, h: .Fixed(BAR), style: v.style(ui.Style { bg: .Some(c.bg), blocks_input: true }) }) { mut v =>
+            v.row("row", ui.Box { h: .Fill, gap: GAP, align: .Center, pad: ui.Insets { left: lead, top: 0.0, right: PAD, bottom: 0.0 } }) { mut v =>
+                let (last, next) = (t.near(d, -1).is_some(), t.near(d, 1).is_some())
+                let loud = if room >= WIDE { BUTTON + GAP + LOUD_W + GAP } else if room >= MIDDLE { BUTTON + GAP } else { 0.0 }
+                let steps = if last || next { 2.0 * (BUTTON + GAP) } else { 0.0 }
+                let words = room - PAD - loud - steps - 2.0 * (BUTTON + GAP) - (if t.has_pace && room >= NARROW { PACE_W + GAP } else { 0.0 }) - (if has_box { BUTTON_SMALL + GAP } else { 0.0 }) - 2.0 * WORDS_X
+                if last || next { step(a, last, lng.shortcuts_media_previous.now(a.pack), "backward.fill", bar(at, .Stepped { by: -1 }), mut v) }
+                let ends = t.is_once && (match d.message(t.room.peer, t.id) { .Some(m) => !m.is_out(), .None => false })
+                let (label, sign) = if t.is_once { if ends { (lng.ttl_voice_close_in, "trash.fill") } else { (lng.close, "stop.fill") } } else if t.is_paused { (lng.mac_menu_player_resume, "play.fill") } else { (lng.mac_menu_player_pause, "pause.fill") }
+                ui.kit.icon_button(mut v, "play", label.now(a.pack), sign, .Md, .Ghost, kit, .Player(app.At { account: t.account, ..at }, .Toggled { room: t.room, id: t.id }))
+                if last || next { step(a, next, lng.shortcuts_media_next.now(a.pack), "forward.fill", bar(at, .Stepped { by: 1 }), mut v) }
+                about(a, d, t, words, bar(at, .Went), mut v)
+                let volume = a.out.kept(LOUDNESS).volume
+                if room >= MIDDLE {
+                    v.row("loud", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                        ui.kit.icon_button(mut v, "mute", (if volume > 0.0 { lng.call_mute_audio } else { lng.call_unmute_audio }).now(a.pack), if volume == 0.0 { "speaker.slash.fill" } else if volume < 0.66 { "speaker.wave.1.fill" } else { "speaker.wave.2.fill" }, .Md, .Ghost, kit, bar(at, .Muted))
+                        if room >= WIDE { ui.kit.slider(mut v, "volume", lng.ringtones_box_volume.now(a.pack), volume.to_f32(), ui.kit.SliderSpec { width: LOUD_W }, kit) { x => bar(at, .Loud { volume: x }) } }
+                    }
+                    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind { .Wheel { dy, .. } => .Send(bar(at, .Wheeled { by: 0.0 - dy })), _ => .Pass } }
+                }
+                if t.has_pace && room >= NARROW { pace(a, at, mut v) }
+                if has_box { ui.kit.icon_button(mut v, "open", if t.has_pace { lng.MediaviewPlaybackSpeed { speed: written(s.speed(a.out)) }.now(a.pack) } else { lng.ringtones_box_volume.now(a.pack).to_owned() }, "chevron.down", .Sm, .Ghost, kit, bar(at, .Opened)) }
+                ui.kit.icon_button(mut v, "close", lng.sr_player_close.now(a.pack), "xmark", .Md, .Ghost, kit, bar(at, .Closed))
+            }
+            v.col("below", ui.Box { h: .Fill, justify: .End }) { mut v =>
+                // It is held where the buttons above it end.
+                v.col("grip", ui.Box { h: .Fixed(GRIP), justify: .End }) { mut v =>
+                    v.stack("line", ui.Box { h: .Fixed(if t.held.is_some() { LINE * 2.0 } else { LINE }), style: v.style(ui.Style { bg: .Some(c.border) }) }) { mut v =>
+                        let part = if t.length > 0 { std.num.clamp(((t.held ?? t.at).to_f64() / t.length.to_f64()).to_f32(), 0.0f32, 1.0) } else { 0.0 }
+                        v.row("done", ui.Box { w: .Fixed(w * part), h: .Fill, style: v.style(ui.Style { bg: .Some(a.look.tint(.Link)) }) }) { mut _v => }
+                    }
+                }
+                if !t.is_once { seek(t, at, mut v) }
+                v.decorative()
+            }
+        }
+        if s.is_open && has_box { speeds(a, at, room < MIDDLE, t.has_pace, w, mut v) }
+    }
+}
+fn step(a: app.State, is_there: bool, label: str, sign: str, move msg: app.Msg, mut v: ui.View<app.Msg>) {
+    if is_there { return ui.kit.icon_button(mut v, sign, label, sign, .Md, .Ghost, a.look.kit(), move msg) }
+    v.row(sign, ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v =>
+        v.system_symbol("s", sign, 16.0, 14.0, ui.FACE_MEDIUM, .Color { color: a.look.colors().subtle.with_alpha(0.5) })
+        v.decorative()
+    }
+}
+/// Who, and below that the time and the date, or the performer. A date that would be cut is left out.
+fn about(a: app.State, d: data.Store, t: Track, room: f32, move go: app.Msg, mut v: ui.View<app.Msg>) {
+    let c = a.look.colors()
+    let (who, when) = named(a, d, t)
+    let time = a.pack.played((t.held ?? t.at) / 1000, t.length / 1000)
+    let all = if when.is_empty() { time.clone() } else { "$time · $when" }
+    if t.kind != .Song && v.measure_text(all, SMALL) > room { all = time }
+    v.col("about", ui.Box { w: .Fill, h: .Fixed(36.0), justify: .Center, style: v.style(ui.Style { clip_children: true, radius: 6.0, hover_bg: .Some(c.surface), pad: ui.Insets.xy(WORDS_X, 0.0) }) }) { mut v =>
+        v.on_click(move go)
+        v.text_box("who", who, .Fill, .Fixed(17.0), v.style(ui.Style { color: .Some(c.text), font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD } }))
+        v.text_box("when", all, .Fill, .Fixed(15.0), v.style(ui.Style { color: .Some(c.muted), font: SMALL }))
+        v.describe_label("$who${if when.is_empty() { "" } else { ", $when" }}. ${lng.context_to_msg.now(a.pack)}")
+    }
+}
+/// A click is for the pointer, which can hold it, and for a key.
+fn pace(a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let c = a.look.colors()
+    let speed = a.player.speed(a.out)
+    let color = if is_same(speed, 1.0) { c.muted } else { a.look.tint(.Link) }
+    let style = v.style(ui.Style { color: .Some(color), hover_bg: .Some(c.surface), bg: .Some(ui.Color.clear()), radius: 6.0, pad: ui.Insets.all(0.0), text_align: .Some(.Center), font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD, tabular_digits: true } })
+    v.button_box("pace", written(speed), .Fixed(PACE_W), .Fixed(28.0), style, .Player(at, .Bar(.Paced)))
+    v.describe_label(lng.MediaviewPlaybackSpeed { speed: written(speed) }.now(a.pack))
+    let is_held = a.player.press.is_some()
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel)) { move e =>
+        let x = e.rect.x + e.x
+        match e.kind {
+            .Down { button: .Left, .. } => .Send(.Player(at, .Bar(.Pressed { x }))),
+            .Move => if is_held { .Send(.Player(at, .Bar(.Pulled { x }))) } else { .Pass },
+            .Up { button: .Left } | .Cancel => if is_held { .Send(.Player(at, .Bar(.LetGo))) } else { .Pass },
+            _ => .Pass,
+        }
+    }
+}
+/// The box under the button: the volume where the bar has no room for it, and the speed.
+fn speeds(a: app.State, at: app.At, has_volume: bool, has_pace: bool, w: f32, mut v: ui.View<app.Msg>) {
+    let (c, kit) = (a.look.colors(), a.look.kit())
+    let speed = a.player.speed(a.out)
+    v.rect("away", ui.Box { w: .Fill, h: .Fill })
+    v.on_input_masked(ui.InputMask.of(.Down)) { move _e => .Send(.Player(at, .Bar(.Away))) }
+    v.decorative()
+    v.key(.Escape, ui.Mods {}, bar(at, .Away))
+    v.stack("place", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: std.num.max(w - BOX - PAD, 0.0), top: BAR + 4.0, right: 0.0, bottom: 0.0 } }) }) { mut v =>
+        let panel = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(c.surface), border_w: 1.0, border: .Some(c.subtle.with_alpha(0.35)), radius: 8.0, pad: ui.Insets.all(6.0), shadow_blur: 14.0, shadow_dy: 6.0, shadow_alpha: 0.24 })
+        v.col("speeds", ui.Box { w: .Fixed(BOX), style: panel, gap: 2.0 }) { mut v =>
+            let spec = ui.kit.SliderSpec { width: BOX - 12.0 - 12.0 - 40.0 }
+            if has_volume { v.row("loud", ui.Box { h: .Fixed(ROW), align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                v.row("sign", ui.Box { w: .Fixed(40.0) }) { mut v => v.system_symbol("s", "speaker.wave.2.fill", 16.0, 13.0, ui.FACE_MEDIUM, .Color { color: c.muted }) }
+                ui.kit.slider(mut v, "volume", lng.ringtones_box_volume.now(a.pack), a.out.kept(LOUDNESS).volume.to_f32(), spec, kit) { x => bar(at, .Loud { volume: x }) }
+            } }
+            if has_pace { draw_speeds(speed, .Bar(at), a.pack, c, kit, mut v) }
+        }
+    }
+}
+/// Who hears of the speed that a person chose: the bar, or the video in the viewer.
+@derive(Copy) enum Hearer { Bar(app.At), Film }
+fn Hearer.slid(h: Hearer, to: f64) -> app.Msg { match h { .Bar(at) => bar(at, .Speed { to }), .Film => .Viewer(.Film(.Slowed { to })) } }
+fn Hearer.picked(h: Hearer, speed: f64) -> app.Msg { match h { .Bar(at) => bar(at, .Picked { speed }), .Film => .Viewer(.Film(.Paced { speed })) } }
+/// `FillSpeedMenu`, in a box that is as wide as `BOX`.
+fn draw_speeds(speed: f64, hearer: Hearer, pack: lng.Pack, c: ui.Theme, kit: ui.tokens.Theme, mut v: ui.View<app.Msg>) {
+    let number = v.style(ui.Style { color: .Some(c.muted), font: ui.Font { size_pt: 11.5, tabular_digits: true } })
+    v.row("slider", ui.Box { h: .Fixed(ROW), align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        v.row("now", ui.Box { w: .Fixed(40.0) }) { mut v => v.text("text", written(speed), number) }
+        ui.kit.slider(mut v, "speed", lng.MediaviewPlaybackSpeed { speed: written(speed) }.now(pack), speed.to_f32(), ui.kit.SliderSpec { min: SLOWEST.to_f32(), max: FASTEST.to_f32(), step: 0.1, width: BOX - 12.0 - 12.0 - 40.0 }, kit) { x => hearer.slid(x.to_f64()) }
+    }
+    v.row("gap", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(c.border) }) }) { mut v => v.decorative() }
+    for i in 0..SPEEDS.len {
+        let (x, key) = SPEEDS[i]
+        v.row_ix(i, ui.Box { h: .Fixed(ROW), align: .Center, style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(c.border), pad: ui.Insets.xy(6.0, 0.0) }) }) { mut v =>
+            v.on_click(hearer.picked(x))
+            v.row("speed", ui.Box { w: .Fixed(40.0) }) { mut v => v.text("text", written(x), number) }
+            v.text_box("name", key.now(pack), .Fill, .Hug, v.style(ui.Style { color: .Some(c.text), font: ui.Font { size_pt: 13.0 } }))
+            if is_same(x, speed) { v.system_symbol("on", "checkmark", 14.0, 12.0, ui.FACE_SEMIBOLD, .Color { color: c.text }) }
+            v.describe_radio(is_same(x, speed))
+        }
+    }
+}

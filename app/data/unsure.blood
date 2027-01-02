@@ -1,0 +1,128 @@
+/// New sessions that the person has not said a word about: `Authorizations::apply`, `review` and `reconcileAuthorizations`.
+/// Still to come: bots of a business account, which the original asks about in the same way (`updateNewBotConnection`).
+namespace data
+
+@derive(std.Json, Eq) pub struct Unsure { hash: i64, date: i32, pub device: str, pub place: str }
+@derive(Copy) struct Settled { hash: i64, date: i32 }
+@derive(Copy) struct Review { hash: i64, ticket: u64 }
+pub struct Doubts {
+    pub all: Vec<Unsure> = []
+    /// What was there when the list was asked for: about the others it says nothing.
+    before: Vec<Unsure> = []
+    /// Over, so an update that comes late does not bring them back.
+    settled: Vec<Settled> = []
+    reviews: Vec<Review> = []
+    /// What the person has answered, for these, and which of them the server took.
+    is_me: bool = false
+    asked: Vec<Unsure> = []
+    taken: Vec<Unsure> = []
+}
+
+const UNSURE: disk.Kept<Vec<Unsure>> = disk.Kept { name: "sessions.unsure", of: .Account, first: [] }
+/// In milliseconds, `_reviewTimer`
+const REVIEW: u64 = 30_000
+
+/// The server has still to answer.
+pub fn Doubts.is_busy(x: Doubts) -> bool { !x.reviews.is_empty() }
+fn Doubts.find(x: Doubts, hash: i64) -> Option<u64> { x.all.find_index({ y => y.hash == hash }) }
+
+/// `Authorizations::Authorizations`: only who has doubts asks for the list at the start.
+fn Store.read_unsure(mut d: Store, mut out: app.Out) {
+    d.sessions.doubts.all = out.kept(UNSURE)
+    d.expire_unsure(mut out)
+    if !d.sessions.doubts.all.is_empty() { d.look_again(mut out) }
+}
+/// `removeExpiredUnreviewed`: whoever says nothing for a week has nothing against it.
+fn Store.expire_unsure(mut d: Store, mut out: app.Out) {
+    let period = d.config.int("authorization_autoconfirm_period", 604_800)
+    let now = out.date.to_i64()
+    d.sessions.doubts.settled.retain({ x => now - x.date.to_i64() < period })
+    let n = d.sessions.doubts.all.len()
+    d.sessions.doubts.all.retain({ x => now - x.date.to_i64() < period })
+    if d.sessions.doubts.all.len() != n { d.keep_unsure(mut out) }
+    if d.sessions.doubts.all.is_empty() { return }
+    let first = std.i64.MAX
+    for x in d.sessions.doubts.all { first = std.num.min(first, x.date.to_i64()) }
+    out.later("sessions.unsure", (first + period - now).to_u64() * 1000, .Data(out.at, .Sessions(.Expired)))
+}
+fn Store.keep_unsure(d: Store, mut out: app.Out) { out.keep(UNSURE, d.sessions.doubts.all.clone()) }
+
+/// `Authorizations::apply`
+fn Store.saw_session(mut d: Store, x: tl.d.UpdateNewAuthorization, mut out: app.Out) {
+    d.expire_unsure(mut out)
+    let new = Unsure { hash: x.hash, date: x.date ?? 0, device: match x.device { .Some(y) => y.shown(), .None => "" }, place: match x.location { .Some(y) => y.shown(), .None => "" } }
+    let found = d.sessions.doubts.find(x.hash)
+    if x.is_unconfirmed() {
+        if d.sessions.doubts.settled.any({ y => y.hash == new.hash && new.date <= y.date }) { return }
+        match found {
+            .None => d.sessions.doubts.all.push(move new),
+            .Some(i) => if new.date >= d.sessions.doubts.all[i].date { d.sessions.doubts.all[i] = move new },
+        }
+    } else if found is .Some(i) { d.settle(d.sessions.doubts.all[i].hash, d.sessions.doubts.all[i].date) }
+    d.keep_unsure(mut out)
+    d.expire_unsure(mut out)
+}
+fn Store.settle(mut d: Store, hash: i64, date: i32) {
+    d.sessions.doubts.settled.retain({ x => x.hash != hash })
+    d.sessions.doubts.settled.push(Settled { hash, date })
+    d.sessions.doubts.all.retain({ x => x.hash != hash })
+}
+/// `reconcileAuthorizations`: somebody has answered on another device.
+fn Store.compare_unsure(mut d: Store, list: [tl.Authorization], mut out: app.Out) {
+    let before = move std.mem.replace(mut d.sessions.doubts.before, [])
+    let n = d.sessions.doubts.all.len()
+    d.sessions.doubts.all.retain({ x => !before.contains(x) || list.any({ y => y.hash == x.hash && y.is_unconfirmed() }) })
+    if d.sessions.doubts.all.len() != n { d.keep_unsure(mut out) }
+    d.expire_unsure(mut out)
+}
+
+/// `Authorizations::review`: one answer for all that are shown.
+fn Store.review(mut d: Store, is_me: bool, mut out: app.Out) {
+    if d.sessions.doubts.is_busy() { return }
+    d.expire_unsure(mut out)
+    if d.sessions.doubts.all.is_empty() { return }
+    d.sessions.doubts.is_me = is_me
+    d.sessions.doubts.asked = d.sessions.doubts.all.clone()
+    d.sessions.doubts.taken = []
+    let hashes: Vec<i64> = [x.hash for x in d.sessions.doubts.all]
+    for hash in hashes {
+        let ticket = if is_me { out.ask(tl.rpc.account.ChangeAuthorizationSettings { flags: tl.rpc.account.ChangeAuthorizationSettings.CONFIRMED, hash }) { f => .Data(.Sessions(.Reviewed(f, hash))) } }
+            else { out.ask(tl.rpc.account.ResetAuthorization { hash }) { f => .Data(.Sessions(.Reviewed(f, hash))) } }
+        d.sessions.doubts.reviews.push(Review { hash, ticket })
+        d.owe(ticket, out)
+    }
+    out.later("sessions.review", REVIEW, .Data(out.at, .Sessions(.TooLate)))
+}
+/// `finishReview`
+fn Store.got_review(mut d: Store, hash: i64, f: net.For<bool>, a: net.Answer, mut out: app.Out) {
+    d.sessions.doubts.reviews.retain({ x => x.hash != hash })
+    let r = try a.read(f)
+    let is_taken = r is .Ok(true)
+    // It is over already, whoever did it.
+    let is_gone = r is .Err(e) && e.what == "HASH_INVALID"
+    let .Some(i) = d.sessions.doubts.asked.find_index({ x => x.hash == hash }) else { return }
+    let x = d.sessions.doubts.asked[i].clone()
+    if is_taken || is_gone {
+        d.settle(hash, x.date)
+        d.keep_unsure(mut out)
+    } else { d.look_again(mut out) }
+    if is_taken {
+        if !d.sessions.doubts.is_me { d.sessions.all.retain({ y => y.hash != hash }) }
+        d.sessions.doubts.taken.push(move x)
+    }
+    if !d.sessions.doubts.is_busy() { d.tell_review(mut out) }
+}
+/// `reviewTimedOut`
+fn Store.stop_review(mut d: Store, mut out: app.Out) {
+    if !d.sessions.doubts.is_busy() { return }
+    for x in move std.mem.replace(mut d.sessions.doubts.reviews, []) { out.cancel(x.ticket) }
+    d.look_again(mut out)
+    d.tell_review(mut out)
+}
+/// `ShowReviewResult`
+fn Store.tell_review(mut d: Store, mut out: app.Out) {
+    let asked = move std.mem.replace(mut d.sessions.doubts.asked, [])
+    let has_failed = asked.any({ x => d.sessions.doubts.find(x.hash).is_some() })
+    let taken = move std.mem.replace(mut d.sessions.doubts.taken, [])
+    out.effects.push(.Say(.Sessions(app.At { account: out.at.account }, .Reviewed { taken: move taken, is_me: d.sessions.doubts.is_me, has_failed })))
+}

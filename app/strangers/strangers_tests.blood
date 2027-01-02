@@ -1,0 +1,261 @@
+namespace strangers
+
+const EVA: data.PeerId = data.PeerId { raw: 1 }
+const BOT: data.PeerId = data.PeerId { raw: 9 }
+const CLUB: data.PeerId = data.PeerId { raw: 2 << 48 | 77 }
+const NEWS: data.PeerId = data.PeerId { raw: 2 << 48 | 78 }
+const REPORTS: u32 = tl.PeerSettings.REPORT_SPAM
+const MEETS: u32 = tl.PeerSettings.ADD_CONTACT | tl.PeerSettings.BLOCK_CONTACT | tl.PeerSettings.REPORT_SPAM
+
+fn at() -> app.At { app.At {} }
+fn store(d: app.Drive) -> view data.Store from { d } { d.s.accounts[0].data }
+/// Three people, a bot, a group and a channel.
+fn some() -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(3)
+    d.s.accounts[0].data.me = data.PeerId { raw: 20001 }
+    let bot = tl.User.User(tl.d.User { flags: tl.d.User.BOT, id: 9, access_hash: .Some(63), first_name: .Some(tl.Str.of("Weather Bot")), bot_info_version: .Some(1) })
+    d.s.accounts[0].data.add_people([app.fake.me(20001, "Me"), bot], [app.fake.group(77, "Winners Club"), app.fake.group(78, "Fast Money", tl.d.Channel.BROADCAST)])
+    d
+}
+/// The person opens the chat, which has two messages, and the server says this about it.
+fn open(mut d: app.Drive, peer: data.PeerId, move x: tl.PeerSettings) needs { parts.text.Shaper } {
+    d.say(.Chatlist(at(), .Chosen(peer)))
+    d.say(.Woke)
+    while (d.answer { _q: tl.rpc.messages.GetHistory => tl.messages.Messages.Messages(tl.d.messages.Messages { messages: [line(peer, 5, "It is about the flat in the Lindenstraße."), line(peer, 4, "Hi! Are you there?")], topics: [], chats: [], users: [] }) }) {}
+    assert d.answer { _q: tl.rpc.messages.GetPeerSettings => tl.messages.PeerSettings { settings: x.clone(), chats: [], users: [] } }
+}
+/// It is drawn, and asks what is above it: nothing.
+fn begins(mut d: app.Drive) needs { ui.WindowHost, parts.text.Shaper } {
+    let _ = d.turn()
+    assert d.answer { q: tl.rpc.messages.GetHistory =>
+        assert q.offset_id == 4
+        tl.messages.Messages.Messages(tl.d.messages.Messages { messages: [], topics: [], chats: [], users: [] })
+    }
+}
+fn wire(peer: data.PeerId) -> tl.Peer { if peer.is_channel() { .PeerChannel(tl.d.PeerChannel { channel_id: peer.bare() }) } else { app.fake.peer(peer.bare()) } }
+fn line(peer: data.PeerId, id: i32, text: str) -> tl.Message {
+    .Message(tl.d.Message { id, peer_id: wire(peer), from_id: if peer.is_user() { .Some(wire(peer)) } else { .None }, date: 1_700_000_000 + id, message: tl.Str.of(text) })
+}
+fn does(mut d: app.Drive, peer: data.PeerId, deed: Deed) needs { parts.text.Shaper } { d.say(.Strangers(at(), .Did { peer, deed })) }
+fn notes(d: app.Drive) -> str { std.text.join([x.note.text.clone() for x in d.s.notes.all], "|") }
+fn is_open(d: app.Drive, peer: data.PeerId) -> bool { d.s.open.any({ x => x.s.peer == peer }) }
+fn shown(d: app.Drive) -> Option<data.Bar> { match d.s.placed(at()) { .Some(i) => d.s.open[i].s.stranger.bar, .None => .None } }
+fn eva_is(mut d: app.Drive, flags: u64) {
+    let x = tl.d.User { flags, id: 1, access_hash: .Some(7), first_name: .Some(tl.Str.of("Person 1")) }
+    d.s.accounts[0].data.add_people([.User(move x)], [])
+}
+
+test "which bar stands above a chat" { provide { parts.text.Shaper.Fixed } {
+    let cases: Vec<(data.PeerId, u32, Option<data.Bar>)> = [
+        (EVA, 0, .None), (EVA, REPORTS, .None), (EVA, MEETS, .Some(.Meet)), (EVA, tl.PeerSettings.ADD_CONTACT, .Some(.Add)), (EVA, tl.PeerSettings.SHARE_CONTACT, .None)
+        (EVA, MEETS | tl.PeerSettings.AUTOARCHIVED, .Some(.Archived)), (EVA, MEETS | tl.PeerSettings.AUTOARCHIVED | tl.PeerSettings.SPAM, .Some(.Spam)), (EVA, tl.PeerSettings.NEED_CONTACTS_EXCEPTION, .None)
+        (CLUB, REPORTS, .Some(.Report)), (CLUB, REPORTS | tl.PeerSettings.AUTOARCHIVED, .Some(.Archived)), (CLUB, 0, .None), (NEWS, REPORTS, .Some(.Report)), (NEWS, tl.PeerSettings.ADD_CONTACT, .None)
+    ]
+    for (peer, flags, bar) in cases {
+        let d = some()
+        open(mut d, peer, tl.PeerSettings { flags })
+        assert store(d).bar(peer) == bar && shown(d) == bar
+    }
+    // Of a contact only that they do not see our number, and of somebody blocked nothing.
+    let d = some()
+    eva_is(mut d, tl.d.User.CONTACT)
+    open(mut d, EVA, tl.PeerSettings { flags: MEETS })
+    assert shown(d) is .None
+    d.s.accounts[0].data.set_bar(EVA, tl.PeerSettings { flags: tl.PeerSettings.SHARE_CONTACT })
+    d.say(.Woke)
+    assert shown(d) == .Some(.Share)
+    d.s.accounts[0].data.set_blocked(EVA, true, mut d.s.out)
+    d.say(.Woke)
+    assert shown(d) is .None
+    // Who invited us to a bot, and who answers because we asked to join.
+    let e = some()
+    open(mut e, BOT, tl.PeerSettings { bot_inviter_id: .Some(2), bot_owner_id: .Some(3) })
+    assert shown(e) == .Some(.Invited) && why(store(e), e.s.pack, BOT, shown(e)) == "Person 2 invited you to this bot owned by Person 3."
+    open(mut e, EVA, tl.PeerSettings { request_chat_title: .Some(tl.Str.of("Hikers")), request_chat_date: .Some(1) })
+    assert shown(e) == .Some(.Asked) && why(store(e), e.s.pack, EVA, shown(e)) == "Person 1 is an admin of Hikers, a group you requested to join."
+} }
+
+test "the server is asked until the person has settled it" { provide { parts.text.Shaper.Fixed } {
+    let d = some()
+    open(mut d, EVA, tl.PeerSettings { flags: MEETS })
+    assert d.asked<tl.rpc.messages.GetPeerSettings>().is_none()
+    d.say(.Chatlist(at(), .Chosen(data.PeerId { raw: 2 })))
+    assert d.asked<tl.rpc.messages.GetPeerSettings>() is .Some((_, q)) && q.peer is .InputPeerUser(u) && u.user_id == 2
+    // An error is an answer.
+    assert d.refuse<tl.rpc.messages.GetPeerSettings>(400, "PEER_ID_INVALID")
+    d.say(.Chatlist(at(), .Chosen(EVA)))
+    assert d.answer { _q: tl.rpc.messages.GetPeerSettings => tl.messages.PeerSettings { settings: tl.PeerSettings { flags: MEETS }, chats: [], users: [] } }
+    does(mut d, EVA, .Close)
+    assert shown(d) is .None && d.asked<tl.rpc.messages.HidePeerSettingsBar>() is .Some((_, q)) && q.peer is .InputPeerUser(u) && u.user_id == 1
+    assert store(d).owes(d.s.out)
+    d.say(.Chatlist(at(), .Chosen(data.PeerId { raw: 2 })))
+    d.say(.Chatlist(at(), .Chosen(EVA)))
+    assert d.asked<tl.rpc.messages.GetPeerSettings>().is_none()
+    // It can come back.
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { date: 1, update: .UpdatePeerSettings(tl.d.UpdatePeerSettings { peer: app.fake.peer(1), settings: tl.PeerSettings { flags: MEETS } }) }) })
+    assert shown(d) == .Some(.Meet)
+} }
+
+test "somebody becomes a contact, or sees our number" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = some()
+    open(mut d, EVA, tl.PeerSettings { flags: MEETS })
+    does(mut d, EVA, .Add)
+    d.say(.Contacts(at(), .Save))
+    assert d.asked<tl.rpc.contacts.AddContact>().is_some() && shown(d) == .Some(.Meet)
+    assert d.answer { _q: tl.rpc.contacts.AddContact => tl.Updates.UpdateShort(tl.d.UpdateShort { date: 1, update: .UpdateConfig }) }
+    assert shown(d) is .None && !store(d).offers_report(EVA)
+    std.test.assert_eq("note", notes(d), "Person 1 is now in your contacts")
+    let e = some()
+    defer e.close()
+    eva_is(mut e, tl.d.User.CONTACT)
+    open(mut e, EVA, tl.PeerSettings { flags: tl.PeerSettings.SHARE_CONTACT })
+    does(mut e, EVA, .Share)
+    // Enter does not say yes.
+    e.key(.Main, 13)
+    assert e.s.strangers.ask is .None && e.asked<tl.rpc.contacts.AcceptContact>().is_none() && shown(e) == .Some(.Share)
+    does(mut e, EVA, .Share)
+    e.say(.Strangers(at(), .Sure))
+    assert shown(e) is .None && notes(e) == ""
+    assert e.answer { q: tl.rpc.contacts.AcceptContact =>
+        assert q.id is .InputUser(u) && u.user_id == 1
+        tl.Updates.UpdateShort(tl.d.UpdateShort { date: 1, update: .UpdateConfig })
+    }
+    assert notes(e) == "Person 1 can now see your phone number."
+} }
+
+test "a stranger is blocked, reported, and the chat is gone" { provide { parts.text.Shaper.Fixed } {
+    for i in 0..4 {
+        let (reports, clears) = (i & 1 == 0, i & 2 == 0)
+        let d = some()
+        open(mut d, EVA, tl.PeerSettings { flags: MEETS })
+        does(mut d, EVA, .Block)
+        assert d.asked<tl.rpc.contacts.Block>().is_none()
+        if !reports { d.say(.Chatlist(at(), .Reports)) }
+        if !clears { d.say(.Chatlist(at(), .Clears)) }
+        d.say(.Chatlist(at(), .Block))
+        let assert .Some((first, _)) = d.asked<tl.rpc.contacts.Block>()
+        let (second, third) = (d.asked<tl.rpc.messages.ReportSpam>(), d.asked<tl.rpc.messages.DeleteHistory>())
+        assert second.is_some() == reports && third.is_some() == clears && is_open(d, EVA) != clears
+        if second is .Some((ticket, _)) { assert first < ticket }
+        // Only here, and all of it.
+        if third is .Some((ticket, q)) { assert first < ticket && q.flags == 0 && q.max_id >= 5 }
+        assert notes(d) == "Person 1 is now blocked"
+        assert d.answer({ _q: tl.rpc.contacts.Block => true }) && shown(d) is .None
+    }
+    // From the menu of a chat nothing is deleted.
+    let d = some()
+    open(mut d, EVA, tl.PeerSettings { flags: MEETS })
+    d.say(.Chatlist(at(), .Did { peer: EVA, deed: .Block }))
+    d.say(.Chatlist(at(), .Block))
+    assert d.asked<tl.rpc.messages.DeleteHistory>().is_none() && is_open(d, EVA)
+} }
+
+test "a group is reported and left" { provide { parts.text.Shaper.Fixed } {
+    for peer in [CLUB, NEWS] {
+        let d = some()
+        open(mut d, peer, tl.PeerSettings { flags: REPORTS })
+        does(mut d, peer, .Report)
+        d.say(.Strangers(at(), .Away))
+        assert d.asked<tl.rpc.messages.ReportSpam>().is_none() && is_open(d, peer)
+        does(mut d, peer, .Report)
+        d.say(.Strangers(at(), .Sure))
+        let (.Some((first, q)), .Some((second, x))) = (d.asked<tl.rpc.messages.ReportSpam>(), d.asked<tl.rpc.channels.LeaveChannel>()) else { return assert false }
+        assert first < second && q.peer is .InputPeerChannel(a) && a.channel_id == peer.bare() && x.channel is .InputChannel(b) && b.channel_id == peer.bare()
+        assert !is_open(d, peer) && notes(d) == "Thank you for your report"
+    }
+} }
+
+test "whoever brought us to a bot is reported, and the bot stays" { provide { parts.text.Shaper.Fixed } {
+    let d = some()
+    open(mut d, BOT, tl.PeerSettings { flags: REPORTS, bot_inviter_id: .Some(2) })
+    does(mut d, BOT, .Block)
+    assert d.s.chatlist.blocking is .Some(q) && !q.offers && !q.reports && q.clears == .Some(true)
+    d.say(.Chatlist(at(), .Away))
+    does(mut d, BOT, .Report)
+    d.say(.Strangers(at(), .Sure))
+    assert d.asked<tl.rpc.messages.ReportSpam>() is .Some((_, q)) && q.peer is .InputPeerUser(u) && u.user_id == 9
+    assert shown(d) is .None && is_open(d, BOT) && d.asked<tl.rpc.messages.DeleteHistory>().is_none()
+} }
+
+test "a chat comes back from the archive, and is no spam" { provide { parts.text.Shaper.Fixed } {
+    let d = some()
+    let i = d.s.accounts[0].data.ensure(EVA)
+    d.s.accounts[0].data.set_place(i, .Archive)
+    d.s.accounts[0].data.chats.items[i].entry.notify = tl.Opt.of(tl.PeerNotifySettings { mute_until: .Some(2_000_000_000) })
+    open(mut d, EVA, tl.PeerSettings { flags: MEETS | tl.PeerSettings.AUTOARCHIVED })
+    assert shown(d) == .Some(.Archived)
+    does(mut d, EVA, .Unarchive)
+    assert shown(d) == .Some(.Add) && !store(d).is_archived(EVA) && !store(d).is_exception(EVA) && d.asked<tl.rpc.folders.EditPeerFolders>().is_some()
+    d.wait(2000)
+    assert d.asked<tl.rpc.account.UpdateNotifySettings>() is .Some((_, q)) && q.settings.mute_until is .None
+    let e = some()
+    open(mut e, EVA, tl.PeerSettings { flags: MEETS | tl.PeerSettings.SPAM })
+    does(mut e, EVA, .NotSpam)
+    does(mut e, EVA, .NotSpam)
+    assert e.answer({ _q: tl.rpc.messages.ReportNotSpam => false }) && e.asked<tl.rpc.messages.ReportNotSpam>().is_none() && notes(e) == ""
+    does(mut e, EVA, .NotSpam)
+    assert e.answer({ _q: tl.rpc.messages.ReportNotSpam => true }) && notes(e) == "Noted! The chat was moved to your main list."
+    // The server says itself that the bar goes.
+    does(mut e, EVA, .NotSpam)
+    assert e.asked<tl.rpc.messages.ReportNotSpam>().is_none() && shown(e) == .Some(.Spam)
+} }
+
+fn known() -> tl.PeerSettings { tl.PeerSettings { flags: MEETS, phone_country: .Some(tl.Str.of("DE")), registration_month: .Some(tl.Str.of("03.2025")), name_change_date: .Some(1_700_003_000 - 3 * 86400), photo_change_date: .Some(1_700_003_000 - 60) } }
+test "what is known about a stranger stands above the first message" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = some()
+    defer d.close()
+    open(mut d, EVA, tl.PeerSettings { flags: MEETS })
+    begins(mut d)
+    let i = d.s.placed(at()) ?? 0
+    let plain = d.s.open[i].s.rows[0].h
+    d.s.accounts[0].data.set_bar(EVA, known())
+    d.say(.Woke)
+    let h = card_height(store(d), EVA)
+    assert h > 0.0 && d.s.open[i].s.rows[0].h == plain + h && d.s.open[i].s.rows[1].h < plain
+    let x = store(d).stranger(EVA)
+    assert x is .Some(x) && x.month == 3 && x.year == 2025 && news_of(store(d), EVA).len() == 2
+    // It goes when they become a contact.
+    eva_is(mut d, tl.d.User.CONTACT)
+    d.s.accounts[0].data.set_bar(EVA, tl.PeerSettings { flags: 0 })
+    d.say(.Woke)
+    assert d.s.open[i].s.rows[0].h == plain
+    assert ago(d.s.pack, 100, 3000) == "less than an hour ago" && ago(d.s.pack, 0, 7300) == "2 hours ago" && ago(d.s.pack, 0, 3 * 86400) == "3 days ago" && ago(d.s.pack, 0, 95 * 86400) == "3 months ago"
+    does(mut d, EVA, .Groups)
+    assert d.s.profile.room(at()) == .Some(data.Room.whole(EVA))
+} }
+
+test "pictures of the bar and the card" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = some()
+    defer d.close()
+    d.say(.Shell(.Sized { win: .Main, w: 900.0, h: 640.0 }))
+    open(mut d, EVA, known())
+    begins(mut d)
+    let _ = d.answer { _q: tl.rpc.users.GetFullUser => {
+        let x = app.fake.full(1)
+        x.full_user.common_chats_count = 3
+        x.full_user.settings = known()
+        x
+    } }
+    d.say(.Woke)
+    d.save(.Main, "stranger-dark")
+    d.light()
+    d.save(.Main, "stranger-light")
+    does(mut d, EVA, .Block)
+    d.save(.Main, "stranger-block")
+    d.say(.Chatlist(at(), .Away))
+    d.light(false)
+    open(mut d, CLUB, tl.PeerSettings { flags: REPORTS })
+    d.save(.Main, "stranger-group")
+    does(mut d, CLUB, .Report)
+    d.save(.Main, "stranger-report")
+    let e = some()
+    defer e.close()
+    e.say(.Shell(.Sized { win: .Main, w: 380.0, h: 560.0 }))
+    e.s.accounts[0].data.add_people([app.fake.user(1, "Maximiliane Wolfeschlegelsteinhausenbergerdorff-Featherstonehaugh")], [])
+    open(mut e, EVA, tl.PeerSettings { flags: MEETS | tl.PeerSettings.SPAM, phone_country: .Some(tl.Str.of("VC")), registration_month: .Some(tl.Str.of("12.2013")), name_change_date: .Some(1) })
+    begins(mut e)
+    e.save(.Main, "stranger-small-spam")
+    assert e.clean(.Main) == ""
+    open(mut e, BOT, tl.PeerSettings { flags: REPORTS, bot_inviter_id: .Some(1), bot_owner_id: .Some(2) })
+    e.save(.Main, "stranger-small-bot")
+} }

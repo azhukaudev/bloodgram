@@ -1,0 +1,100 @@
+/// The button beside a post that sends it on, and the strip of the people one writes to most, which a right click on it opens:
+/// `Message::displayFastShare`, `ShowTopPeersSelector`.
+/// Still to come: comments in its place, below a post without a bubble.
+namespace share
+
+pub struct State { strip: Option<Strip> = .None }
+/// It stays as it was when it opened. `x` and `y`: the middle of the upper edge of the button, in the window.
+struct Strip { at: app.At, from: data.PeerId, id: i64, x: f32, y: f32, all: Vec<data.PeerId>, marked: Option<u64> = .None }
+
+pub enum Msg {
+    /// A click on the button of this post.
+    Pressed { from: data.PeerId, id: i64, has_cmd: bool }
+    Opened { from: data.PeerId, id: i64, x: f32, y: f32 }
+    Stepped { is_right: bool }
+    /// The pointer is on this one, or on none.
+    Pointed(Option<u64>)
+    Picked(u64)
+    Away
+}
+
+/// `kMaxPeers`
+const MOST: u64 = 5
+pub const SIZE: f32 = 32.0
+/// Between it and the bubble.
+pub const GAP: f32 = 8.0
+
+/// `displayFastShare`. A message that was kept from another chat has the way back there in this place, and no button yet.
+pub fn offers(d: data.Store, peer: data.PeerId, m: data.Message) -> bool {
+    if !d.can_forward(peer, m.id) { return false }
+    if m.fwd() is .Some(f) { if f.saved_from_peer.is_some() && f.saved_from_msg_id is .Some(n) && n != 0 { return false } }
+    match d.about(peer).kind {
+        .Channel => true,
+        .Person | .Bot => {
+            if m.is_out() { return false }
+            // `showForwardsFromSender`: there it stands under the name of its author.
+            if m.fwd() is .Some(f) { return peer != d.me && !f.is_imported() && match f.from_id { .Some(p) => d.about(data.PeerId.of(p)).kind == .Channel, .None => false } }
+            d.about(peer).kind == .Bot && match m.media() {
+                // `allowsFastShare`
+                .Some(.MessageMediaPhoto(_)) | .Some(.MessageMediaWebPage(_)) | .Some(.MessageMediaGame(_)) | .Some(.MessageMediaWidget(_)) => true,
+                .Some(.MessageMediaDocument(x)) => !is_sticker(x),
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+fn is_sticker(x: tl.d.MessageMediaDocument) -> bool {
+    let .Some(.Document(f)) = x.document.get() else { return false }
+    f.attributes.any({ a => a is .DocumentAttributeSticker(_) })
+}
+
+/// Where the button is, against the top left of the row.
+pub fn place(p: message.Placed) -> ui.Rect { ui.Rect { x: p.bubble.x + p.bubble.w + GAP, y: std.num.max(p.bubble.y + p.bubble.h - SIZE, 0.0), w: SIZE, h: SIZE } }
+pub fn is_at(p: message.Placed, x: f32, y: f32) -> bool {
+    let r = place(p)
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+/// The place is gone, or its account.
+pub fn State.leave(mut s: State, at: app.At) { if s.strip is .Some(x) && x.at == at { s.strip = .None } }
+pub fn State.forget(mut s: State, account: u64) { if s.strip is .Some(x) && x.at.account == account { s.strip = .None } }
+
+pub fn on(mut s: State, mut d: data.Store, p: lng.Pack, msg: Msg, mut out: app.Out) {
+    match msg {
+        // `FastShareMessageToSelf`, `FastShareMessage`
+        .Pressed { from, id, has_cmd } => if has_cmd { let _ = choose.send_at_once(d.me, from, d.album(from, id), .Named, mut d, p, mut out) } else { out.forward(from, d.album(from, id)) },
+        .Opened { from, id, x, y } => {
+            d.read_top(out)
+            s.strip = .Some(Strip { at: out.at, from, id, x, y, all: people(d) })
+            // For the keys.
+            out.focus(out.at.win(), cover())
+        },
+        .Stepped { is_right } => if s.strip.clone() is .Some(x) {
+            let n = x.all.len()
+            let to = match x.marked { .None => if is_right { 0u64 } else { n - 1 }, .Some(i) => (i + if is_right { 1 } else { n - 1 }) % n }
+            s.strip = .Some(Strip { marked: .Some(to), ..x })
+        },
+        .Pointed(i) => if s.strip.clone() is .Some(x) { s.strip = .Some(Strip { marked: i, ..x }) },
+        .Picked(i) => if move std.mem.replace(mut s.strip, .None) is .Some(x) {
+            back(x.at, mut out)
+            // `ForwardToPeer`
+            if i < x.all.len() { let _ = choose.send_at_once(x.all[i], x.from, d.album(x.from, x.id), .Named, mut d, p, mut out) }
+        },
+        .Away => if move std.mem.replace(mut s.strip, .None) is .Some(x) { back(x.at, mut out) },
+    }
+}
+fn back(at: app.At, mut out: app.Out) { out.effects.push(.Say(.Chat(at, .Touch(.Back)))) }
+
+/// `CollectPeers`: ourselves, those we write to most, and then whoever comes first in the list.
+fn people(d: data.Store) -> Vec<data.PeerId> {
+    let all: Vec<data.PeerId> = [d.me]
+    for x in d.top_people() { if all.len() < MOST && !all.contains(x) { all.push(x) } }
+    if all.len() < MOST { for x in d.listed() {
+        let a = d.about(x)
+        // `isServiceUser`
+        if all.len() < MOST && a.kind == .Person && !a.is_deleted && !a.is_support && x.bare() % 1000 != 0 && !all.contains(x) { all.push(x) }
+    } }
+    all
+}

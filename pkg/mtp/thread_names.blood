@@ -1,0 +1,111 @@
+/// The part of the threads that deals with proxies that have a name, or that only the system knows.
+namespace mtp
+
+/// A link that goes through the addresses of its proxy, see `Resolving`. Its sockets belong to the current child.
+struct Naming { worker: u64, link: u64, to: Target, r: Resolving, opened: u64 }
+
+/// `QHostInfo::lookupHost`: the system looks for a proxy, or for its host, on a thread of its own.
+linear struct Lookup { id: u64, worker: u64, link: u64, child: u64, to: Target, thread: std.sys.Thread<()> }
+
+/// What that thread needs.
+linear struct Search { id: u64, proxy: ProxyData, to: SystemQuery, place: u64, hub: Shared<Mutex<Hub>>, waker: std.sys.Waker }
+
+fn Search.release(move s: Search) {
+    let Search { hub, waker, .. } = move s
+    Shared.release_mutex(move hub)
+    std.sys.Waker.release(move waker)
+}
+
+fn Lookup.join(move x: Lookup) {
+    let Lookup { thread, .. } = move x
+    std.sys.Thread.join(move thread)
+}
+
+fn Crew.naming(c: Crew, worker: u64, link: u64) -> Option<u64> { c.namings.find_index({ x => x.worker == worker && x.link == link }) }
+
+/// Tells one connection of a link from the next one.
+fn Crew.child(c: Crew, worker: u64, link: u64) -> u64 { match c.naming(worker, link) { .Some(k) => c.namings[k].opened, .None => 0 } }
+
+/// Does what the link wants, and tells its worker what became of it.
+fn Crew.run_naming(mut c: Crew, worker: u64, link: u64)
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    let .Some(k) = c.naming(worker, link) else { return }
+    for op in std.mem.replace(mut c.namings[k].r.ops, Vec.new<ResolvingOp>()) {
+        match op {
+            .Ask { host } => c.post(.ResolveProxyDomain { host: host.clone() }),
+            .Good { host, ip } => c.post(.GoodProxyDomain { host: host.clone(), ip: ip.clone() }),
+            .Child { proxy } => {
+                let .Some(i) = c.naming(worker, link) else { continue }
+                c.close_sockets(worker, link)
+                c.namings[i].opened += 1
+                if proxy.is_mtproto() { let _ = c.with_worker(worker, { mut w, mut _n, mut _d => w.goes_to(link, proxy.host) }) }
+                c.open(worker, link, c.namings[i].to.clone(), proxy)
+            },
+            .ChildTimedOut => c.timed_out(worker, link),
+            .Connected => c.tell_connected(worker, link),
+            .Error { code } => c.tell_failed(worker, link, code),
+            .Disconnected => c.tell_failed(worker, link, ERROR_CODE_OTHER),
+            .Flood => { let _ = c.with_worker(worker, { mut w, mut _n, mut _d => w.flood_received(link) }) },
+        }
+    }
+}
+
+/// The instance asked for `host`.
+fn Crew.domain_resolved(mut c: Crew, worker: u64, host: [u8], ips: [Vec<u8>], expire_at: i64)
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    let links = c.namings.filter({ x => x.worker == worker }).map({ x => x.link })
+    for link in links {
+        let .Some(k) = c.naming(worker, link) else { continue }
+        c.namings[k].r.resolved(host, ips, expire_at)
+        let timeout = full_connect_timeout(c.namings[k].r.proxy)
+        let _ = c.with_worker(worker, { mut w, mut _n, mut _d => w.set_full_timeout(link, timeout) })
+        c.run_naming(worker, link)
+    }
+}
+
+fn Crew.look_up(mut c: Crew, worker: u64, link: u64, to: Target, proxy: ProxyData) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, SystemProxies } {
+    c.last_lookup += 1
+    let is_http = to.protocol == .Http
+    let query = SystemQuery { host: to.ip.clone(), port: if is_http { FORCE_HTTP_PORT } else { to.port.to_u16() }, is_http }
+    let search = Search { id: c.last_lookup, proxy: proxy.clone(), to: move query, place: c.place, hub: c.hub.share(), waker: c.waker.share() }
+    let started = std.sys.Thread.spawn(move search, std.sys.Thread.Options { name: .Some("MTP Host Lookup") }) { move s =>
+        let proxy: Option<ProxyData> = if !s.proxy.is_system { .Some(s.proxy.clone()) } else { match move SystemProxies.find(s.to) {
+            .Direct => .Some(ProxyData {}),
+            .Through(p) => .Some(p),
+            .Unknown => .None,
+        } }
+        let ips: Vec<str> = []
+        if proxy is .Some(p) && p.kind != .None {
+            let host = (try std.text.from_utf8_slice(p.host)).ok() ?? ""
+            ips = if proxy_address(p).is_some() { [host] } else { (try std.sys.Dns.resolve(host)).ok() ?? [] }
+        }
+        Shared.with_mutex(s.hub, { mut h => h.inboxes[s.place].push(.Found { lookup: s.id, proxy: proxy.clone(), ips: ips.clone() }) })
+        s.waker.wake()
+        Search.release(move s)
+    }
+    match move started {
+        .Ok(thread) => c.lookups.push_linear(Lookup {
+            id: c.last_lookup, worker, link, child: c.child(worker, link), to: to.clone(), thread: move thread,
+        }),
+        .Err(e) => {
+            Search.release(move e.arg)
+            c.never_opened(worker, link, 0)
+        },
+    }
+}
+
+/// `ips` is empty if there is no such name.
+fn Crew.found(mut c: Crew, lookup: u64, proxy: Option<ProxyData>, ips: [str]) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    let .Some(i) = c.lookups.find_index({ x => x.id == lookup }) else { return }
+    let .Some(x) = c.lookups.try_remove(i) else { return }
+    let (worker, link, child, to) = (x.worker, x.link, x.child, x.to.clone())
+    Lookup.join(move x)
+    // The link may be closed, or already at another address.
+    if !c.has_link(worker, link) || c.child(worker, link) != child { return }
+    let .Some(p) = proxy else { return c.failed(worker, link) }
+    if p.kind == .None { return c.open_through(worker, link, to, p, []) }
+    let through = Vec.new<std.sys.SocketAddr>()
+    for ip in ips { if (try std.sys.SocketAddr.parse_ip(ip, p.port.to_u16())).ok() is .Some(a) { through.push(a) } }
+    if through.is_empty() { return c.failed(worker, link) }
+    c.open_through(worker, link, to, p, through)
+}

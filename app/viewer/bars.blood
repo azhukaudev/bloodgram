@@ -1,0 +1,212 @@
+/// What lies over the picture: who sent it and when, the buttons, and the menu. `fillContextMenuActions`, `updateControls`.
+/// Still to come: copying the picture of a video, and all photos of the chat.
+namespace viewer
+
+/// It stays as it was when it opened. `x` and `y` are in the window.
+struct Menu { x: f32, y: f32, all: Vec<Deed>, state: ui.kit.MenuState = ui.kit.MenuState { open: true } }
+
+@derive(Copy, Eq, Show) pub enum Deed {
+    Line
+    /// To the message in its chat.
+    Go
+    /// To the page of who sent it.
+    Person
+    Forward
+    /// Into the folder for downloads, and no longer.
+    Save, Cancel
+    /// In Finder.
+    ShowFile
+    SaveAs
+    Copy
+    /// A photo of oneself or of a group becomes the current one.
+    Main
+    Delete
+}
+
+@derive(Copy) pub enum BarMsg {
+    /// Opens the menu.
+    Asked { x: f32, y: f32 }
+    Reached { is_down: bool }
+    /// A row of the menu, counted with its lines.
+    Picked(u64)
+    Away
+    Did(Deed)
+}
+
+/// `refreshFromLabel`: who made it, and not who passed it on. A hidden one has only a name.
+fn sender(d: data.Store, pack: lng.Pack, x: Shown) -> (Option<data.PeerId>, str) {
+    let id = match x.what {
+        .Face(_) => return (.Some(x.peer), if x.peer == d.me { d.name(x.peer).to_owned() } else { d.title(pack, x.peer) }),
+        .Message(id) => id,
+    }
+    let .Some(m) = d.message(x.peer, id) else { return (.None, "") }
+    let from = m.origin(x.peer, d.about(x.peer).kind == .Channel)
+    match from.from_id {
+        .Some(p) => (.Some(data.PeerId.of(p)), message.called(d, pack, data.PeerId.of(p))),
+        .None => (.None, match from.from_name { .Some(n) => n.shown(), .None => "" }),
+    }
+}
+
+/// `hasCopyMediaRestriction`, `forbidsSaving`
+fn is_guarded(d: data.Store, peer: data.PeerId, m: data.Message) -> bool { d.is_guarded(peer, m) || m.lasts() != 0 }
+fn has_photo(d: data.Store, peer: data.PeerId, id: i64) -> bool { match d.message(peer, id) { .Some(m) => !m.has_own_file() && !is_guarded(d, peer, m) && transfer.has_photo(m), .None => false } }
+/// The file that may be saved.
+fn file_of(d: data.Store, peer: data.PeerId, id: i64) -> Option<i64> {
+    let .Some(m) = d.message(peer, id) else { return .None }
+    if m.has_own_file() || is_guarded(d, peer, m) { return .None }
+    match transfer.saved_in(m) { .Some(f) => .Some(f.id), .None => .None }
+}
+/// What can be done with that file now.
+fn file_deed(a: app.Account, x: Shown) -> Option<Deed> {
+    match x.what {
+        .Face(f) => if can_face(a.data, x.peer, f, .Save) { .Some(.Save) } else { .None },
+        .Message(id) => message_file_deed(a, x.peer, id),
+    }
+}
+fn message_file_deed(a: app.Account, peer: data.PeerId, id: i64) -> Option<Deed> {
+    if has_photo(a.data, peer, id) { return .Some(.Save) }
+    match a.transfer.saved(file_of(a.data, peer, id)?) { .None => .Some(.Save), .Loading { .. } => .Some(.Cancel), .There { .. } => .Some(.ShowFile) }
+}
+fn can(a: app.Account, x: Shown, deed: Deed) -> bool {
+    match x.what {
+        .Face(f) => can_face(a.data, x.peer, f, deed),
+        .Message(id) => can_message(a, x, id, deed),
+    }
+}
+fn can_message(a: app.Account, x: Shown, id: i64, deed: Deed) -> bool {
+    let d = a.data
+    match deed {
+        .Go => match d.message(x.peer, id) { .Some(m) => m.is_regular(), .None => false },
+        .Person => sender(d, lng.Pack.english(), x).0.is_some(),
+        .Forward => d.can_forward(x.peer, id),
+        .Delete => d.can_delete_all(x.peer, [id]),
+        .Save | .Cancel | .ShowFile => message_file_deed(a, x.peer, id) == .Some(deed),
+        .SaveAs => has_photo(d, x.peer, id) || file_of(d, x.peer, id).is_some(),
+        .Copy => has_photo(d, x.peer, id),
+        .Main | .Line => false,
+    }
+}
+fn deeds(a: app.Account, x: Shown) -> Vec<Deed> {
+    let out: Vec<Deed> = []
+    let groups: Vec<Vec<Deed>> = [[.Go, .Forward], [.Save, .Cancel, .ShowFile, .SaveAs, .Copy], [.Main, .Delete]]
+    for group in groups {
+        let some = [y for y in group if can(a, x, y)]
+        if !some.is_empty() && !out.is_empty() { out.push(.Line) }
+        for y in some { out.push(y) }
+    }
+    out
+}
+fn Deed.name(y: Deed) -> lng.Key {
+    match y {
+        .Go | .Line => lng.context_to_msg,
+        .Person => lng.context_view_profile,
+        .Forward => lng.mediaview_forward,
+        .Save => lng.media_download,
+        .Cancel => lng.cancel,
+        .ShowFile => lng.context_show_in_finder,
+        .SaveAs => lng.mediaview_save_as,
+        .Copy => lng.mediaview_copy,
+        .Main => lng.mediaview_set_userpic,
+        .Delete => lng.mediaview_delete,
+    }
+}
+fn Menu.list(m: Menu, pack: lng.Pack) -> Vec<ui.kit.MenuEntry> {
+    [if y == .Line { ui.kit.MenuEntry.Separator } else { ui.kit.MenuEntry.Action { id: "", label: y.name().now(pack).to_owned(), destructive: y == .Delete } } for y in m.all]
+}
+
+fn State.on_bar(mut s: State, mut accounts: Vec<app.Account>, x: Shown, m: BarMsg, mut out: app.Out) {
+    let menu = move std.mem.replace(mut s.menu, .None)
+    match m {
+        .Asked { x: px, y: py } => {
+            let all = deeds(accounts[x.at.account], x)
+            if all.is_empty() { return }
+            s.menu = .Some(Menu { x: px, y: py, all })
+            out.focus(x.at.win(), app.menu_id())
+        },
+        .Reached { is_down } => if move menu is .Some(m) {
+            // The names do not matter for the way through the rows.
+            let list = m.list(lng.Pack.english())
+            let _ = if is_down { m.state.move_next(list) } else { m.state.move_prev(list) }
+            s.menu = .Some(move m)
+        },
+        .Picked(i) => if move menu is .Some(m) { s.act(mut accounts, x, m.all.get_cloned(i) ?? .Line, mut out) },
+        .Away => {},
+        .Did(deed) => s.act(mut accounts, x, deed, mut out),
+    }
+}
+fn State.act(mut s: State, mut accounts: Vec<app.Account>, x: Shown, deed: Deed, mut out: app.Out) {
+    // It may be gone by now.
+    if !can(accounts[x.at.account], x, deed) { return }
+    match x.what {
+        .Face(f) => s.act_face(mut accounts[x.at.account], x, f, deed, mut out),
+        .Message(id) => act_message(mut accounts[x.at.account], x, id, deed, mut out),
+    }
+}
+/// Whoever goes to a chat or a person closes the viewer. A box stands over it, and it goes with its message.
+fn act_message(mut a: app.Account, x: Shown, id: i64, deed: Deed, mut out: app.Out) {
+    match deed {
+        .Save => if has_photo(a.data, x.peer, id) { a.transfer.grab(a.data, x.peer, id, .Folder, x.at.win(), mut out) } else { a.transfer.save(a.data, x.peer, id, mut out, x.at.win()) },
+        .SaveAs => a.transfer.save_as(a.data, x.peer, id, x.at.win(), mut out),
+        .Copy => a.transfer.grab(a.data, x.peer, id, .Clipboard, x.at.win(), mut out),
+        .Cancel => if file_of(a.data, x.peer, id) is .Some(file) { a.transfer.cancel(file, mut out) },
+        .ShowFile => out.effects.push(.ShowFile { account: x.at.account, peer: x.peer, message: id }),
+        .Go => out.effects.push(.Show { at: x.at, peer: x.peer, spot: app.Spot { message: id } }),
+        .Person => if sender(a.data, lng.Pack.english(), x).0 is .Some(peer) { out.effects.push(.Profile { at: x.at, room: data.Room.whole(peer) }) },
+        .Forward => out.forward(x.peer, [id]),
+        .Delete => out.effects.push(.Say(.Actions(x.at, .Delete { peer: x.peer, ids: [id] }))),
+        .Main | .Line => {},
+    }
+}
+
+const HEAD: f32 = 40.0
+/// Of a button in it, and of what is around them.
+const HEAD_BUTTON: f32 = 32.0
+/// From here on there is room for the number of the photo.
+const HEAD_WIDE: f32 = 640.0
+const HEAD_PAD: f32 = 8.0
+const SMALL: ui.Font = ui.Font.sized(11.5, ui.FACE_REGULAR)
+
+/// The red, yellow and green buttons stay beside it.
+fn draw_head(x: Shown, a: app.State, m: Option<view data.Message>, window: ui.Size, mut v: ui.View<app.Msg>) {
+    let c = app.Look {}.colors()
+    let account = a.accounts[x.at.account]
+    let see_through = ui.Style { bg: .Some(parts.pictures.PLATE), radius: 10.0, blocks_input: true }
+    let words = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c.text.with_alpha(0.14)), radius: 6.0, pad: ui.Insets.xy(6.0, 1.0) }
+    let left = shell.corner(a.out).w
+    // The buttons are never more than three.
+    let room = window.w - left - 3.0 * HEAD_PAD - 3.0 * HEAD_BUTTON
+    v.row("head", ui.Box { h: .Fixed(HEAD + 2.0 * HEAD_PAD), pad: ui.Insets { left, top: HEAD_PAD, right: HEAD_PAD, bottom: HEAD_PAD }, justify: .SpaceBetween, align: .Center }) { mut v =>
+        v.col("sent", ui.Box { w: .Hug, h: .Fixed(HEAD), max_w: room, justify: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(4.0, 0.0), ..see_through }) }) { mut v =>
+            let (who, name) = sender(account.data, a.pack, x)
+            let (day, fate) = match m { .Some(m) => (m.date, fate(a, x, m)), .None => (match x.what { .Face(f) => face_date(account.data, x.peer, f), .Message(_) => 0 }, "") }
+            let whole = a.pack.format_date_time(day.to_i64(), a.out.date.to_i64())
+            // The day alone, where the time would be cut.
+            let date = if v.measure_text(whole, SMALL) > room - 20.0 { a.pack.locale.short_day(day.to_i64()) } else { whole.clone() }
+            if !fate.is_empty() { date = if window.w >= HEAD_WIDE { "$date · $fate" } else { fate } }
+            // Nothing opens for a person who hides the account.
+            let bold = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(WHITE), hover_bg: if who.is_some() { words.hover_bg } else { .None }, ..words })
+            let small = ui.Style { font: SMALL, color: .Some(WHITE), ..words }
+            let plain = v.style(small)
+            // A button cuts a long name and ends it with "…". A text would go on in a second line.
+            v.row("name", ui.Box { w: .Hug, max_w: std.num.min(room, window.w / 2.0) - 8.0 }) { mut v => v.button_box("text", name, .Hug, .Hug, bold, .Viewer(.Bar(.Did(.Person)))) }
+            v.row("when", ui.Box { w: .Hug, max_w: room - 8.0, align: .Center }) { mut v =>
+                if can(account, x, .Go) { v.button_box("date", date, .Hug, .Fixed(16.0), plain, .Viewer(.Bar(.Did(.Go)))) } else { v.text_box("date", date, .Hug, .Fixed(16.0), v.style(ui.Style { hover_bg: .None, ..small })) }
+                if window.w >= HEAD_WIDE && number(account.data, a.pack, x) is .Some(n) { v.text_box("number", n, .Hug, .Hug, v.style(ui.Style { hover_bg: .None, ..small })) }
+            }
+        }
+        keep_click(mut v)
+        v.row("buttons", ui.Box { w: .Hug, h: .Fixed(HEAD_BUTTON), align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(2.0, 0.0), ..see_through }) }) { mut v =>
+            let deed = file_deed(account, x)
+            if deed == .Some(.Save) { ui.kit.icon_button(mut v, "save", Deed.Save.name().now(a.pack), "square.and.arrow.down", .Sm, .Ghost, .Dark, .Viewer(.Bar(.Did(.Save)))) }
+            if deed == .Some(.Cancel) { ui.kit.icon_button(mut v, "cancel", Deed.Cancel.name().now(a.pack), "stop.circle", .Sm, .Ghost, .Dark, .Viewer(.Bar(.Did(.Cancel)))) }
+            ui.kit.icon_button(mut v, "more", lng.profile_action_short_more.now(a.pack), "ellipsis", .Sm, .Ghost, .Dark, .Viewer(.Bar(.Asked { x: window.w - HEAD_PAD, y: HEAD + HEAD_PAD })))
+            ui.kit.icon_button(mut v, "close", lng.close.now(a.pack), "xmark", .Sm, .Ghost, .Dark, .Viewer(.Closed))
+        }
+        keep_click(mut v)
+    }
+}
+/// The ground of what was just drawn takes a click. Without this it would reach the picture below and close the viewer.
+fn keep_click(mut v: ui.View<app.Msg>) { v.on_input_masked(ui.InputMask.of(.Move)) { move _e => .Pass } }
+fn draw_menu(s: State, a: app.State, mut v: ui.View<app.Msg>) {
+    if s.menu is .Some(m) { app.draw_menu(mut v, m.x, m.y, m.state, a.out.slide, m.list(a.pack), .Dark, .Viewer(.Bar(.Away)), { is_down => .Viewer(.Bar(.Reached { is_down })) }, { i => .Viewer(.Bar(.Picked(i))) }, .None, false, .None, app.WIDEST_MENU, shell.corner(a.out)) }
+}

@@ -1,0 +1,132 @@
+/// The tab with the GIFs: a click, the menu, the search, and how it looks.
+namespace panel
+
+/// GIFs of different shapes, with a small picture each. The names of their files are their numbers.
+fn film_of(id: i64) -> tl.Document needs { std.sys.Fs } fails { std.sys.IoError } {
+    let shapes: [(i32, i32); 5] = [(480, 270), (320, 320), (270, 480), (500, 210), (400, 300)]
+    let (w, h) = shapes[(id % 5).to_u64()]
+    let .MessageMediaDocument(x) = transfer.gif(id, w, h)? else { assert false }
+    let .Some(f) = x.document.get() else { assert false }
+    f.to_owned()
+}
+fn with_films(ids: Vec<i64>) -> app.Drive needs { ui.WindowHost, parts.text.Shaper, std.sys.Fs } fails { std.sys.IoError } {
+    let d = app.Drive.with_chats(5)
+    let _ = d.turn()
+    d.say(.Chatlist(at(), .Chosen(person(2))))
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    assert d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 2, 1000) }
+    say(mut d, .Pressed)
+    say(mut d, .Turn(.Gifs))
+    let _ = d.turn()
+    let all = Vec.new<tl.Document>()
+    for id in ids { all.push(film_of(id)?) }
+    assert d.answer { _q: tl.rpc.messages.GetSavedGifs => data.gifs_said(all) }
+    let _ = d.turn()
+    d
+}
+fn type_in(mut d: app.Drive, text: str) needs { ui.WindowHost, parts.text.Shaper } {
+    say(mut d, .Typed { text: text.clone() })
+    let _ = d.turn()
+}
+/// The menu of one that was found.
+fn rows_of(mut d: app.Drive, id: i64) -> Vec<Choice> needs { parts.text.Shaper } {
+    say(mut d, .StickerMenu { id, of: .Found, x: 5.0, y: 5.0 })
+    let all: Vec<Choice> = if d.s.panel.stuck is .Some(x) { choices(store(d), x, d.s.pack).0 } else { [] }
+    say(mut d, .Away)
+    all
+}
+fn on_tiles(d: app.Drive) -> str { std.text.join(["${x.id}" for x in d.s.panel.tiles], " ") }
+
+test "GIFs lie in lines that are as wide as the panel" { provide { ui.WindowHost, parts.text.Shaper.Fixed, std.sys.SystemEnv, std.sys.SystemFs } {
+    let d = with_films([i for i in 1i64..=12])?
+    let all = d.s.panel.tiles.clone()
+    assert all.len() == 12 && all[0].x == 0.0 && all[0].y == 0.0
+    for i in 0..all.len() {
+        assert all[i].h <= GIF_HEIGHT && all[i].w > 0.0
+        let is_last = i + 1 == all.len()
+        if is_last { continue }
+        if all[i + 1].y == all[i].y { assert (all[i + 1].x - all[i].x - all[i].w - GIF_GAP).abs() < 0.1 && all[i + 1].h == all[i].h }
+        else { assert (all[i].x + all[i].w - GIFS_WIDE).abs() < 0.1 && (all[i + 1].y - all[i].y - all[i].h - GIF_GAP).abs() < 0.1 }
+    }
+    d.close()
+} }
+
+test "a click sends a GIF, and its menu removes it" { provide { ui.WindowHost, parts.text.Shaper.Fixed, std.sys.SystemEnv, std.sys.SystemFs } {
+    let d = with_films([1, 2, 3])?
+    assert on_tiles(d) == "1 2 3"
+    say(mut d, .StickerMenu { id: 2, of: .Recent, x: 5.0, y: 5.0 })
+    assert d.s.panel.stuck is .Some(x) && choices(store(d), x, d.s.pack).0 == [.Drop]
+    say(mut d, .Picked(0))
+    let _ = d.turn()
+    assert is_open(d) && on_tiles(d) == "1 3" && d.asked<tl.rpc.messages.SaveGif>() is .Some((_, q)) && q.unsave
+    say(mut d, .Stick { id: 3, of: .Recent })
+    assert !is_open(d)
+    let assert .Some((_, q)) = d.asked<tl.rpc.messages.SendMedia>()
+    assert !q.is_update_stickersets_order() && q.media is .InputMediaDocument(m) && m.id is .InputDocument(x) && x.id == 3
+    d.close()
+} }
+
+test "words look for GIFs" { provide { ui.WindowHost, parts.text.Shaper.Fixed, std.sys.SystemEnv, std.sys.SystemFs } {
+    let d = with_films([1, 2, 3])?
+    type_in(mut d, "c")
+    d.wait(300)
+    type_in(mut d, "cat")
+    assert d.answer { _q: tl.rpc.contacts.ResolveUsername => data.gif_bot() }
+    d.wait(300)
+    assert d.asked<tl.rpc.messages.GetInlineBotResults>() is .None
+    d.wait(200)
+    // The saved ones stay until the bot has answered.
+    let _ = d.turn()
+    assert on_tiles(d) == "1 2 3"
+    assert d.answer { q: tl.rpc.messages.GetInlineBotResults => { assert q.query.shown() == "cat"; data.found_said([31, 32, 2], "2") } }
+    let _ = d.turn()
+    assert on_tiles(d) == "31 32 2"
+    // The end is in sight, so the next page comes, and only once.
+    let _ = d.turn()
+    assert d.answer { q: tl.rpc.messages.GetInlineBotResults => { assert q.offset.shown() == "2"; data.found_said([33], "") } }
+    let _ = d.turn()
+    assert on_tiles(d) == "31 32 2 33" && d.asked<tl.rpc.messages.GetInlineBotResults>() is .None
+    // One of them is saved already.
+    assert rows_of(mut d, 31) == [.Save] && rows_of(mut d, 2) == [.Drop]
+    // Escape: first the words.
+    say(mut d, .Back)
+    let _ = d.turn()
+    assert is_open(d) && on_tiles(d) == "1 2 3"
+    type_in(mut d, "zzz")
+    d.wait(500)
+    assert d.answer { _q: tl.rpc.messages.GetInlineBotResults => data.found_said([], "") }
+    let _ = d.turn()
+    assert on_tiles(d) == "" && is_open(d)
+    type_in(mut d, "cat")
+    d.wait(500)
+    assert d.answer { _q: tl.rpc.messages.GetInlineBotResults => data.found_said([31], "") }
+    let _ = d.turn()
+    write(mut d, "Hello")
+    say(mut d, .Stick { id: 31, of: .Found })
+    assert !is_open(d) && words(d) == "Hello"
+    let assert .Some((_, q)) = d.asked<tl.rpc.messages.SendInlineBotResult>()
+    assert q.id.shown() == "n31" && q.query_id == 77 && !q.is_clear_draft()
+    d.close()
+} }
+
+test "how the GIFs look" { provide { std.sys.Clock.Live, ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv, std.sys.SystemFs, native.image.Sys } {
+    let d = with_films([i for i in 1i64..=12])?
+    let _ = d.pictures()
+    while transfer.wish(d) != "" { transfer.send_still(mut d, transfer.thumb_file(3)?) }
+    transfer.give_frame(mut d, 1)
+    transfer.faded(mut d)
+    d.save(.Main, "gifs_dark")
+    d.light()
+    say(mut d, .StickerMenu { id: 2, of: .Recent, x: 700.0, y: 300.0 })
+    let _ = d.turn()
+    d.save(.Main, "gifs_menu")
+    d.key(.Main, 27)
+    say(mut d, .Typed { text: "zzz" })
+    assert d.answer { _q: tl.rpc.contacts.ResolveUsername => data.gif_bot() }
+    d.wait(500)
+    assert d.answer { _q: tl.rpc.messages.GetInlineBotResults => data.found_said([], "") }
+    let _ = d.turn()
+    transfer.faded(mut d)
+    d.save(.Main, "gifs_nothing")
+    d.close()
+} }

@@ -1,0 +1,119 @@
+/// The work of native/proof/image.cpp, through the door.
+namespace native.proof
+
+fn image(job: Job, list: str) -> str needs { Digest, native.image.Sys, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let out = ""
+    let index: u64 = 0
+    for line in list.lines() {
+        if job.mine(index) && line != "" {
+            let parts = line.split("\t")
+            let file = std.sys.Fs.read(parts[0])?
+            match job.what {
+                "read" => read_picture(parts[0], file, std.sys.Fs.read(parts[1])?, mut out)?,
+                "write" => write_picture(parts[0], file, std.sys.Fs.read(parts[1])?, mut out)?,
+                _ => {
+                    out.push("$line progressive ${bit(native.image.is_progressive_jpeg(file))} ")
+                    out.push("${made(try native.image.make_progressive_jpeg(file))}\n")
+                }
+            }
+        }
+        index += 1
+    }
+    out
+}
+
+fn made(file: Result<Vec<u8>, native.image.Unreadable>) -> str needs { Digest } {
+    match file { .Ok(data) => "${sha_of(data)}/${data.len()}", .Err(_) => "no" }
+}
+
+fn bit(on: bool) -> u32 { if on { 1 } else { 0 } }
+
+/// Pixels as the reference saves them: "<width> <height> <animated>\n", then RGBA.
+struct Raw { width: u64, height: u64, animated: bool, rgba: Vec<u8> }
+
+fn Raw.of(file: [u8]) -> Raw fails { std.Malformed, std.Overflow } {
+    let end = line_end(file, 0)
+    let n = std.text.from_utf8_slice(file[0..end])?.split(" ")
+    Raw {
+        width: std.num.parse_u64(n[0])?, height: std.num.parse_u64(n[1])?, animated: n[2] == "1"
+        rgba: file[end + 1..file.len].to_vec()
+    }
+}
+
+/// ImageIO is not the original's reader, so its pixels are close, not equal. A line says how close:
+/// "<both|neither|only-here|only-there|size> <largest difference> <average in thousandths> <"animated" if only one says so, or "-"> <path>".
+/// A pixel that is partly see-through counts by what it adds to the screen.
+fn read_picture(path: str, file: [u8], expected: [u8], mut out: str) needs { native.image.Sys } fails { std.Malformed, std.Overflow } {
+    let got = try native.image.read(file)
+    let head = try native.image.measure(file)
+    if expected.len == 0 { out.push("${if got.is_ok() { "only-here" } else { "neither" }} 0 0 - $path\n"); return }
+    let want = Raw.of(expected)?
+    let .Ok(picture) = got else { out.push("only-there 0 0 - $path\n"); return }
+    let .Ok(h) = head else { out.push("only-there 0 0 - $path\n"); return }
+    if picture.width.to_u64() != want.width || picture.height.to_u64() != want.height || h.width != picture.width || h.height != picture.height {
+        out.push("size 0 0 - $path ${picture.width}x${picture.height} not ${want.width}x${want.height}\n")
+        return
+    }
+    let largest: u64 = 0
+    let sum: u64 = 0
+    for i in 0..picture.rgba.len() {
+        let pixel = i / 4 * 4
+        let a = seen(picture.rgba, i, pixel)
+        let b = seen(want.rgba, i, pixel)
+        let d = if a > b { a - b } else { b - a }
+        largest = std.num.max(largest, d)
+        sum += d
+    }
+    out.push("both $largest ${sum * 1000 / picture.rgba.len()} ${if h.animated == want.animated { "-" } else { "animated" }} $path\n")
+}
+
+fn seen(rgba: [u8], i: u64, pixel: u64) -> u64 {
+    if i == pixel + 3 { rgba[i].to_u64() } else { (rgba[i].to_u64() * rgba[pixel + 3].to_u64() + 127) / 255 }
+}
+
+const DOTS: [(i32, i32); 5] = [(2835, 2835), (3780, 3780), (11811, 5906), (5000, 5000), (1, 100000)]
+
+fn write_picture(path: str, file: [u8], icc: [u8], mut out: str) needs { Digest, native.image.Sys } fails { std.Malformed, std.Overflow } {
+    if file.len == 0 { return }
+    let raw = Raw.of(file)?
+    let width = raw.width.to_i32()
+    let height = raw.height.to_i32()
+    let words: Vec<u32> = []
+    let colours: Vec<u8> = []
+    let gray: Vec<u8> = []
+    for i in 0..raw.rgba.len() / 4 {
+        let p = raw.rgba[i * 4..i * 4 + 4]
+        words.push(p[3].to_u32() << 24 | p[0].to_u32() << 16 | p[1].to_u32() << 8 | p[2].to_u32())
+        for k in 0..3u64 { colours.push(p[k]) }
+        gray.push(p[0])
+    }
+    let n: u64 = 0
+    let qualities: Vec<i32> = [-1, 0, 1, 50, 87, 90, 91, 100, 120]
+    for depth in [32u32, 24, 8] {
+        for quality in qualities {
+            let dots = DOTS[n % 5]
+            let options = native.image.JpegOptions {
+                quality, progressive: n % 3 == 1, dots_x: dots.0, dots_y: dots.1
+                icc: if n % 2 == 1 { icc.to_vec() } else { [] }
+                comments: if n % 4 >= 2 { ["Author: Ünï", "Title: a picture"] } else { [] }
+            }
+            n += 1
+            let jpeg = match depth {
+                32 => try native.image.jpeg_of_words(words, width, height, options),
+                24 => try native.image.jpeg_of_bytes(colours, width, height, false, options),
+                _ => try native.image.jpeg_of_bytes(gray, width, height, true, options),
+            }
+            out.push("$path $depth jpeg $quality ${made(jpeg)}\n")
+        }
+    }
+    let some: Vec<i32> = [-1, 0, 50, 99, 100]
+    for alpha in [false, true] {
+        for quality in some {
+            for profile in [false, true] {
+                let pixels = if alpha { raw.rgba.view_of() } else { colours.view_of() }
+                let webp = try native.image.webp_of(pixels, width, height, alpha, quality, if profile { icc } else { icc[0..0] })
+                out.push("$path webp ${bit(alpha)} $quality ${bit(profile)} ${made(webp)}\n")
+            }
+        }
+    }
+}

@@ -1,0 +1,276 @@
+/// Letters, styles, directions and widths of a text: all that does not depend on how wide the lines may be.
+namespace parts.text
+
+/// Letters `from..to` that are drawn in one go. A letter here is what a person takes for one (a grapheme cluster).
+@derive(Copy)
+pub struct Run {
+    pub from: u32
+    pub to: u32
+    pub flags: u16
+    pub face: u8
+    /// The mark a click acts on: a link, or code.
+    pub mark: Option<u32> = .None
+    /// How far to lower it, so that all faces stand on one line.
+    pub lower: f32 = 0.0
+    pub tone: Tone = .Plain
+}
+
+pub const Run.BOLD: u16 = 1
+pub const Run.ITALIC: u16 = 2
+pub const Run.UNDERLINE: u16 = 4
+pub const Run.STRIKE: u16 = 8
+pub const Run.SPOILER: u16 = 16
+pub const Run.CODE: u16 = 32
+pub const Run.LINK: u16 = 64
+/// Custom emoji: a picture, not letters.
+pub const Run.EMOJI: u16 = 128
+pub const Run.RTL: u16 = 256
+
+pub fn Run.is(r: Run, flag: u16) -> bool { r.flags & flag != 0 }
+
+// What is known of a letter. The upper half of the byte is its bidi level.
+const CAN_BREAK: u8 = 1
+const SPACE: u8 = 2
+const LEVEL: u8 = 4
+
+@derive(Copy, Eq)
+enum Block { Plain, Quote { mark: u32 }, Pre { mark: u32 } }
+
+/// `mixed` when some of it runs from right to left.
+@derive(Copy)
+struct Para { from: u32, to: u32, block: Block, rtl: bool = false, mixed: bool = false }
+
+@derive(std.Default)
+pub struct Shaped {
+    /// First byte of each letter, and the end of the text.
+    pub at: Vec<u32> = []
+    wide: Vec<f32> = []
+    known: Vec<u8> = []
+    pub runs: Vec<Run> = []
+    paras: Vec<Para> = []
+    pub size: f32 = 0.0
+    ascent: f32 = 0.0
+    descent: f32 = 0.0
+}
+
+pub fn Shaped.byte(s: Shaped, letter: u32) -> u64 { s.at[letter.to_u64()].to_u64() }
+
+/// The letter that begins at or holds a byte.
+pub fn Shaped.letter(s: Shaped, byte: u64) -> u32 {
+    let after = std.slice.partition_point(s.at, { x => x.to_u64() <= byte })
+    if after == 0 { 0 } else { (after - 1).to_u32() }
+}
+
+priv fn Kind.flag(k: Kind) -> u16 {
+    match k {
+        .Bold => Run.BOLD
+        .Italic => Run.ITALIC
+        .Underline => Run.UNDERLINE
+        .Strike => Run.STRIKE
+        .Spoiler => Run.SPOILER
+        .Code | .Pre => Run.CODE
+        .Quote { .. } => 0
+        .Emoji { .. } => Run.EMOJI
+        _ => Run.LINK
+    }
+}
+
+priv fn face_of(flags: u16) -> u8 {
+    if flags & Run.CODE != 0 { return ui.FACE_MONO }
+    let italic = flags & Run.ITALIC != 0
+    if flags & Run.BOLD != 0 { if italic { FACE_BOLD_ITALIC } else { ui.FACE_SEMIBOLD } } else if italic { FACE_ITALIC } else { ui.FACE_REGULAR }
+}
+
+/// Chinese, Japanese, Korean and emoji: a line may end after any of them.
+priv fn wide(c: u32) -> bool {
+    (c >= 0x2e80 && c < 0xa4d0) || (c >= 0xac00 && c < 0xd7a4) || (c >= 0xf900 && c < 0xfb00)
+        || (c >= 0xff00 && c < 0xff61) || (c >= 0x1f000 && c < 0x1fb00) || (c >= 0x20000 && c < 0x32000)
+}
+
+/// Signs that may not begin a line.
+priv fn closes(c: u32) -> bool {
+    match c {
+        0x3001 | 0x3002 | 0x300d | 0x300f | 0x3011 | 0x3015 | 0x30fc => true
+        0xff01 | 0xff09 | 0xff0c | 0xff0e | 0xff1a | 0xff1b | 0xff1f => true
+        '.' | ',' | '!' | '?' | ')' | ':' | ';' | ']' => true
+        _ => false
+    }
+}
+
+/// Signs that may not end one.
+priv fn opens(c: u32) -> bool { c == 0x300c || c == 0x300e || c == 0x3010 || c == 0xff08 || c == '(' || c == '[' }
+
+priv fn right_to_left(c: u32) -> bool {
+    if c < 0x590 { return false }
+    let b = ui.tokens.bidi_class(c)
+    b == ui.tokens.BIDI_R || b == ui.tokens.BIDI_AL || b == ui.tokens.BIDI_AN
+}
+
+/// `emoji` is the side of a custom emoji. `has_tones`: the words of code get colours.
+pub fn shape(host: u64, t: Rich, size: f32, emoji: f32, has_tones: bool = false) -> Shaped needs { Shaper } {
+    let m = Shaper.metrics(host, size, ui.FACE_REGULAR)
+    let out = Shaped { size, ascent: m.ascent, descent: m.descent }
+    out.split(t, emoji, if has_tones { tones(t) } else { [] })
+    for p in 0..out.paras.len() {
+        if out.paras[p].mixed { out.direct(t.text, p) }
+    }
+    for r in mut out.runs {
+        if r.face != ui.FACE_REGULAR { r.lower = m.ascent - Shaper.metrics(host, size, r.face).ascent }
+    }
+    out.measure(host, t.text)
+    out
+}
+
+/// Cuts the text into letters, runs and paragraphs, and finds where a line may end.
+priv fn Shaped.split(mut s: Shaped, t: Rich, emoji: f32, tones: Vec<Toned>) {
+    let end = t.text.len()
+    let cuts: Vec<u64> = [end]
+    for k in t.marks { cuts.push(k.from); cuts.push(k.to) }
+    let tone: u64 = 0
+    cuts.sort()
+    let cut: u64 = 0
+    let soft = ui.SoftBreaks.new()
+    let run = Run { from: 0, to: 0, flags: 0, face: 0 }
+    let para = Para { from: 0, to: 0, block: t.block_at(0) }
+    // First byte of the paragraph, and the letter before this one in it.
+    let start: u64 = 0
+    let last: u32 = 0
+    let fresh = true
+    let i: u64 = 0
+    while i < end {
+        while cut < cuts.len() && cuts[cut] <= i { cut += 1; fresh = true }
+        let here = s.at.len().to_u32()
+        if fresh {
+            s.close(run)
+            run = t.style_at(i, here)
+            fresh = false
+        }
+        // A colour begins with a whole letter, wherever the language sees a word begin.
+        while tone < tones.len() && tones[tone].to <= i { tone += 1 }
+        let now: Tone = if tone < tones.len() && tones[tone].from <= i { tones[tone].tone } else { .Plain }
+        if now != run.tone && !run.is(Run.EMOJI) {
+            s.close(run)
+            run = Run { from: here, to: here, tone: now, ..run }
+        }
+        let c = std.text.scalar_at(t.text, i)
+        s.at.push(i.to_u32())
+        if c == '\n' {
+            // It keeps a letter of its own, so that a caret can stand before it.
+            s.close(run)
+            s.wide.push(0.0)
+            s.known.push(SPACE)
+            s.paras.push(Para { to: here, ..para })
+            i += 1
+            start = i
+            last = 0
+            run = Run { from: here + 1, to: here + 1, flags: 0, face: 0 }
+            para = Para { from: here + 1, to: here + 1, block: t.block_at(i) }
+            fresh = true
+            continue
+        }
+        let known: u8 = 0
+        if c == ' ' || c == '\t' { known = SPACE }
+        else if last == ' ' || last == '\t' { known = CAN_BREAK }
+        else if last != 0 && (wide(c) || wide(last)) && !closes(c) && !opens(last) { known = CAN_BREAK }
+        else if last == '-' && i >= start + 2 && std.text.is_ascii_alnum(t.text.byte(i - 2)) { known = CAN_BREAK }
+        else if last != 0 && soft.at(t.text, start, i, end) { known = CAN_BREAK }
+        s.known.push(known)
+        s.wide.push(if run.is(Run.EMOJI) { emoji } else { 0.0 })
+        if right_to_left(c) { para.mixed = true }
+        i = if run.is(Run.EMOJI) { cuts[cut] } else { std.num.min(std.text.next_grapheme(t.text, i), cuts[cut]) }
+        run.to = here + 1
+        last = c
+    }
+    s.close(run)
+    s.paras.push(Para { to: s.at.len().to_u32(), ..para })
+    s.at.push(end.to_u32())
+}
+
+priv fn Shaped.close(mut s: Shaped, r: Run) { if r.to > r.from { s.runs.push(r) } }
+
+priv fn Rich.style_at(t: Rich, i: u64, letter: u32) -> Run {
+    let out = Run { from: letter, to: letter, flags: 0, face: 0 }
+    for k in 0..t.marks.len() {
+        if t.marks[k].from > i { break }
+        if t.marks[k].to <= i { continue }
+        let f = t.marks[k].kind.flag()
+        out.flags = out.flags | f
+        if f == Run.LINK || (f == Run.CODE && out.flags & Run.LINK == 0) { out.mark = .Some(k.to_u32()) }
+    }
+    out.face = face_of(out.flags)
+    out
+}
+
+priv fn Rich.block_at(t: Rich, i: u64) -> Block {
+    for k in 0..t.marks.len() {
+        let m = t.marks[k]
+        if m.from > i { break }
+        // An empty last line is in the block as well, or a person could not see where they write.
+        let last = m.to == i && m.from < i && t.text.byte(i - 1) == '\n' && (i == t.text.len() || t.text.byte(i) == '\n')
+        if m.to <= i && !last { continue }
+        match m.kind {
+            .Quote { .. } => return .Quote { mark: k.to_u32() }
+            .Pre => return .Pre { mark: k.to_u32() }
+            _ => {}
+        }
+    }
+    .Plain
+}
+
+/// Splits the runs of a paragraph where the direction changes. Its first letter with a direction sets that of the whole.
+priv fn Shaped.direct(mut s: Shaped, text: str, p: u64) {
+    let para = s.paras[p]
+    let rtl: Option<bool> = .None
+    let levels: Vec<u8> = []
+    for c in para.from..para.to {
+        let k = ui.tokens.BidiCluster.new()
+        let i = s.byte(c)
+        while i < s.byte(c + 1) {
+            let d = std.text.decode_char(text, i)
+            k.push(d.c)
+            if rtl is .None {
+                let b = ui.tokens.bidi_class(d.c)
+                if b == ui.tokens.BIDI_L { rtl = .Some(false) }
+                if b == ui.tokens.BIDI_R || b == ui.tokens.BIDI_AL { rtl = .Some(true) }
+            }
+            i += d.len
+        }
+        levels.push(k.finish())
+    }
+    let right = rtl ?? false
+    ui.tokens.bidi_resolve_implicit_in_place(mut levels, right)
+    s.paras[p].rtl = right
+    let runs: Vec<Run> = []
+    for r in s.runs {
+        if r.to <= para.from || r.from >= para.to { runs.push(r); continue }
+        let from = r.from
+        while from < r.to {
+            let level = levels[(from - para.from).to_u64()]
+            let to = from + 1
+            while to < r.to && levels[(to - para.from).to_u64()] == level { to += 1 }
+            runs.push(Run { from, to, flags: if level & 1 != 0 { r.flags | Run.RTL } else { r.flags }, ..r })
+            from = to
+        }
+    }
+    s.runs = move runs
+    let first = para.from.to_u64()
+    for c in 0..levels.len() { s.known[first + c] = s.known[first + c] | (levels[c] << LEVEL) }
+}
+
+priv fn Shaped.measure(mut s: Shaped, host: u64, text: str) needs { Shaper } {
+    let at: Vec<u64> = []
+    let place: Vec<f32> = []
+    let bytes: [u8] = text
+    for r in s.runs {
+        if r.is(Run.EMOJI) { continue }
+        at.clear()
+        place.clear()
+        let base = s.byte(r.from)
+        for c in r.from..=r.to {
+            at.push(s.byte(c) - base)
+            place.push(0.0)
+        }
+        if !Shaper.places(host, bytes[base..s.byte(r.to)], s.size, r.face, at, mut place) { continue }
+        for k in 0..place.len() - 1 { s.wide[r.from.to_u64() + k] = (place[k + 1] - place[k]).abs() }
+    }
+}

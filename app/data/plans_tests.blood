@@ -1,0 +1,231 @@
+namespace data
+
+/// By the clock of the server, in the tests.
+const SOON: i32 = 1_800_000_000
+const LATER: i32 = 1_900_000_000
+
+fn planned_message(id: i32, date: i32, text: str) -> tl.d.Message { tl.d.Message { flags: tl.d.Message.OUT, id, from_id: .Some(app.fake.peer(9)), peer_id: app.fake.peer(2), date, message: tl.Str.of(text) } }
+fn plan_list(all: Vec<tl.d.Message>) -> tl.messages.Messages { .Messages(tl.d.messages.Messages { messages: [.Message(m.clone()) for m in all], topics: [], chats: [], users: [] }) }
+fn new_plan(m: tl.d.Message) -> tl.Update { .UpdateNewScheduledMessage(tl.d.UpdateNewScheduledMessage { message: .Message(m.clone()) }) }
+fn named_update(random_id: i64, id: i32) -> tl.Update { .UpdateMessageID(tl.d.UpdateMessageID { id, random_id }) }
+/// Each plan as its number, its words and its time. A number of 0: only we have it.
+fn plans_now(d: app.Drive, peer: PeerId = TO) -> Vec<str> { ["${server_id(m.id) ?? 0} ${m.text.text} ${m.date}" for m in store(d).plans_of(peer)] }
+fn send_with(mut d: app.Drive, text: str, manner: Manner) needs { parts.text.Shaper } {
+    act(mut d) { mut s, mut out => let _ = s.send_text(Room.whole(TO), parts.text.plain(text), Link {}, mut out, .None, true, manner) }
+    d.say(.Woke)
+}
+/// The chat is open, and the server has these plans for it.
+fn with_plans(all: Vec<tl.d.Message>) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(3)
+    d.s.out.date = 1_700_002_000
+    enter(mut d, TO)
+    let _ = d.answer { _q: tl.rpc.messages.GetScheduledHistory => plan_list(all) }
+    d
+}
+/// All that a plan must not touch.
+fn chat_state(d: app.Drive) -> str {
+    let .Some(c) = store(d).chat(TO) else { return "" }
+    let rows = [r.peer.raw for r in store(d).order]
+    "${c.messages.len()} ${c.known} ${c.newest()} ${c.unread} ${c.read_till} ${c.sort} $rows ${store(d).owners.len()} ${store(d).shared.items.len()} ${store(d).delivering.len()}"
+}
+
+test "the id of a plan is no id of a message, and only the server's number goes into a request" {
+    let id = plan_id(LATER, 7)
+    assert is_plan(id) && id > END && server_id(id) == .Some(7) && server_id(plan_id(UNTIL_ONLINE, 0x7fff_fffe)) == .Some(0x7fff_fffe)
+    assert server_id(plan_id(LATER, UNSENT | 7)) is .None && !is_plan(END + 7) && server_id(END + 7) is .None && server_id(END) is .None && server_id(0) is .None && server_id(7) == .Some(7)
+    // By time first, and behind those of the server the ones on their way.
+    assert plan_id(SOON, 9) < plan_id(LATER, 7) && plan_id(SOON, 9) < plan_id(SOON, UNSENT | 1) && plan_id(SOON, UNSENT | 1) < plan_id(SOON + 1, 1)
+}
+
+test "the plans of a chat come when it opens, and are asked for again with their hash" { provide { parts.text.Shaper.Fixed } {
+    let d = with_plans([planned_message(10, 1_700_009_000, "one"), tl.d.Message { edit_date: .Some(1_700_003_000), ..planned_message(9, 1_700_090_000, "two") }, planned_message(12, UNTIL_ONLINE, "online")])
+    assert plans_now(d) == ["10 one 1700009000", "9 two 1700090000", "12 online 2147483646"]
+    // Not twice in a minute.
+    act(mut d) { mut s, mut out => s.want_plans(TO, mut out) }
+    assert d.asked<tl.rpc.messages.GetScheduledHistory>() is .None
+    d.wait(60_000)
+    act(mut d) { mut s, mut out => s.want_plans(TO, mut out) }
+    // `HashUpdate` of api_hash.h over the same numbers, compiled with the original's header.
+    assert d.answer { q: tl.rpc.messages.GetScheduledHistory =>
+        assert q.hash == -7447604499268494205 && q.peer is .InputPeerUser(u) && u.user_id == 2
+        tl.messages.Messages.MessagesNotModified(tl.d.messages.MessagesNotModified { count: 0 })
+    }
+    assert plans_now(d).len() == 3
+    d.wait(60_000)
+    act(mut d) { mut s, mut out => s.want_plans(TO, mut out) }
+    assert d.answer { _q: tl.rpc.messages.GetScheduledHistory => plan_list([planned_message(12, UNTIL_ONLINE, "online"), planned_message(9, SOON, "moved")]) }
+    assert plans_now(d) == ["9 moved 1800000000", "12 online 2147483646"]
+    // After a refusal the next one who looks asks again.
+    d.wait(60_000)
+    act(mut d) { mut s, mut out => s.want_plans(TO, mut out) }
+    assert d.refuse<tl.rpc.messages.GetScheduledHistory>(400, "NO") && plans_now(d).len() == 2
+    act(mut d) { mut s, mut out => s.want_plans(TO, mut out) }
+    assert d.answer { _q: tl.rpc.messages.GetScheduledHistory => plan_list([]) } && plans_now(d).is_empty()
+} }
+
+test "nobody asks for the plans of a channel where they cannot post" { provide { parts.text.Shaper.Fixed } {
+    let d = places()
+    enter(mut d, NEWS)
+    assert d.asked<tl.rpc.messages.GetScheduledHistory>() is .None
+    enter(mut d, CLUB)
+    assert d.asked<tl.rpc.messages.GetScheduledHistory>() is .Some((_, q)) && q.peer is .InputPeerChannel(c) && c.channel_id == 77 && q.hash == 0
+} }
+
+test "a plan changes nothing in the chat, and nobody hears of it as news" { provide { parts.text.Shaper.Fixed } {
+    let d = with_plans([])
+    let _ = d.s.accounts[0].data.take_news()
+    let before = chat_state(d)
+    // The number 999 is also the one of the newest message in this chat.
+    hear(mut d, new_plan(planned_message(999, SOON, "a plan")))
+    send_with(mut d, "mine", Manner { at: LATER })
+    assert plans_now(d) == ["999 a plan 1800000000", "0 mine 1900000000"] && chat_state(d) == before
+    assert d.s.accounts[0].data.take_news().is_empty() && last(d).id == 999 && last(d).text.text == "Hello from 2"
+    assert d.asked<tl.rpc.messages.ReadHistory>() is .None
+    let ids = [m.id for m in store(d).plans_of(TO)]
+    for id in ids {
+        assert store(d).message(TO, id) is .Some(m) && m.id == id && !m.is_regular() && !store(d).can_react(TO, m) && !store(d).can_pin(TO, m)
+        assert !store(d).can_forward(TO, id) && store(d).shows(TO, id)
+    }
+    assert store(d).message(TO, ids[0]) is .Some(m) && !m.is_local() && store(d).message(TO, ids[1]) is .Some(n) && n.is_local()
+    assert store(d).between(TO, PLANS, std.i64.MAX).len() == 2 && store(d).between(TO, PLANS, ids[0]).len() == 1 && store(d).between(TO, ids[1], std.i64.MAX).len() == 1
+    assert [m.id for m in store(d).between(TO, 0, END)] == [999]
+    hear(mut d, .UpdateDeleteScheduledMessages(tl.d.UpdateDeleteScheduledMessages { peer: app.fake.peer(2), messages: [999] }))
+    assert plans_now(d) == ["0 mine 1900000000"] && chat_state(d) == before && last(d).id == 999
+    // Of a chat that is not here nobody keeps a plan.
+    hear(mut d, new_plan(tl.d.Message { peer_id: app.fake.peer(70), ..planned_message(5, SOON, "elsewhere") }))
+    assert plans_now(d, PeerId.user(70)).is_empty()
+} }
+
+test "a text with a time goes out with it, and gets the number of a plan" { provide { parts.text.Shaper.Fixed } {
+    let d = with_plans([])
+    send_with(mut d, "later", Manner { at: LATER, every: 86_400, effect: 5, quiet: .Some(true) })
+    let random: i64 = 0
+    assert d.answer { q: tl.rpc.messages.SendMessage =>
+        assert q.schedule_date == .Some(LATER) && q.schedule_repeat_period == .Some(86_400) && q.effect == .Some(5) && q.flags & tl.rpc.messages.SendMessage.SILENT != 0
+        random = q.random_id
+        packet([named_update(q.random_id, 41), new_plan(tl.d.Message { schedule_repeat_period: .Some(86_400), ..planned_message(41, LATER, "later") })])
+    }
+    assert random != 0 && plans_now(d) == ["41 later 1900000000"] && store(d).sendings.is_empty() && last(d).id == 999
+    assert store(d).plans_of(TO)[0].more.get() is .Some(x) && x.every == .Some(86_400)
+    // The other way round there is one, too.
+    send_with(mut d, "again", Manner { at: SOON })
+    assert d.answer { q: tl.rpc.messages.SendMessage =>
+        assert q.schedule_repeat_period is .None && q.effect is .None
+        packet([new_plan(planned_message(42, SOON, "again")), named_update(q.random_id, 42)])
+    }
+    assert plans_now(d) == ["42 again 1800000000", "41 later 1900000000"] && store(d).sendings.is_empty()
+    // Without a time nothing repeats, but it can have an effect.
+    send_with(mut d, "now", Manner { every: 86_400, effect: 5 })
+    assert d.asked<tl.rpc.messages.SendMessage>() is .Some((_, q)) && q.schedule_date is .None && q.schedule_repeat_period is .None && q.effect == .Some(5)
+    let now = last(d)
+    assert now.text.text == "now" && now.more.get() is .Some(x) && x.effect == .Some(5)
+} }
+
+test "for when the person is online, and they are: it is a message of the chat at once" { provide { parts.text.Shaper.Fixed } {
+    let d = with_plans([])
+    send_with(mut d, "hi", Manner { at: UNTIL_ONLINE, effect: 5 })
+    assert plans_now(d) == ["0 hi 2147483646"]
+    assert d.answer { _q: tl.rpc.messages.SendMessage => short(1500) }
+    assert plans_now(d).is_empty() && last(d).id == 1500 && last(d).text.text == "hi" && last(d).is_out() && last(d).date == 5 && store(d).sendings.is_empty()
+    let now = last(d)
+    assert now.more.get() is .Some(x) && x.effect == .Some(5)
+    // A plan that the server had already, sent as an ordinary message under the same number.
+    hear(mut d, new_plan(planned_message(1501, UNTIL_ONLINE, "file")))
+    hear(mut d, new_plan(planned_message(1502, LATER, "stays")))
+    let come = [tl.Update.UpdateNewMessage(tl.d.UpdateNewMessage { message: .Message(planned_message(1501 + i, 1_700_002_000, "file")), pts: 3 + i, pts_count: 1 }) for i in [0i32, 1]]
+    d.take(.Updates { account: 0, updates: packet(come) })
+    assert last(d).id == 1502 && plans_now(d) == ["1502 stays 1900000000"]
+} }
+
+test "a message without a time that the server makes a plan of leaves the chat" { provide { parts.text.Shaper.Fixed } {
+    let d = with_plans([])
+    send_with(mut d, "video", Manner {})
+    assert last(d).is_local()
+    assert d.answer { q: tl.rpc.messages.SendMessage => packet([new_plan(planned_message(43, SOON, "video")), named_update(q.random_id, 43)]) }
+    assert last(d).id == 999 && store(d).sendings.is_empty() && plans_now(d) == ["43 video 1800000000"]
+} }
+
+test "a plan that the server refuses" { provide { parts.text.Shaper.Fixed } {
+    let d = with_plans([])
+    for why in ["SCHEDULE_TOO_MUCH", "SCHEDULE_STATUS_PRIVATE", "MESSAGE_EMPTY"] {
+        send_with(mut d, "no", Manner { at: UNTIL_ONLINE })
+        assert d.refuse<tl.rpc.messages.SendMessage>(400, why) && plans_now(d).is_empty()
+        // The words are in the field again.
+        assert (match store(d).draft(Room.whole(TO).field()) { .Some(x) => x.text.text.clone(), .None => "" }) == (if why == "MESSAGE_EMPTY" { "" } else { "no" })
+    }
+    send_with(mut d, "failed", Manner { at: SOON })
+    assert d.refuse<tl.rpc.messages.SendMessage>(400, "PEER_ID_INVALID")
+    assert store(d).plans_of(TO)[0].has_failed() && store(d).draft(Room.whole(TO).field()) is .None && store(d).sendings.is_empty()
+    // It stays when the server says what it has, and can be deleted without asking.
+    d.wait(60_000)
+    act(mut d) { mut s, mut out => s.want_plans(TO, mut out) }
+    assert d.answer { q: tl.rpc.messages.GetScheduledHistory =>
+        assert q.hash == 0
+        plan_list([])
+    }
+    let ids = [m.id for m in store(d).plans_of(TO)]
+    assert ids.len() == 1
+    d.say(.Data(app.At {}, .Plans(.Drop { peer: TO, ids: ids.clone() })))
+    assert plans_now(d).is_empty() && d.asked<tl.rpc.messages.DeleteScheduledMessages>() is .None
+} }
+
+test "forwarding with a time" { provide { parts.text.Shaper.Fixed } {
+    let d = with_plans([])
+    act(mut d) { mut s, mut out => let _ = s.forward(SOURCE, [1000], Room.whole(TO), .Named, mut out, false, Manner { at: SOON, every: 604_800 }) }
+    assert plans_now(d) == ["0 Hello from 1 1800000000"] && last(d).id == 999
+    assert d.answer { q: tl.rpc.messages.ForwardMessages =>
+        assert q.schedule_date == .Some(SOON) && q.schedule_repeat_period == .Some(604_800)
+        packet([named_update(q.random_id[0], 44), new_plan(planned_message(44, SOON, "Hello from 1"))])
+    }
+    assert plans_now(d) == ["44 Hello from 1 1800000000"] && store(d).sendings.is_empty()
+    act(mut d) { mut s, mut out => let _ = s.forward(SOURCE, [1000], Room.whole(TO), .Named, mut out, false, Manner { at: LATER }) }
+    assert d.refuse<tl.rpc.messages.ForwardMessages>(400, "SCHEDULE_TOO_MUCH") && plans_now(d).len() == 1
+} }
+
+test "sending now, deleting and another time name the plans as the server does" { provide { parts.text.Shaper.Fixed } {
+    let page = tl.MessageMedia.MessageMediaWebPage(tl.d.MessageMediaWebPage { flags: tl.d.MessageMediaWebPage.FORCE_SMALL_MEDIA, webpage: .WebPagePending(tl.d.WebPagePending { id: 1, url: .Some(tl.Str.of("https://a.org")), date: 1 }) })
+    let picture = tl.MessageMedia.MessageMediaPhoto(tl.d.MessageMediaPhoto {})
+    let d = with_plans([
+        planned_message(8, SOON, "b"), planned_message(3, LATER, "c"), tl.d.Message { media: tl.Opt.of(page), ..planned_message(5, SOON - 10, "a") }
+        tl.d.Message { media: tl.Opt.of(picture.clone()), grouped_id: .Some(6), ..planned_message(20, LATER + 1, "") }, tl.d.Message { media: tl.Opt.of(picture), grouped_id: .Some(6), ..planned_message(21, LATER + 1, "") }
+    ])
+    send_with(mut d, "on its way", Manner { at: SOON })
+    let ids = [m.id for m in store(d).plans_of(TO)]
+    ids.reverse()
+    d.say(.Data(app.At {}, .Plans(.SendNow { peer: TO, ids: ids.clone() })))
+    assert d.answer { q: tl.rpc.messages.SendScheduledMessages =>
+        assert q.id == [5, 8, 3, 20, 21]
+        packet([.UpdateDeleteScheduledMessages(tl.d.UpdateDeleteScheduledMessages { peer: app.fake.peer(2), messages: [3] })])
+    }
+    assert plans_now(d).len() == 5
+
+    d.say(.Data(app.At {}, .Plans(.Move { peer: TO, ids: ids.clone(), manner: Manner { at: LATER + 100, every: 86_400 } })))
+    let asked: Vec<str> = []
+    while (d.answer { q: tl.rpc.messages.EditMessage =>
+        let words = match q.message { .Some(t) => t.shown(), .None => "-" }
+        asked.push("${q.id} $words ${(q.schedule_date ?? 0) - LATER} ${q.schedule_repeat_period ?? 0} ${q.flags & tl.rpc.messages.EditMessage.NO_WEBPAGE != 0} ${q.media.is_some()}")
+        packet([new_plan(planned_message(q.id, q.schedule_date ?? 0, words))])
+    }) {}
+    // Those of an album count as one, a second behind each other.
+    assert asked == ["5 a 100 86400 false true", "8 b 101 86400 true false", "20  102 86400 true false"]
+    assert plans_now(d)[0] == "0 on its way 1800000000" && store(d).message(TO, plan_id(LATER + 100, 5)).is_some() && store(d).message(TO, plan_id(SOON - 10, 5)).is_none()
+
+    d.say(.Data(app.At {}, .Plans(.Drop { peer: TO, ids: [m.id for m in store(d).plans_of(TO)] })))
+    // The one that only we have goes at once, the others when the server has deleted them.
+    assert plans_now(d).len() == 4
+    assert d.answer { q: tl.rpc.messages.DeleteScheduledMessages => packet([.UpdateDeleteScheduledMessages(tl.d.UpdateDeleteScheduledMessages { peer: app.fake.peer(2), messages: q.id.clone() })]) }
+    assert plans_now(d).is_empty()
+} }
+
+test "only sending now tells of an error" { provide { parts.text.Shaper.Fixed } {
+    let d = with_plans([planned_message(8, SOON, "b")])
+    let ids = [m.id for m in store(d).plans_of(TO)]
+    let n = d.s.notes.all.len()
+    d.say(.Data(app.At {}, .Plans(.Drop { peer: TO, ids: ids.clone() })))
+    assert d.refuse<tl.rpc.messages.DeleteScheduledMessages>(400, "MESSAGE_ID_INVALID")
+    d.say(.Data(app.At {}, .Plans(.Move { peer: TO, ids: ids.clone(), manner: Manner { at: LATER } })))
+    assert d.refuse<tl.rpc.messages.EditMessage>(400, "MESSAGE_ID_INVALID")
+    assert plans_now(d).len() == 1 && d.s.notes.all.len() == n
+    d.say(.Data(app.At {}, .Plans(.SendNow { peer: TO, ids: move ids })))
+    assert d.refuse<tl.rpc.messages.SendScheduledMessages>(400, "MESSAGE_ID_INVALID") && d.s.notes.all.len() == n + 1
+} }

@@ -1,0 +1,190 @@
+/// The page of a person, a group or a channel: info/profile/info_profile_widget.cpp, info/info_wrap_widget.cpp. Where it stands says
+/// `shell.State.page`.
+/// Its menu is `chatlist.page_deeds`.
+/// The lists of members and of groups in common are in `list.blood`.
+/// The photos, videos, files and links are in `app/gallery`.
+/// Still to come: QR codes.
+namespace profile
+
+pub struct State { all: Vec<Stand> = [] }
+/// The pages of one place. The last one is seen, and the others are the way back: `_historyStack`.
+/// `has_keys`: beside its chat, something in the page has the keyboard.
+struct Stand { at: app.At, pages: Vec<Page>, about: About = About {}, note: About = About {}, has_keys: bool = false, list: List = List {}, gallery: gallery.State = gallery.State {} }
+@derive(Copy, Eq, Show) enum Part { About, List, Media(data.SharedKind) }
+/// `scroll`: of the list. The way back finds it as it was.
+/// `is_own`: of oneself, and not of the saved messages.
+@derive(Copy) struct Page { room: data.Room, part: Part = .About, scroll: f32 = 0.0, is_own: bool = false }
+/// The words of the page that is seen, laid for its width. `is_over`: the pointer is on a link in them.
+struct About { says: str = "", text: parts.text.Rich = parts.text.Rich {}, laid: parts.text.Laid = parts.text.Laid {}, width: f32 = 0.0, host: u64 = 0, is_over: bool = false }
+
+/// What a click copies.
+@derive(Copy, Eq, Show) pub enum Detail {
+    Phone
+    /// The first username, or the link of a group or a channel.
+    Name
+    /// One of the others.
+    More(u64)
+    About
+}
+pub enum Msg {
+    /// The way in for `draw`. Everybody else pushes `Effect.Profile`.
+    Asked(data.Room)
+    Back
+    /// The menu and its questions are closed.
+    Focus
+    /// Opens the chat.
+    Write
+    Mute
+    /// The big face.
+    Face
+    Copy(Detail)
+    /// The link with this number in the description.
+    Open(u32)
+    /// The pointer comes to a link in the description, or goes.
+    Over { is_on: bool }
+    List(ListMsg)
+    Media(gallery.Msg)
+}
+
+fn State.stand(s: State, at: app.At) -> Option<u64> { s.all.find_index({ x => x.at == at }) }
+/// Whose page a place shows.
+pub fn State.room(s: State, at: app.At) -> Option<data.Room> { match s.stand(at) { .Some(i) => .Some(s.all[i].room()), .None => .None } }
+/// All places that show a page.
+pub fn State.places(s: State) -> Vec<app.At> { [x.at for x in s.all] }
+fn Stand.page(x: Stand) -> Page { x.pages[x.pages.len() - 1] }
+fn Stand.room(x: Stand) -> data.Room { x.page().room }
+
+/// The pointer is on a link.
+pub fn State.is_over_link(s: State, at: app.At) -> bool { match s.stand(at) { .Some(i) => s.all[i].page().part == .About && s.all[i].about.is_over, .None => false } }
+
+pub fn page_id(is_beside: bool) -> ui.Id { (if is_beside { app.root().child("beside") } else { app.root() }).child("profile") }
+/// `ui.kit.icon_button` keeps its button one level down.
+pub fn back_id(is_beside: bool) -> ui.Id { page_id(is_beside).child("head").child("back").child("action") }
+fn more_id(is_beside: bool) -> ui.Id { page_id(is_beside).child("head").child("more").child("action") }
+/// What a picture has shown. `ui` gives a key only to what has the keyboard, and not to what is around it.
+pub fn State.keep_keys(mut s: State, at: app.At, has_keys: bool) -> bool {
+    let i = s.stand(at) ?? return false
+    if s.all[i].has_keys == has_keys { return false }
+    s.all[i].has_keys = has_keys
+    true
+}
+/// What had the keyboard went with its page.
+pub fn State.give_keys(s: State, covers: bool, mut out: app.Out) {
+    let i = s.stand(out.at) ?? return
+    if covers || s.all[i].has_keys { out.focus(out.at.win(), back_id(!covers)) }
+}
+
+/// Puts a page over those that are there.
+pub fn State.show(mut s: State, mut d: data.Store, room: data.Room, is_own: bool, mut out: app.Out) {
+    match s.stand(out.at) {
+        .Some(i) => {
+            let p = s.all[i].page()
+            if p.room != room || p.part != .About || p.is_own != is_own { s.all[i].pages.push(Page { room, is_own }) }
+        },
+        .None => s.all.push(Stand { at: out.at, pages: [Page { room, is_own }] }),
+    }
+    // `updateFull`, and `updateFullForced` for a bot.
+    if d.about(room.peer).kind == .Bot { d.ask_full(room.peer, mut out) } else { d.want_full(room.peer, mut out) }
+}
+/// Another chat came to the place beside it: `updateThirdColumnToCurrentChat`.
+pub fn State.turn_to(mut s: State, mut d: data.Store, peer: data.PeerId, mut out: app.Out) {
+    let i = s.stand(out.at) ?? return
+    s.all[i].pages = []
+    let _ = s.all.try_remove(i)
+    s.show(mut d, data.Room.whole(peer), false, mut out)
+}
+/// `showPeer`: what a name in a note and "Forwarded from" lead to. A channel or a supergroup opens, and everybody else has a page.
+/// `from` is the chat that is open there: its own page comes, and the group of a channel opens from it even if it is private.
+pub fn visit(d: data.Store, pack: lng.Pack, from: data.PeerId, peer: data.PeerId, mut out: app.Out) {
+    if !peer.is_channel() || peer == from { return out.effects.push(.Profile { at: out.at, room: data.Room.whole(peer) }) }
+    let a = d.about(peer)
+    if a.is_public || a.is_in() || d.is_linked(from, peer) { return out.effects.push(.Show { at: out.at, peer, way: .Step }) }
+    out.note((if a.kind == .Channel { lng.channel_not_accessible } else { lng.group_not_accessible }).now(pack))
+}
+/// The page of the saved messages and that of the replies have only their media. One's own page comes only from the main menu.
+pub fn has_page(d: data.Store, peer: data.PeerId) -> bool { peer != d.me && !peer.is_replies() }
+pub fn State.leave(mut s: State, at: app.At) { s.all.retain({ x => x.at != at }) }
+
+/// `covers`: the page stands where the chat is, so it has the keyboard.
+pub fn on(mut s: State, mut d: data.Store, countries: lng.Countries, pack: lng.Pack, m: Msg, covers: bool, mut out: app.Out) {
+    if m is .Asked(room) { return out.effects.push(.Profile { at: out.at, room }) }
+    let .Some(i) = s.stand(out.at) else { return }
+    let peer = s.all[i].room().peer
+    match m {
+        .Asked(_) => {},
+        .Back => {
+            let _ = s.all[i].pages.try_pop()
+            if s.all[i].pages.is_empty() {
+                let _ = s.all.try_remove(i)
+                out.effects.push(.Say(.Compose(out.at, .Focus)))
+            } else { s.give_keys(covers, mut out) }
+        },
+        .Focus if s.all[i].page().part is .Media(_) => s.back_to_picture(i, mut d, covers, mut out),
+        .Focus => out.focus(out.at.win(), if chatlist.page_deeds(d, peer).is_empty() { back_id(!covers) } else { more_id(!covers) }),
+        .Write => out.effects.push(.Show { at: out.at, peer, way: .Step }),
+        .Face => transfer.show_face(d, peer, mut out),
+        // `ToggleMuteForever`
+        .Mute => d.mute(peer, if d.is_muted(peer, out.date) { .Off } else { .Forever }, mut out),
+        .Copy(x) => {
+            let (text, note) = match x {
+                // `CopyPhoneToClipboard`
+                .Phone => (countries.phone(d.phone(peer)).replace(" ", "").replace("-", ""), lng.collectible_phone_copied),
+                .Name => if peer.is_user() { ("@${d.username(peer)}", lng.username_text_copied) } else { (link_of(d, peer), lng.channel_public_link_copied) },
+                .More(n) => match d.more_names(peer).get_cloned(n) { .Some(name) => ("@$name", lng.username_text_copied), .None => return },
+                .About => (s.all[i].about.says.clone(), lng.text_copied),
+            }
+            out.effects.push(.Copy { at: out.at, what: mac.Copied { text: move text } })
+            out.note(note.now(pack))
+        },
+        .Over { is_on } => s.all[i].about.is_over = is_on,
+        .Open(k) => {
+            let t: view parts.text.Rich = s.all[i].about.text
+            let .Some(mark) = t.marks.get_view(k.to_u64()) else { return }
+            if links.linked(t, mark.from) is .Some(x) { out.open(links.Click { from: .About(peer), ..x }) }
+        },
+        .List(m) => s.on_list(i, mut d, m, covers, mut out),
+        .Media(m) => s.on_media(i, mut d, m, covers, mut out),
+    }
+}
+/// `createInternalLinkFull`
+fn link_of(d: data.Store, peer: data.PeerId) -> str { "${d.config.site}${d.username(peer)}" }
+
+pub fn State.settle(mut s: State, mut d: data.Store, pack: lng.Pack, host: u64, size: ui.Size, mut out: app.Out) needs { parts.text.Shaper } {
+    let i = s.stand(out.at) ?? return
+    if s.all[i].page().part == .List { return s.settle_list(i, mut d, pack, size.h - HEAD, mut out) }
+    if s.all[i].page().part is .Media(kind) { return s.settle_media(i, mut d, pack, kind, ui.Size { h: size.h - HEAD, ..size }, mut out) }
+    let peer = s.all[i].room().peer
+    s.all[i].settle_note(d.note(peer), host, size.w)
+    gallery.count(mut d, s.all[i].room(), mut out)
+    d.want_face(peer, mut out)
+    let says = match d.full.get(peer) { .Some(f) => f.about.clone(), .None => "" }
+    let room = std.num.max(std.num.min(size.w, MOST) - BESIDE, 1.0)
+    if says == s.all[i].about.says && room == s.all[i].about.width && host == s.all[i].about.host { return }
+    let text = about_of(d, peer, says)
+    s.all[i].about = About { laid: parts.text.lay(host, text, 13.0, room), text: move text, says: move says, width: room, host }
+}
+/// What we wrote about a contact.
+fn Stand.settle_note(mut x: Stand, text: parts.text.Rich, host: u64, w: f32) needs { parts.text.Shaper } {
+    let room = std.num.max(std.num.min(w, MOST) - BESIDE, 1.0)
+    if text == x.note.text && room == x.note.width && host == x.note.host { return }
+    x.note = About { says: text.text.clone(), laid: parts.text.lay(host, text, 13.0, room), text: text.clone(), width: room, host }
+}
+/// `AboutWithEntities`: whom nobody vouches for may not lead people elsewhere.
+fn about_of(d: data.Store, peer: data.PeerId, says: str) -> parts.text.Rich {
+    let a = d.about(peer)
+    let is_person = a.kind == .Person
+    let keeps_all = a.kind == .Bot || a.kind == .Channel || (is_person && a.is_premium)
+    let out = parts.text.plain(says)
+    for x in parse.links(says, parse.Find { hashtags: !is_person, mentions: true, commands: a.kind == .Bot }) {
+        let kind: parts.text.Kind = match x.kind { .Url => .Url, .Email => .Email, .Mention => .Mention, .Hashtag => .Hashtag, .Command => .Command }
+        if kind == .Url && !keeps_all && !is_ours(says[x.lo..x.hi].clone(), links.trusted(d)) { continue }
+        out.marks.push(parts.text.Mark { from: x.lo, to: x.hi, kind })
+    }
+    out
+}
+/// `HostInDomains`
+fn is_ours(url: str, sites: Vec<str>) -> bool {
+    let u = std.url.parse(if url.contains("://") { url } else { "https://$url" }) catch { std.Malformed { .. } => return false }
+    let host = std.text.ascii_lower_str(u.host)
+    sites.any({ x => host == x || host.ends_with(".$x") })
+}

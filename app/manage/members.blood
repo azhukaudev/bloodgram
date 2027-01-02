@@ -1,0 +1,322 @@
+/// What one can do with the people of a group or a channel: let some in, take one out, make one an admin. The menu of a row in a list of
+/// them, and the questions: `ParticipantsBoxController::rowContextMenu`, `AddParticipantsBoxController`, `AddSpecialBoxController::showAdmin`.
+namespace manage
+
+@derive(Copy, Eq, Show) enum MemberDeed { Rights, Remove }
+struct MemberMenu { at: app.At, peer: data.PeerId, id: data.PeerId, x: f32, y: f32, state: ui.kit.MenuState = ui.kit.MenuState { open: true } }
+struct Sure { at: app.At, peer: data.PeerId, what: Doubt }
+enum Doubt {
+    Remove(data.PeerId)
+    /// Into a small group. `has_past`: with its last messages.
+    Add { users: Vec<data.PeerId>, has_past: bool }
+    /// `is_out`: they are not in it. Else they may not do everything there, and that ends.
+    Promote { id: data.PeerId, is_out: bool }
+    Dismiss
+    /// A bot comes into a channel only as an admin.
+    Offer(data.PeerId)
+}
+pub enum MemberMsg {
+    /// The menu of a row.
+    Asked { peer: data.PeerId, id: data.PeerId, x: f32, y: f32 }
+    Reached { is_down: bool }
+    Picked(u64)
+    Away
+    /// Who is to come in?
+    Add(data.PeerId)
+    /// These, or nobody.
+    Added { peer: data.PeerId, users: Vec<data.PeerId> }
+    /// The list of the admins.
+    Admins(data.PeerId)
+    /// The list of those who were removed.
+    Gone(AwayMsg)
+    /// Who is to be an admin?
+    Choose(data.PeerId)
+    Promote { peer: data.PeerId, id: data.PeerId }
+    /// This bot was to come into a channel.
+    Offer { peer: data.PeerId, id: data.PeerId }
+    /// What this one may do as an admin, or shall.
+    Rights { peer: data.PeerId, id: data.PeerId }
+    Turned(u32)
+    Save
+    Dismiss
+    Past
+    Answer { is_sure: bool }
+    /// From the rights to the list, and from there to the page.
+    Shut
+    /// All of it.
+    Leave
+    /// What was over it is gone.
+    Back
+}
+pub enum MemberThen {
+    Known(net.For<tl.channels.ChannelParticipants>, data.PeerId)
+    /// With the rights.
+    Made(net.For<tl.Updates>, data.PeerId, data.PeerId, u32)
+    Small(net.For<bool>, data.PeerId, data.PeerId, SmallJob)
+    Brought(net.For<tl.messages.InvitedUsers>, data.PeerId, data.PeerId)
+    Ranked(net.For<tl.Updates>)
+}
+/// Of a small group. `is_again`: they had to be brought in first.
+@derive(Copy) pub struct SmallJob { is_on: bool, has_rank: bool = false, is_again: bool = false }
+
+/// `kForwardMessagesOnAdd`
+const PAST: i32 = 100
+
+fn sure_id() -> ui.Id { ui.Id.root().child("window").child("member-sure").child("center").child("middle").child("panel").child("buttons").child("cancel") }
+
+fn MemberMenu.deeds(x: MemberMenu, d: data.Store) -> Vec<MemberDeed> {
+    let all: Vec<MemberDeed> = []
+    if d.can_make_admin(x.peer, x.id) { all.push(.Rights) }
+    if d.can_remove(x.peer, x.id) { all.push(.Remove) }
+    all
+}
+fn MemberMenu.entries(x: MemberMenu, d: data.Store, p: lng.Pack) -> Vec<ui.kit.MenuEntry> {
+    let is_admin = d.job(x.peer, x.id) is .Some(_) || data.role_in(d, x.peer, x.id) != .Member
+    [match y {
+        .Rights => ui.kit.MenuEntry.Action { id: "", label: (if is_admin { lng.context_edit_permissions } else { lng.context_promote_admin }).now(p).to_owned() },
+        .Remove => ui.kit.MenuEntry.Action { id: "", label: (if d.about(x.peer).is_group() { lng.context_remove_from_group } else { lng.profile_kick }).now(p).to_owned(), destructive: true },
+    } for y in x.deeds(d)]
+}
+
+/// Shows something in the main window only.
+fn MemberMsg.opens(m: MemberMsg) -> bool { m is .Admins(_) | .Rights { .. } }
+
+fn State.on_member(mut s: State, move m: MemberMsg, mut d: data.Store, p: lng.Pack, mut out: app.Out) {
+    match move m {
+        .Asked { peer, id, x, y } => {
+            let menu = MemberMenu { at: out.at, peer, id, x, y }
+            if menu.deeds(d).is_empty() { return }
+            s.menu = .Some(move menu)
+            out.focus(out.at.win(), app.menu_id())
+        },
+        .Reached { is_down } => if move std.mem.replace(mut s.menu, .None) is .Some(was) {
+            let menu = move was
+            let list = menu.entries(d, p)
+            let _ = if is_down { menu.state.move_next(list) } else { menu.state.move_prev(list) }
+            s.menu = .Some(move menu)
+        },
+        .Away => {
+            s.menu = .None
+            s.give_back(mut out)
+        },
+        .Picked(i) => {
+            let .Some(x) = move std.mem.replace(mut s.menu, .None) else { return }
+            let .Some(deed) = x.deeds(d).get_cloned(i) else { return }
+            if deed == .Rights { return out.effects.push(.Say(.Manage(out.at, .Member(.Rights { peer: x.peer, id: x.id })))) }
+            // `isInaccessible`
+            if !d.about(x.id).is_deleted { return s.ask(x.peer, .Remove(x.id), mut out) }
+            d.remove_member(x.peer, x.id, mut out)
+            s.give_back(mut out)
+        },
+        .Add(peer) => {
+            if out.is_frozen(d) || !d.can_add_members(peer) { return }
+            // `MaxInviteBox`
+            if d.is_full_by_hand(peer) { return out.note(lng.ParticipantInviteSorry { count: lng.Count.of(d.config.most_in_group.to_i64()) }.now(p)) }
+            if !peer.is_channel() {
+                d.look_members(peer, mut out)
+                return ask_people(peer, d, p, mut out)
+            }
+            out.cancel(s.knowing)
+            s.knowing = out.ask(tl.rpc.channels.GetParticipants { channel: d.input_channel(peer), filter: .ChannelParticipantsRecent, offset: 0, limit: d.config.most_in_group, hash: 0 }) { f => .Manage(.Member(.Known(f, peer))) }
+        },
+        .Added { peer, users } => {
+            if users.is_empty() { return s.give_back(mut out) }
+            if !peer.is_channel() { return s.ask(peer, .Add { users: move users, has_past: true }, mut out) }
+            if d.about(peer).is_group() { out.effects.push(.Show { at: out.at, peer }) } else { s.give_back(mut out) }
+            // It may ask something, and then the keyboard belongs there.
+            create.add(peer, users, false, d, p, mut out)
+        },
+        .Admins(peer) => {
+            if !d.sees_admins(peer) { return }
+            d.open_admins(peer, mut out)
+            s.admins = .Some(Admins { at: out.at, peer })
+            s.give_back(mut out)
+        },
+        .Gone(m) => s.on_away(m, mut d, p, mut out),
+        .Choose(peer) => {
+            if out.is_frozen(d) || !d.can_add_admins(peer) { return }
+            d.forget_stands(peer)
+            out.choose(choose.Ask { title: lng.channel_add_admin.now(p).to_owned(), goal: .NewAdmin { group: peer }, from: .People })
+        },
+        .Promote { peer, id } => s.promote(peer, id, mut d, p, mut out),
+        .Offer { peer, id } => s.ask(peer, .Offer(id), mut out),
+        .Rights { peer, id } => s.show_job(peer, id, d, mut out),
+        .Turned(bit) => if move std.mem.replace(mut s.job, .None) is .Some(was) {
+            let x = move was
+            if x.lock(d, bit) is .Some(why) { out.note(why.now(p)) } else if !x.is_busy() { x.turn(d, bit) }
+            s.job = .Some(move x)
+        },
+        .Save => if move std.mem.replace(mut s.job, .None) is .Some(was) {
+            let x = move was
+            x.save(mut d, mut out)
+            s.job = .Some(move x)
+        },
+        .Dismiss => if s.job is .Some(x) && !x.is_busy() { s.ask(x.peer, .Dismiss, mut out) },
+        .Past => if move std.mem.replace(mut s.sure, .None) is .Some(q) {
+            s.sure = .Some(match move q.what { .Add { users, has_past } => Sure { at: q.at, peer: q.peer, what: .Add { users, has_past: !has_past } }, what => Sure { at: q.at, peer: q.peer, what } })
+        },
+        .Answer { is_sure } => {
+            let .Some(q) = move std.mem.replace(mut s.sure, .None) else { return }
+            if is_sure { s.agreed(q.peer, q.what, mut d, p, mut out) }
+            s.give_back(mut out)
+        },
+        .Shut => {
+            // What is on its way goes on: the box only closes.
+            if s.close_away(mut d, mut out) { return if s.page is .Some(_) { out.focus(out.at.win(), removed_row_id()) } else { s.give_back(mut out) } }
+            if s.job is .Some(_) { s.job = .None } else { s.admins = .None }
+            s.give_back(mut out)
+        },
+        .Leave => {
+            s.job = .None
+            s.admins = .None
+            let _ = s.close_away(mut d, mut out)
+            if move std.mem.replace(mut s.page, .None) is .Some(x) { x.close(mut out) } else { s.give_back(mut out) }
+        },
+        .Back => s.give_back(mut out),
+    }
+}
+fn State.ask(mut s: State, peer: data.PeerId, move what: Doubt, mut out: app.Out) {
+    s.sure = .Some(Sure { at: out.at, peer, what })
+    out.focus(out.at.win(), sure_id())
+}
+fn State.agreed(mut s: State, peer: data.PeerId, what: Doubt, mut d: data.Store, p: lng.Pack, mut out: app.Out) {
+    match what {
+        .Remove(id) => d.remove_member(peer, id, mut out),
+        .Add { users, has_past } => {
+            create.add(peer, users, has_past, d, p, mut out)
+            out.effects.push(.Show { at: out.at, peer })
+        },
+        .Promote { id, .. } => s.show_job(peer, id, d, mut out),
+        // The box is in the main window.
+        .Offer(id) => out.effects.push(.Say(.Manage(out.at, .Member(.Rights { peer, id })))),
+        .Dismiss => if move std.mem.replace(mut s.job, .None) is .Some(was) {
+            let x = move was
+            x.send(0, false, mut d, mut out)
+            s.job = .Some(move x)
+        },
+    }
+}
+/// The keyboard goes to what is on top now: a box of ours, or what was there before.
+fn State.give_back(s: State, mut out: app.Out) {
+    let w = out.at.win()
+    if s.sure is .Some(q) && q.at == out.at { return out.focus(w, sure_id()) }
+    if s.job is .Some(x) && x.at == out.at { return out.focus(w, save_id()) }
+    if s.admins is .Some(x) && x.at == out.at { return out.focus(w, if s.page is .Some(_) { settings.frame_back_id("manage") } else { admins_id() }) }
+    if s.removed is .Some(x) && x.at == out.at { return out.focus(w, settings.frame_back_id("manage")) }
+    if s.page is .Some(x) && x.at == out.at { return out.focus(w, admins_row_id()) }
+    out.effects.push(.Say(.Chat(out.at, .Touch(.Back))))
+    out.effects.push(.Say(.Profile(out.at, .Focus)))
+}
+/// `AddParticipantsBoxController::Start`. By hand not too many come into a channel.
+fn ask_people(peer: data.PeerId, d: data.Store, p: lng.Pack, mut out: app.Out) {
+    let most: Option<u64> = if d.about(peer).is_group() { .None } else { .Some(std.num.max(d.config.most_in_group - d.about(peer).members, 1).to_u64()) }
+    out.choose(choose.Ask { goal: .Add { peer, is_new: false }, from: .People, many: true, most, done: lng.participant_invite.now(p).to_owned() })
+}
+/// `AddSpecialBoxController::showAdmin`: first whether they are in it at all.
+fn State.promote(mut s: State, peer: data.PeerId, id: data.PeerId, mut d: data.Store, p: lng.Pack, mut out: app.Out) {
+    let said = d.standing(peer, id)
+    // Of a small group nobody can be asked about. If they are not in it, the server says so.
+    let stands: Option<data.Standing> = if said is .None && !peer.is_channel() { .Some(.In) } else { said }
+    let (adds, bans) = (d.can_add_members(peer), d.can_ban(peer))
+    match stands {
+        .None => {
+            s.promoting = .Some((out.at, peer, id))
+            d.ask_member(peer, id, mut out)
+        },
+        .Some(.In) => s.show_job(peer, id, d, mut out),
+        .Some(.Out) => if adds { s.ask(peer, .Promote { id, is_out: true }, mut out) } else { out.note(lng.error_cant_add_admin_invite.now(p)) },
+        .Some(.Held) => if bans { s.ask(peer, .Promote { id, is_out: false }, mut out) } else { out.note(lng.error_cant_add_admin_unban.now(p)) },
+        .Some(.Banned) => if !adds { out.note(lng.error_cant_add_admin_invite.now(p)) } else if bans { s.ask(peer, .Promote { id, is_out: false }, mut out) } else { out.note(lng.error_cant_add_admin_unban.now(p)) },
+    }
+}
+
+fn State.got_member(mut s: State, mut d: data.Store, p: lng.Pack, then: MemberThen, a: net.Answer, mut out: app.Out) {
+    match then {
+        .Known(f, peer) => {
+            if s.knowing != f.id { return }
+            s.knowing = 0
+            // After an error somebody may stand there who is in it already.
+            if (move try a.read(f)).ok() is .Some(x) { d.know_members(peer, x) }
+            ask_people(peer, d, p, mut out)
+        },
+        .Made(f, peer, id, rights) => {
+            s.made(f.id, mut out)
+            match move try a.read(f) {
+                .Ok(u) => {
+                    d.apply(move u, mut out)
+                    d.has_job(peer, id, rights, out.date, mut out)
+                },
+                .Err(e) => create.failed(e, peer, [id], d, p, mut out),
+            }
+        },
+        .Small(f, peer, id, job) => match move try a.read(f) {
+            .Ok(_) => {
+                s.made(f.id, mut out)
+                d.has_job(peer, id, if job.is_on { data.SMALL_JOB } else { 0 }, out.date, mut out)
+                // `SaveMemberRank`. Sent together, the server can undo one of them.
+                if job.has_rank { let _ = out.ask(tl.rpc.messages.EditChatParticipantRank { peer: d.input(peer), participant: d.input(id), rank: tl.Str.of(data.rank_in(d, peer, id)) }) { f => .Manage(.Member(.Ranked(f))) } }
+            },
+            .Err(e) => {
+                if job.is_on && !job.is_again && e.what == "USER_NOT_PARTICIPANT" {
+                    let ticket = out.ask(tl.rpc.messages.AddChatUser { chat_id: peer.bare(), user_id: d.input_user(id), fwd_limit: PAST }) { f => .Manage(.Member(.Brought(f, peer, id))) }
+                    return s.goes_on(f.id, ticket)
+                }
+                s.made(f.id, mut out)
+                out.note((if intro.is_flood(e) { lng.flood_error } else { lng.unconfirmed_auth_review_failed }).now(p))
+            },
+        },
+        .Brought(f, peer, id) => match move try a.read(f) {
+            .Ok(x) => {
+                d.apply(x.updates, mut out)
+                s.goes_on(f.id, ask_small(peer, id, SmallJob { is_on: true, has_rank: true, is_again: true }, d, mut out))
+                create.offer_link(peer, x.missing_invitees, d, p, mut out)
+            },
+            .Err(e) => {
+                s.made(f.id, mut out)
+                create.failed(e, peer, [id], d, p, mut out)
+            },
+        },
+        .Ranked(f) => if (move try a.read(f)).ok() is .Some(u) { d.apply(u, mut out) },
+    }
+}
+/// The box goes, also after an error.
+fn State.made(mut s: State, ticket: u64, mut out: app.Out) {
+    if !(s.job is .Some(x) && x.ticket == ticket) { return }
+    s.job = .None
+    s.give_back(mut out)
+}
+fn State.goes_on(mut s: State, was: u64, ticket: u64) { if move std.mem.replace(mut s.job, .None) is .Some(x) { s.job = .Some(if x.ticket == was { JobBox { ticket, ..x } } else { move x }) } }
+
+/// The menu and the questions, in any window.
+pub fn draw_over(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let d = a.data(at)
+    let p = a.pack
+    if s.menu is .Some(x) && x.at == at { app.draw_menu(mut v, x.x, x.y, x.state, a.out.slide, x.entries(d, p), a.look.kit(), .Manage(at, .Member(.Away)), { is_down => .Manage(at, .Member(.Reached { is_down })) }, { i => .Manage(at, .Member(.Picked(i))) }) }
+    if s.sure is .Some(q) && q.at == at { q.draw(s, a, at, mut v) }
+}
+fn Sure.draw(q: Sure, s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let d = a.data(at)
+    let p = a.pack
+    let kit = a.look.kit()
+    let is_group = d.about(q.peer).is_group()
+    let (text, word, is_bad) = match q.what {
+        .Remove(id) => (if is_group { lng.ProfileSureKick { user: first(d, id) }.now(p) } else { lng.ProfileSureKickChannel { user: first(d, id) }.now(p) }, lng.box_remove, true),
+        .Add { users, .. } => {
+            let group = d.name(q.peer).to_owned()
+            (if users.len() == 1 { lng.ParticipantInviteSure { user: d.name(users[0]).to_owned(), group }.now(p) } else { lng.ParticipantInviteSureMany { count: lng.Count.of(users.len().to_i64()), group }.now(p) }, lng.participant_invite, false)
+        },
+        .Promote { is_out, .. } => ((if !is_out { lng.sure_add_admin_unremove } else if is_group { lng.sure_add_admin_invite } else { lng.sure_add_admin_invite_channel }).now(p).to_owned(), lng.box_ok, false),
+        .Offer(_) => (lng.cant_invite_offer_admin.now(p).to_owned(), lng.cant_invite_make_admin, false),
+        .Dismiss => (match s.job { .Some(x) => lng.ProfileSureRemoveAdmin { user: first(d, x.id) }.now(p), .None => "" }, lng.box_remove, true),
+    }
+    ui.kit.dialog(mut v, "member-sure", true, "", kit, .Manage(at, .Member(.Answer { is_sure: false }))) { mut v =>
+        v.text_box("text", text.replace("**", ""), .Fill, .Hug, v.style(ui.Style { color: .Some(a.look.colors().text) }))
+        if q.what is .Add { has_past, .. } { ui.kit.checkbox(mut v, "past", lng.participant_invite_history.now(p), if has_past { .Checked } else { .Unchecked }, .Manage(at, .Member(.Past)), kit) }
+        v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "cancel", lng.cancel.now(p), ui.kit.ButtonStyle {}, kit, .Manage(at, .Member(.Answer { is_sure: false })))
+            ui.kit.button(mut v, "ok", word.now(p), ui.kit.ButtonStyle { kind: if is_bad { .Danger } else { .Primary } }, kit, .Manage(at, .Member(.Answer { is_sure: true })))
+        }
+    }
+}
+/// `firstName`
+fn first(d: data.Store, id: data.PeerId) -> str { if d.about(id).short.is_empty() { d.name(id).to_owned() } else { d.about(id).short.clone() } }

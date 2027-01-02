@@ -1,0 +1,275 @@
+/// A card for what is not drawn as itself: a place, a contact, and all kinds that wait for a later version. It says what the thing is, so
+/// no message is empty. `told` knows every kind that the server can send: one that is new does not compile until it has words here.
+namespace message
+
+/// What a click on a card does.
+@derive(Eq, Show) pub enum Lead {
+    Nothing
+    /// The place on a map.
+    Map(str)
+    /// The chat with this person.
+    Write(data.PeerId)
+    /// A number of somebody who is not in Telegram, as far as the message says.
+    Call(str)
+    /// Only another device of the person can open it: a click says so.
+    Phone
+}
+/// What a card says. Without a name and a sign its words begin at the left.
+struct Told {
+    sign: str = ""
+    /// The picture of this person, or the first letters of `name`.
+    who: Option<data.PeerId> = .None
+    name: str = ""
+    title: str
+    words: parts.text.Rich = parts.text.Rich {}
+    foot: str = ""
+    /// The button that makes a contact of the person.
+    add: str = ""
+    lead: Lead = .Nothing
+    /// When it says something else.
+    turns: i64 = NEVER
+    is_whole: bool = false
+}
+/// `add_at` is measured from the corner of the card.
+struct Card { told: Told, title: parts.text.Short, words: parts.text.Short, foot: parts.text.Short, foot_y: f32, add: parts.text.Short, add_at: ui.Rect, w: f32, h: f32 }
+const CARD: f32 = 36.0
+const CARD_X: f32 = 46.0
+const CARD_LINES: u64 = 4
+const ADD_GAP: f32 = 16.0
+/// `kUntilOffPeriod`
+const UNTIL_OFF: i32 = 0x7fff_ffff
+
+fn say(pack: lng.Pack, k: lng.Key) -> str { k.now(pack).to_owned() }
+fn on_phone(pack: lng.Pack, sign: str, title: str, words: str) -> Told { Told { sign: sign.clone(), title: title.clone(), words: parts.text.plain(words), foot: say(pack, lng.intro_qr_step1), lead: .Phone } }
+/// `.None`: something else draws it, or it has only words.
+fn told(d: data.Store, pack: lng.Pack, peer: data.PeerId, m: data.Message, now: i32) -> Option<Told> {
+    let nothing = Told { title: say(pack, lng.message_empty) }
+    let .Some(media) = m.media() else { return if m.text.text.is_empty() && !m.is_service() { .Some(move nothing) } else { .None } }
+    match media {
+        .MessageMediaEmpty | .MessageMediaWebPage(_) => if m.text.text.is_empty() && m.sheet().is_none() { .Some(move nothing) } else { .None },
+        .MessageMediaPhoto(x) => if x.photo.get() is .Some(.Photo(_)) { .None } else { .Some(move nothing) },
+        .MessageMediaDocument(x) => if x.document.get() is .Some(.Document(_)) { .None } else { .Some(move nothing) },
+        // `poll.blood` draws it, once the store knows it.
+        .MessageMediaPoll(x) => if d.poll_of(x.poll.id).is_some() { .None } else { .Some(Told { sign: "chart.bar.fill", title: x.poll.question.text.shown() }) },
+        // It has a notice of its own.
+        .MessageMediaUnsupported => .None,
+        .MessageMediaGeo(x) => .Some(spot_of(pack, say(pack, lng.maps_point), "", x.geo)),
+        .MessageMediaVenue(x) => .Some(spot_of(pack, if x.title.text.is_empty() { say(pack, lng.maps_point) } else { x.title.shown() }, x.address.shown(), x.geo)),
+        .MessageMediaGeoLive(x) => .Some(live_place(pack, m, x, now)),
+        .MessageMediaContact(x) => .Some(contact(d, pack, x)),
+        .MessageMediaGame(x) => .Some(on_phone(pack, "gamecontroller.fill", x.game.title.shown(), x.game.description.shown())),
+        .MessageMediaInvoice(x) => {
+            let what = say(pack, if x.receipt_msg_id.is_some() { if x.is_test() { lng.payments_receipt_label_test } else { lng.payments_receipt_label } } else if x.is_test() { lng.payments_invoice_label_test } else { lng.payments_invoice_label })
+            let price = "$what · ${pack.locale.money(x.total_amount, x.currency.shown())}"
+            .Some(on_phone(pack, "creditcard.fill", x.title.shown(), if x.description.text.is_empty() { move price } else { "$price\n${x.description.shown()}" }))
+        },
+        .MessageMediaPaidMedia(x) => {
+            let what = chatlist.preview(d, pack, peer, m, chatlist.Options { hide_sender: true, hide_caption: true, ignore_group: true }).text.text
+            let is_locked = x.extended_media.any({ e => e is .MessageExtendedMediaPreview(_) })
+            .Some(on_phone(pack, "star.fill", what, if is_locked { lng.PaidPrice { price: pack.coins(lng.Coins.stars(x.stars_amount)) }.now(pack) } else { "" }))
+        },
+        .MessageMediaToDo(x) => .Some(tasks(pack, x)),
+        .MessageMediaDice(x) => .Some(thrown(x)),
+        .MessageMediaStory(x) => .Some(story(d, pack, m, x)),
+        .MessageMediaGiveaway(x) => {
+            let lines: Vec<str> = []
+            if x.prize_description is .Some(t) { lines.push(plain_of(lng.PrizesAdditional { count: lng.Count.of(x.quantity.to_i64()), prize: t.shown() }.pieces(pack))) }
+            lines.push("${say(pack, lng.prizes_date)}: ${pack.date_time(x.until_date.to_i64(), now.to_i64())}")
+            .Some(on_phone(pack, "gift.fill", lng.PrizesTitle { count: lng.Count.of(x.quantity.to_i64()) }.now(pack), std.text.join(lines, "\n")))
+        },
+        .MessageMediaGiveawayResults(x) => .Some(on_phone(pack, "gift.fill", say(pack, if x.winners_count == 1 { lng.prizes_results_title_one } else { lng.prizes_results_title }), if x.winners_count > 0 { plain_of(lng.PrizesResultsAbout { count: lng.Count.of(x.winners_count.to_i64()), link: say(pack, lng.prizes_results_link) }.pieces(pack)) } else { say(pack, lng.prizes_results_some) })),
+        .MessageMediaVideoStream(_) => .Some(on_phone(pack, "dot.radiowaves.left.and.right", say(pack, lng.video_stream_live), "")),
+        .MessageMediaWidget(_) => .Some(on_phone(pack, "square.grid.2x2.fill", say(pack, lng.in_dlg_widget), "")),
+    }
+}
+/// A phrase without its bold parts.
+fn plain_of(pieces: Vec<lng.Piece>) -> str {
+    let out = ""
+    for p in pieces { out.push(p.text) }
+    out
+}
+
+/// `LocationPoint::AsString`
+fn degrees(x: f64) -> str {
+    let all = std.f64.round(std.f64.abs(x) * 1_000_000.0).to_i64()
+    "${if x < 0.0 && all != 0 { "-" } else { "" }}${all / 1_000_000}.${"${all % 1_000_000 + 1_000_000}"[1..]}"
+}
+/// `Platform::LaunchMaps`: the system gives this address to Maps, or to the browser where there is none.
+fn spot_of(pack: lng.Pack, title: str, words: str, at: tl.GeoPoint) -> Told {
+    let .GeoPoint(p) = at else { return Told { title: lng.message_empty.now(pack).to_owned() } }
+    // `ValidGeoCoordinates`
+    if !(std.f64.abs(p.lat) <= 90.0 && std.f64.abs(p.long) <= 180.0) { return Told { title: lng.message_empty.now(pack).to_owned() } }
+    let point = "${degrees(p.lat)},${degrees(p.long)}"
+    Told { sign: "mappin", title: title.clone(), words: parts.text.plain(if words.is_empty() { "${degrees(p.lat)}, ${degrees(p.long)}" } else { words.clone() }), lead: .Map("https://maps.apple.com/?q=Point&z=16&ll=$point") }
+}
+/// `updateLiveStatus`, `checkLiveFinish`: when its time is over it is a place like others.
+fn live_place(pack: lng.Pack, m: data.Message, x: tl.d.MessageMediaGeoLive, now: i32) -> Told {
+    let ends = if x.period == UNTIL_OFF { NEVER } else { m.date.to_i64() + x.period.to_i64() }
+    if ends <= now.to_i64() { return spot_of(pack, lng.maps_point.now(pack).to_owned(), "", x.geo) }
+    let at = (match m.more.get() { .Some(e) => e.edit_date ?? m.date, .None => m.date }).to_i64()
+    let (now, past) = (now.to_i64(), std.num.max(now.to_i64() - at, 0))
+    let (says, turns) = if past < 60 { (lng.live_location_now.now(pack).to_owned(), at + 60) }
+        else if past < 3600 { (lng.LiveLocationMinutes { count: lng.Count.of(past / 60) }.now(pack), now + 60 - past % 60) }
+        else if past < 12 * 3600 { (lng.LiveLocationHours { count: lng.Count.of(past / 3600) }.now(pack), now + 3600 - past % 3600) }
+        else {
+            let (was, is) = (pack.locale.moment(at).date, pack.locale.moment(now).date)
+            let time = pack.locale.short_time(at)
+            // It may be another day in an hour.
+            (if was == is { lng.LiveLocationToday { time }.now(pack) } else if was == pack.locale.moment(now - 86400).date { lng.LiveLocationYesterday { time }.now(pack) } else { lng.LiveLocationDateTime { date: pack.locale.short_day(at), time }.now(pack) }, now + 3600)
+        }
+    let left = time_left(pack, x.period, m.date.to_i64() + x.period.to_i64() - now)
+    let t = spot_of(pack, lng.live_location.now(pack).to_owned(), if left.is_empty() { says } else { "$says · $left" }, x.geo)
+    t.turns = std.num.min(std.num.min(turns, ends), now + if x.period != UNTIL_OFF && ends - now < 600 { 10 } else { 60 })
+    if !(t.lead is .Nothing) { t.sign = "location.fill" }
+    t
+}
+/// `RemainingTimeText`
+fn time_left(pack: lng.Pack, period: i32, left: i64) -> str {
+    if period == UNTIL_OFF { return "" }
+    if left < 60 { lng.SecondsTiny { count: lng.Count.of(left) }.now(pack) } else if left < 3600 { lng.MinutesTiny { count: lng.Count.of(left / 60) }.now(pack) }
+    else if left < 86400 { lng.HoursTiny { count: lng.Count.of(left / 3600) }.now(pack) } else { lng.DaysTiny { count: lng.Count.of(left / 86400) }.now(pack) }
+}
+
+/// `Contact::Contact`: the numbers of the card first, and none of them twice.
+fn contact(d: data.Store, pack: lng.Pack, x: tl.d.MessageMediaContact) -> Told {
+    let numbers: Vec<str> = []
+    let all = phones_in(x.vcard.shown())
+    all.push(x.phone_number.shown())
+    for n in all { if !n.trim().is_empty() && !numbers.any({ k => bare_number(k) == bare_number(n) }) { numbers.push(n.trim()) } }
+    let name = pack.full_name(x.first_name.shown(), x.last_name.shown())
+    let who: Option<data.PeerId> = if x.user_id != 0 && d.knows(data.PeerId.user(x.user_id)) { .Some(data.PeerId.user(x.user_id)) } else { .None }
+    let shown = std.text.join([lng.Countries.built_in().phone(n) for n in numbers], "\n")
+    Told {
+        who, title: if name.is_empty() { shown.clone() } else { name.clone() }, words: parts.text.plain(if name.is_empty() { "" } else { shown }), is_whole: true
+        foot: if who.is_some() { lng.contact_send_message.now(pack).to_owned() } else { "" }
+        add: match who { .Some(id) if !d.about(id).is_contact => lng.contact_add.now(pack).to_owned(), _ => "" }
+        lead: match who { .Some(id) => .Write(id), .None => if numbers.is_empty() { .Nothing } else { .Call(numbers[0].clone()) } }
+        sign: if who.is_none() && name.is_empty() { "phone.fill" } else { "" }, name: move name
+    }
+}
+fn bare_number(n: str) -> str {
+    let out = ""
+    for c in n.chars() {
+        let u: u32 = c
+        if u >= 48 && u <= 57 { out.push("${u - 48}") }
+    }
+    if out.is_empty() { n.trim() } else { out }
+}
+/// The values of `TEL` in a vCard.
+fn phones_in(card: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in card.lines() {
+        let i = line.find(":") ?? continue
+        let till = std.num.min(line.find(";") ?? i, i)
+        if till >= 3 && line.is_char_boundary(till - 3) && std.text.eq_ignore_ascii_case(line[till - 3..till], "tel") && (till == 3 || line.byte(till - 4) == 46) { out.push(line[i + 1..line.len()].trim()) }
+    }
+    out
+}
+
+/// A checklist says all of itself. Only marking something as done needs the phone.
+fn tasks(pack: lng.Pack, x: tl.d.MessageMediaToDo) -> Told {
+    let none: Vec<tl.TodoCompletion> = []
+    let ready = x.completions ?? none
+    let (words, n) = (parts.text.plain(""), 0i64)
+    for i in 0..x.todo.list.len() {
+        let t = x.todo.list[i]
+        let is_done = ready.any({ c => c.id == t.id })
+        if is_done { n += 1 }
+        if i > 0 { words.text.push("\n") }
+        words.text.push(if is_done { "✓ " } else { "○ " })
+        let from = words.text.len()
+        words.splice(from, from, parts.text.received(t.title.text.shown(), t.title.entities))
+        if is_done { words.mark(from, words.text.len(), .Strike) }
+    }
+    let total = "${x.todo.list.len()}"
+    Told { sign: "checklist", title: x.todo.title.text.shown(), words: move words, foot: if n == 0 { lng.TodoCompletedNone { total }.now(pack) } else { lng.TodoCompleted { count: lng.Count.of(n), total }.now(pack) }, lead: .Phone, is_whole: true }
+}
+/// Without a value it is still rolling.
+fn thrown(x: tl.d.MessageMediaDice) -> Told {
+    let e = x.emoticon.shown()
+    let is_die = e.starts_with("🎲") && x.value >= 1 && x.value <= 6
+    let is_slot = e.starts_with("🎰") && x.value >= 1 && x.value <= 64
+    // `ComputePartValue`
+    let reels = if is_slot { std.text.join([SLOTS[((x.value - 1) >> (2 * i) & 3).to_u64()].clone() for i in 0i32..3], " ") } else { "" }
+    Told { sign: if is_die { "die.face.${x.value}.fill" } else { "" }, title: if x.value <= 0 { e } else if is_slot { "$e  $reels" } else { "$e  ${x.value}" } }
+}
+const SLOTS: [str; 4] = ["BAR", "🍇", "🍋", "7️⃣"]
+fn story(d: data.Store, pack: lng.Pack, m: data.Message, x: tl.d.MessageMediaStory) -> Told {
+    let peer = data.PeerId.of(x.peer)
+    let is_gone = x.story.get() is .Some(.StoryItemDeleted(_))
+    let title = if x.is_via_mention() {
+        let user = d.name(if m.is_out() { data.PeerId.of(x.peer) } else { m.from }).to_owned()
+        if m.is_out() { if is_gone { lng.ActionStoryMentionMeUnavailable { user }.now(pack) } else { lng.ActionStoryMentionMe { user }.now(pack) } }
+        else if is_gone { lng.ActionStoryMentionUnavailable { user }.now(pack) } else { lng.ActionStoryMention { user }.now(pack) }
+    } else if is_gone { lng.forwarded_story_expired.now(pack).to_owned() } else { lng.ForwardedStory { user: d.name(peer).to_owned() }.now(pack) }
+    if is_gone { return Told { sign: "circle.dashed", title: move title } }
+    let words = match x.story.get() { .Some(.StoryItem(s)) => match s.caption { .Some(t) => t.shown(), .None => "" }, _ => "" }
+    Told { sign: "circle.dashed", title: move title, words: parts.text.plain(words), foot: lng.intro_qr_step1.now(pack).to_owned(), lead: .Phone }
+}
+
+fn card(d: data.Store, pack: lng.Pack, f: Frame, m: data.Message, most: f32) -> Option<Card> needs { parts.text.Shaper } {
+    let t = told(d, pack, f.peer, m, f.now)?
+    let left = t.left()
+    // An arrow says that it leads out of the program.
+    let room = std.num.max(most - left, 20.0)
+    let arrow = if t.lead is .Map(_) { GAP + SIGN } else { 0.0 }
+    let (title, _) = cut_long(f, bold_line(t.title.replace("\n", " ")), std.num.max(room - arrow, 20.0), CARD_LINES)
+    let (words, _) = if t.words.text.is_empty() { (parts.text.Short {}, false) } else { cut_long(f, t.words, room, if t.is_whole { std.u64.MAX } else { CARD_LINES }) }
+    let foot = if t.foot.is_empty() { parts.text.Short {} } else { parts.text.Short { text: parts.text.plain(t.foot), laid: parts.text.lay(f.host, parts.text.plain(t.foot), SMALL, room) } }
+    let h = std.num.max(title.laid.h + words.laid.h, if left > 0.0 && t.foot.is_empty() { CARD } else { LINE })
+    let foot_y = h
+    if !t.foot.is_empty() { h = std.num.max(h + std.num.max(foot.laid.h + 2.0, LINE), if left > 0.0 { CARD } else { 0.0 }) }
+    let add = if t.add.is_empty() { parts.text.Short {} } else { parts.text.Short { text: parts.text.plain(t.add), laid: parts.text.lay(f.host, parts.text.plain(t.add), SMALL, room) } }
+    let add_at = ui.Rect { x: left + foot.laid.w + ADD_GAP, y: foot_y, w: add.laid.w, h: h - foot_y }
+    // Below the other button, if there is no room beside it.
+    if !t.add.is_empty() && add_at.x + add_at.w > left + room {
+        add_at = ui.Rect { x: left, y: h, w: add.laid.w, h: std.num.max(add.laid.h + 2.0, LINE) }
+        h += add_at.h
+    }
+    let w = std.f32.ceil(std.num.max(left + std.num.max(std.num.max(title.laid.w + arrow, words.laid.w), foot.laid.w), if t.add.is_empty() { 0.0 } else { add_at.x + add_at.w }))
+    .Some(Card { told: move t, title: move title, words: move words, foot: move foot, foot_y, add: move add, add_at, w, h })
+}
+fn Told.left(t: Told) -> f32 { if t.sign.is_empty() && t.who.is_none() && t.name.is_empty() { 0.0 } else { CARD_X } }
+/// The person has become a contact since this was laid out, or is none any more: `Session::_contactViews`.
+pub fn Placed.is_behind(p: Placed, d: data.Store) -> bool { match p.card { .Some(c) => match c.told.lead { .Write(id) => d.about(id).is_contact != c.told.add.is_empty(), _ => false }, .None => false } }
+/// `x` and `y` begin at the corner of the card. There is some room around the word.
+fn Card.under(c: Card, x: f32, y: f32) -> Point {
+    let r = c.add_at
+    if !c.told.add.is_empty() && has(ui.Rect { x: r.x - ADD_GAP / 2.0, w: r.w + ADD_GAP, ..r }, x, y) { return .CardAdd }
+    if c.told.lead is .Nothing { .Bubble } else { .Card }
+}
+/// Where the last line of a card with a foot ends.
+fn Card.low(c: Card) -> f32 { if c.told.add.is_empty() { c.told.left() + c.foot.laid.w } else { c.add_at.x + c.add_at.w } }
+/// What a click on the card does.
+pub fn Placed.lead(p: Placed) -> Lead { match p.card { .Some(c) => c.told.lead.clone(), .None => .Nothing } }
+
+fn Card.draw(c: Card, a: app.State, at: ui.Rect, mut v: ui.View<app.Msg>) {
+    let ink = a.look.ink()
+    let quiet = parts.text.Ink { text: a.look.colors().muted, ..ink }
+    let x = at.x + c.told.left()
+    if !c.told.sign.is_empty() { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: at.x, y: at.y, w: CARD, h: CARD }, fill: a.look.tint(.Link).with_alpha(0.15), radius: CARD / 2.0 }) }
+    // A title by itself stands beside the middle of its sign.
+    let down = if c.told.left() > 0.0 && c.words.text.text.is_empty() && c.told.foot.is_empty() { std.num.max((CARD - c.title.laid.h) / 2.0, 0.0) } else { 0.0 }
+    parts.text.paint(mut v, c.title.text, c.title.laid, ink, parts.text.Look { x, y: at.y + down })
+    parts.text.paint(mut v, c.words.text, c.words.laid, if c.told.is_whole { ink } else { quiet }, parts.text.Look { x, y: at.y + c.title.laid.h })
+    let link = parts.text.Ink { text: a.look.tint(.Link), ..ink }
+    parts.text.paint(mut v, c.foot.text, c.foot.laid, if c.told.lead is .Write(_) { link } else { quiet }, parts.text.Look { x, y: at.y + c.foot_y + 1.0 })
+    parts.text.paint(mut v, c.add.text, c.add.laid, link, parts.text.Look { x: at.x + c.add_at.x, y: at.y + c.add_at.y + 1.0 })
+}
+/// After all that is painted.
+fn Card.signs(c: Card, a: app.State, at: app.At, r: ui.Rect, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let link = a.look.tint(.Link)
+    if c.told.left() > 0.0 { placed(mut v, "card", r.x, r.y) { mut v =>
+        if c.told.who is .Some(id) { transfer.face(a, at, id, "face", CARD, mut v, mut seen) }
+        else if !c.told.name.is_empty() { parts.pictures.avatar(mut v, "face", CARD, c.told.name, c.told.name.len(), .None) }
+        else { v.row("sign", ui.Box { w: .Fixed(CARD), h: .Fixed(CARD), align: .Center, justify: .Center }) { mut v => v.icon("s", c.told.sign, ui.Size { w: 22.0, h: 22.0 }, ui.IconSpec { weight: 1, pt_size: 16.0, tint: .Color { color: link } }) } }
+        v.decorative()
+    } }
+    if c.told.lead is .Map(_) { sign(mut v, "out", r.x + r.w - SIGN, r.y + 1.0, "arrow.up.right", a.look.colors().muted) }
+}
+fn Told.spoken(t: Told) -> str {
+    let said: Vec<str> = [t.title.clone()]
+    if !t.words.text.is_empty() { said.push(parts.text.spoken(t.words, "…", false)) }
+    for x in [t.foot.clone(), t.add.clone()] { if !x.is_empty() { said.push(x.clone()) } }
+    std.text.join(said, ", ")
+}

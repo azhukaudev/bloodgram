@@ -1,0 +1,108 @@
+/// The bar above a chat with somebody who is no contact, or with a group that a stranger brought us to, and the card with what the
+/// server knows about them: `HistoryView::ContactStatus`, `AboutView::makeNewPeerInfo`, `History::checkNewPeerMessages`.
+/// Which bar it is stands in `app/data/strangers.blood`.
+namespace strangers
+
+pub struct State { ask: Option<Ask> = .None }
+/// A question, and where it stands.
+@derive(Copy) struct Ask { at: app.At, peer: data.PeerId, deed: Deed }
+
+@derive(Copy, Eq, Show) pub enum Deed {
+    Add
+    Block
+    Share
+    Unarchive
+    NotSpam
+    /// Of a bot: whoever invited us to it. Of a group: and leaves it.
+    Report
+    Close
+    /// Shows the groups that both are in.
+    Groups
+}
+pub enum Msg {
+    Did { peer: data.PeerId, deed: Deed }
+    Sure
+    Away
+}
+pub enum Then {
+    Shared(net.For<tl.Updates>, data.PeerId)
+    Cleared(net.For<bool>, data.PeerId)
+}
+
+pub fn on(mut s: State, mut d: data.Store, p: lng.Pack, m: Msg, mut out: app.Out) {
+    match m {
+        .Did { peer, deed } => match deed {
+            .Add => out.effects.push(.Say(.Contacts(out.at, .Edit { peer }))),
+            .Block => out.effects.push(.Say(.Chatlist(out.at, .AskBlock { peer, is_invited: d.bar(peer) == .Some(.Invited) }))),
+            .Share | .Report => {
+                s.ask = .Some(Ask { at: out.at, peer, deed })
+                // Enter must not say yes.
+                out.focus(out.at.win(), cancel_id())
+            },
+            .Unarchive => d.welcome(peer, lng.archived_removed.now(p), mut out),
+            .NotSpam => d.not_spam(peer, mut out),
+            .Close => d.hide_bar(peer, mut out),
+            .Groups => {
+                out.effects.push(.Profile { at: out.at, room: data.Room.whole(peer) })
+                out.effects.push(.Say(.Profile(out.at, .List(.Opened))))
+            },
+        },
+        .Sure => {
+            let .Some(q) = std.mem.replace(mut s.ask, .None) else { return }
+            q.answer(mut d, p, mut out)
+            out.effects.push(.Say(.Compose(out.at, .Focus)))
+        },
+        .Away => {
+            s.ask = .None
+            out.effects.push(.Say(.Compose(out.at, .Focus)))
+        },
+    }
+}
+fn Ask.answer(q: Ask, mut d: data.Store, p: lng.Pack, mut out: app.Out) {
+    let peer = q.peer
+    if q.deed == .Share { return d.share_number(peer, mut out) }
+    d.report_spam(peer, mut out)
+    out.note(lng.report_spam_done.now(p))
+    // `showBotInviteReportBox`
+    if peer.is_user() { d.drop_flags(peer, std.u32.MAX) } else { d.delete_now(peer, mut out) }
+}
+pub fn got(mut d: data.Store, p: lng.Pack, then: Then, a: net.Answer, mut out: app.Out) {
+    match then {
+        .Shared(f, peer) => if move (try a.read(f)).ok() is .Some(u) {
+            d.apply(move u, mut out)
+            out.note(lng.NewContactShareDone { user: d.short_name(peer).to_owned() }.now(p))
+        },
+        .Cleared(f, peer) => {
+            let is_done = match try a.read(f) {
+                .Ok(is_done) => is_done,
+                .Err(e) => {
+                    if intro.is_flood(e) { out.note(lng.flood_error.now(p)) }
+                    false
+                },
+            }
+            if is_done { out.note("${lng.new_contact_not_spam_title.now(p)} ${lng.new_contact_not_spam_text.now(p)}") } else { d.still_spam(peer) }
+        },
+    }
+}
+pub fn State.leave(mut s: State, at: app.At) { if s.ask is .Some(q) && q.at == at { s.ask = .None } }
+pub fn State.forget(mut s: State, account: u64) { if s.ask is .Some(q) && q.at.account == account { s.ask = .None } }
+
+fn cancel_id() -> ui.Id { ui.Id.root().child("window").child("strangers").child("center").child("middle").child("panel").child("buttons").child("cancel") }
+
+/// The question before our number is shown, or before somebody is reported.
+pub fn draw_over(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let .Some(q) = s.ask else { return }
+    if q.at != at { return }
+    let (d, kit) = (a.data(at), a.look.kit())
+    let is_share = q.deed == .Share
+    let text = if is_share { lng.NewContactShareSure { phone: a.countries.phone(d.phone(d.me)), user: d.name(q.peer).to_owned() }.now(a.pack) }
+        else if d.stranger(q.peer) is .Some(x) && x.inviter is .Some(who) { lng.ReportSpamSureBotInviter { user: d.name(who).to_owned() }.now(a.pack) }
+        else { (if d.about(q.peer).kind == .Channel { lng.report_spam_sure_channel } else { lng.report_spam_sure_group }).now(a.pack).to_owned() }
+    ui.kit.dialog(mut v, "strangers", true, (if is_share { lng.new_contact_share } else { lng.report_spam }).now(a.pack), kit, .Strangers(at, .Away)) { mut v =>
+        v.text_box("text", text.replace("**", ""), .Fill, .Hug, v.style(ui.Style { color: .Some(a.look.colors().text) }))
+        v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "cancel", lng.cancel.now(a.pack), ui.kit.ButtonStyle {}, kit, .Strangers(at, .Away))
+            ui.kit.button(mut v, "ok", (if is_share { lng.box_ok } else { lng.report_spam_ok }).now(a.pack), ui.kit.ButtonStyle { kind: if is_share { .Primary } else { .Danger } }, kit, .Strangers(at, .Sure))
+        }
+    }
+}

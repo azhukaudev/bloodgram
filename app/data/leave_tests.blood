@@ -1,0 +1,483 @@
+namespace data
+
+const RIGHTS: u64 = tl.d.Channel.MEGAGROUP | tl.d.Channel.CREATOR
+fn group(id: i64) -> PeerId { PeerId.chat(id) }
+fn channel(id: i64) -> PeerId { PeerId.channel(id) }
+fn whose(p: PeerId) -> tl.Peer {
+    if p.is_channel() { .PeerChannel(tl.d.PeerChannel { channel_id: p.bare() }) } else if p == group(p.bare()) { .PeerChat(tl.d.PeerChat { chat_id: p.bare() }) } else { app.fake.peer(p.bare()) }
+}
+fn small(id: i64, flags: u64) -> tl.Chat { .Chat(tl.d.Chat { flags: flags.to_u32(), id, title: tl.Str.of("Family"), photo: .ChatPhotoEmpty, participants_count: 4, date: 1, version: 1 }) }
+/// One chat with one message, that comes behind all of `with_chats`.
+fn one_of(p: PeerId, id: i32) -> (tl.Dialog, tl.Message) {
+    (.Dialog(tl.d.Dialog { peer: whose(p), top_message: id, read_inbox_max_id: id, read_outbox_max_id: id, unread_count: 0, unread_mentions_count: 0, unread_reactions_count: 0, unread_poll_votes_count: 0,
+        notify_settings: tl.PeerNotifySettings {}, pts: if p.is_channel() { .Some(5) } else { .None } }),
+     .Message(tl.d.Message { id, from_id: .Some(app.fake.peer(1)), peer_id: whose(p), date: 1_700_000_000 + id, message: tl.Str.of("Last of ${p.raw}") }))
+}
+/// Three people, a bot, and what else `chats` has. The message of the first of those is 1300, that of the next 1301.
+fn town(chats: Vec<tl.Chat>) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(3)
+    let peers: Vec<PeerId> = [PeerId.user(9)]
+    for c in chats { match c {
+        .Chat(x) => peers.push(group(x.id)),
+        .Channel(x) => peers.push(channel(x.id)),
+        _ => {},
+    } }
+    let dialogs: Vec<tl.Dialog> = []
+    let tops: Vec<tl.Message> = []
+    for i in 0..peers.len() {
+        let (g, m) = move one_of(peers[i], 1299 + i.to_i32())
+        dialogs.push(move g)
+        tops.push(move m)
+    }
+    let bot: tl.User = .User(tl.d.User { flags: tl.d.User.BOT, id: 9, access_hash: .Some(63), first_name: .Some(tl.Str.of("Helper")), bot_info_version: .Some(1) })
+    d.s.accounts[0].data.add_dialogs(dialogs, tops, [bot], chats, false, mut d.s.out)
+    d.s.accounts[0].data.config.revokes = true
+    d
+}
+fn listed_raw(d: app.Drive) -> Vec<u64> {
+    let o = d.s.accounts[0].data.order
+    [o[o.len() - 1 - i].peer.raw for i in 0..o.len()]
+}
+fn hold(mut d: app.Drive, move x: Held) needs { parts.text.Shaper } {
+    d.s.out.at = app.At {}
+    d.s.accounts[0].data.hold(move x, "Done", d.s.pack, mut d.s.out)
+    d.say(.Woke)
+}
+fn drop(mut d: app.Drive, peer: PeerId, for_all: bool = false) needs { parts.text.Shaper } { hold(mut d, .Delete { chats: [Leaving { peer, for_all }] }) }
+fn clean(mut d: app.Drive, peer: PeerId, for_all: bool = false) needs { parts.text.Shaper } { hold(mut d, .Clear { chats: [peer], for_all }) }
+fn back(mut d: app.Drive) needs { parts.text.Shaper } { d.say(.Data(app.At {}, .Leave(.Back(d.s.accounts[0].data.undos)))) }
+fn affected(offset: i32 = 0) -> tl.messages.AffectedHistory { tl.messages.AffectedHistory { pts: 1, pts_count: 0, offset } }
+fn nothing() -> tl.Updates { .Updates(tl.d.Updates { updates: [], users: [], chats: [], date: 1_700_002_000, seq: 0 }) }
+fn has_note(d: app.Drive) -> bool { d.s.notes.all.any({ n => n.note.key == "undo" }) }
+
+test "a deleted chat is gone at once, and the server hears it five seconds later" { provide { parts.text.Shaper.Fixed } {
+    let d = town([])
+    assert listed_raw(d) == [9, 1, 2, 3]
+    drop(mut d, PeerId.user(2), true)
+    assert listed_raw(d) == [9, 1, 3] && d.waits() == 0
+    d.wait(4999)
+    assert d.waits() == 0
+    d.wait(1)
+    // The server does it in parts.
+    for offset in [7i32, 0] { assert d.answer { q: tl.rpc.messages.DeleteHistory =>
+        assert q.is_revoke() && !q.is_just_clear() && q.max_id == 999 && q.min_date is .None
+        affected(offset)
+    } }
+    assert d.waits() == 0 && listed_raw(d) == [9, 1, 3]
+    // A new message brings it back.
+    d.take(.Updates { account: 0, updates: app.fake.update(2, 1400, 2, "Again") })
+    assert listed_raw(d)[0] == 2
+} }
+
+test "undo: the chat is where it was, with its pin and its messages" { provide { parts.text.Shaper.Fixed } {
+    let d = town([])
+    assert pin(mut d, 3, true) && pin(mut d, 2, true)
+    while d.answer({ _q: tl.rpc.messages.ToggleDialogPin => true }) {}
+    let was = listed_raw(d)
+    assert was == [2, 3, 9, 1]
+    drop(mut d, PeerId.user(3))
+    // The one that is pinned stays pinned for the server.
+    assert listed_raw(d) == [2, 9, 1] && pinned(d) == [2, 3]
+    back(mut d)
+    assert listed_raw(d) == was && d.s.accounts[0].data.between(PeerId.user(3), 0, END).len() == 1
+    d.wait(10_000)
+    assert d.waits() == 0 && listed_raw(d) == was
+    // Twice does nothing.
+    back(mut d)
+    assert listed_raw(d) == was
+} }
+
+test "only one thing can be taken back" { provide { parts.text.Shaper.Fixed } {
+    let d = town([])
+    drop(mut d, PeerId.user(1))
+    drop(mut d, PeerId.user(1))
+    assert d.waits() == 0
+    clean(mut d, PeerId.user(2))
+    // The first one is done now.
+    assert d.answer { q: tl.rpc.messages.DeleteHistory =>
+        assert q.max_id == 1000 && q.flags == 0
+        affected()
+    }
+    assert d.waits() == 0 && has_note(d)
+    back(mut d)
+    d.wait(10_000)
+    assert d.waits() == 0 && listed_raw(d) == [9, 2, 3] && !has_note(d)
+} }
+
+fn kept_in(d: app.Drive, p: PeerId) -> u64 { d.s.accounts[0].data.between(p, 0, END).len() }
+
+test "a cleared chat looks empty and stays where it is" { provide { parts.text.Shaper.Fixed } {
+    let d = town([])
+    let one = PeerId.user(1)
+    clean(mut d, one)
+    assert kept_in(d, one) == 0 && listed_raw(d) == [9, 1, 2, 3] && !d.s.accounts[0].data.badges(one, 1).is_unread
+    back(mut d)
+    assert kept_in(d, one) == 1 && d.s.accounts[0].data.badges(one, 1).count == 2
+    clean(mut d, one, true)
+    d.wait(5000)
+    assert d.answer { q: tl.rpc.messages.DeleteHistory =>
+        assert q.is_just_clear() && q.is_revoke() && q.max_id == 1000
+        affected()
+    }
+    assert listed_raw(d) == [9, 1, 2, 3] && d.s.accounts[0].data.badges(one, 1).count == 0 && d.waits() == 0
+    // Only that somebody cleared it.
+    let m = d.s.accounts[0].data.between(one, 0, END)
+    assert m.len() == 1 && m[0].text.text == ""
+} }
+
+test "a message that comes while the chat only looks empty" { provide { parts.text.Shaper.Fixed } {
+    let d = town([])
+    clean(mut d, PeerId.user(1))
+    d.take(.Updates { account: 0, updates: app.fake.update(1, 1500, 2, "Wait") })
+    d.wait(5000)
+    assert d.answer { q: tl.rpc.messages.DeleteHistory =>
+        assert q.max_id == 1500
+        affected()
+    }
+    d.take(.Updates { account: 0, updates: app.fake.update(1, 1501, 3, "Later") })
+    let m = d.s.accounts[0].data.between(PeerId.user(1), 1501, END)
+    assert m.len() == 1 && m[0].text.text == "Later" && listed_raw(d)[0] == 1
+} }
+
+test "a small group: out first, and then its messages" { provide { parts.text.Shaper.Fixed } {
+    let d = town([small(50, 0)])
+    drop(mut d, group(50))
+    d.wait(5000)
+    assert d.answer { q: tl.rpc.messages.DeleteChatUser =>
+        assert q.chat_id == 50 && q.user_id is .InputUserSelf && !q.is_revoke_history()
+        nothing()
+    }
+    assert d.answer { q: tl.rpc.messages.DeleteHistory =>
+        assert q.max_id == 1300 && q.flags == 0 && q.peer is .InputPeerChat(p) && p.chat_id == 50
+        affected()
+    }
+    assert d.waits() == 0 && !listed_raw(d).contains(group(50).raw)
+    // Not a member any more: the messages still go.
+    let e = town([small(50, 0)])
+    drop(mut e, group(50))
+    e.wait(5000)
+    assert e.refuse<tl.rpc.messages.DeleteChatUser>(400, "USER_NOT_PARTICIPANT") && e.asked<tl.rpc.messages.DeleteHistory>().is_some()
+} }
+
+test "the owner deletes a small group for all" { provide { parts.text.Shaper.Fixed } {
+    let d = town([small(50, tl.d.Chat.CREATOR.to_u64())])
+    assert d.s.accounts[0].data.can_delete_for_all(group(50))
+    drop(mut d, group(50), true)
+    d.wait(5000)
+    // Only a member can, so we come back for a moment.
+    assert d.refuse<tl.rpc.messages.DeleteChat>(400, "PEER_ID_INVALID")
+    assert d.answer { q: tl.rpc.messages.AddChatUser =>
+        assert q.chat_id == 50 && q.fwd_limit == 0 && q.user_id is .InputUserSelf
+        tl.messages.InvitedUsers { updates: nothing(), missing_invitees: [] }
+    }
+    assert d.answer { q: tl.rpc.messages.DeleteChat =>
+        assert q.chat_id == 50
+        true
+    }
+    assert d.waits() == 0
+} }
+
+test "a large group or a channel: we leave, and the owner may delete it" { provide { parts.text.Shaper.Fixed } {
+    let d = town([app.fake.group(101, "Hikers"), app.fake.group(102, "News", tl.d.Channel.BROADCAST), app.fake.group(103, "Mine", RIGHTS)])
+    for i in [101i64, 102] {
+        drop(mut d, channel(i))
+        d.wait(5000)
+        assert !listed_raw(d).contains(channel(i).raw)
+        assert d.answer { q: tl.rpc.channels.LeaveChannel =>
+            assert q.channel is .InputChannel(c) && c.channel_id == i && c.access_hash == i * 7
+            nothing()
+        }
+        assert d.asked<tl.rpc.messages.DeleteHistory>().is_none()
+    }
+    assert !d.s.accounts[0].data.can_delete_for_all(channel(101)) && d.s.accounts[0].data.can_delete_for_all(channel(103))
+    drop(mut d, channel(103), true)
+    d.wait(5000)
+    assert d.answer { q: tl.rpc.channels.DeleteChannel =>
+        assert q.channel is .InputChannel(c) && c.channel_id == 103
+        nothing()
+    }
+    assert !listed_raw(d).contains(channel(103).raw)
+} }
+
+test "clearing a large group" { provide { parts.text.Shaper.Fixed } {
+    let d = town([app.fake.group(101, "Hikers"), app.fake.group(103, "Mine", RIGHTS)])
+    for (id, max, for_all) in [(101i64, 1300i32, false), (103, 1301, true)] {
+        clean(mut d, channel(id), for_all)
+        d.wait(5000)
+        assert d.answer { q: tl.rpc.channels.DeleteHistory =>
+            assert q.max_id == max && q.is_for_everyone() == for_all
+            nothing()
+        }
+        assert listed_raw(d).contains(channel(id).raw)
+    }
+} }
+
+test "somebody else owns the group by now: it comes back" { provide { parts.text.Shaper.Fixed } {
+    let d = town([app.fake.group(103, "Mine", RIGHTS)])
+    drop(mut d, channel(103), true)
+    d.s.accounts[0].data.add_people([], [app.fake.group(103, "Theirs")])
+    assert !listed_raw(d).contains(channel(103).raw)
+    d.wait(5000)
+    assert d.asked<tl.rpc.channels.DeleteChannel>().is_none() && d.asked<tl.rpc.channels.LeaveChannel>().is_none() && listed_raw(d).contains(channel(103).raw)
+} }
+
+test "the bot is blocked, too" { provide { parts.text.Shaper.Fixed } {
+    let d = town([])
+    hold(mut d, .Delete { chats: [Leaving { peer: PeerId.user(9), blocks: true }] })
+    d.wait(5000)
+    assert d.answer { q: tl.rpc.contacts.Block =>
+        assert q.id is .InputPeerUser(p) && p.user_id == 9 && !q.is_my_stories_from()
+        true
+    }
+    assert d.asked<tl.rpc.messages.DeleteHistory>().is_some()
+} }
+
+test "a group that we leave or join on another device" { provide { parts.text.Shaper.Fixed } {
+    let d = town([app.fake.group(101, "Hikers")])
+    d.s.accounts[0].data.add_people([], [app.fake.group(101, "Hikers", tl.d.Channel.MEGAGROUP | tl.d.Channel.LEFT)])
+    assert !listed_raw(d).contains(channel(101).raw)
+    d.s.accounts[0].data.add_people([], [app.fake.group(101, "Hikers"), app.fake.group(107, "New")])
+    assert listed_raw(d).contains(channel(101).raw)
+    // One that was never in the list: its entry is asked for.
+    hear(mut d, .UpdateChannel(tl.d.UpdateChannel { channel_id: 107 }))
+    d.wait(1000)
+    assert d.asked<tl.rpc.messages.GetPeerDialogs>().is_some()
+} }
+
+test "who may clear what" { provide { parts.text.Shaper.Fixed } {
+    let admin: tl.Chat = .Channel(tl.d.Channel { flags: tl.d.Channel.BROADCAST, id: 105, access_hash: .Some(1), title: tl.Str.of("Desk"), photo: .ChatPhotoEmpty, date: 1, admin_rights: tl.Opt.of(tl.ChatAdminRights { flags: tl.ChatAdminRights.DELETE_MESSAGES }) })
+    let known: tl.Chat = .Channel(tl.d.Channel { flags: tl.d.Channel.MEGAGROUP, id: 106, access_hash: .Some(1), title: tl.Str.of("Square"), photo: .ChatPhotoEmpty, date: 1, username: .Some(tl.Str.of("square")) })
+    let d = town([small(50, 0), app.fake.group(101, "Hikers"), app.fake.group(102, "News", tl.d.Channel.BROADCAST), app.fake.group(103, "Mine", RIGHTS), admin, known])
+    let s = d.s.accounts[0].data
+    assert [s.can_clear(p) for p in [PeerId.user(1), PeerId.user(9), group(50), channel(101), channel(102), channel(103), channel(105), channel(106)]] == [true, true, true, true, false, true, true, false]
+    assert [s.can_clear_for_all(p) for p in [PeerId.user(1), PeerId.user(9), s.me, group(50), channel(101), channel(103)]] == [true, false, false, false, false, true]
+} }
+
+test "a chat whose last message nobody knows is asked for first" { provide { parts.text.Shaper.Fixed } {
+    let d = town([])
+    let two = PeerId.user(2)
+    let i = d.s.accounts[0].data.ensure(two)
+    d.s.accounts[0].data.drop_all(i)
+    d.s.accounts[0].data.chats.items[i].known = []
+    d.s.accounts[0].data.chats.items[i].is_cut = true
+    clean(mut d, two)
+    d.wait(5000)
+    assert d.asked<tl.rpc.messages.DeleteHistory>().is_none() && d.s.accounts[0].data.owes(d.s.out)
+    d.wait(1000)
+    assert d.answer { _q: tl.rpc.messages.GetPeerDialogs =>
+        tl.messages.PeerDialogs { dialogs: [app.fake.dialog(2, 1234, 0)], messages: [app.fake.message(2, 1234, "Found")], chats: [], users: [], state: app.fake.state() }
+    }
+    assert d.answer { q: tl.rpc.messages.DeleteHistory =>
+        assert q.max_id == 1234 && q.is_just_clear()
+        affected()
+    }
+    assert !d.s.accounts[0].data.owes(d.s.out)
+} }
+
+test "what can still be taken back is done when the program ends" { provide { parts.text.Shaper.Fixed } {
+    let d = town([small(50, 0)])
+    d.s.accounts[0].data.mute(PeerId.user(1), .Forever, mut d.s.out)
+    drop(mut d, group(50))
+    assert d.waits() == 0 && d.s.is_leaving()
+    d.say(.Shell(.Quit))
+    d.s.part()
+    d.s.tell_status(.None)
+    assert d.s.is_leaving() && d.asked<tl.rpc.account.UpdateNotifySettings>().is_some()
+    assert d.answer { _q: tl.rpc.account.UpdateNotifySettings => true }
+    assert d.s.is_leaving() && d.answer { _q: tl.rpc.messages.DeleteChatUser => nothing() }
+    // One request follows the other, and the program waits for both.
+    assert d.s.is_leaving() && d.answer { _q: tl.rpc.messages.DeleteHistory => affected() }
+    assert !d.s.is_leaving()
+    // A server that says nothing does not keep it.
+    let e = town([])
+    drop(mut e, PeerId.user(1))
+    e.say(.Shell(.Quit))
+    e.s.part()
+    e.s.tell_status(.None)
+    assert e.s.is_leaving()
+    e.wait(1500)
+    assert !e.s.is_leaving() && e.waits() == 1
+} }
+
+test "a message on its way outlives the others" { provide { parts.text.Shaper.Fixed } {
+    let one = PeerId.user(1)
+    for is_gone in [false, true] {
+        let d = town([])
+        let _ = send(mut d, "Not there yet", one)
+        if is_gone { drop(mut d, one) } else { clean(mut d, one) }
+        d.wait(5000)
+        assert d.answer { q: tl.rpc.messages.DeleteHistory =>
+            assert q.max_id == 1000
+            affected()
+        }
+        assert d.answer { _q: tl.rpc.messages.SendMessage => short(1500) }
+        assert listed_raw(d)[0] == 1
+        let m = d.s.accounts[0].data.between(one, 1001, END)
+        assert m.len() == 1 && m[0].id == 1500 && m[0].text.text == "Not there yet"
+    }
+    // One that the server refused goes with them.
+    let d = town([])
+    let _ = send(mut d, "First", one)
+    let _ = send(mut d, "Second", one)
+    assert d.refuse<tl.rpc.messages.SendMessage>(400, "PEER_FLOOD") && d.refuse<tl.rpc.messages.SendMessage>(400, "PEER_FLOOD")
+    clean(mut d, one)
+    d.wait(5000)
+    assert d.s.accounts[0].data.between(one, END + 1, std.i64.MAX).is_empty()
+} }
+
+/// The number of a message and the message itself, as for a picture.
+fn named_late(random: i64) -> tl.Updates {
+    .Updates(tl.d.Updates { updates: [.UpdateMessageID(tl.d.UpdateMessageID { id: 1500, random_id: random }), .UpdateNewMessage(tl.d.UpdateNewMessage { message: app.fake.message(1, 1500, "On its way"), pts: 3, pts_count: 1 })], users: [], chats: [], date: 1_700_002_000, seq: 0 })
+}
+/// The server has the text before it clears the chat, and its answer comes late.
+test "a message that the server deleted with its chat does not come back with its number" { provide { parts.text.Shaper.Fixed } {
+    let one = PeerId.user(1)
+    for is_gone in [false, true] { for is_sent_first in [false, true] { for is_whole in [false, true] {
+        let d = town([])
+        let _ = send(mut d, "On its way", one)
+        // The next one came already.
+        d.take(.Updates { account: 0, updates: app.fake.update(1, 1501, 2, "Later") })
+        if is_gone { drop(mut d, one) } else { clean(mut d, one) }
+        d.wait(5000)
+        for step in [is_sent_first, !is_sent_first] {
+            if step { assert d.answer { q: tl.rpc.messages.SendMessage => if is_whole { named_late(q.random_id) } else { short(1500, 3) } } }
+            else { assert d.answer { q: tl.rpc.messages.DeleteHistory =>
+                assert q.max_id == 1501
+                affected()
+            } }
+        }
+        std.test.assert_eq("gone $is_gone, sent first $is_sent_first, whole $is_whole", kept_in(d, one), if is_gone { 0u64 } else { 1 })
+        // What is written now is new.
+        let _ = send(mut d, "New", one)
+        assert d.answer { _q: tl.rpc.messages.SendMessage => short(1502, 4) }
+        let m = d.s.accounts[0].data.between(one, 1502, END)
+        assert m.len() == 1 && m[0].text.text == "New" && listed_raw(d)[0] == 1
+    } } }
+} }
+
+test "who writes in a chat that only looks empty sees it, and keeps it" { provide { parts.text.Shaper.Fixed } {
+    let d = town([])
+    let one = PeerId.user(1)
+    clean(mut d, one)
+    // Another chat has nothing to do with it.
+    let _ = send(mut d, "There", PeerId.user(2))
+    assert has_note(d)
+    let _ = send(mut d, "New", one)
+    // There is nothing to take back any more.
+    assert !has_note(d) && d.answer { q: tl.rpc.messages.DeleteHistory =>
+        assert q.max_id == 1000
+        affected()
+    }
+    let m = d.s.accounts[0].data.between(one, 1001, END)
+    assert m.len() == 1 && m[0].text.text == "New"
+} }
+
+test "the program ends when the server has what was written" { provide { parts.text.Shaper.Fixed } {
+    let d = town([])
+    d.s.accounts[0].data.status.is_online = true
+    let _ = send(mut d, "Bye", PeerId.user(1))
+    d.s.out.at = app.At {}
+    d.s.accounts[0].data.set_draft(Room.whole(PeerId.user(2)).field(), Draft { text: parts.text.plain("Begun") }, mut d.s.out)
+    d.s.accounts[0].data.save_draft(Room.whole(PeerId.user(2)), mut d.s.out)
+    d.say(.Shell(.Quit))
+    // The text does not go out, and the person lets it go.
+    for _ in 0..6 { d.wait(200) }
+    d.say(.Ending(.Stop))
+    d.s.part()
+    d.s.tell_status(.None)
+    assert d.s.is_leaving() && d.answer { q: tl.rpc.messages.SaveDraft =>
+        assert q.message.shown() == "Begun"
+        true
+    }
+    assert d.answer { _q: tl.rpc.account.UpdateStatus => true }
+    assert d.s.is_leaving() && d.answer { _q: tl.rpc.messages.SendMessage => short(1500) }
+    assert !d.s.is_leaving()
+} }
+
+test "a chat whose last message was deleted comes back from undo, and stays when it loses its pin" { provide { parts.text.Shaper.Fixed } {
+    let d = town([])
+    hear(mut d, .UpdateDeleteMessages(tl.d.UpdateDeleteMessages { messages: [999], pts: 2, pts_count: 1 }))
+    assert d.s.accounts[0].data.chat(PeerId.user(2)) is .Some(c) && c.newest_at().is_none()
+    drop(mut d, PeerId.user(2))
+    assert listed_raw(d) == [9, 1, 3]
+    back(mut d)
+    assert listed_raw(d) == [9, 1, 2, 3]
+    assert pin(mut d, 2, true)
+    drop(mut d, PeerId.user(2))
+    back(mut d)
+    assert listed_raw(d) == [2, 9, 1, 3]
+    // Its old place is not known any more. The server says what its last message is.
+    assert pin(mut d, 2, false) && listed_raw(d) == [9, 1, 3, 2]
+} }
+
+test "a chat that is left goes out of the folders that name it" { provide { parts.text.Shaper.Fixed } {
+    let d = with_folders(5, [filter(2, 0, [3], [1]), filter(3, FOLDER_KINDS, [], [3]), filter(4, 0, [], [3]), filter(5, FOLDER_KINDS)])
+    let p = PeerId.user(3)
+    // The third would be empty, and the last one does not name it.
+    assert d.s.accounts[0].data.naming(p, d.s.out.date) == [2, 3]
+    hold(mut d, .Delete { chats: [Leaving { peer: p, unnames: true }] })
+    assert of(d, 2) == (2, 0, 1) && d.asked<tl.rpc.messages.UpdateDialogFilter>().is_none()
+    d.wait(5000)
+    assert of(d, 2) == (1, 0, 0) && of(d, 3) == (0, 0, 0) && of(d, 4) == (1, 0, 0)
+    let ids: Vec<i32> = []
+    for _ in 0..2 { assert d.answer { q: tl.rpc.messages.UpdateDialogFilter =>
+        ids.push(q.id)
+        true
+    } }
+    assert ids == [2, 3] && d.asked<tl.rpc.messages.UpdateDialogFilter>().is_none() && d.asked<tl.rpc.messages.DeleteHistory>().is_some()
+} }
+
+const HIKERS: PeerId = PeerId { raw: 2 << 48 | 101 }
+/// The messages 1200, 1210 and so on till 1290 are here before the last one, 1300. The last `unread` of them were not read, and two
+/// name us: 1220 and 1280.
+fn hikers(unread: i32 = 0) -> app.Drive needs { parts.text.Shaper } {
+    let d = town([app.fake.group(101, "Hikers")])
+    d.s.out.at = app.At {}
+    let whole: Vec<tl.Message> = [.Message(tl.d.Message {
+        flags: if i == 2 || i == 8 { tl.d.Message.MENTIONED | tl.d.Message.MEDIA_UNREAD } else { 0 }, id: 1200 + i * 10, from_id: .Some(app.fake.peer(1)), peer_id: whose(HIKERS), date: 1_700_001_200 + i * 10, message: tl.Str.of("Walk $i")
+    }) for i in 0i32..10]
+    whole.reverse()
+    d.s.accounts[0].data.add_messages(HIKERS, whole, [], [], .Older(1300))
+    let i = d.s.accounts[0].data.ensure(HIKERS)
+    d.s.accounts[0].data.chats.items[i].entry.mentions = 2
+    d.s.accounts[0].data.chats.items[i].read_till = 1300 - unread.to_i64() * 10
+    d.s.accounts[0].data.chats.items[i].unread = unread
+    d.s.accounts[0].data.news = []
+    d
+}
+fn hide_till(mut d: app.Drive, id: i32, channel: i64 = 101) needs { parts.text.Shaper } {
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateChannelAvailableMessages(tl.d.UpdateChannelAvailableMessages { channel_id: channel, available_min_id: id }), date: 1_700_002_000 }) })
+}
+fn ids_in(d: app.Drive, p: PeerId) -> Vec<i64> { match d.s.accounts[0].data.chat(p) { .Some(c) => [m.id for m in c.messages], .None => [] } }
+fn is_empty_at(d: app.Drive, id: i64) -> bool { d.s.accounts[0].data.message(HIKERS, id) is .Some(m) && m.text.text.is_empty() && m.is_service() }
+
+test "a channel hides what is before a message, and that one loses its words" { provide { parts.text.Shaper.Fixed } {
+    let d = hikers()
+    hide_till(mut d, 1270)
+    assert ids_in(d, HIKERS) == [1270, 1280, 1290, 1300]
+    assert is_empty_at(d, 1270) && !is_empty_at(d, 1280)
+    // The mention that nobody can see any more does not count.
+    assert d.s.accounts[0].data.chat(HIKERS) is .Some(c) && c.entry.mentions == 1 && c.newest() == 1300
+    // The last message is here, so nobody has to be asked, and the same update once more changes nothing.
+    hide_till(mut d, 1270)
+    assert ids_in(d, HIKERS) == [1270, 1280, 1290, 1300] && d.asked<tl.rpc.messages.GetPeerDialogs>().is_none()
+    // A channel that we do not have.
+    hide_till(mut d, 9, 555)
+    assert d.s.accounts[0].data.chat(channel(555)).is_none()
+} }
+
+test "unread messages that a channel hides do not count" { provide { parts.text.Shaper.Fixed } {
+    let d = hikers(5)
+    hide_till(mut d, 1275)
+    // 1260 and 1270 are gone, 1280, 1290 and 1300 are left.
+    assert ids_in(d, HIKERS) == [1280, 1290, 1300]
+    assert d.s.accounts[0].data.chat(HIKERS) is .Some(c) && c.unread == 3
+} }
+
+test "a channel hides all: the server says what is the last message now" { provide { parts.text.Shaper.Fixed } {
+    let d = hikers()
+    hide_till(mut d, 1305)
+    assert ids_in(d, HIKERS).is_empty()
+    d.wait(1000)
+    assert d.asked<tl.rpc.messages.GetPeerDialogs>().is_some()
+} }

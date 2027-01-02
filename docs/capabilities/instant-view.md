@@ -1,0 +1,142 @@
+# instant-view
+
+Instant View, rich pages.
+
+- Milestone M5, 114 abilities, about 45,000 lines in the original
+- Needs [message](message.md), [viewer](viewer.md), [player](player.md), [links](links.md)
+- Most of it in the original: `iv/markdown/iv_markdown_article.cpp`, `iv/iv_rich_page.cpp`, `history/view/history_view_message.cpp`, `iv/markdown/iv_markdown_prepare_native_blocks.cpp`, `iv/markdown/iv_markdown_view_widget.cpp`
+
+## Opening a page
+
+- [ ] Open Instant View from the button of a link preview (M5, `history/view/media/history_view_web_page.cpp:109`)
+- [ ] Open a link in Instant View first when the page has one (M5, `core/click_handler_types.cpp:503`)
+- [ ] Open a page from the list of links in Instant View (M5, `overview/overview_layout.cpp:2338`)
+- [ ] Open each Instant View page in one reused window (M5, `iv/iv_instance.cpp:716`)
+- [ ] Reopen the Instant View window at the place and size it had (M5, `iv/iv_delegate_impl.cpp:49`)
+- [ ] See the kept copy of a page at once and have it updated in place from the server (M5, `iv/iv_instance.cpp:1721`)
+- [ ] Read a Markdown file from a message inside the program (M5, `data/data_document_resolver.cpp:327`)
+- [ ] Open a local Markdown file in the built-in viewer, also at a heading given after the # sign (M5, `iv/iv_instance.cpp:1634`)
+- [ ] See that a file cannot be previewed, and open it in another program (M5, `iv/markdown/iv_markdown_view.cpp:331`)
+- [ ] Open a link to t.me/iv, telegra.ph or another supported site as Instant View, or see that it is wrong (M5, `core/local_url_handlers.cpp:2155`)
+- [ ] Read Telegram's FAQ, privacy page and blog inside the program (M5, `iv/iv_instance.cpp:1994`)
+
+## Rich messages in a chat
+
+- [ ] Open a long rich message in full in its own window by the button below it, or see that loading failed (M5, `history/view/history_view_view_button.cpp:79`)
+- [ ] Open a link in a rich message as an Instant View page (M5, `history/view/history_view_message.cpp:756`)
+- [ ] Tick a task in a sent rich message that one may edit (M5, `api/api_rich_tasks.cpp:39`)
+- [ ] Send a bot command from a rich message (M5, `iv/iv_rich_page.cpp:1051`)
+- [ ] See buttons turned off until links of the chat are trusted, then working at once in an open page (M5, `iv/markdown/iv_markdown_prepare_native_richtext.cpp:832`)
+- [ ] Have the windows of a rich message close when that message is deleted (M5, `iv/iv_instance.cpp:966`)
+- [ ] Load the rest of a long rich message when only its beginning was sent (M5, `iv/iv_instance.cpp:1273`)
+- [ ] Open or close a collapsible block of a rich message in the chat (M5, `iv/markdown/iv_markdown_article.cpp:1183`)
+- [ ] Copy a code block of a rich message by its header in the chat (M5, `iv/markdown/iv_markdown_article.cpp:1287`)
+- [ ] Expand or collapse a quote of a rich message in the chat (M5, `iv/markdown/iv_markdown_article.cpp:1401`)
+
+## Window
+
+- [ ] See the site, file or chat in the header of the window, and select and copy it (M5, `iv/markdown/iv_markdown_controller.cpp:78`)
+- [ ] Go back to the previous page (M5, `iv/markdown/iv_markdown_controller.cpp:1200`)
+- [ ] Go forward to the next page (M5, `iv/markdown/iv_markdown_controller.cpp:1206`)
+- [ ] Return to the old reading place when going back (M5, `iv/markdown/iv_markdown_controller.cpp:816`)
+- [ ] Open a link inside an article as Instant View in the same window, or in the browser if it has none (M5, `iv/iv_instance.cpp:823`)
+- [ ] Open the page in the browser from the menu of the window (M5, `iv/markdown/iv_markdown_controller.cpp:87`)
+- [ ] Open a local Markdown file in its default program from the menu (M5, `iv/markdown/iv_markdown_controller.cpp:88`)
+- [ ] Share the page from the menu (M5, `iv/markdown/iv_markdown_controller.cpp:967`)
+- [ ] Share an opened Markdown file that came in a message, only if forwarding is allowed (M5, `iv/iv_instance.cpp:157`)
+- [ ] Report a wrong layout to the previews bot with a link under a web page, with the page filled in (M5, `iv/markdown/iv_markdown_view.cpp:318`)
+- [ ] Scroll to the top with a button (M5, `iv/markdown/iv_markdown_view.cpp:308`)
+- [ ] Close the search first and then the window with Escape (M5, `iv/markdown/iv_markdown_controller.cpp:1275`)
+- [ ] Quit the program with the keyboard from the Instant View window (M5, `iv/iv_instance.cpp:769`)
+- [ ] Share the message of an opened rich page (M5, `iv/iv_instance.cpp:1524`)
+
+## Zoom and search
+
+- [ ] Zoom in with Command and plus or the button in the menu of the window (M5, `iv/markdown/iv_markdown_controller.cpp:125`)
+- [ ] Zoom out with Command and minus or the button in the menu of the window (M5, `iv/markdown/iv_markdown_controller.cpp:128`)
+- [ ] Set the zoom back to 100 percent with Command and zero or a button (M5, `iv/markdown/iv_markdown_controller.cpp:131`)
+- [ ] Zoom with Command and the wheel (M5, `iv/markdown/iv_markdown_view.cpp:372`)
+- [ ] Change zoom by 5 percent with Command held and by 1 percent with Option held, as a tooltip tells (M5, `iv/iv_zoom_controls.cpp:117`)
+- [ ] See the zoom in percent in the menu, and for a moment after changing it (M5, `iv/iv_zoom_controls.cpp:161`)
+- [ ] Keep the reading place while zooming (M5, `iv/markdown/iv_markdown_view.cpp:412`)
+- [ ] Keep the chosen zoom of Instant View for later pages (M5, `iv/iv_delegate_impl.cpp:119`)
+- [ ] Open or close the search on a page with Command+F (M5, `iv/markdown/iv_markdown_controller.cpp:1293`)
+- [ ] Search on a page as you type, whatever the letter case, with all matches marked (M5, `iv/iv_search_bar.cpp:121`)
+- [ ] Go to the next match with Enter or a button, to the previous one with Shift+Enter or a button (M5, `iv/iv_search_bar.cpp:125`)
+- [ ] See the number of the current match and of all matches (M5, `iv/iv_search_bar.cpp:204`)
+- [ ] Find text inside collapsed blocks, which then open (M5, `iv/iv_search_controller.cpp:135`)
+- [ ] Close the search with Escape or a button, which clears the marks (M5, `iv/iv_search_bar.cpp:127`)
+
+## What a page shows
+
+- [ ] See the cover of a page (M5, `iv/iv_rich_page.cpp:1843`)
+- [ ] See the author and date of an article (M5, `iv/markdown/iv_markdown_prepare_native_blocks.cpp:1895`)
+- [ ] See small pictures inside text (M5, `iv/iv_rich_page.cpp:919`)
+- [ ] See formulas inside text and on their own line (M5, `iv/iv_rich_page.cpp:945`)
+- [ ] See custom emoji inside text of a page (M5, `iv/iv_rich_page.cpp:963`)
+- [ ] See highlighted text, and inserted and deleted text marked as changes (M5, `iv/iv_rich_page.cpp:1033`)
+- [ ] See dates of a page in the chosen format, relative ones kept up to date (M5, `iv/iv_rich_page.cpp:1104`)
+- [ ] See quotes and pull quotes with their author (M5, `iv/iv_rich_page.cpp:1768`)
+- [ ] See code blocks (M5, `iv/markdown/iv_markdown_prepare_blocks.cpp:322`)
+- [ ] See ordered lists with numbers, letters or Roman numerals, also reversed (M5, `iv/iv_rich_page.cpp:2033`)
+- [ ] See nested lists and task lists (M5, `iv/markdown/iv_markdown_prepare_blocks.cpp:605`)
+- [ ] See tables with united cells, stripes and borders (M5, `iv/iv_rich_page.cpp:1978`)
+- [ ] See photos of a page with captions (M5, `iv/iv_rich_page.cpp:1814`)
+- [ ] Play videos of a page with captions (M5, `iv/iv_rich_page.cpp:1829`)
+- [ ] Play audio of a page (M5, `iv/iv_rich_page.cpp:1907`)
+- [ ] See a collage of photos and videos on a page (M5, `iv/iv_rich_page.cpp:1872`)
+- [ ] See a slideshow of photos and videos on a page (M5, `iv/iv_rich_page.cpp:1879`)
+- [ ] See a map on a page (M5, `iv/iv_rich_page.cpp:2122`)
+- [ ] See an embedded post with its author and date (M5, `iv/markdown/iv_markdown_prepare_native_blocks.cpp:1795`)
+- [ ] See related articles under a page with title, description, author and date, and open one (M5, `iv/markdown/iv_markdown_prepare_native_blocks.cpp:1717`)
+- [ ] See a notice in place of a block that this version cannot show (M5, `iv/markdown/iv_markdown_prepare_native_blocks.cpp:1231`)
+
+## Links and media of a page
+
+- [ ] Tell links that have Instant View by their colour (M5, `iv/markdown/iv_markdown_prepare_native_richtext.cpp:128`)
+- [ ] See the address of a link in a tooltip (M5, `iv/markdown/iv_markdown_view_widget.cpp:1219`)
+- [ ] Jump to a place by its link, in a page or rich message, or see that the place is not there (M5, `iv/markdown/iv_markdown_controller.cpp:739`)
+- [ ] Jump from a footnote mark to the footnote and back (M5, `iv/markdown/iv_markdown_view.cpp:529`)
+- [ ] Read a footnote in a box without leaving the place (M5, `iv/markdown/iv_markdown_view.cpp:534`)
+- [ ] Open or close a collapsible block in a page or rich message (M5, `iv/markdown/iv_markdown_view.cpp:553`)
+- [ ] Expand or collapse a long quote in a page or rich message (M5, `iv/markdown/iv_markdown_view.cpp:559`)
+- [ ] Reveal text under a spoiler on a page (M5, `iv/iv_rich_page.cpp:1037`)
+- [ ] Open a profile from a mention on a page (M5, `iv/iv_rich_page.cpp:1041`)
+- [ ] Search by a hashtag or cashtag on a page (M5, `iv/iv_rich_page.cpp:1046`)
+- [ ] Use a phone number from a page (M5, `iv/iv_rich_page.cpp:1145`)
+- [ ] Copy a bank card number from a page (M5, `iv/iv_rich_page.cpp:1076`)
+- [ ] Use a TON address from a page (M5, `iv/iv_rich_page.cpp:1081`)
+- [ ] Open a photo or video of a page or rich message in the viewer (M5, `history/view/history_view_message.cpp:969`)
+- [ ] Save or open a file of a page (M5, `iv/iv_rich_page.cpp:2171`)
+- [ ] Load an embedded page after a click on it, shown over the article and sized to its content (M5, `iv/markdown/iv_markdown_prepare_native_blocks.cpp:2013`)
+- [ ] Open an embedded page in the browser when it cannot be shown (M5, `iv/markdown/iv_markdown_embed_overlay.cpp:109`)
+- [ ] Open links from an embedded page in the browser (M5, `iv/markdown/iv_markdown_view.cpp:589`)
+- [ ] Close an embedded page with a button or Escape (M5, `iv/markdown/iv_markdown_embed_overlay.cpp:228`)
+- [ ] Open the channel from its block in an article or rich message (M5, `iv/iv_cached_media.cpp:982`)
+- [ ] Join a channel from its block, shown only to people who are not members, and see that it worked (M5, `iv/iv_cached_media.cpp:989`)
+- [ ] Scroll a wide table or code block sideways with the trackpad or its scrollbar (M5, `iv/markdown/iv_markdown_view_widget.cpp:626`)
+- [ ] Be kept from opening other local files by links in a Markdown file (M5, `iv/iv_instance.cpp:1668`)
+- [ ] Join a channel with the button of its card in an article (M5, `window/window_session_controller.cpp:485`)
+- [ ] Open the original web page of an article in the browser (M5, `iv/iv_instance.cpp:777`)
+- [ ] Open a link inside an article in the browser when it has no Instant View (M5, `iv/iv_instance.cpp:883`)
+- [ ] Be kept from opening links to the file system in a Markdown file (M5, `iv/markdown/iv_markdown_prepare_links.cpp:302`)
+- [ ] Swipe through a slideshow in a rich message, or use its buttons (M5, `iv/markdown/iv_markdown_history_view_media.cpp:1216`)
+- [ ] Play an audio file or open a file from its row in a rich message (M5, `iv/markdown/iv_markdown_history_view_media.cpp:683`)
+- [ ] Have videos and GIFs in a page play by themselves as the settings allow (M5, `iv/markdown/iv_markdown_history_view_media.cpp:1522`)
+
+## Selecting, copying and saving
+
+- [ ] Select text across blocks by dragging, with scrolling by itself past the edge (M5, `iv/markdown/iv_markdown_view_widget.cpp:1415`)
+- [ ] Select a word with a double click (M5, `iv/markdown/iv_markdown_view_widget.cpp:773`)
+- [ ] Select a paragraph with a triple click (M5, `iv/markdown/iv_markdown_view_widget.cpp:1489`)
+- [ ] Copy the selected text with Command+C or from the menu (M5, `iv/markdown/iv_markdown_view_widget.cpp:525`)
+- [ ] Copy with formatting for other programs and the editor, with a word such as "photo" for media (M5, `iv/markdown/iv_markdown_view_widget.cpp:1044`)
+- [ ] Copy the address of a link or button from the menu; of a mail link only the e-mail address (M5, `iv/markdown/iv_markdown_view_widget.cpp:566`)
+- [ ] Copy a whole code block by a click on its header (M5, `iv/markdown/iv_markdown_view_widget.cpp:1053`)
+- [ ] Copy monospace text by a click (M5, `iv/markdown/iv_markdown_view_widget.cpp:1587`)
+- [ ] Save the selected rich messages as HTML, only if copying is allowed (M5, `history/history_inner_widget.cpp:3869`)
+- [ ] Choose the folder for a rich message saved as HTML when the setting asks where to save (M5, `iv/iv_instance.cpp:1337`)
+- [ ] Get each rich message saved as HTML in its own numbered folder with its media (M5, `iv/iv_rich_message_html_export.cpp:1629`)
+- [ ] Get formulas as pictures in a rich message saved as HTML (M5, `iv/iv_rich_message_html_export.cpp:1979`)
+- [ ] See a note where media is missing in a rich message saved as HTML (M5, `iv/iv_rich_message_html_export.cpp:482`)
+- [ ] Show the saved HTML in Finder by a click on a note, or see that saving failed (M5, `iv/iv_rich_message_html_export.cpp:2104`)

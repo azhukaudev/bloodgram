@@ -1,0 +1,254 @@
+/// A supergroup (61) with the messages 1 to 40, and the group that it was before (60) with 1 to 120.
+namespace chat
+
+const BEFORE: data.PeerId = data.PeerId.chat(60)
+const AFTER: data.PeerId = data.PeerId.channel(61)
+
+fn there(q: tl.rpc.messages.GetHistory) -> data.PeerId {
+    match q.peer { .InputPeerChat(c) => data.PeerId.chat(c.chat_id), .InputPeerChannel(c) => data.PeerId.channel(c.channel_id), _ => data.PeerId.user(0) }
+}
+fn written_there(peer: data.PeerId, id: i32) -> tl.Message {
+    let (place, day): (tl.Peer, i32) = if peer == BEFORE { (.PeerChat(tl.d.PeerChat { chat_id: 60 }), 0) } else { (.PeerChannel(tl.d.PeerChannel { channel_id: 61 }), 200) }
+    let date = 1_700_000_000 + (day + id) * 60
+    if peer == AFTER && id == 1 { return .MessageService(tl.d.MessageService { id, from_id: .Some(app.fake.peer(1)), peer_id: place, date, action: .MessageActionChannelMigrateFrom(tl.d.MessageActionChannelMigrateFrom { title: tl.Str.of("Group"), chat_id: 60 }) }) }
+    if peer == BEFORE && id == 120 { return .MessageService(tl.d.MessageService { id, from_id: .Some(app.fake.peer(1)), peer_id: place, date, action: .MessageActionChatMigrateTo(tl.d.MessageActionChatMigrateTo { channel_id: 61 }) }) }
+    .Message(tl.d.Message { id, from_id: .Some(app.fake.peer(1)), peer_id: place, date, message: tl.Str.of(if peer == BEFORE { "Before $id" } else { "After $id" }) })
+}
+/// `getHistory` as the server does it: `offset_id` is the first one that is too new.
+fn old_page(q: tl.rpc.messages.GetHistory) -> tl.messages.Messages {
+    let peer = there(q)
+    let newest: i32 = if peer == BEFORE { 120 } else { 40 }
+    let last = (if q.offset_id == 0 { newest } else { std.num.min(q.offset_id - 1, newest) }) - q.add_offset
+    let first = std.num.max(last - q.limit + 1, 1)
+    last = std.num.min(last, newest)
+    let all: Vec<tl.Message> = []
+    for i in 0..std.num.max(last - first + 1, 0) { all.push(written_there(peer, last - i)) }
+    if peer == BEFORE { return .MessagesSlice(tl.d.messages.MessagesSlice { count: newest, messages: all, topics: [], chats: [], users: [] }) }
+    .ChannelMessages(tl.d.messages.ChannelMessages { pts: 1, count: newest, messages: all, topics: [], chats: [], users: [] })
+}
+/// Everything that the chat asks for by itself, and from whom.
+fn serve(mut d: app.Drive) -> Vec<(data.PeerId, i32)> needs { parts.text.Shaper } {
+    let asked: Vec<(data.PeerId, i32)> = []
+    for _ in 0..20 {
+        d.take(.Seen { win: .Main, active: false, things: [] })
+        if d.asked<tl.rpc.messages.GetHistory>() is .None { break }
+        assert d.answer { q: tl.rpc.messages.GetHistory =>
+            asked.push((there(q), q.offset_id))
+            old_page(q)
+        }
+    }
+    asked
+}
+fn joined_group() -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(1)
+    let group = tl.d.Chat { flags: tl.d.Chat.DEACTIVATED, id: 60, title: tl.Str.of("Group"), photo: .ChatPhotoEmpty, participants_count: 2, date: 1, version: 1 }
+    group.migrated_to = tl.Opt.of(tl.InputChannel.InputChannel(tl.d.InputChannel { channel_id: 61, access_hash: 1 }))
+    d.s.accounts[0].data.add_people([app.fake.user(1, "Ann Lee")], [app.fake.group(61, "Group"), .Chat(move group)])
+    d
+}
+fn enter(mut d: app.Drive, peer: data.PeerId, message: i64 = 0) needs { parts.text.Shaper } {
+    d.s.out.effects.push(.Show { at: at(), peer, spot: app.Spot { message } })
+    d.say(.Woke)
+}
+fn ids(d: app.Drive) -> Vec<i64> { [r.id for r in feed(d).rows] }
+fn all_of_both() -> Vec<i64> {
+    let all = [data.OLD + i for i in 1i64..=120]
+    for i in 1i64..=40 { all.push(i) }
+    all
+}
+fn words_at(d: app.Drive, id: i64) -> str { match d.s.accounts[0].data.message(AFTER, id) { .Some(m) => m.text.text.clone(), .None => "" } }
+
+test "above the first message of a supergroup are those of the group before" { provide { parts.text.Shaper.Fixed } {
+    let d = joined_group()
+    enter(mut d, AFTER)
+    let asked = serve(mut d)
+    assert asked[0] == (AFTER, 0)
+    // To the very top, screen by screen.
+    for _ in 0..40 {
+        d.say(.Chat(at(), .Scrolled { by: -900.0 }))
+        for x in serve(mut d) { asked.push(x) }
+    }
+    assert ids(d) == all_of_both()
+    assert asked.contains((BEFORE, 0)) && words_at(d, data.OLD + 1) == "Before 1" && words_at(d, 2) == "After 2"
+    // Each page once, and none after the first message.
+    for i in 0..asked.len() { for k in 0..i { assert asked[i] != asked[k] } }
+    d.say(.Chat(at(), .Scrolled { by: -900.0 }))
+    assert serve(mut d).is_empty()
+} }
+
+test "a link into the group before opens the supergroup there, and the way down goes on into it" { provide { parts.text.Shaper.Fixed } {
+    let d = joined_group()
+    enter(mut d, BEFORE, 50)
+    assert feed(d).peer == AFTER
+    assert serve(mut d)[0] == (BEFORE, 50)
+    assert feed(d).marked == data.OLD + 50 && ids(d).contains(data.OLD + 50)
+    for _ in 0..60 {
+        d.say(.Chat(at(), .Scrolled { by: 900.0 }))
+        let _ = serve(mut d)
+    }
+    assert feed(d).range is .Some(r) && r.till == data.END && ids(d)[ids(d).len() - 1] == 40
+    let here = ids(d)
+    let all = all_of_both()
+    assert here == all.slice(all.len() - here.len(), all.len())
+    // Home goes to the first message of the old one.
+    d.say(.Chat(at(), .First))
+    let _ = serve(mut d)
+    assert ids(d)[0] == data.OLD + 1
+} }
+
+test "what a person does with a message of the group before names that group" { provide { parts.text.Shaper.Fixed } {
+    let d = joined_group()
+    enter(mut d, BEFORE, 50)
+    let _ = serve(mut d)
+    let row = data.OLD + 50
+    d.say(.Chat(at(), .Touch(.Select { peer: .Some(BEFORE), id: 50, is_part: false })))
+    assert feed(d).picked_ids() == [row]
+    let s = d.s.accounts[0].data
+    assert feed(d).asks_marked(d.s, s, at()) is .Some(q) && q.peer == BEFORE && q.id == 50 && q.all == [50]
+    // Not both groups at once.
+    d.say(.Chat(at(), .Touch(.Select { id: 5, is_part: false })))
+    assert feed(d).picked_ids() == [row]
+    d.say(.Chat(at(), .Touch(.Delete)))
+    let id: i32 = 50
+    d.s.accounts[0].data.delete(BEFORE, [id], true, mut d.s.out)
+    d.say(.Woke)
+    assert !ids(d).contains(row) && feed(d).picked_ids().is_empty()
+    assert d.asked<tl.rpc.messages.DeleteMessages>() is .Some((_, q)) && q.id == [50]
+    assert d.asked<tl.rpc.channels.DeleteMessages>() is .None
+    // What is read there is read in that group.
+    d.s.accounts[0].data.chats.items[d.s.accounts[0].data.ensure(BEFORE)].is_known = true
+    d.s.accounts[0].data.chats.items[d.s.accounts[0].data.ensure(BEFORE)].unread = 70
+    d.s.accounts[0].data.chats.items[d.s.accounts[0].data.ensure(BEFORE)].read_till = 50
+    assert d.s.accounts[0].data.unread_at(data.Room.whole(AFTER)) == data.OLD + 51
+    d.take(.Seen { win: .Main, active: true, things: [.Read { peer: BEFORE, id: 52 }] })
+    d.wait(4000)
+    assert d.asked<tl.rpc.messages.ReadHistory>() is .Some((_, q)) && q.max_id == 52
+    assert d.asked<tl.rpc.channels.ReadHistory>() is .None
+} }
+
+/// `old_page` with links in two messages of the group before: the text of 51 does not say where it leads, and 52 is only a photo.
+fn page_with_links(q: tl.rpc.messages.GetHistory) -> tl.messages.Messages {
+    let there = old_page(q)
+    let .MessagesSlice(x) = there else { return there }
+    let garden = Behind { title: "The garden", words: "What grows there." }
+    let all: Vec<tl.Message> = []
+    for m in x.messages {
+        let id: i32 = if m is .Message(w) { w.id } else { 0 }
+        let new = if id == 50 { leading(id, garden) } else if id == 51 { leading(id, garden, "Look here") } else if id == 52 { leading(id, Behind { site: "", w: 300, h: 100, kind: "photo" }, "ok") } else { m.clone() }
+        if id >= 50 && id <= 52 && new is .Message(w) { all.push(.Message(tl.d.Message { peer_id: .PeerChat(tl.d.PeerChat { chat_id: 60 }), ..w.clone() })) } else { all.push(move new) }
+    }
+    .MessagesSlice(tl.d.messages.MessagesSlice { messages: all, ..x.clone() })
+}
+
+test "the page of a link in the group before is of that group" { provide { parts.text.Shaper.Fixed } {
+    let d = joined_group()
+    enter(mut d, BEFORE, 51)
+    for _ in 0..20 {
+        d.take(.Seen { win: .Main, active: false, things: [] })
+        if d.asked<tl.rpc.messages.GetHistory>() is .None { break }
+        assert d.answer { q: tl.rpc.messages.GetHistory => page_with_links(q) }
+    }
+    // The address is in the text.
+    d.s.out.effects.clear()
+    tap(mut d, on_sheet(d, data.OLD + 50, false))
+    assert d.s.links.asked(at()) is .None && d.s.out.effects.any({ e => e is .Browse { url } && url == NOW_HERE })
+    assert feed(d).clicked == data.OLD + 50
+    // Here it is not.
+    d.s.out.effects.clear()
+    tap(mut d, on_sheet(d, data.OLD + 51, false))
+    assert d.s.links.asked(at()).is_some() && !d.s.out.effects.any({ e => e is .Browse { .. } })
+    // The menu and the photo name the group before, with the number that the message has there.
+    let (x, y) = on_sheet(d, data.OLD + 51, false)
+    assert feed(d).ask(d.s.accounts[0].data, x, y, 0.0, 0.0) is .Some(q) && q.peer == BEFORE && q.id == 51 && q.link is .Some(l) && l.text == NOW_HERE
+    let s = feed(d).to_owned()
+    let to = on_sheet(d, data.OLD + 52, true)
+    s.touch(d.s.accounts[0].data, d.s.pack, .Down { x: to.0, y: to.1, clicks: 1, mods: ui.Mods {} }, mut d.s.out)
+    s.touch(d.s.accounts[0].data, d.s.pack, .Up { x: to.0, y: to.1 }, mut d.s.out)
+    assert d.s.out.effects.any({ e => e is .Press { what: .Photo { peer, message: 52, .. }, .. } && peer == BEFORE })
+} }
+
+test "when the group before says no, the supergroup stays and nobody asks again" { provide { parts.text.Shaper.Fixed } {
+    let d = joined_group()
+    enter(mut d, AFTER)
+    let n: u64 = 0
+    for _ in 0..12 {
+        d.take(.Seen { win: .Main, active: false, things: [] })
+        let .Some((_, q)) = d.asked<tl.rpc.messages.GetHistory>() else { continue }
+        if there(q) == BEFORE {
+            n += 1
+            assert d.refuse<tl.rpc.messages.GetHistory>(400, "CHAT_ID_INVALID")
+        } else { assert d.answer { q: tl.rpc.messages.GetHistory => old_page(q) } }
+        if n == 0 { d.say(.Chat(at(), .Scrolled { by: -900.0 })) }
+    }
+    assert n == 1 && !feed(d).is_lost && ids(d).len() == 40
+} }
+
+fn begun(d: app.Drive, peer: data.PeerId) -> str { match d.s.accounts[0].data.draft(data.Room.whole(peer).field()) { .Some(x) => "${x.text.text}${if x.reply is .Some(_) { " >" } else { "" }}", .None => "" } }
+fn begin(mut d: app.Drive, peer: data.PeerId, text: str) {
+    d.s.out.at = at()
+    d.s.accounts[0].data.set_draft(data.Room.whole(peer).field(), data.Draft { text: parts.text.Rich { text: text.clone() }, reply: .Some(data.ReplyTo { peer, id: 7 }) }, mut d.s.out)
+}
+
+test "what was begun in the group before is in the field of the supergroup" { provide { parts.text.Shaper.Fixed } {
+    for was in ["", "Here"] {
+        let d = joined_group()
+        begin(mut d, BEFORE, "Hello")
+        for ms in [16000u64, 2000] { d.wait(ms) }
+        assert d.answer { q: tl.rpc.messages.SaveDraft =>
+            assert q.message.shown() == "Hello"
+            true
+        }
+        if !was.is_empty() { begin(mut d, AFTER, was) }
+        enter(mut d, AFTER)
+        // An answer stays behind, and so do the words if there are others.
+        assert begun(d, AFTER) == (if was.is_empty() { "Hello" } else { "Here >" }) && begun(d, BEFORE) == ""
+        assert d.s.open[0].field.field.text.text == (if was.is_empty() { "Hello" } else { "Here" })
+        // The server forgets the old one.
+        d.wait(1500)
+        assert d.answer { q: tl.rpc.messages.SaveDraft =>
+            assert q.peer is .InputPeerChat(_) && q.message.shown().is_empty()
+            true
+        }
+    }
+} }
+
+test "a group that becomes a supergroup while it is open goes on there" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    let group = tl.d.Chat { id: 60, title: tl.Str.of("Group"), photo: .ChatPhotoEmpty, participants_count: 2, date: 1, version: 1 }
+    d.s.accounts[0].data.add_people([app.fake.user(1, "Ann Lee")], [.Chat(group.clone())])
+    enter(mut d, BEFORE)
+    let _ = serve(mut d)
+    d.say(.Chat(at(), .Scrolled { by: -900.0 }))
+    let _ = serve(mut d)
+    begin(mut d, BEFORE, "Hello")
+    let top = feed(d).at
+    assert top is .Some((id, _)) && id > 0
+    group.flags = tl.d.Chat.DEACTIVATED
+    group.migrated_to = tl.Opt.of(tl.InputChannel.InputChannel(tl.d.InputChannel { channel_id: 61, access_hash: 1 }))
+    d.s.accounts[0].data.add_people([], [app.fake.group(61, "Group"), .Chat(move group)])
+    d.say(.Woke)
+    let _ = serve(mut d)
+    assert d.s.open.len() == 1 && d.s.open[0].s.peer == AFTER && begun(d, AFTER) == "Hello" && d.s.open[0].field.field.text.text == "Hello"
+    assert match top { .Some((id, _)) => match feed(d).at { .Some((now, _)) => now == data.OLD + id, .None => false }, .None => false }
+} }
+
+test "two groups in one room" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = joined_group()
+    defer d.close()
+    enter(mut d, AFTER)
+    let _ = serve(mut d)
+    enter(mut d, BEFORE, 118)
+    let _ = serve(mut d)
+    let _ = d.turn()
+    d.wait(3000)
+    assert ids(d).contains(data.OLD + 118) && ids(d).contains(2)
+    d.say(.Chat(at(), .Scrolled { by: 260.0 }))
+    d.wait(1500)
+    let _ = d.turn()
+    let s = feed(d)
+    let shown = [s.rows[i].id for i in s.first..s.end]
+    assert shown.contains(data.OLD + 119) && shown.contains(2) && s.parts().all({ x => x.id > 0 })
+    d.save(.Main, "old-group-dark")
+    d.light()
+    d.save(.Main, "old-group-light")
+} }

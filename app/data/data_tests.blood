@@ -1,0 +1,353 @@
+namespace data
+
+fn at() -> app.At { app.At {} }
+fn chat(d: app.Drive, i: u64) -> view Chat from { d } { d.s.accounts[0].data.chats.items[i] }
+
+test "the list comes in pages, first 20 and then 500, and the pinned chats stand on top" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.open()
+    assert d.answer { _q: tl.rpc.updates.GetState => app.fake.state() }
+    assert d.answer { q: tl.rpc.messages.GetDialogs =>
+        assert q.limit == 20 && q.offset_date == 0 && q.is_exclude_pinned()
+        app.fake.dialogs_slice(1, 20)
+    }
+    assert d.answer { q: tl.rpc.messages.GetDialogs =>
+        assert q.limit == 500 && q.offset_id == 981 && q.offset_date == 1_700_000_981
+        app.fake.dialogs_slice(21, 5)
+    }
+    assert d.answer { _q: tl.rpc.messages.GetDialogs => app.fake.dialogs(0) }
+    assert d.asked<tl.rpc.messages.GetDialogs>().is_none()
+    let s = d.s.accounts[0].data.order
+    assert s.len() == 25 && s[24].peer.raw == 1 && s[0].peer.raw == 25
+    let pins: Vec<tl.Dialog> = [app.fake.pinned(7), app.fake.pinned(3)]
+    assert d.answer { _q: tl.rpc.messages.GetPinnedDialogs => tl.messages.PeerDialogs { dialogs: pins.clone(), messages: [app.fake.message(7, 994, "x"), app.fake.message(3, 998, "y")], chats: [], users: [], state: app.fake.state() } }
+    let t = d.s.accounts[0].data.order
+    assert t.len() == 25 && t[24].peer.raw == 7 && t[23].peer.raw == 3 && t[22].peer.raw == 1
+} }
+
+test "a chat comes in pages of 50 before what is known, or 30 when nothing is, and begins where a page is empty" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    // The list knows 1000, and this one follows it.
+    d.take(.Updates { account: 0, updates: app.fake.update(1, 1001, 2, "new") })
+    let pages: [(i32, i32); 2] = [(50, 1000), (50, 950)]
+    for n in pages {
+        d.s.accounts[0].data.load_older(PeerId { raw: 1 }, mut d.s.out)
+        d.s.accounts[0].data.load_older(PeerId { raw: 1 }, mut d.s.out)
+        assert d.answer { q: tl.rpc.messages.GetHistory =>
+            assert q.limit == n.0 && q.offset_id == n.1
+            app.fake.page(q, 1, if q.offset_id == 950 { 0 } else { 1001 })
+        }
+    }
+    let c = chat(d, 0)
+    assert c.known.len() == 1 && c.known[0] == Range { from: 0, till: END } && c.messages.len() == 52
+    d.s.accounts[0].data.load_older(PeerId { raw: 1 }, mut d.s.out)
+    assert d.waits() == 0
+    d.s.accounts[0].data.load_older(PeerId { raw: 9 }, mut d.s.out)
+    let .Some((_, q)) = d.asked<tl.rpc.messages.GetHistory>() else { assert false }
+    assert q.limit == 30 && q.offset_id == 0
+} }
+
+test "what a person sees is read, and only that" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = app.Drive.with_chats(20)
+    defer d.close()
+    d.say(.Chatlist(at(), .Chosen(PeerId { raw: 4 })))
+    assert d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 4, 997) }
+    for _ in 0..3 { let _ = d.turn() }
+    assert d.answer { q: tl.rpc.messages.ReadHistory =>
+        assert q.max_id == 997
+        tl.messages.AffectedMessages { pts: 1, pts_count: 0 }
+    }
+    // Away from the end a new message stays unread, and so does one of another chat.
+    d.wheel(.Main, 500, 300, -400)
+    d.take(.Updates { account: 0, updates: app.fake.update(4, 1001, 2, "new") })
+    d.take(.Updates { account: 0, updates: app.fake.update(3, 1002, 3, "other") })
+    for _ in 0..3 { let _ = d.turn() }
+    assert d.asked<tl.rpc.messages.ReadHistory>().is_none()
+    assert chat(d, 3).unread == 1 && chat(d, 2).unread == 1
+    d.wheel(.Main, 500, 300, 4000)
+    for _ in 0..3 { let _ = d.turn() }
+    let .Some((_, second)) = d.asked<tl.rpc.messages.ReadHistory>() else { assert false }
+    assert second.max_id == 1001 && chat(d, 3).unread == 0
+} }
+
+test "while something is left unread the server hears of it after three seconds" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    // Only an open chat can count what is left.
+    d.s.accounts[0].data.load_older(PeerId { raw: 1 }, mut d.s.out)
+    assert d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 1, 1000) }
+    for i in 1..=3 { d.take(.Updates { account: 0, updates: app.fake.update(1, 1000 + i.to_i32(), 1 + i.to_i32(), "new") }) }
+    d.s.accounts[0].data.read(PeerId { raw: 1 }, 1001, mut d.s.out)
+    d.wait(1000)
+    d.s.accounts[0].data.read(PeerId { raw: 1 }, 1002, mut d.s.out)
+    d.wait(1900)
+    assert d.asked<tl.rpc.messages.ReadHistory>().is_none()
+    d.wait(200)
+    let .Some((_, q)) = d.asked<tl.rpc.messages.ReadHistory>() else { assert false }
+    assert q.max_id == 1002 && chat(d, 0).unread == 1
+} }
+
+test "an update deletes by id alone, outside of channels" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    let gone = tl.Update.UpdateDeleteMessages(tl.d.UpdateDeleteMessages { messages: [999], pts: 2, pts_count: 1 })
+    d.take(.Updates { account: 0, updates: .Updates(tl.d.Updates { updates: [gone], users: [], chats: [], date: 1_700_002_001, seq: 0 }) })
+    assert chat(d, 0).messages.len() == 1 && chat(d, 1).messages.is_empty() && chat(d, 2).messages.len() == 1
+} }
+
+/// Chat 5 as the server has it: read up to 910, and `top` is the newest message.
+fn entry(top: i32) -> tl.messages.PeerDialogs {
+    tl.messages.PeerDialogs { dialogs: [app.fake.dialog(5, top, top - 910)], messages: [app.fake.message(5, top, "x")], chats: [], users: [], state: app.fake.state() }
+}
+fn ask_entry(mut d: app.Drive, top: i32) needs { parts.text.Shaper } {
+    d.s.accounts[0].data.refresh(PeerId { raw: 5 })
+    d.s.accounts[0].data.flush(mut d.s.out)
+    assert d.answer { _q: tl.rpc.messages.GetPeerDialogs => entry(top) }
+}
+
+/// How many requests for an entry of the list wait.
+fn entries_waiting(d: app.Drive) -> u64 { d.calls().filter({ x => app.call_of<tl.rpc.messages.GetPeerDialogs>(x).is_some() }).len() }
+
+test "a chat that the list does not have is asked for once when it opens, and no other one is" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(2)
+    d.s.accounts[0].data.add_people([app.fake.user(5, "Stranger")], [])
+    let go = [(1i64, 0u64), (2, 0), (5, 1), (1, 1), (5, 1), (5, 1)]
+    for (id, n) in go {
+        d.say(.Chatlist(at(), .Chosen(PeerId.user(id))))
+        std.test.assert_eq("open $id", entries_waiting(d), n)
+    }
+    assert d.answer { q: tl.rpc.messages.GetPeerDialogs =>
+        assert q.peers.len() == 1 && q.peers[0] is .InputDialogPeer(x) && x.peer is .InputPeerUser(u) && u.user_id == 5
+        entry(1010)
+    }
+    assert d.s.accounts[0].data.order.any({ x => x.peer == PeerId.user(5) })
+    for id in [1i64, 5, 2, 5] { d.say(.Chatlist(at(), .Chosen(PeerId.user(id)))) }
+    assert entries_waiting(d) == 0
+} }
+
+test "a topic does not ask for the entry of its group, and the whole group does" { provide { parts.text.Shaper.Fixed } {
+    for (part, n) in [(RoomPart.Topic(100), 0u64), (.Whole, 1)] {
+        let d = forum()
+        let i = d.s.accounts[0].data.chats.find(TOWN) ?? 99
+        d.s.accounts[0].data.chats.items[i].place = .Unknown
+        let before = entries_waiting(d)
+        d.s.out.effects.push(.Show { at: at(), peer: TOWN, spot: app.Spot { part } })
+        d.say(.Woke)
+        std.test.assert_eq("$n", entries_waiting(d) - before, n)
+    }
+} }
+
+/// All was read here, and the server has not heard of it. So its number is not taken, but the message that came with it is new.
+test "a message that came with an old number is counted once" { provide { parts.text.Shaper.Fixed } { for is_loaded in [false, true] {
+    let (d, peer) = (app.Drive.with_chats(1), PeerId { raw: 5 })
+    ask_entry(mut d, 1010)
+    d.s.accounts[0].data.chats.items[1].read_till = 1010
+    d.s.accounts[0].data.chats.items[1].unread = 0
+    ask_entry(mut d, 1011)
+    assert chat(d, 1).unread == 0 && chat(d, 1).newest() == 1011
+    if is_loaded {
+        d.s.accounts[0].data.load_newer(peer, mut d.s.out)
+        assert d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 5, 1011) }
+    }
+    for (id, n) in [(1011i32, 1i32), (1011, 1), (1012, 2), (1012, 2), (1011, 2)] {
+        d.s.accounts[0].data.add_newest(app.fake.message(5, id, "x"), true)
+        std.test.assert_eq("$id, loaded $is_loaded", chat(d, 1).unread, n)
+    }
+} } }
+
+test "what is left unread is only counted when no message is missing" { provide { parts.text.Shaper.Fixed } {
+    let (d, peer) = (app.Drive.with_chats(1), PeerId { raw: 5 })
+    ask_entry(mut d, 1010)
+    d.s.accounts[0].data.load_older(peer, mut d.s.out)
+    assert d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 5, 1010) }
+    // All from 960 on are here.
+    d.s.accounts[0].data.read(peer, 1000, mut d.s.out)
+    assert chat(d, 1).unread == 10 && chat(d, 1).read_till == 1000
+    d.wait(3000)
+    assert d.answer { _q: tl.rpc.messages.ReadHistory => tl.messages.AffectedMessages { pts: 1, pts_count: 0 } }
+    // Now 1011 to 1099 are missing behind them, and somebody else has read nothing.
+    d.s.accounts[0].data.chats.items[1].read_till = 910
+    ask_entry(mut d, 1100)
+    assert chat(d, 1).unread == 190 && chat(d, 1).last() == .Some(Range { from: 960, till: 1010 })
+    d.s.accounts[0].data.read(peer, 1005, mut d.s.out)
+    assert chat(d, 1).unread == 190
+    assert d.answer { q: tl.rpc.messages.ReadHistory =>
+        assert q.max_id == 1005
+        tl.messages.AffectedMessages { pts: 1, pts_count: 0 }
+    }
+    assert d.asked<tl.rpc.messages.GetPeerDialogs>().is_some()
+} }
+
+test "after a gap the pages behind it come until the newest message is there" { provide { parts.text.Shaper.Fixed } {
+    let (d, peer) = (app.Drive.with_chats(1), PeerId { raw: 5 })
+    ask_entry(mut d, 1010)
+    d.s.accounts[0].data.load_newer(peer, mut d.s.out)
+    assert d.waits() == 0
+    ask_entry(mut d, 1070)
+    for from in [1011i32, 1061] {
+        d.s.accounts[0].data.load_newer(peer, mut d.s.out)
+        assert d.answer { q: tl.rpc.messages.GetHistory =>
+            assert q.offset_id == from && q.add_offset == -50 && q.limit == 50
+            let last = std.num.min(from + 49, 1070)
+            tl.messages.Messages.Messages(tl.d.messages.Messages { messages: [app.fake.message(5, last - i, "x") for i in 0..=last - from], topics: [], chats: [], users: [] })
+        }
+    }
+    assert chat(d, 1).last() == .Some(Range { from: 1010, till: END }) && chat(d, 1).messages.len() == 61
+    d.s.accounts[0].data.load_newer(peer, mut d.s.out)
+    assert d.waits() == 0
+} }
+
+test "a page waits while messages of its chat are being deleted" { provide { parts.text.Shaper.Fixed } {
+    let (d, peer) = (app.Drive.with_chats(1), PeerId { raw: 1 })
+    d.s.accounts[0].data.load_older(peer, mut d.s.out)
+    d.s.accounts[0].data.delete(peer, [1000], true, mut d.s.out)
+    assert d.asked<tl.rpc.messages.GetHistory>().is_none() && chat(d, 0).messages.is_empty()
+    assert d.answer { q: tl.rpc.messages.DeleteMessages =>
+        assert q.is_revoke() && q.id == [1000]
+        tl.messages.AffectedMessages { pts: 2, pts_count: 1 }
+    }
+    let .Some((_, q)) = d.asked<tl.rpc.messages.GetHistory>() else { assert false }
+    assert q.offset_id == 1000 && q.limit == 50
+} }
+
+test "a message that is old and read changes no count" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    d.take(.Updates { account: 0, updates: app.fake.update(1, 990, 2, "late") })
+    assert chat(d, 0).unread == 2 && chat(d, 0).read_till == 998
+} }
+
+test "after a minute without a word the server is asked if it is there" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    d.wait(59_000)
+    assert d.s.out.effects.find_index({ e => e is .Ping { .. } }).is_none()
+    d.wait(1_000)
+    assert d.s.out.effects.find_index({ e => e is .Ping { .. } }).is_some()
+} }
+
+test "after a sleep the server is asked at once, when a person comes back" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    d.take(.Updates { account: 0, updates: app.fake.update(1, 1001, 2, "new") })
+    let last = d.s.out.date
+    // A clock that was set back is no reason to ask, and must do no harm.
+    for (date, active, n) in [(last + 60, true, 0u64), (last - 5000, true, 0), (last + 61, false, 0), (last + 61, true, 1), (last + 100, true, 1)] {
+        d.s.out.date = date
+        d.take(.Seen { win: .Main, active, things: [] })
+        let pings: u64 = 0
+        for e in d.s.out.effects { if e is .Ping { .. } { pings += 1 } }
+        assert pings == n
+    }
+} }
+
+test "what was read in an unknown channel makes the difference come after a second" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    let u = tl.Update.UpdateChannelReadMessagesContents(tl.d.UpdateChannelReadMessagesContents { channel_id: 77, messages: [5] })
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: u, date: 1_700_002_001 }) })
+    d.wait(990)
+    assert d.asked<tl.rpc.updates.GetDifference>().is_none()
+    d.wait(10)
+    assert d.asked<tl.rpc.updates.GetDifference>().is_some()
+} }
+
+/// From the top.
+fn listed(d: app.Drive) -> Vec<PeerId> {
+    let xs = [r.peer for r in d.s.accounts[0].data.order]
+    xs.reverse()
+    xs
+}
+fn tell(mut d: app.Drive, updates: Vec<tl.Update>, chats: Vec<tl.Chat>) needs { parts.text.Shaper } {
+    d.take(.Updates { account: 0, updates: .Updates(tl.d.Updates { updates: updates.clone(), users: [], chats: chats.clone(), date: 1, seq: 0 }) })
+}
+fn written(peer: tl.Peer, id: i32) -> tl.messages.Messages {
+    .Messages(tl.d.messages.Messages { messages: [.Message(tl.d.Message { id, peer_id: peer, date: 1_700_002_000 + id, message: tl.Str.of("Hello") })], topics: [], chats: [], users: [] })
+}
+
+test "a channel is in the list while we are in it, or while it is pinned" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    let (peer, one) = (PeerId.channel(50), PeerId.user(1))
+    let left = app.fake.group(50, "News", tl.d.Channel.BROADCAST | tl.d.Channel.LEFT)
+    // Somebody looks into it.
+    tell(mut d, [], [left.clone()])
+    d.s.accounts[0].data.add_page(peer, written(.PeerChannel(tl.d.PeerChannel { channel_id: 50 }), 7), .Older(0), mut d.s.out)
+    assert listed(d) == [one] && d.s.accounts[0].data.chat(peer).is_some()
+    // Joined on another device: the server is asked for the rest.
+    tell(mut d, [.UpdateChannel(tl.d.UpdateChannel { channel_id: 50 })], [app.fake.group(50, "News", tl.d.Channel.BROADCAST)])
+    // It may be in the archive.
+    assert listed(d) == [one]
+    assert d.answer { _q: tl.rpc.messages.GetPeerDialogs =>
+        let row = match move app.fake.dialog(1, 7, 0) { .Dialog(g) => tl.Dialog.Dialog(tl.d.Dialog { peer: .PeerChannel(tl.d.PeerChannel { channel_id: 50 }), ..g }), x => x }
+        tl.messages.PeerDialogs { dialogs: [move row], messages: [], chats: [], users: [], state: app.fake.state() }
+    }
+    assert listed(d) == [peer, one]
+    tell(mut d, [], [left])
+    assert listed(d) == [one]
+    let i = d.s.accounts[0].data.ensure(peer)
+    d.s.accounts[0].data.chats.items[i].pin = 1
+    d.s.accounts[0].data.sort_chat(i)
+    assert listed(d) == [peer, one]
+} }
+
+test "a group that we left stays with its messages, and one that became another goes" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    let (old, new, one) = (PeerId.chat(60), PeerId.channel(61), PeerId.user(1))
+    let group = tl.d.Chat { flags: tl.d.Chat.LEFT, id: 60, title: tl.Str.of("Group"), photo: .ChatPhotoEmpty, participants_count: 2, date: 1, version: 1 }
+    tell(mut d, [], [.Chat(group.clone())])
+    d.s.accounts[0].data.add_page(old, written(.PeerChat(tl.d.PeerChat { chat_id: 60 }), 7), .Older(0), mut d.s.out)
+    let i = d.s.accounts[0].data.ensure(old)
+    d.s.accounts[0].data.set_place(i, .List)
+    assert listed(d) == [old, one]
+    group.migrated_to = tl.Opt.of(tl.InputChannel.InputChannel(tl.d.InputChannel { channel_id: 61, access_hash: 1 }))
+    tell(mut d, [], [app.fake.group(61, "Group"), .Chat(group.clone())])
+    assert listed(d) == [one]
+    // `migrateTo`: only while we are in the new one.
+    tell(mut d, [], [app.fake.group(61, "Group", tl.d.Channel.MEGAGROUP | tl.d.Channel.LEFT)])
+    assert listed(d) == [old, one] && !d.s.accounts[0].data.is_in(new)
+} }
+
+/// Pages, single messages and messages of a list in any order: sorted, no id twice, and nothing called known that is not there.
+test "ranges stay true" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let (c, server) = (Chat { id: PeerId { raw: 1 } }, 200i64)
+    for _ in 0..60 {
+        let till = r.below(server.to_u64()).to_i64() + 1
+        let from = std.num.max(till - r.below(20).to_i64(), 1)
+        c.add(Range { from, till }, [Message { id: i, date: 0, from: c.id, flags: 0, text: parts.text.plain("") } for i in from..=till])
+        for i in 1..c.messages.len() { assert c.messages[i - 1].id < c.messages[i].id }
+        for i in 1..c.known.len() { assert c.known[i - 1].till + 1 < c.known[i].from }
+        let n: i64 = 0
+        for k in c.known {
+            n += k.till - k.from + 1
+            for id in k.from..=k.till { assert c.find(id).is_some() }
+        }
+        assert n == c.messages.len().to_i64()
+    }
+}
+
+/// `from_id` is there. What comes from the server has this set.
+const AUTHOR: u64 = 256
+/// What a page tells of the newest message of the first chat: the ids that others have to look at again.
+fn page_says(mut d: app.Drive, text: str, edited: i32) -> Vec<i64> {
+    let _ = d.s.accounts[0].data.take_news()
+    let m = match app.fake.message(1, 1000, text) { .Message(x) => tl.Message.Message(tl.d.Message { flags: AUTHOR, edit_date: if edited == 0 { .None } else { .Some(edited) }, ..x }), x => x }
+    d.s.accounts[0].data.add_messages(PeerId { raw: 1 }, [m], [], [], .Older(0))
+    let ids: Vec<i64> = []
+    for n in d.s.accounts[0].data.take_news() { if n is .Changed { id, .. } { ids.push(id) } }
+    ids
+}
+
+test "a page that knows better replaces a message, and says so" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    let old = chat(d, 0).messages[0].text.text.clone()
+    assert page_says(mut d, old, 0).is_empty()
+    assert page_says(mut d, "Other words", 1_700_002_000) == [1000] && chat(d, 0).messages[0].text.text == "Other words"
+    // This page left the server before the edit.
+    let _ = page_says(mut d, old, 1_700_001_000)
+    assert chat(d, 0).messages.len() == 1 && chat(d, 0).messages[0].text.text == "Other words"
+} }
+
+test "a page leaves a reaction alone that the server has still to hear of" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    d.s.out.at = at()
+    d.s.accounts[0].data.react(PeerId { raw: 1 }, 1000, .ReactionEmoji(tl.d.ReactionEmoji { emoticon: tl.Str.of("❤") }), false, mut d.s.out)
+    let _ = page_says(mut d, "Other words", 0)
+    assert chat(d, 0).messages[0].text.text == "Other words" && chat(d, 0).messages[0].reactions() is .Some(r) && r.results.len() == 1
+    assert d.refuse<tl.rpc.messages.SendReaction>(400, "REACTION_INVALID")
+    let _ = page_says(mut d, "Other words", 0)
+    assert chat(d, 0).messages[0].reactions() is .None
+} }

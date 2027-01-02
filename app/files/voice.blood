@@ -1,0 +1,116 @@
+/// A sound file that goes as a voice message: it has to be Opus in Ogg, as the program records them itself.
+namespace files
+
+/// How long it is, and the 100 values of its bars, packed.
+pub struct Voice { ms: i64, wave: Vec<u8> }
+
+/// `kWaveformSamplesCount`
+const BARS: u64 = 100
+/// `kDefaultFrequency`
+const RATE: i32 = 48000
+
+/// `FFMpegAttributesReader::isOggOpus`
+fn is_ogg_opus(input: native.media.Input, info: native.media.StreamInfo) -> bool needs { native.media.Sys } {
+    input.streams == 1 && info.codec == native.media.OPUS && info.channels >= 1 && info.channels <= 2 && input.name() == std.bytes.of_str("ogg")
+}
+
+fn voice_file(path: str) -> Inside needs { native.media.Sys } {
+    let .Ok(source) = try native.media.Source.file(path) else { return .Nothing }
+    voice(source)
+}
+/// Frees `source`.
+fn voice(source: native.media.Source) -> Inside needs { native.media.Sys } {
+    defer source.free()
+    let .Ok(input) = try native.media.Input.open(source, native.media.OpenOptions { plain: true, ignore_edit_list: false, seekable: true }) else { return .Nothing }
+    defer input.free()
+    if (try input.find_info()).is_err() { return .Nothing }
+    let .Some(track) = input.best(native.media.AUDIO) else { return .Nothing }
+    let .Some(info) = input.stream(track) else { return .Nothing }
+    let ms = length(input, info)
+    if ms <= 0 || !is_ogg_opus(input, info) { return .Nothing }
+    let fine = peaks(input, track, ms)
+    .Voice(Voice { ms, wave: if fine.is_empty() { [] } else { packed(reduced(fine)) } })
+}
+
+/// `FFMpegWaveformCounter`: the loudest value of each thousandth of the sound.
+fn peaks(input: native.media.Input, track: i32, ms: i64) -> Vec<u32> needs { native.media.Sys } {
+    let out = Vec.new<u32>()
+    let samples = RATE.to_i64() * ms / 1000
+    if samples < BARS.to_i64() { return out }
+    let .Ok(decoder) = try native.media.Decoder.new(input, track, native.media.DecoderOptions { hw: false, threads: .None, max_area: 0 }) else { return out }
+    defer decoder.free()
+    let both = native.media.Resampler.new(native.media.S16, RATE, 2)
+    defer both.free()
+    // Two channels of two bytes. The last piece can be shorter than the others.
+    let whole = samples.to_u64() * 4
+    let (sum, top, done) = (0u64, 0u32, 0u64)
+    loop {
+        if done >= whole { break }
+        let frame = match try decoder.receive() {
+            .Ok(x) => x,
+            .Err(e) => {
+                if e.code != native.media.AGAIN { break }
+                match try input.read() {
+                    .Ok(p) => {
+                        let is_bad = p.info.stream == track && (try decoder.send(p)).is_err()
+                        p.free()
+                        if is_bad { break }
+                    },
+                    .Err(e) => if e.code != native.media.END || (try decoder.finish()).is_err() { break },
+                }
+                continue
+            },
+        }
+        defer frame.free()
+        let .Ok(ready) = try both.run(frame) else { break }
+        let .Some(sound) = ready else { continue }
+        defer sound.free()
+        let .Some(plane) = sound.plane(0) else { break }
+        let bytes = Vec.filled(plane.row_bytes, 0u8)
+        if !sound.copy_plane(0, plane.row_bytes, mut bytes) { break }
+        let end = std.num.min(std.num.min(sound.info.samples.to_u64() * 4, bytes.len()), whole - done)
+        for i in 0..end / 2 {
+            let x = bytes[i * 2].to_u32() | bytes[i * 2 + 1].to_u32() << 8
+            top = std.num.max(top, if x >= 0x8000 { 0x10000 - x } else { x })
+            sum += 2 * 10 * BARS
+            if sum >= whole {
+                sum -= whole
+                out.push(top)
+                top = 0
+            }
+        }
+        done += end
+    }
+    if sum > 0 && out.len() < 10 * BARS { out.push(top) }
+    out
+}
+
+/// `kMinimalPeak`, `kMaxPeak`
+const QUIET: i64 = 2500
+const LOUD: i64 = 65535
+/// `ReduceWaveform`: 0 to 31 for each bar. What is far louder than the rest does not make the rest small.
+fn reduced(peaks: Vec<u32>) -> Vec<u8> {
+    let bars = Vec.with_capacity<i64>(BARS)
+    let sum: i64 = 0
+    for i in 0..BARS {
+        let from = i * peaks.len() / BARS
+        let till = std.num.max((i + 1) * peaks.len() / BARS, from + 1)
+        let top: u32 = 0
+        for k in from..std.num.min(till, peaks.len()) { top = std.num.max(top, peaks[k]) }
+        bars.push(top.to_i64())
+        sum += top.to_i64()
+    }
+    let most = std.num.clamp((sum.to_f64() * 1.8 / BARS.to_f64()).to_i64(), QUIET, LOUD)
+    [(std.num.min(x, most) * 31 / most).to_u8() for x in bars]
+}
+/// `documentWaveformEncode5bit`: `parts.pictures.waveform_values` reads it.
+fn packed(values: Vec<u8>) -> Vec<u8> {
+    let out = Vec.filled((values.len() * 5 + 7) / 8, 0u8)
+    for i in 0..values.len() {
+        let (at, by) = (i * 5 / 8, (i * 5 % 8).to_u32())
+        let word = (values[i] & 31).to_u32() << by
+        out[at] = out[at] | (word & 0xff).to_u8()
+        if at + 1 < out.len() { out[at + 1] = out[at + 1] | (word >> 8).to_u8() }
+    }
+    out
+}

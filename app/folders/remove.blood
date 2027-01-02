@@ -1,0 +1,101 @@
+/// Removing a folder: `RemoveComplexChatFilter`. A shared one asks which of its chats we leave.
+namespace folders
+
+struct Removal {
+    at: app.At
+    folder: i32
+    /// From the page of the folders.
+    is_page: bool
+    /// Until the server has said which chats to leave.
+    ticket: u64 = 0
+    /// Chats that may go with it, those that the server would leave first.
+    offers: Vec<data.PeerId> = []
+    advised: Vec<data.PeerId> = []
+}
+pub enum Then {
+    Advised(net.For<Vec<tl.Peer>>)
+    Offered(net.For<tl.chatlists.ChatlistInvite>)
+    Listed(net.For<tl.messages.DialogFilters>)
+    /// `count`: so many chats we wanted to join. `news`: the folder whose bar has offered them, or 0.
+    Joined { f: net.For<tl.Updates>, count: u64, news: i32 }
+    /// Of the folder with this number: a new link, and one with other chats.
+    Exported(net.For<tl.chatlists.ExportedChatlistInvite>, i32)
+    Saved(net.For<tl.ExportedChatlistInvite>, i32)
+}
+
+fn State.remove(mut s: State, mut d: data.Store, id: i32, mut out: app.Out) {
+    let .Some(f) = d.planned_folder(id) else { return }
+    if s.removal is .Some(old) {
+        if old.folder == id && old.at == out.at { return }
+        out.cancel(old.ticket)
+    }
+    // `ExtractSuggestRemoving`
+    let offers = [q for q in f.always if f.is_shared && q.is_channel() && d.about(q).is_in()]
+    // There it can come back, so nobody has to ask.
+    if d.has_folder_plan() && offers.is_empty() && !f.has_links {
+        d.drop_folder_plan(id, [])
+        return out.focus(.Main, row_id(id))
+    }
+    let ticket = if offers.is_empty() { 0 } else { out.ask(tl.rpc.chatlists.GetLeaveChatlistSuggestions { chatlist: tl.InputChatlist { filter_id: id } }) { f => .Folders(.Advised(f)) } }
+    s.removal = .Some(Removal { at: out.at, folder: id, is_page: d.has_folder_plan(), ticket, offers: move offers })
+}
+pub fn got(mut s: State, mut d: data.Store, p: lng.Pack, t: Then, a: net.Answer, mut out: app.Out) {
+    match t {
+        .Advised(f) => s.advised(d, p, f.id, try a.read(f), mut out),
+        .Offered(f) => s.offered(mut d, p, f.id, try a.read(f), mut out),
+        .Listed(f) => s.listed(mut d, p, f.id, try a.read(f), mut out),
+        .Joined { f, count, news } => s.joined(mut d, p, f.id, count, news, try a.read(f), mut out),
+        .Exported(f, id) => s.exported(mut d, p, id, try a.read(f), mut out),
+        .Saved(f, id) => s.link_saved(mut d, p, f.id, id, try a.read(f), mut out),
+    }
+}
+fn State.advised(mut s: State, d: data.Store, p: lng.Pack, ticket: u64, move x: Result<Vec<tl.Peer>, net.Error>, mut out: app.Out) {
+    if !(s.removal is .Some(r) && r.ticket == ticket) { return }
+    let .Some(was) = move std.mem.replace(mut s.removal, .None) else { return }
+    let r = move was
+    r.ticket = 0
+    let (has_links, title) = match d.folder(r.folder) { .Some(f) => (f.has_links, f.title.text.clone()), .None => return }
+    match move x {
+        .Ok(peers) => {
+            for q in peers {
+                let peer = data.PeerId.of(q)
+                if r.offers.contains(peer) && !r.advised.contains(peer) { r.advised.push(peer) }
+            }
+            // `onlyWhenHas`: the links go, too, and that is asked first.
+            if !has_links { return r.choose(title, p, mut out) }
+        },
+        // Then it is a question like for any other folder.
+        .Err(_) => r.offers = [],
+    }
+    s.removal = .Some(move r)
+}
+fn State.sure(mut s: State, mut d: data.Store, p: lng.Pack, mut out: app.Out) {
+    if !(s.removal is .Some(r) && r.ticket == 0) { return }
+    let .Some(r) = move std.mem.replace(mut s.removal, .None) else { return }
+    let title = match d.folder(r.folder) { .Some(f) => f.title.text.clone(), .None => return give_keys_back(d, 0, mut out) }
+    if !r.offers.is_empty() { return r.choose(title, p, mut out) }
+    if d.has_folder_plan() { d.drop_folder_plan(r.folder, []) } else { d.remove_folder(r.folder, [], p, mut out) }
+    give_keys_back(d, r.folder, mut out)
+}
+/// `ProcessFilterRemove`
+fn Removal.choose(r: Removal, title: str, p: lng.Pack, mut out: app.Out) {
+    let all = r.advised.clone()
+    for q in r.offers { if !all.contains(q) { all.push(q) } }
+    out.choose(choose.Ask { title: lng.FiltersByLinkRemoveSure { folder: title.clone() }.now(p).replace("**", ""), goal: .Leave { folder: r.folder }, many: true, only: .Some(move all), chosen: [.Chat(q) for q in r.advised] })
+}
+
+fn draw_removal(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let .Some(r) = s.removal else { return }
+    if r.at != at || r.ticket != 0 { return }
+    let .Some(f) = a.data(at).folder(r.folder) else { return }
+    let p = a.pack
+    let kit = a.look.kit()
+    ui.kit.dialog(mut v, "remove", true, f.title.text, kit, .Folders(at, .Kept)) { mut v =>
+        v.text("text", (if f.has_links { lng.filters_delete_sure } else { lng.filters_remove_sure }).now(p), v.style(ui.Style { color: .Some(a.look.colors().text) }))
+        v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "cancel", lng.cancel.now(p), ui.kit.ButtonStyle {}, kit, .Folders(at, .Kept))
+            ui.kit.button(mut v, "ok", (if f.has_links { lng.box_delete } else { lng.filters_remove_yes }).now(p), ui.kit.ButtonStyle { kind: .Danger }, kit, .Folders(at, .Sure))
+        }
+        v.key(.Enter, ui.Mods {}, .Folders(at, .Sure))
+    }
+}

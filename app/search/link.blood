@@ -1,0 +1,125 @@
+/// The link of a post in the field finds that post: `Api::SingleMessageSearch`. It stands above the messages with these words.
+namespace search
+
+@derive(Eq) struct Post { who: parse.Who, id: i32 }
+struct Link {
+    /// `_requestKey`: the last one that was looked for.
+    post: Option<Post> = .None
+    ticket: u64 = 0
+    /// Whoever waits for it does not wait for the timer after it.
+    is_now: bool = false
+    /// `_cache`
+    seen: Vec<(Post, Option<(data.PeerId, i64)>)> = []
+}
+
+fn chat_of(q: str) -> Option<parse.Chat> {
+    // Most queries are no links.
+    if !q.contains("/") { return .None }
+    if parse.address(q) is .Chat(c) { .Some(c) } else { .None }
+}
+/// `ExtractKey`
+fn post_of(q: str) -> Option<Post> {
+    let .Some(c) = chat_of(q) else { return .None }
+    if c.message == 0 || c.who is .Phone(_) { .None } else { .Some(Post { who: c.who.clone(), id: c.message }) }
+}
+/// `ConvertPeerSearchQuery`: the link of a chat stands for its name.
+fn people_of(q: str) -> str { if chat_of(q) is .Some(c) { if c.who is .Name(name) { return name.clone() } }
+    q.clone() }
+
+/// The post of the link in the field, once it is here.
+fn State.linked(s: State, d: data.Store) -> Option<(data.PeerId, i64)> {
+    if s.link.seen.is_empty() { return .None }
+    let .Some(p) = post_of(s.query.trim()) else { return .None }
+    let .Some(i) = s.link.seen.find_index({ x => x.0 == p }) else { return .None }
+    let .Some((peer, id)) = s.link.seen[i].1 else { return .None }
+    if d.shows(peer, id) { .Some((peer, id)) } else { .None }
+}
+
+/// `SingleMessageSearch::lookup`. True when there is nothing to wait for.
+fn State.is_post_known(mut s: State, d: data.Store, is_now: bool, mut out: app.Out) -> bool {
+    let .Some(p) = post_of(s.query.trim()) else { return true }
+    if s.link.seen.any({ x => x.0 == p }) { return true }
+    let is_same = match s.link.post { .Some(was) => was == p, .None => false }
+    s.link.is_now = is_now
+    // The original asks once more for the same.
+    if is_same && s.link.ticket != 0 { return false }
+    s.drop_link(mut out)
+    s.link.post = .Some(p.clone())
+    match p.who {
+        .Name(name) => {
+            if d.by_username(name) is .Some(peer) { return s.ask_post(d, peer, mut out) }
+            s.link.ticket = out.ask(tl.rpc.contacts.ResolveUsername { username: tl.Str.of(name) }) { f => .Search(.Named(f)) }
+        },
+        .Channel(id) => {
+            // `PeerId` has 48 bits for it.
+            if id >> 48 != 0 { return s.saw(.None) }
+            let peer = data.PeerId.channel(id.to_i64())
+            if d.is_open(peer) { return s.ask_post(d, peer, mut out) }
+            let who = tl.InputChannel.InputChannel(tl.d.InputChannel { channel_id: peer.bare(), access_hash: 0 })
+            s.link.ticket = out.ask(tl.rpc.channels.GetChannels { id: [who] }) { f => .Search(.Channel(f, peer)) }
+        },
+        .Phone(_) => return true,
+    }
+    false
+}
+fn State.drop_link(mut s: State, mut out: app.Out) {
+    if s.link.ticket != 0 { out.cancel(s.link.ticket) }
+    s.link.ticket = 0
+}
+/// `SingleMessageSearch::clear`
+fn State.forget_link(mut s: State, mut out: app.Out) {
+    s.drop_link(mut out)
+    s.link = Link {}
+}
+fn State.saw(mut s: State, x: Option<(data.PeerId, i64)>) -> bool {
+    if s.link.post is .Some(p) { s.link.seen.push((p.clone(), x)) }
+    true
+}
+/// `performLookupByChannel`. Only channels and their groups have posts that others can name.
+fn State.ask_post(mut s: State, d: data.Store, peer: data.PeerId, mut out: app.Out) -> bool {
+    let .Some(p) = s.link.post else { return true }
+    if !peer.is_channel() { return s.saw(.None) }
+    let id = p.id
+    if d.message(peer, id.to_i64()).is_some() { return s.saw(.Some((peer, id.to_i64()))) }
+    let which = tl.InputMessage.InputMessageID(tl.d.InputMessageID { id })
+    s.link.ticket = out.ask(tl.rpc.channels.GetMessages { channel: d.input_channel(peer), id: [which] }) { f => .Search(.Post(f, peer, id)) }
+    false
+}
+
+fn State.got_link(mut s: State, mut d: data.Store, then: Then, a: net.Answer, mut out: app.Out) {
+    s.link.ticket = 0
+    let is_done = match then {
+        .Named(f) => match move try a.read(f) {
+            .Ok(x) => {
+                d.add_people(x.users, x.chats)
+                s.ask_post(d, data.PeerId.of(x.peer), mut out)
+            },
+            .Err(_) => s.saw(.None),
+        },
+        .Channel(f, peer) => {
+            if move (try a.read(f)).ok() is .Some(x) { d.add_people([], match x { .Chats(x) => x.chats.clone(), .ChatsSlice(x) => x.chats.clone() }) }
+            if d.is_open(peer) { s.ask_post(d, peer, mut out) } else { s.saw(.None) }
+        },
+        .Post(f, peer, id) => {
+            let got = match move (try a.read(f)).ok() {
+                .Some(.Messages(x)) => d.keep_single(x.messages, x.users, x.chats),
+                .Some(.MessagesSlice(x)) => d.keep_single(x.messages, x.users, x.chats),
+                .Some(.ChannelMessages(x)) => {
+                    d.arrived(peer, x.pts, 0, .Count, mut out)
+                    d.keep_single(x.messages, x.users, x.chats)
+                },
+                _ => [],
+            }
+            want_topic(mut d, peer, id.to_i64())
+            s.saw(if got.any({ x => x.0 == peer && x.1 == id.to_i64() }) { .Some((peer, id.to_i64())) } else { .None })
+        },
+        _ => false,
+    }
+    if !is_done { return }
+    // `Widget::searchRequested`
+    if s.is_known(d, s.link.is_now, mut out) { return }
+    if s.link.is_now { s.again(d, mut out) } else {
+        s.is_typing = true
+        out.later("search", DELAY, .Search(out.at, .Stopped))
+    }
+}

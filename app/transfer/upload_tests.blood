@@ -1,0 +1,325 @@
+namespace transfer
+
+/// Plays the server and the person of `fixtures/uploads.cpp`.
+struct Sender { s: State = State {}, out: app.Out = app.Out {}, asked: Vec<u64> = [], files: Vec<(u64, u64)> = [] }
+
+fn Sender.number(x: Sender, ticket: u64) -> u64 { (x.asked.find_index({ a => a == ticket }) ?? 9999) + 1 }
+/// The ticket of a file.
+fn Sender.file(x: Sender, id: u64) -> u64 { x.files[x.files.find_index({ f => f.0 == id }) ?? 0].1 }
+
+/// What happened since the last call, in its order: the requests, and then the files that are done.
+fn Sender.told(mut x: Sender) -> (str, str) {
+    let (asked, heard) = ("", "")
+    for e in move std.mem.take(mut x.out.effects) { match e {
+        .Ask(a) => {
+            x.asked.push(a.ticket)
+            asked.push(" q${x.asked.len()},${a.dc},${std.hash.crc32(a.call)}")
+        },
+        .Cancel { ticket, .. } => asked.push(" c${x.number(ticket)}"),
+        .Idle { dc, .. } => asked.push(" k${mtp.dc_id_shift(dc)}"),
+        _ => {},
+    } }
+    for (ticket, a) in move std.mem.take(mut x.out.replies) {
+        let id = x.files[x.files.find_index({ f => f.1 == ticket }) ?? 0].0
+        if move (try a.read(net.For<Vec<tl.InputFile>> { id: ticket })).ok() is .Some(files) {
+            heard.push(" =$id,${std.hash.crc32(call(files[0]))},${if files.len() > 1 { std.hash.crc32(call(files[1])) } else { 0 }}")
+        } else { heard.push(" x$id") }
+    }
+    (asked, heard)
+}
+
+fn Sender.answer(mut x: Sender, number: u64, a: net.Answer) {
+    if move x.out.waiting.remove(x.asked[number - 1]) is .Some(w) { if w.then is .Transfer(t) { got(mut x.s, t, a, mut x.out) } }
+}
+
+fn Sender.wait(mut x: Sender, ms: u64) {
+    let end = x.out.now + ms * 1_000_000
+    loop {
+        let next: Option<(u64, u64)> = .None
+        for t in x.out.timers { if t.due <= end { if match next { .Some(n) => (t.due, t.id) < n, .None => true } { next = .Some((t.due, t.id)) } } }
+        let .Some((due, id)) = next else { break }
+        x.out.now = due
+        let i = x.out.timers.find_index({ t => t.id == id }) ?? 0
+        if move x.out.timers.try_remove(i) is .Some(t) { if t.msg is .Transfer(_, m) { on(mut x.s, m, mut x.out) } }
+    }
+    x.out.now = end
+}
+
+/// `fixtures/uploads.cpp` with the original's own `Uploader`: the same parts go to the same connections at the same time.
+test "uploads as the original" {
+    provide { std.sys.Host } {
+        let x = Sender {}
+        let line_of: u64 = 0
+        for line in std.sys.Fs.read_text(std.sys.Env.var("UPLOADS") ?? "app/transfer/fixtures/uploads.txt")?.lines() {
+            line_of += 1
+            let w = line.split(" ")
+            let n = Vec.new<u64>()
+            for t in w[1..] {
+                if !std.text.is_ascii_digit(t.byte(0)) { break }
+                n.push(std.num.parse_u64(t)?)
+            }
+            match w[0] {
+                "N" => {
+                    x = Sender {}
+                    x.out.now = 1_000_000_000_000
+                },
+                "U" => {
+                    let (id, size) = (n[0], n[2])
+                    let thumb: Option<Thumb> = if n[3] == 0 { .None } else { .Some(Thumb { name: "thumb.jpg", bytes: content(id + 500, 0, n[3]) }) }
+                    let file = if n[1] == 1 { Parcel.Photo { name: "photo$id", bytes: content(id, 0, size) } } else { Parcel.File { name: "file$id.bin", bytes: content(id, 0, size), thumb: move thumb } }
+                    x.send(id, move file)
+                },
+                "A" => x.answer(n[0], net.Answer.of(n[1] == 1)),
+                "E" => x.answer(n[0], net.Answer.failed(400, "FILE_PART_INVALID")),
+                "D" => x.s.delayed(x.asked[n[0] - 1]),
+                "T" => x.wait(n[0]),
+                "X" => x.s.give_up(x.file(n[0]), mut x.out),
+                "P" => pause(mut x.s),
+                "R" => resume(mut x.s, mut x.out),
+                _ => x.s.give_up_all(mut x.out),
+            }
+            x.s.settle(mut x.out)
+            let (asked, heard) = x.told()
+            assert "$line_of: ${w[0]}$asked" == "$line_of: ${w[0]}${only(w[1..].to_vec(), "qck")}"
+            assert "$line_of: ${w[0]}$heard" == "$line_of: ${w[0]}${only(w[1..].to_vec(), "=x")}"
+        }
+        assert line_of > 0
+    }
+}
+
+/// Reads what is wanted from the disk, in the place of the thread.
+fn Sender.read(mut x: Sender, mut files: Files) needs { std.sys.Fs } {
+    for e in move std.mem.take(mut x.out.effects) { match move e {
+        .Fetch { account, order } => if move files.run(account, order) is .Some(r) { x.s.fetched(data.Store {}, move r.what, mut x.out) },
+        e => x.out.effects.push(move e),
+    } }
+}
+
+/// Everything that the server gets, and the answer at the end.
+fn Sender.all(mut x: Sender, mut files: Files) -> (str, str) needs { std.sys.Fs } { x.all_from(0, mut files) }
+fn Sender.all_from(mut x: Sender, answered: u64, mut files: Files) -> (str, str) needs { std.sys.Fs } {
+    let (all, end) = ("", "")
+    let next = answered
+    loop {
+        x.read(mut files)
+        let (asked, heard) = x.told()
+        all.push(asked)
+        end.push(heard)
+        if next == x.asked.len() { return (all, end) }
+        next += 1
+        x.answer(next, net.Answer.of(true))
+        x.s.settle(mut x.out)
+    }
+}
+
+fn Sender.send(mut x: Sender, id: u64, move file: Parcel) {
+    let ticket = x.out.expect(.Transfer(.Part(net.For { id: 0 })))
+    x.files.push((id, ticket))
+    x.s.begin(ticket, move file, (1000 + id).to_i64(), (5000 + id).to_i64(), mut x.out)
+}
+
+test "a file from the disk goes like one from memory" { provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("redgram-upload-")?
+    defer dir.close_quiet()
+    let path = dir.join("a file") ?? ""
+    for size in [1u64, SMALL_PART, 3_000_001, BIG_FILE, BIG_FILE + 1] {
+        let bytes = content(7, 0, size)
+        std.sys.Fs.write(path, bytes)?
+        let files = Files.new()
+        defer files.release()
+        let (a, b) = (Sender {}, Sender {})
+        a.send(1, .File { name: "a.bin", bytes: move bytes, thumb: .Some(Thumb { name: "thumb.jpg", bytes: content(8, 0, 40_000) }) })
+        b.send(1, .Disk { name: "a.bin", path: path.clone(), size, thumb: .Some(Thumb { name: "thumb.jpg", bytes: content(8, 0, 40_000) }) })
+        let (from_memory, from_disk) = (a.all(mut files), b.all(mut files))
+        assert from_memory == from_disk
+        assert from_disk.1.starts_with(" =1,")
+        assert files.small.is_empty() && files.big.is_empty_linear()
+    }
+} }
+
+test "a file that changes while it is sent" { provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("redgram-upload-")?
+    defer dir.close_quiet()
+    let (path, other) = (dir.join("a") ?? "", dir.join("b") ?? "")
+    for size in [2_000_000u64, BIG_FILE + 9_000_000] {
+        let files = Files.new()
+        defer files.release()
+        let bytes = content(7, 0, size)
+        let good = Sender {}
+        good.send(1, .File { name: "a", bytes: bytes.clone(), thumb: .None })
+        let good = good.all(mut files)
+        // Renamed, with another one in its place.
+        std.sys.Fs.write(path, bytes)?
+        let x = Sender {}
+        x.send(1, .Disk { name: "a", path: path.clone(), size, thumb: .None })
+        x.read(mut files)
+        let (first, _) = x.told()
+        std.sys.Fs.rename(path, other)?
+        std.sys.Fs.write(path, [1u8, 2, 3])?
+        for k in 0..x.asked.len() { x.answer(k + 1, net.Answer.of(true)) }
+        x.s.settle(mut x.out)
+        let next = x.asked.len()
+        let (more, end) = x.all_from(next, mut files)
+        assert "$first$more" == good.0 && end == good.1
+        // Shorter than it was, or gone.
+        for is_there in [true, false] {
+            if !is_there { std.sys.Fs.remove(path)? }
+            let x = Sender {}
+            x.send(1, .Disk { name: "a", path: path.clone(), size, thumb: .None })
+            x.send(2, .File { name: "b", bytes: [5u8], thumb: .None })
+            let (_, end) = x.all(mut files)
+            assert end.starts_with(" x1 =2,")
+            assert x.out.waiting.len() == 2 && x.s.up.amounts.find_index({ a => a != 0 }).is_none()
+        }
+        assert files.small.is_empty() && files.big.is_empty_linear()
+    }
+} }
+
+test "a cancelled file is not read any more" { provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("redgram-upload-")?
+    defer dir.close_quiet()
+    let path = dir.join("a") ?? ""
+    std.sys.Fs.write(path, content(7, 0, 5_000_000))?
+    let files = Files.new()
+    defer files.release()
+    let x = Sender {}
+    x.send(1, .Disk { name: "a", path: path.clone(), size: 5_000_000, thumb: .None })
+    x.read(mut files)
+    assert files.small.len() == 1
+    let _ = x.told()
+    x.answer(1, net.Answer.of(true))
+    x.s.settle(mut x.out)
+    // The thread has read a part when the person cancels.
+    let late = Vec.new<Fetched>()
+    for e in move std.mem.take(mut x.out.effects) { if move e is .Fetch { account, order } { if move files.run(account, order) is .Some(r) { late.push(move r) } } }
+    assert late.len() > 0
+    x.out.cancel(x.file(1))
+    x.s.follow_uploads(mut x.out)
+    for r in move late { if move r.what is .Read { ticket, call, md5 } { x.s.was_read(ticket, move call, md5, mut x.out) } }
+    x.read(mut files)
+    let (asked, _) = x.told()
+    assert !asked.contains(" q") && asked.contains(" c2")
+    assert files.small.is_empty() && x.out.waiting.is_empty() && x.s.up.queue.is_empty() && x.s.up.parts.is_empty()
+} }
+
+test "an empty file is refused" {
+    let x = Sender {}
+    x.send(1, .Photo { name: "", bytes: [] })
+    x.send(2, .File { name: "a", bytes: [], thumb: .None })
+    x.send(3, .Disk { name: "a", path: "/a", size: 0, thumb: .None })
+    assert x.told() == ("", " x1 x2 x3")
+}
+
+/// `maybeSend` when there is nothing left
+test "connections stay for a while, and a pause ends with its file" {
+    let x = Sender {}
+    for n in 1..3 {
+        x.send(n, .Photo { name: "a", bytes: [1u8] })
+        let _ = x.told()
+        x.answer(n, net.Answer.of(true))
+        x.wait(14_000)
+        assert !x.told().0.contains(" k")
+    }
+    x.wait(1000)
+    assert x.told().0 == " k32"
+    x.send(3, .Photo { name: "a", bytes: [1u8] })
+    pause(mut x.s)
+    x.out.cancel(x.file(3))
+    x.s.follow_uploads(mut x.out)
+    x.send(4, .Photo { name: "a", bytes: [1u8] })
+    assert x.told().0.contains(" q4,")
+}
+
+test "how much of a file is sent" {
+    let x = Sender {}
+    x.send(1, .File { name: "a", bytes: content(1, 0, 4 * SMALL_PART), thumb: .Some(Thumb { name: "t", bytes: [1u8] }) })
+    let _ = x.told()
+    for (n, want) in [(1u64, 0.0f32), (2, 0.25), (3, 0.5)] {
+        x.answer(n, net.Answer.of(true))
+        assert sent(x.s, x.file(1)) == want
+    }
+}
+
+test "a thread reads the parts" { provide { std.sys.Host, std.sys.Threads.Live, net.Pipes, net.Bell } {
+    let ends: [i32; 2] = [0, 0]
+    assert net.Pipes.pipe(mut ends) == 0
+    let dir = std.r#test.TempDir.with_prefix("redgram-upload-")?
+    defer dir.close_quiet()
+    let path = dir.join("a") ?? ""
+    let bytes = content(7, 0, 5 * SMALL_PART)
+    std.sys.Fs.write(path, bytes)?
+    let f = Fetcher.start(ends[1].to_u64())
+    let part = Part { file: 5, index: 0, count: 5, is_big: false }
+    for k in 0..6 {
+        // The last one is of a file that is not there.
+        let path = if k == 5 { "$path.no" } else { path.clone() }
+        f.give(3, .Read { ticket: 10 + k, file: k / 5, path, size: bytes.len(), from: k * SMALL_PART % bytes.len(), bytes: SMALL_PART, part: Part { index: k, ..part } })
+    }
+    for k in 0..6 {
+        let bell: [u8; 1] = [0]
+        assert net.Pipes.read(ends[0], mut bell, 1) == 1
+        let .Some(x) = f.take() else { assert false }
+        let .Read { ticket, call: made, md5: hash } = x.what else { assert false }
+        assert x.account == 3 && ticket == 10 + k
+        if k == 5 { assert made.is_empty() } else {
+            assert hash == md5(bytes)
+            assert made == call(tl.rpc.upload.SaveFilePart { file_id: 5, file_part: k.to_i32(), bytes: bytes.slice(k * SMALL_PART, (k + 1) * SMALL_PART) })
+        }
+    }
+    // Stopping does not wait for the work that is left.
+    f.stop()
+} }
+
+/// Sends for the account `a`.
+fn give(mut s: app.State, a: u64, move file: Parcel) -> u64 needs { parts.text.Shaper } {
+    s.out.at = app.At { account: a }
+    let ticket = send(mut s.out, move file) { f => .Transfer(.Part(net.For { id: f.id })) }
+    app.on(mut s, .Woke)
+    ticket
+}
+
+test "a section sends files" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(1, 2)
+    defer d.close()
+    let before = d.waits()
+    let bytes = content(3, 0, 2 * SMALL_PART)
+    let _ = d.files.insert("/a", bytes.clone())
+    // Two accounts do not wait for each other. One file comes from the disk.
+    let _ = give(mut d.s, 0, .Disk { name: "a", path: "/a", size: bytes.len(), thumb: .None })
+    let _ = give(mut d.s, 1, .Photo { name: "b", bytes: bytes.clone() })
+    let _ = d.turn()
+    let ids = Vec.new<i64>()
+    for _ in 0..4 {
+        assert d.answer { q: tl.rpc.upload.SaveFilePart =>
+            assert q.bytes == bytes.slice(q.file_part.to_u64() * SMALL_PART, (q.file_part.to_u64() + 1) * SMALL_PART)
+            if !ids.contains(q.file_id) { ids.push(q.file_id) }
+            true
+        }
+    }
+    assert ids.len() == 2 && d.waits() == before
+    // Whoever asked does not want it any more: before it began, and later.
+    d.s.out.at = app.At {}
+    let ticket = send(mut d.s.out, .Photo { name: "c", bytes: bytes.clone() }) { f => .Transfer(.Part(net.For { id: f.id })) }
+    d.s.out.cancel(ticket)
+    d.say(.Woke)
+    assert d.waits() == before && d.asked<tl.rpc.upload.SaveFilePart>().is_none()
+    let ticket = give(mut d.s, 0, .Photo { name: "c", bytes: bytes.clone() })
+    assert d.waits() == before + 3
+    d.s.out.cancel(ticket)
+    d.say(.Woke)
+    assert d.waits() == before && d.s.accounts[0].transfer.up.queue.is_empty()
+    // A file that is not there.
+    let _ = give(mut d.s, 0, .Disk { name: "a", path: "/b", size: 9, thumb: .None })
+    let _ = d.turn()
+    assert d.waits() == before
+} }
+
+/// What the thread does, with a file from memory: for `Drive`.
+fn Errand.path(o: Errand) -> str { match o { .Read { path, .. } => path.clone(), _ => "" } }
+fn Errand.from_memory(o: Errand, account: u64, all: [u8]) -> Option<Fetched> {
+    let .Read { ticket, size, from, bytes, part, .. } = o else { return .None }
+    if all.len < size { return .Some(Fetched { account, what: .Read { ticket, call: [], md5: "" } }) }
+    .Some(Fetched { account, what: .Read { ticket, call: part.call(all[from..from + bytes]), md5: if size > BIG_FILE { "" } else { md5(all[0..size]) } } })
+}
+/// Is it for a file that a person saves? `Drive` keeps those for the test.
+fn Errand.is_saving(o: Errand) -> bool { match o { .Read { .. } | .Close { .. } => false, _ => true } }

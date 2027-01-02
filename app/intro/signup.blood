@@ -1,0 +1,193 @@
+/// A new account: intro/intro_signup.cpp, and the terms of service in front of it (`Widget::showTerms`, `TermsBox`).
+namespace intro
+
+struct Person {
+    first: ui.TextField = ui.TextField {}
+    last: ui.TextField = ui.TextField {}
+    /// Only when the server sent some.
+    terms: Option<Terms> = .None
+    /// The line that leads to them.
+    line: parts.text.Rich = parts.text.Rich {}
+    line_laid: parts.text.Laid = parts.text.Laid {}
+    over: Over = .Nothing
+    is_agreed: bool = false
+    is_old_enough: bool = false
+    /// The box for the age has to be ticked first.
+    is_age_wrong: bool = false
+}
+/// What lies over the page.
+@derive(Copy, Eq, Show) enum Over { Nothing, Read, Agree, Sorry }
+
+pub enum PersonMsg {
+    First(ui.FieldChange)
+    Last(ui.FieldChange)
+    /// Enter in the field above.
+    Down
+    Terms
+    /// A link in the terms, by its mark.
+    Link(u32)
+    Age
+    Agree
+    Decline
+}
+
+fn first_name_id() -> ui.Id { page().child("person").child("first") }
+fn last_name_id() -> ui.Id { page().child("person").child("last") }
+
+/// `goReplace<SignupWidget>`. Without a number there is nothing to make an account for.
+fn State.ask_person(mut s: State, x: Option<view tl.help.TermsOfService>, mut out: app.Out) {
+    if s.code.phone.is_empty() || s.step() == .SignUp {
+        s.wrong = .Some(.Server("SIGN_UP_REQUIRED"))
+        return
+    }
+    s.drop_code(mut out)
+    s.answered(mut out)
+    out.cancel(s.password.asked)
+    s.password = Password {}
+    s.person = Person { terms: if x is .Some(t) { Terms.of(t) } else { .None } }
+    s.replace(.SignUp, mut out)
+}
+
+fn State.on_person(mut s: State, m: PersonMsg, mut out: app.Out) {
+    let is_busy = s.asked != 0 || s.user.is_some()
+    match m {
+        .First(x) => if !is_busy && s.person.first.apply_change(x) is .Changed { s.wrong = .None },
+        .Last(x) => if !is_busy && s.person.last.apply_change(x) is .Changed { s.wrong = .None },
+        .Down => {
+            let is_empty = (if s.last_first { s.person.first.value } else { s.person.last.value }).trim().is_empty()
+            if is_empty { out.focus(.Main, if s.last_first { first_name_id() } else { last_name_id() }) } else { s.send_person(mut out) }
+        },
+        .Terms => if s.person.terms.is_some() { s.person.over = .Read },
+        .Link(mark) => if s.person.terms is .Some(t) { t.sheet.open(mark, mut out) },
+        .Age => {
+            s.person.is_old_enough = !s.person.is_old_enough
+            s.person.is_age_wrong = false
+        },
+        .Agree => match s.person.over {
+            .Agree => {
+                if s.person.terms is .Some(t) && t.age.is_some() && !s.person.is_old_enough {
+                    s.person.is_age_wrong = true
+                    return
+                }
+                s.person.over = .Nothing
+                s.person.is_agreed = true
+                s.send_person(mut out)
+            },
+            .Sorry => s.show_terms(),
+            _ => {},
+        },
+        .Decline => if s.person.over == .Agree { s.person.over = .Sorry },
+    }
+}
+fn State.show_terms(mut s: State) {
+    s.person.over = .Agree
+    s.person.is_old_enough = false
+    s.person.is_age_wrong = false
+}
+
+/// `SignupWidget::submit`: both names are needed.
+fn State.send_person(mut s: State, mut out: app.Out) {
+    if s.asked != 0 || s.user.is_some() || s.person.over != .Nothing { return }
+    let first = s.person.first.value.trim()
+    let last = s.person.last.value.trim()
+    if first.is_empty() || last.is_empty() {
+        s.wrong = .Some(.Phrase(lng.bad_name))
+        let to_last = !first.is_empty() || (last.is_empty() && s.last_first)
+        return out.focus(.Main, if to_last { last_name_id() } else { first_name_id() })
+    }
+    if s.person.terms is .Some(t) && t.is_popup && !s.person.is_agreed { return s.show_terms() }
+    let q = tl.rpc.auth.SignUp { phone_number: tl.Str.of(s.code.phone), phone_code_hash: s.code.hash.clone(), first_name: tl.Str.of(first), last_name: tl.Str.of(last) }
+    s.wait_for(out.try_ask(q) { f => .Intro(.SignedUp(f)) }, mut out)
+}
+
+/// `SignupWidget::nameSubmitFail`
+fn State.person_failed(mut s: State, e: net.Error, mut out: app.Out) {
+    match e.what {
+        "PHONE_NUMBER_FLOOD" => s.question = .Some(.Flood),
+        "PHONE_NUMBER_INVALID" | "PHONE_NUMBER_BANNED" | "PHONE_CODE_EXPIRED" | "PHONE_CODE_EMPTY" | "PHONE_CODE_INVALID" | "PHONE_NUMBER_OCCUPIED" => s.back_to_number(e, mut out),
+        "FIRSTNAME_INVALID" => {
+            s.wrong = .Some(.Phrase(lng.bad_name))
+            out.focus(.Main, first_name_id())
+        },
+        "LASTNAME_INVALID" => {
+            s.wrong = .Some(.Phrase(lng.bad_name))
+            out.focus(.Main, last_name_id())
+        },
+        _ => s.wrong = told(e),
+    }
+}
+
+/// Finds out which name comes first and how high the texts of the server are. `window` is the size of the main window.
+pub fn settle(mut s: State, p: lng.Pack, host: u64, window: ui.Size) needs { parts.text.Shaper } {
+    s.last_first = p.first_name_goes_second()
+    if !s.news.is_empty() { s.news[0].fit(host, [window]) }
+    if s.step() != .SignUp || s.person.terms.is_none() { return }
+    let line = terms_line(p)
+    if line != s.person.line {
+        s.person.line_laid = parts.text.lay(host, line, 13.0, WIDTH)
+        s.person.line_laid.center()
+        s.person.line = move line
+    }
+    let .Some(t) = move std.mem.replace(mut s.person.terms, .None) else { return }
+    t.sheet.fit(host, [window])
+    s.person.terms = .Some(move t)
+}
+
+/// "By signing up, you agree to the Terms of Service."
+fn terms_line(p: lng.Pack) -> parts.text.Rich {
+    let out = parts.text.Rich {}
+    let words = lng.TermsSignup { link: lng.terms_signup_link.now(p).to_owned() }
+    for x in words.pieces(p) {
+        let from = out.text.len()
+        out.text.push(x.text.replace("\n", " "))
+        if x.tag == .Some(.Link) { out.marks.push(parts.text.Mark { from, to: out.text.len(), kind: .Link }) }
+    }
+    out
+}
+
+// How it looks
+
+fn person(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let p = a.pack
+    let w = s.person
+    title(lng.signup_title.now(p), a, mut v)
+    v.col("person", ui.Box { w: .Fixed(WIDTH), h: .Hug, gap: 8.0 }) { mut v =>
+        for i in 0..2 {
+            let is_first = (i == 0) != s.last_first
+            if is_first { line("first", lng.signup_firstname.now(p), w.first, a, mut v) { move x => .Intro(at, .Person(.First(move x))) } } else {
+                line("last", lng.signup_lastname.now(p), w.last, a, mut v) { move x => .Intro(at, .Person(.Last(move x))) }
+            }
+            v.on_key(.Enter, ui.Mods {}, .Intro(at, if i == 0 { .Person(.Down) } else { .Next }))
+        }
+        wrong(s, a, mut v)
+        main_button(s, a, at, lng.intro_finish.now(p), mut v)
+        if w.terms.is_some() { v.col("terms", ui.Box { h: .Hug, align: .Center }) { mut v => linked("line", w.line, w.line_laid, a, mut v) { _m => .Intro(at, .Person(.Terms)) } } }
+    }
+}
+
+fn terms(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let p = a.pack
+    let w = s.person
+    let theme = a.look.kit()
+    let .Some(t) = w.terms else { return }
+    ui.kit.dialog(mut v, "terms", true, lng.terms_header.now(p), theme, .Intro(at, .Closed)) { mut v =>
+        if w.over == .Sorry { v.text_box("sorry", lng.terms_signup_sorry.now(p), .Fill, .Hug, ui.StyleId.none()) } else {
+            t.sheet.draw(a, mut v) { m => .Intro(at, .Person(.Link(m))) }
+        }
+        if w.over == .Agree && t.age is .Some(n) {
+            age_box(n, w.is_old_enough, w.is_age_wrong, .Intro(at, .Person(.Age)), a, mut v)
+        }
+        if w.over != .Read { v.key(.Enter, ui.Mods {}, .Intro(at, .Person(.Agree))) }
+        v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v => match w.over {
+            .Read | .Nothing => ui.kit.button(mut v, "ok", lng.box_ok.now(p), ui.kit.ButtonStyle { kind: .Primary }, theme, .Intro(at, .Closed)),
+            .Agree => {
+                ui.kit.button(mut v, "decline", lng.terms_decline.now(p), ui.kit.ButtonStyle {}, theme, .Intro(at, .Person(.Decline)))
+                ui.kit.button(mut v, "agree", lng.terms_agree.now(p), ui.kit.ButtonStyle { kind: .Primary }, theme, .Intro(at, .Person(.Agree)))
+            },
+            .Sorry => {
+                ui.kit.button(mut v, "decline", lng.terms_decline.now(p), ui.kit.ButtonStyle {}, theme, .Intro(at, .Closed))
+                ui.kit.button(mut v, "agree", lng.intro_finish.now(p), ui.kit.ButtonStyle { kind: .Primary }, theme, .Intro(at, .Person(.Agree)))
+            },
+        } }
+    }
+}

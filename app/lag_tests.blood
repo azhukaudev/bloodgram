@@ -1,0 +1,184 @@
+/// From a press on a button of a bot to what the bot does, over a line that needs 60 ms there and back. The test holds how often the
+/// server is asked, and that nothing waits for a gap. Times depend on how busy the Mac is, so it only says them:
+///
+///     tools/turn blood test --release app/lag_tests.blood --show-output
+namespace app
+
+const TRIP: u64 = 60
+
+/// Times in nanoseconds. `wire`: from the press to the first byte outside. `answer`: from there to the last byte of the bot's message. `drawn`: from there to the picture.
+/// `routed`: the part of `wire` until the click has become a request.
+struct Lag { routed: u64 = 0, wire: u64, answer: u64, drawn: u64, calls: Vec<u32>, gaps: u64 }
+
+fn times(x: Lag, call: u32) -> u64 { [c for c in x.calls if c == call].len() }
+fn tenths(ns: u64) -> str { "${ns / 1_000_000}.${ns / 100_000 % 10}" }
+fn middle(all: Vec<u64>) -> u64 {
+    let x = all.clone()
+    x.sort()
+    x[x.len() / 2]
+}
+fn worst(all: Vec<u64>) -> u64 {
+    let n: u64 = 0
+    for x in all { n = std.num.max(n, x) }
+    n
+}
+fn both(all: Vec<u64>) -> str { "${tenths(middle(all))} (${tenths(worst(all))})" }
+/// The middle one and the worst one of some presses.
+fn say_lags(name: str, all: Vec<Lag>) needs { std.sys.Stdio } {
+    let whole = [x.wire + x.answer + x.drawn for x in all]
+    let gaps: u64 = 0
+    for x in all { gaps += x.gaps }
+    std.sys.Stdio.eprintln("$name: click ${both([x.routed for x in all])}, wire ${both([x.wire for x in all])}, answer ${both([x.answer for x in all])}, picture ${both([x.drawn for x in all])}, all ${both(whole)} ms, gaps $gaps, calls ${[x.calls.len() for x in all]}")
+}
+
+/// The middle of the button below this message in the window, if it is there.
+fn Life.button_of(mut l: Life, id: i64) -> Option<(i32, i32)> needs { Machine } {
+    let k = l.s.chat_in(.Main)?
+    let i = l.s.open[k].s.row(id)?
+    let r = l.s.open[k].s.placed(i)?.where_is(.Key(0))
+    if r.w <= 0.0 || i < l.s.open[k].s.first { return .None }
+    let y = l.s.open[k].s.top + l.s.open[k].s.rows[i].lead.height() + r.y + r.h / 2.0
+    for n in l.s.open[k].s.first..i { y += l.s.open[k].s.rows[n].h }
+    let list: Option<ui.Rect> = .None
+    let at = l.r.find_slot(.Main)?
+    if move l.r.take_slot(at) is .Some(slot) {
+        list = slot.session.scene.rect_of(chat.list_id())
+        l.r.restore_slot(at, move slot)
+    }
+    let .Some(b) = list else { return .None }
+    .Some(((b.x + r.x + r.w / 2.0).to_i32(), (b.y + y).to_i32()))
+}
+fn Life.point_at(mut l: Life, kind: u32, to: (i32, i32)) needs { Machine } { let _ = l.r.with_window(.Main) { mut sh => let _ = sh.post_event(kind, 0, to.0 * 16, to.1 * 16) } }
+/// A sum over the pixels of the window.
+fn Life.looks(mut l: Life) -> u64 needs { Machine } {
+    let sum: u64 = 0
+    let _ = l.r.with_window(.Main) { mut sh =>
+        let z = sh.pixel_size()
+        let all = Vec.filled((z.w * z.h * 4).to_u64(), 0u8)
+        if sh.read_pixels(mut all.items.slice_mut(0, all.len())) > 0 { for k in 0..all.len() { sum = (sum * 31 + all[k].to_u64()) % 1_000_000_007 } }
+    }
+    sum
+}
+fn Life.bot_says(l: Life, id: i64) -> str { match l.s.accounts[0].data.message(crowd_peer(mtp.crowd.BOT), id) { .Some(m) => m.text.text.clone(), .None => "" } }
+
+fn turn_robot(h: mtp.Host, way: mtp.crowd.Way) { h.town { mut t => if t.robot is .Some(r) { t.robot = .Some(mtp.crowd.Robot { way, ..r.clone() }) } } }
+
+/// What the person did just before, or that the program catches up with what it has missed.
+@derive(Copy, Eq, Show) enum First { Rest, Text, Typing, Difference }
+
+/// Presses the button, and waits for what the bot does.
+fn Life.press_bot(mut l: Life, h: mtp.Host, line: mtp.SlowLine, first: First) -> Lag needs { Machine, ui.desktop.Host, std.test.Asserts } {
+    let (id, asked) = (0i64, 0i64)
+    h.town { mut t => if t.robot is .Some(r) {
+        id = r.id.to_i64()
+        asked = r.asked
+    } }
+    let end = mtp.now() + 20000
+    // The text is on its way, and stands in the chat already.
+    if first is .Text | .Typing { on(mut l.s, .Compose(At {}, .Field(.Text { text: "A word" }))) }
+    if first == .Text { on(mut l.s, .Compose(At {}, .Field(.Key { key: .Enter, mods: ui.Mods {} }))) }
+    l.r.invalidate_all()
+    for _ in 0..3 {
+        l.r.wake_now()
+        let _ = l.step()
+    }
+    while l.button_of(id).is_none() {
+        if mtp.now() > end { std.test.fail_msg("no button") }
+        let _ = l.step()
+    }
+    let assert .Some(to) = l.button_of(id)
+    l.point_at(ui.engine.EV_MOVE, to)
+    let _ = l.step()
+    l.point_at(ui.engine.EV_DOWN, to)
+    let _ = l.step()
+    h.town { mut t =>
+        t.calls = []
+        t.came = []
+    }
+    let pressed = std.sys.Clock.now()
+    if first == .Difference { l.s.accounts[0].data.session_reset(mut l.s.out) }
+    l.point_at(ui.engine.EV_UP, to)
+    let (gaps, was_waiting, seen, routed) = (0u64, false, 0u64, 0u64)
+    let wanted = "Answer ${asked + 1}"
+    let now_id = id
+    while seen == 0 {
+        if mtp.now() > end { std.test.fail_msg("the bot says nothing") }
+        let _ = l.step()
+        if routed == 0 && !l.s.actions.pressed.is_empty() { routed = std.sys.Clock.now() - pressed }
+        let waits = match l.s.accounts[0].data.counters.get(data.ACCOUNT) { .Some(p) => p.is_waiting, .None => false }
+        if waits && !was_waiting { gaps += 1 }
+        was_waiting = waits
+        h.town { mut t => if t.robot is .Some(r) { now_id = r.id.to_i64() } }
+        if l.bot_says(now_id) == wanted { seen = std.sys.Clock.now() }
+    }
+    // The next turn draws it, and must not sleep behind that.
+    let old = l.looks()
+    let drew = std.sys.Clock.now()
+    l.r.wake_now()
+    let _ = l.step()
+    drew = std.sys.Clock.now() - drew
+    assert l.looks() != old
+    let x = Lag { routed, wire: 0, answer: 0, drawn: 0, calls: [], gaps }
+    let came: u64 = 0
+    h.town { mut t => for k in 0..std.num.min(t.calls.len(), t.came.len()) {
+        x.calls.push(t.calls[k].1)
+        if t.calls[k].1 == tl.rpc.messages.GetBotCallbackAnswer.ID && came == 0 { came = t.came[k] }
+    } }
+    let (out, last) = (0u64, 0u64)
+    for p in line.passed() {
+        if p.is_up && p.came >= pressed && p.went <= came { out = p.came }
+        if !p.is_up && p.went <= seen { last = p.went }
+    }
+    x.wire = out - pressed
+    x.answer = last - out
+    x.drawn = seen - last + drew
+    x
+}
+
+@timeout(ms: 120000)
+test "a press on a button of a bot costs one question, whatever the bot does" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bloodgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let line = mtp.SlowLine.start(h.port, TRIP / 2)?
+        defer std.test.assert_eq("the line", mtp.SlowLine.stop(move line), "")
+        let (photo, face) = (files.jpeg(1280, 960)?, files.jpeg(160, 160)?)
+        let l = Life.on(folder, ground(one_server("127.0.0.1", line.port.to_i32(), mtp.SERVER_PEM)?, lng.Locale {}, 2, "Mac", "macOS"))?
+        let begun = l.w.date()
+        h.town { mut t =>
+            t.port = line.port.to_i32()
+            t.is_crowded = true
+            t.begun_at = begun
+            t.files.insert("photo", photo.clone())
+            t.files.insert("face", face.clone())
+            t.robot = .Some(mtp.crowd.robot(.Before))
+        }
+        for (face, name) in parts.text.faces() { l.r.font(face, name, 0) }
+        l.sign_in("6620001")
+        l.until("the whole list", { s => s.accounts[0].data.list.is_whole })
+        l.look_at(.Some(.Main))
+        on(mut l.s, .Chatlist(At {}, .Chosen(crowd_peer(mtp.crowd.BOT))))
+        l.r.invalidate_all()
+        // As soon as the button is there, with the pictures of the chat still on their way.
+        say_lags("just opened", [l.press_bot(h, line, .Rest)])
+        for (way, first) in [(mtp.crowd.Way.Before, First.Rest), (.Behind, .Rest), (.Picture, .Rest), (.New, .Rest), (.Swap, .Rest), (.Before, .Text), (.Before, .Typing), (.Before, .Difference), (.Behind, .Difference)] {
+            // A new message at the end, or our own texts would push the button out of sight.
+            turn_robot(h, .Swap)
+            let _ = l.press_bot(h, line, .Rest)
+            turn_robot(h, way)
+            l.until("rest", { s => s.out.waiting.is_empty() })
+            let all = [l.press_bot(h, line, first) for _ in 0..3]
+            say_lags("$way, $first", all)
+            for x in all {
+                // One question brings it, and nobody has to ask for the message itself.
+                assert x.gaps == 0 && times(x, tl.rpc.messages.GetBotCallbackAnswer.ID) == 1
+                assert times(x, tl.rpc.updates.GetDifference.ID) == if first == .Difference { 1 } else { 0 }
+                assert times(x, tl.rpc.messages.GetMessages.ID) == 0 && times(x, tl.rpc.messages.GetHistory.ID) == 0
+            }
+        }
+        Life.quit(move l)
+    }
+}

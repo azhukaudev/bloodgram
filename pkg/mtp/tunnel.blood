@@ -1,0 +1,75 @@
+/// What a socket says to its proxy before it says anything to the server: bytes in, bytes out. The original leaves this to Qt.
+namespace mtp
+
+enum Tunnel { Socks5(Socks5), Http(HttpTunnel) }
+
+/// Nothing for a proxy that needs no tunnel.
+fn Tunnel.new(p: ProxyData, to: std.sys.SocketAddr) -> Option<Tunnel> {
+    match p.kind {
+        .Socks5 => .Some(.Socks5(Socks5.new(p, to))),
+        .Http => .Some(.Http(HttpTunnel { to })),
+        .None | .Mtproto | .Web => .None,
+    }
+}
+
+/// What goes out first.
+fn Tunnel.hello(t: Tunnel) -> Vec<u8> { match t { .Socks5(x) => x.hello(), .Http(x) => x.hello() } }
+fn Tunnel.is_open(t: Tunnel) -> bool { match t { .Socks5(x) => x.is_open(), .Http(x) => x.is_open() } }
+fn Tunnel.is_failed(t: Tunnel) -> bool { match t { .Socks5(x) => x.is_failed(), .Http(x) => x.is_failed() } }
+
+/// Bytes from the proxy. The bytes that it returns go to the proxy.
+fn Tunnel.feed(move t: Tunnel, d: [u8]) -> (Tunnel, Vec<u8>) {
+    match move t {
+        .Socks5(x) => {
+            let out = x.feed(d)
+            (.Socks5(move x), move out)
+        },
+        .Http(x) => {
+            x.feed(d)
+            (.Http(move x), [])
+        },
+    }
+}
+
+/// The bytes that came after the answer of the proxy: they are from the server.
+fn Tunnel.take_rest(move t: Tunnel) -> Vec<u8> requires t.is_open() { match move t { .Socks5(x) => x.take_rest(), .Http(x) => x.take_rest() } }
+
+@derive(Copy, Eq)
+enum HttpTunnelState { Asked, Body { left: u64 }, Open, Failed }
+
+/// `CONNECT` (RFC 9110, 9.3.6), as `QHttpSocketEngine` does it. Only a proxy of the system is asked this way: with an HTTP proxy
+/// of the list the original uses HTTP alone. macOS gives no password for its proxy, so one that asks for it has failed.
+struct HttpTunnel { to: std.sys.SocketAddr, reply: HttpReply = HttpReply {}, state: HttpTunnelState = .Asked }
+
+/// Qt leaves out the brackets around an address of IPv6, and many a proxy refuses that.
+fn HttpTunnel.hello(t: HttpTunnel) -> Vec<u8> {
+    let host = match t.to.ip() { .V4(ip) => ip.text(), .V6(ip) => "[${ip.text()}]" }
+    std.bytes.of_str("CONNECT $host:${t.to.port()} HTTP/1.1\r\nProxy-Connection: keep-alive\r\nHost: $host\r\nUser-Agent: Mozilla/5.0\r\n\r\n")
+}
+
+fn HttpTunnel.is_open(t: HttpTunnel) -> bool { t.state == .Open }
+fn HttpTunnel.is_failed(t: HttpTunnel) -> bool { t.state == .Failed }
+
+fn HttpTunnel.feed(mut t: HttpTunnel, d: [u8]) {
+    t.reply.incoming.push_bytes(d)
+    if t.state == .Asked {
+        let blank: u64 = 0
+        while blank < t.reply.incoming.len() && is_space(t.reply.incoming.view_of()[blank]) { blank += 1 }
+        t.reply.incoming.consume(blank)
+        match t.reply.read_head() {
+            .More => {
+                if t.reply.incoming.len() > HTTP_HEAD_LIMIT { t.state = .Failed }
+                return
+            },
+            .Bad => t.state = .Failed,
+            .Done => t.state = if t.reply.status != 200 { .Failed } else { .Body { left: match t.reply.size { .Known { left } => left, _ => 0 } } },
+        }
+    }
+    if t.state is .Body { left } {
+        let n = std.num.min(left, t.reply.incoming.len())
+        t.reply.incoming.consume(n)
+        t.state = if left == n { .Open } else { .Body { left: left - n } }
+    }
+}
+
+fn HttpTunnel.take_rest(mut t: HttpTunnel) -> Vec<u8> requires t.is_open() { std.bytes.Bytes.into_vec(std.mem.replace(mut t.reply.incoming, std.bytes.Bytes.new())) }

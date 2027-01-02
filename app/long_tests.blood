@@ -1,0 +1,348 @@
+/// The program for hours with a large account: `mtp.crowd`. A short run belongs to the tests. For a long one:
+///
+///     LONG_HOURS=8 tools/turn blood test --release app/long_tests.blood --show-output \
+///         "--timeout=app.a large account for a while: nothing breaks, and nothing happens while nothing happens=3600"
+///
+/// `LONG_WHY=1` also says for some idle turns what woke them, and `LONG_SAMPLE=FILE` samples 20 seconds of the second hour.
+///
+/// Eight hours take minutes then, because nothing waits for the next thing to happen. With `LONG_REAL=1` they take eight hours:
+/// for half of each a person looks around, for a quarter one clip plays and plays, and for the last quarter nobody is there.
+/// `LONG_LOG=FILE` gets every line at once, so a run that is cut off says something too.
+namespace app
+
+@derive(Copy) struct Hour { steps: u64 = 0, slow: u64 = 0, worst: u64 = 0, calls: u64 = 0 }
+
+/// `most`: no rest is longer, in milliseconds.
+struct Long { most: i64 = 5000, h: Hour = Hour {}, seed: u64 = 1, windows: Vec<u64> = [], films: u64 = 0, busy: u64 = 0, why: u64 = 0, said: Vec<str> = [], doing: str = "", slowest: Vec<(u64, str)> = [] }
+
+fn Long.dice(mut x: Long, n: u64) -> u64 {
+    x.seed = (x.seed * 1103515245 + 12345) % 2147483648
+    x.seed / 65536 % n
+}
+/// The processor time of this process so far, of all its threads, in milliseconds.
+fn busy() -> u64 needs { std.sys.Process } {
+    let c = std.sys.command("/bin/sh")
+    c.args = ["-c", "ps -o time= -p $$PPID"]
+    let .Some(o) = (try std.sys.Process.run(c)).ok() else { return 0 }
+    let ms: u64 = 0
+    for part in o.stdout.trim().split(":") {
+        let two = part.split(".")
+        ms = ms * 60 + ((try std.num.parse_u64(two[0])).ok() ?? 0) * 1000
+        if two.len() > 1 { ms += ((try std.num.parse_u64(two[1])).ok() ?? 0) * 10 }
+    }
+    ms
+}
+/// The memory that macOS counts for this process, now and at most so far, with what it has pressed together. The resident size gets small on a full Mac and says little.
+fn footprint() -> str needs { std.sys.Process } {
+    let c = std.sys.command("/bin/sh")
+    c.args = ["-c", "/usr/bin/footprint -p $$PPID"]
+    let .Some(o) = (try std.sys.Process.run(c)).ok() else { return "?" }
+    let said = [x.split(": ")[1].trim() for x in o.stdout.lines() if x.contains("phys_footprint") && x.contains(": ")]
+    std.text.join(said, ", at most ")
+}
+/// Threads and open files of this process.
+fn held() -> str needs { std.sys.Process } {
+    let c = std.sys.command("/bin/sh")
+    c.args = ["-c", "echo $$(($$(ps -M -p $$PPID | wc -l) - 1)) threads, $$(($$(/usr/sbin/lsof -n -P -p $$PPID | wc -l) - 1)) files"]
+    let .Some(o) = (try std.sys.Process.run(c)).ok() else { return "?" }
+    o.stdout.trim()
+}
+/// To the screen and to `LONG_LOG`.
+fn say(line: str) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    std.sys.Stdio.eprintln(line)
+    let .Some(path) = std.sys.Env.var("LONG_LOG") else { return }
+    let old = (try std.sys.Fs.read(path)).ok() ?? []
+    old.push_bytes("${mtp.now() / 1000} $line\n")
+    let _ = (try std.sys.Fs.write_atomic(path, old)).ok()
+}
+fn millis(ns: u64) -> u64 { ns / 1_000_000 }
+
+/// One turn, and how long it was awake at least. `wait` is when it has to be back, in milliseconds.
+fn Life.go(mut l: Life, mut x: Long, wait: u64) needs { Machine, ui.desktop.Host, std.sys.Stdio, std.sys.Env } {
+    if wait != 0 { l.s.out.later("long", wait, .Woke) }
+    let before = "${l.s.out.effects.len()} effects, ${l.s.out.waiting.len()} requests, ${l.players.all.len_linear()} films, ${l.s.open.len()} chats"
+    let from = std.perf.now_ns()
+    provide { mac.Others.Memory(false) } { let _ = l.round() }
+    // Asleep it was until `wait` at most.
+    let took = std.perf.now_ns() - from
+    took -= std.num.min(took, wait * 1_000_000)
+    x.h.steps += 1
+    x.h.worst = std.num.max(x.h.worst, took)
+    if took > 16_000_000 { x.h.slow += 1 }
+    // The longest turn of each kind of work.
+    if took > 8_000_000 { match x.slowest.find_index({ y => y.1 == x.doing }) {
+        .Some(i) => x.slowest[i].0 = std.num.max(x.slowest[i].0, took),
+        .None => x.slowest.push((took, x.doing.clone())),
+    } }
+    if took > 200_000_000 { say("  a turn of ${millis(took)} ms, ${x.doing}: before $before; after ${l.s.out.effects.len()} effects, ${l.s.out.waiting.len()} requests, ${l.players.all.len_linear()} films, ${l.s.open.len()} chats") }
+    x.films = std.num.max(x.films, l.players.all.len_linear())
+    if x.why > 0 {
+        x.why -= 1
+        let next: u64 = std.u64.MAX
+        let name = ""
+        for t in l.s.out.timers { if t.name != "long" && t.due < next {
+            next = t.due
+            name = t.name.clone()
+        } }
+        let now = l.r.now_ns()
+        let frame = l.animator.turn(mut l.r, mut l.s, mut l.seen)
+        let own = Vec.new<str>()
+        for i in 0..l.r.open_count() { if move l.r.take_slot(i) is .Some(slot) {
+            own.push(match slot.session.wakeup() { .Now => "now", .Idle => "-", .At { deadline_ns } => ahead(deadline_ns, now) })
+            l.r.restore_slot(i, move slot)
+        } }
+        x.said.push("  ${(std.perf.now_ns() - from) / 1000} us; timer $name in ${if next > now { millis(next - now) } else { 0 }} ms, net ${ahead(l.w.deadline(now), now)}, disk ${ahead(l.s.out.values.deadline(), now)}, people ${ahead(l.s.due(focused(l.r, l.s)), now)}, frame ${ahead(frame, now)}, windows $own, moving ${[show_movers(y.1) for y in l.seen]}, films ${l.players.all.len_linear()}, work ${has_work(mut l.r)}")
+    }
+}
+/// How many are on the screen, how many of them have no picture yet, and how many are broken.
+fn show_movers(x: Seen) -> str { "${x.movers.len()}/${[m for m in x.movers if match x.moving.get_view(m) { .Some(y) => y.image == ui.ImageId.none(), .None => true }].len()}/${[m for m in x.movers if match x.moving.get_view(m) { .Some(y) => y.is_broken, .None => false }].len()}" }
+fn ahead(t: u64, now: u64) -> str { if t == 0 { "-" } else if t <= now { "due" } else { "${millis(t - now)}" } }
+/// Only one window has the keyboard, or none.
+fn Life.look_at(mut l: Life, w: Option<Win>) needs { ui.WindowHost } {
+    let all: Vec<Win> = [.Main]
+    for o in l.s.open { if o.at.window != 0 { all.push(o.at.win()) } }
+    for x in all { let _ = l.r.with_window(x) { mut sh => let _ = sh.post_event(if w == .Some(x) { ui.engine.EV_FOCUS } else { ui.engine.EV_BLUR }, 0, 0, 0) } }
+}
+/// Until no more answers come and the pictures are there, but not for long.
+fn Life.rest(mut l: Life, mut x: Long, most: i64 = 1500) needs { Machine, ui.desktop.Host, std.sys.Stdio, std.sys.Env } {
+    let end = mtp.now() + std.num.min(most, x.most)
+    let quiet: u64 = 0
+    let waits = l.s.out.waiting.len()
+    while mtp.now() < end && quiet < 6 {
+        l.go(mut x, 3)
+        let before = waits
+        waits = l.s.out.waiting.len()
+        quiet = if waits == before && l.s.accounts.all({ a => a.transfer.tasks.is_empty() }) { quiet + 1 } else { 0 }
+    }
+}
+
+fn some_chat(mut x: Long) -> data.PeerId {
+    let n = x.dice(40).to_i64() + 1
+    let c = match x.dice(4) { 0 => mtp.crowd.Chat { kind: .Channel, n }, 1 => mtp.crowd.Chat { kind: .Group, n }, _ => mtp.crowd.Chat { kind: .Person, n } }
+    crowd_peer(c)
+}
+fn crowd_peer(c: mtp.crowd.Chat) -> data.PeerId { if c.kind == .Person { data.PeerId.user(c.id()) } else { data.PeerId.channel(c.id()) } }
+
+/// What the person does around thing number `k`.
+fn Life.live(mut l: Life, mut x: Long, h: mtp.Host, k: u64) needs { Machine, ui.desktop.Host, std.sys.Stdio, std.sys.Env } {
+    let at = At {}
+    if k % 150 == 100 { h.town { mut t => t.is_away = true } }
+    if k % 150 == 105 { h.town { mut t => t.is_away = false } }
+    let is_away = k % 150 >= 100 && k % 150 < 105
+    x.doing = "news"
+    if k % 5 == 0 {
+        x.doing = "another chat"
+        l.look_at(.Some(.Main))
+        on(mut l.s, .Chatlist(at, .Chosen(some_chat(mut x))))
+        l.r.invalidate_all()
+        l.rest(mut x)
+        for _ in 0..x.dice(6) {
+            x.doing = "up in the chat"
+            on(mut l.s, .Chat(at, .Paged { by: -1.5 }))
+            l.r.invalidate_all()
+            l.rest(mut x, if is_away { 50 } else { 600 })
+        }
+    }
+    if k % 25 == 3 {
+        x.doing = "a window"
+        l.s.out.effects.push(.Open { account: 0, peer: some_chat(mut x) })
+        on(mut l.s, .Woke)
+        l.rest(mut x)
+        for w in [o.at.window for o in l.s.open if o.at.window != 0] { if !x.windows.contains(w) {
+            x.windows.push(w)
+            l.look_at(.Some(.Chat(w)))
+        } }
+        l.rest(mut x)
+    }
+    if k % 25 == 20 { while x.windows.len() > 1 {
+        let .Some(w) = x.windows.try_remove(0) else { break }
+        on(mut l.s, .Shell(.Closed(.Chat(w))))
+    } }
+    x.doing = "writing"
+    if k % 7 == 2 { if l.s.chat_in(.Main) is .Some(i) { if l.s.open[i].s.peer.is_user() {
+        on(mut l.s, .Compose(at, .Field(.Text { text: "Line $k of what I wanted to say" })))
+        on(mut l.s, .Compose(at, .Field(.Key { key: .Enter, mods: ui.Mods {} })))
+    } } }
+    l.rest(mut x, if is_away { 30 } else { 400 })
+}
+
+fn size_of(path: str) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for e in (try std.sys.Fs.list(path)).ok() ?? [] {
+        let p = "$path/${e.name}"
+        if e.kind == .Dir { n += size_of(p) } else if (try std.sys.Fs.stat(p)).ok() is .Some(s) { n += s.len }
+    }
+    n
+}
+fn Life.report(mut l: Life, mut x: Long, h: mtp.Host, folder: str, hour: str) needs { Machine, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    let _ = std.mem.trim_heap()
+    let calls: u64 = 0
+    h.town { mut t =>
+        calls = t.calls.len()
+        t.calls = []
+    }
+    let d = l.s.accounts[0].data
+    let messages: u64 = 0
+    for c in d.chats.items { messages += c.messages.len() }
+    let now = busy()
+    let cache = size_of("$folder/1/cache")
+    say("$hour: ${footprint()}, ${held()}, resident ${(std.perf.rss_bytes() ?? 0) >> 20} MB, ${d.peers.items.len()} people and rooms, $messages messages, ${x.h.steps} turns, ${x.h.slow} over 16 ms, longest ${millis(x.h.worst)} ms, busy ${now - x.busy} ms, $calls calls, ${l.s.open.len()} chats open, ${x.films} films, ${l.s.out.timers.len()} timers, ${l.s.out.effects.len()} effects, cache ${cache >> 10} KB, store ${(size_of(folder) - cache) >> 10} KB")
+    if !x.slowest.is_empty() { say("  longest: ${["${y.1} ${millis(y.0)} ms" for y in x.slowest]}") }
+    x.slowest = []
+    x.h = Hour {}
+    x.films = 0
+    x.busy = now
+}
+
+fn setting(name: str) -> u64 needs { std.sys.Env } { (try std.num.parse_u64(std.sys.Env.var(name) ?? "")).ok() ?? 0 }
+
+@timeout(ms: 120000)
+test "a large account for a while: nothing breaks, and nothing happens while nothing happens" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, Machine, ui.desktop.Host.Memory } {
+        let hours = setting("LONG_HOURS")
+        let is_real = setting("LONG_REAL") != 0
+        let things: u64 = if hours == 0 { 6 } else { hours * 300 }
+        let t = std.r#test.TempDir.with_prefix("bloodgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let all: Vec<(str, Vec<u8>)> = [
+            ("photo", files.jpeg(1280, 960)?), ("face", files.jpeg(160, 160)?), ("sticker", files.webp(512, 512, (200, 40, 90, 255))?)
+            ("moving", std.sys.Fs.read("pkg/parts/pictures/fixtures/pin.tgs")?), ("clip", std.sys.Fs.read("app/media/fixtures/steps.mp4")?)
+        ]
+        let l = Life.start(folder, h)?
+        let begun = l.w.date() - if is_real { 0 } else { (things * 12).to_i32() }
+        h.town { mut t =>
+            t.is_crowded = true
+            t.begun_at = begun
+            for (name, bytes) in all { t.files.insert(name.clone(), bytes.clone()) }
+        }
+        for (face, name) in parts.text.faces() { l.r.font(face, name, 0) }
+        l.sign_in("6620001")
+        let x = Long { most: if hours == 0 { 60 } else { 5000 } }
+        let from = std.perf.now_ns()
+        l.until("the first chats", { s => s.accounts[0].data.order.len() > 0 })
+        say("first chats after ${millis(std.perf.now_ns() - from)} ms")
+        l.until("the whole list", { s => s.accounts[0].data.list.is_whole })
+        say("all ${l.s.accounts[0].data.order.len()} chats after ${millis(std.perf.now_ns() - from)} ms")
+        l.rest(mut x)
+        l.report(mut x, h, folder, "hour 0")
+        let start = mtp.now()
+        for k in 0..things {
+            h.town { mut t => if !t.is_away { mtp.crowd.next(mut t) } else { t.tick += 1 } }
+            // Only a run in real time has hours in which nobody is there.
+            let part = if is_real { k % 300 / 75 } else { 0 }
+            if part < 2 { l.live(mut x, h, k) }
+            if part == 2 && k % 75 == 0 {
+                x.doing = "one clip"
+                l.look_at(.Some(.Main))
+                on(mut l.s, .Chatlist(At {}, .Chosen(crowd_peer(mtp.crowd.ONE_CLIP))))
+                l.r.invalidate_all()
+            }
+            if part == 3 && k % 75 == 0 {
+                x.doing = "nobody"
+                l.look_at(.None)
+            }
+            if is_real { while mtp.now() < start + (k.to_i64() + 1) * 12000 { l.go(mut x, std.num.max(start + (k.to_i64() + 1) * 12000 - mtp.now(), 1).to_u64()) } }
+            // Where the slow turns come from: a sample of 20 seconds into a file.
+            if k == 320 { if std.sys.Env.var("LONG_SAMPLE") is .Some(file) {
+                let c = std.sys.command("/bin/sh")
+                c.args = ["-c", "/usr/bin/sample $$PPID 20 -file '$file' >/dev/null 2>&1 &"]
+                let _ = (try std.sys.Process.run(c)).ok()
+            } }
+            if (k + 1) % (if is_real { 75 } else { 300 }) == 0 { l.report(mut x, h, folder, "hour ${(k + 1) / 300} and ${(k + 1) % 300 / 5} minutes") }
+        }
+        h.town { mut t =>
+            t.is_away = false
+            for (id, n) in [(id, t.unknown.lookup(id) ?? 0) for id in t.unknown.keys_view()] { say("nobody answers $id: $n") }
+        }
+        l.rest(mut x, if hours == 0 { 200 } else { 5000 })
+        // Now nothing happens: in front, behind other programs, and with one window.
+        for part in 0..3 {
+            // The library wakes sixty times a second while there are two windows.
+            if part == 0 { l.look_at(.Some(.Main)) } else { l.look_at(.None) }
+            if part == 2 { for w in [o.at.window for o in l.s.open if o.at.window != 0] { on(mut l.s, .Shell(.Closed(.Chat(w)))) } }
+            l.rest(mut x, if hours == 0 { 100 } else { 2000 })
+            h.town { mut t => t.calls = [] }
+            x = Long { busy: busy(), why: if setting("LONG_WHY") != 0 { 12 } else { 0 } }
+            let end = mtp.now() + if hours == 0 { 120 } else { 20000 }
+            while mtp.now() < end { l.go(mut x, (end - mtp.now()).to_u64() + 1) }
+            if part == 2 {
+                let calls: u64 = 0
+                h.town { mut t => calls = t.calls.len() }
+                assert calls <= 2
+                // Twice a second at most, and some for what was still on its way.
+                assert x.h.steps <= 20 + if hours == 0 { 0 } else { 40 }
+            }
+            for line in x.said { say(line) }
+            l.report(mut x, h, folder, "idle $part")
+        }
+        Life.quit(move l)
+        // The second start: the person is known, and the files of the first are there.
+        h.town { mut t => t.calls = [] }
+        let from = std.perf.now_ns()
+        let l = Life.start(folder, h)?
+        let said = "start: files ${millis(std.perf.now_ns() - from)} ms"
+        for (face, name) in parts.text.faces() { l.r.font(face, name, 0) }
+        l.go(mut x, 0)
+        said.push(", first picture ${millis(std.perf.now_ns() - from)} ms")
+        while l.s.accounts[0].data.order.is_empty() && std.perf.now_ns() - from < 20_000_000_000 { l.go(mut x, 100) }
+        let calls: u64 = 0
+        h.town { mut t => calls = t.calls.len() }
+        said.push(", first chats ${millis(std.perf.now_ns() - from)} ms and $calls calls")
+        l.go(mut x, 1)
+        said.push(", drawn ${millis(std.perf.now_ns() - from)} ms")
+        while !l.s.accounts[0].data.list.is_whole && std.perf.now_ns() - from < 20_000_000_000 { l.go(mut x, 100) }
+        say("$said, all ${l.s.accounts[0].data.order.len()} chats ${millis(std.perf.now_ns() - from)} ms, longest turn ${millis(x.h.worst)} ms")
+        Life.quit(move l)
+    }
+}
+
+test "of a chat full of clips only a few play, and none when it is closed" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bloodgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        // `LONG_CLIP=FILE.mp4`: a larger one than we keep here.
+        let clip = std.sys.Fs.read(std.sys.Env.var("LONG_CLIP") ?? "app/media/fixtures/steps.mp4")?
+        let face = files.jpeg(160, 160)?
+        let l = Life.start(folder, h)?
+        let begun = l.w.date()
+        h.town { mut t =>
+            t.is_crowded = true
+            t.begun_at = begun
+            t.files.insert("clip", clip.clone())
+            t.files.insert("face", face.clone())
+        }
+        for (face, name) in parts.text.faces() { l.r.font(face, name, 0) }
+        l.sign_in("6620001")
+        l.until("the whole list", { s => s.accounts[0].data.list.is_whole })
+        let is_long = setting("LONG_HOURS") != 0
+        let x = Long { doing: "clips" }
+        l.look_at(.Some(.Main))
+        l.rest(mut x)
+        if is_long { l.report(mut x, h, folder, "before the clips") }
+        on(mut l.s, .Chatlist(At {}, .Chosen(crowd_peer(mtp.crowd.CLIPS_ONLY))))
+        l.r.invalidate_all()
+        l.until("clip that plays", { s => !s.accounts[0].transfer.clips.is_empty() })
+        let pages: u64 = if is_long { 60 } else { 6 }
+        for k in 0..pages {
+            on(mut l.s, .Chat(At {}, .Paged { by: -0.5 }))
+            l.r.invalidate_all()
+            // So long a person looks at them.
+            let end = mtp.now() + if is_long { 500 } else { 20 }
+            while mtp.now() < end { l.go(mut x, (end - mtp.now()).to_u64() + 1) }
+            if is_long && k % 20 == 19 { l.report(mut x, h, folder, "clips, page ${(k + 1) / 2}") }
+            assert l.s.accounts[0].transfer.clips.len() <= transfer.MOST_CLIPS
+        }
+        on(mut l.s, .Chatlist(At {}, .Chosen(crowd_peer(mtp.crowd.Chat { kind: .Person, n: 7 }))))
+        l.r.invalidate_all()
+        l.until("end of the clips", { s => s.accounts[0].transfer.clips.is_empty() })
+        l.rest(mut x)
+        if is_long { l.report(mut x, h, folder, "after the clips") }
+        Life.quit(move l)
+    }
+}

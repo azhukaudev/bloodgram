@@ -1,0 +1,423 @@
+/// What happens when a person opens an address, wherever it stands. A section says only what was clicked:
+///
+///     .Links(at, .Clicked(links.Click { url, is_hidden: true, from: .Message { peer, id }, has_cmd }))    from `draw`
+///     out.open(links.Click { url })                                                                       from `on` and `got`
+///
+/// It gets nothing back. Strangers write addresses, so `go` alone decides what one may do.
+namespace links
+
+pub struct Click {
+    pub url: str
+    /// The text said something else, or it was a button: the person has not seen the address.
+    pub is_hidden: bool = false
+    pub from: From = .Nowhere
+    /// Cmd was held: no question.
+    pub has_cmd: bool = false
+    /// It is `@name` in a text. That leads to the page of a person, where the address leads to the chat.
+    pub is_mention: bool = false
+}
+/// Only what macOS gave to the program is from `.Outside`. It alone may sign in to sites and use Telegram Passport.
+/// `About`: what a chat or a person says of itself.
+@derive(Copy, Eq, Show) pub enum From { Nowhere, Message { peer: data.PeerId, id: i64 }, About(data.PeerId), Outside }
+
+pub struct State {
+    /// At most one for each place.
+    asks: Vec<app.Placed<Ask>> = []
+    /// What the server is looking for. The newest click counts, so there is at most one for each place.
+    finds: Vec<app.Placed<Find>> = []
+    /// At most one for each place, and never beside an `Ask`.
+    invites: Vec<app.Placed<Invite>> = []
+    joins: Vec<app.Placed<Join>> = []
+    /// From macOS, and nobody has opened them yet. The oldest first.
+    arrived: Vec<str> = []
+    /// The last `help.getDeepLinkInfo` of an account, with its ticket.
+    looks: Vec<(u64, u64)> = []
+}
+struct Ask {
+    /// What opens. Nothing when the server only said something.
+    then: Option<Target>
+    text: parts.text.Rich
+    /// Some letters are not what they look like.
+    is_marked: bool = false
+    laid: parts.text.Laid = parts.text.Laid {}
+    width: f32 = 0.0
+    host: u64 = 0
+    chosen: Chosen = Chosen { from: 0, to: 0, start: 0, end: 0, unit: .Letter, is_held: false }
+}
+enum Target { Web(str), Mail(str), Other(str) }
+/// The bytes that are selected, and where the pointer went down.
+@derive(Copy) struct Chosen { from: u64, to: u64, start: u64, end: u64, unit: parts.text.Unit, is_held: bool }
+
+pub enum Msg {
+    Clicked(Click)
+    /// A hashtag with the name of a chat behind it: `ResolveType::HashtagSearch`.
+    Tagged(str)
+    /// The person wants to see what is said under this message.
+    Thread { peer: data.PeerId, root: i64 }
+    /// The question is answered with yes, or closed.
+    Yes
+    Closed
+    /// The person wants to join the chat of the invitation.
+    Join
+    /// The selected letters, or all of them.
+    Copy
+    Down { x: f32, y: f32, clicks: u32 }
+    Move { x: f32, y: f32 }
+    Up { x: f32, y: f32, has_cmd: bool }
+    /// The window lost the pointer in between.
+    Lost
+}
+pub enum Then {
+    Info(net.For<tl.help.DeepLinkInfo>)
+    /// A name or a number.
+    Who(net.For<tl.contacts.ResolvedPeer>, parse.Chat)
+    /// The chat of a hashtag.
+    Tagged(net.For<tl.contacts.ResolvedPeer>, str)
+    Channel(net.For<tl.messages.Chats>, data.PeerId, parse.Chat)
+    Contact(net.For<tl.User>)
+    /// The thread of a message. `goal` is the message to show in it, or 0.
+    Thread { f: net.For<tl.messages.DiscussionMessage>, peer: data.PeerId, root: i64, goal: i64, new_window: bool }
+    /// What a channel says of itself, for its direct messages.
+    Full { f: net.For<tl.messages.ChatFull>, peer: data.PeerId, new_window: bool }
+    /// With the part of the address that names the invitation.
+    Invite(net.For<tl.ChatInvite>, str)
+    Joined(net.For<tl.messages.ChatInviteJoinResult>)
+}
+
+/// Opens an address from `on` or `got`.
+pub fn app.Out.open(mut o: app.Out, move c: Click) { o.effects.push(.Say(.Links(o.at, .Clicked(move c)))) }
+
+pub fn on(mut s: State, all: Vec<app.Account>, p: lng.Pack, move msg: Msg, mut out: app.Out) {
+    match move msg {
+        .Clicked(c) => {
+            s.close(out.at)
+            out.unnote(CANT)
+            if c.from != .Outside && (c.url.starts_with("#") || c.url.starts_with("$$")) { return s.seek(all[out.at.account].data, c, mut out) }
+            if c.from != .Outside && our_message(c.url) is .Some((peer, message)) && all[out.at.account].data.has_peer(peer) {
+                return out.effects.push(.Show { at: out.at, peer, spot: app.Spot { message }, way: .Step })
+            }
+            s.go(all, p, c, parse.address(c.url, parse.Origin { outside: c.from == .Outside, protocols: protocols(all) }), mut out)
+        },
+        .Tagged(tag) => {
+            s.close(out.at)
+            s.find_tagged(all[out.at.account].data, tag, mut out)
+        },
+        .Thread { peer, root } => {
+            let what = "thread ${peer.raw} $root"
+            if s.is_finding(out.at, what) { return }
+            s.drop_find(mut out)
+            s.find_thread(all[out.at.account].data, what, peer, root, 0, false, mut out)
+        },
+        .Closed => s.close(out.at),
+        .Join => s.join(mut out),
+        .Yes => {
+            let .Some(i) = s.asked(out.at) else { return }
+            let .Some(x) = move s.asks.try_remove(i) else { return }
+            if move x.s.then is .Some(t) { open(all, t, mut out) }
+        },
+        .Copy => if s.asked(out.at) is .Some(i) {
+            let x = s.asks[i].s
+            let has_part = x.chosen.from < x.chosen.to
+            out.effects.push(.Copy { at: out.at, what: mac.Copied { text: if has_part { x.text.text[x.chosen.from..x.chosen.to].clone() } else { x.text.text.clone() } } })
+            out.note(if has_part || x.then.is_none() { lng.text_copied.now(p) } else { lng.background_link_copied.now(p) })
+        },
+        .Down { x, y, clicks } => if s.asked(out.at) is .Some(i) {
+            let unit = parts.text.Unit.of_clicks(clicks)
+            let start = parts.text.around(s.asks[i].s.text.text, s.asks[i].s.laid.hit(x, y).at, unit)
+            s.asks[i].s.chosen = Chosen { from: start.0, to: start.1, start: start.0, end: start.1, unit, is_held: true }
+        },
+        .Move { x, y } => if s.asked(out.at) is .Some(i) {
+            let c = s.asks[i].s.chosen
+            if !c.is_held { return }
+            let end = parts.text.around(s.asks[i].s.text.text, s.asks[i].s.laid.hit(x, y).at, c.unit)
+            s.asks[i].s.chosen.from = std.num.min(c.start, end.0)
+            s.asks[i].s.chosen.to = std.num.max(c.end, end.1)
+        },
+        .Lost => if s.asked(out.at) is .Some(i) { s.asks[i].s.chosen.is_held = false },
+        .Up { x, y, has_cmd } => if s.asked(out.at) is .Some(i) {
+            let c = s.asks[i].s.chosen
+            s.asks[i].s.chosen.is_held = false
+            // The text took the keyboard with the press.
+            out.focus(out.at.win(), panel().child("buttons").child("yes"))
+            // The words of the server can have links of their own.
+            let hit = s.asks[i].s.laid.hit(x, y)
+            if c.from == c.to && s.asks[i].s.then.is_none() && hit.run.is_some() {
+                if linked(s.asks[i].s.text, hit.on) is .Some(x) { out.open(Click { has_cmd, ..x }) }
+            }
+        },
+    }
+}
+
+// From macOS
+
+/// A web page can send one after the other.
+const ARRIVED: u64 = 8
+
+pub fn State.arrive(mut s: State, move url: str) {
+    s.arrived.push(move url)
+    if s.arrived.len() > ARRIVED { let _ = s.arrived.try_remove(0) }
+}
+/// `Application::checkStartUrls`: what needs an account waits for one, the rest opens at once. A lock with a passcode has to
+/// keep them all, once there is one.
+pub fn State.open_arrived(mut s: State, all: Vec<app.Account>, mut out: app.Out) {
+    let is_in = all[out.at.account].stage == .In
+    let i: u64 = 0
+    while i < s.arrived.len() {
+        if is_in || parse.address(s.arrived[i], parse.Origin { outside: true }).signed_out() {
+            if move s.arrived.try_remove(i) is .Some(url) { out.open(Click { url: move url, from: .Outside }) }
+        } else { i += 1 }
+    }
+}
+
+/// What an address does. This is the only place that knows, and it names every kind: a new one does not build until somebody
+/// has decided.
+fn State.go(mut s: State, all: Vec<app.Account>, p: lng.Pack, c: Click, a: parse.Address, mut out: app.Out) {
+    let is_in = all[out.at.account].stage == .In
+    // The original does nothing with these without an account, and says nothing.
+    if !is_in && !a.signed_out() { return }
+    // `Application::openLocalUrl` takes only what is ours. With the rest a web page could start another program through us.
+    if c.from == .Outside && match a { .Web { .. } | .Mail { .. } | .Other { .. } => true, _ => false } { return }
+    match a {
+        .Nothing => {},
+        .Refused | .Unsupported => refuse(p, mut out),
+        .Broken(x) => out.note(match x {
+            .Contact => lng.contact_link_invalid.now(p),
+            .Wallpaper => lng.background_bad_link.now(p),
+            .Wallet => lng.wallet_send_link_invalid.now(p),
+            .Site => lng.iv_not_supported.now(p),
+        }),
+        .Web { url } => {
+            let url = parse.without_logins(url, sites(all))
+            let x = parse.shown(url)
+            let asks = if c.is_hidden { parse.asks(url, trusted(all[out.at.account].data)) || is_article(url) } else { !x.marks.is_empty() }
+            let is_marked = !x.marks.is_empty()
+            let marks: Vec<parts.text.Mark> = [parts.text.Mark { from: m.lo, to: m.hi, kind: .Link } for m in x.marks]
+            if !is_marked { marks.push(parts.text.Mark { from: x.host.lo, to: x.host.hi, kind: .Bold }) }
+            s.open_or_ask(all, asks && !c.has_cmd, Ask { then: .Some(.Web(url)), text: parts.text.Rich { text: x.text.clone(), marks }, is_marked }, mut out)
+        },
+        .Mail { to } => {
+            let asks = c.is_hidden || std.text.ascii_lower_str(c.url.trim().clone()).starts_with("mailto:")
+            s.open_or_ask(all, asks && !c.has_cmd, Ask { then: .Some(.Mail(to.clone())), text: parts.text.plain(to) }, mut out)
+        },
+        .Other { url } => s.open_or_ask(all, !c.has_cmd, Ask { then: .Some(.Other(url.clone())), text: parts.text.plain(url) }, mut out),
+        .Unknown { path } => s.look(path, mut out),
+        .Chat(x) => {
+            if is_early(x) { return on_phone(p, mut out) }
+            let x = x.clone()
+            if c.is_mention { x.open = .Mention }
+            s.find_chat(all[out.at.account].data, p, c.url, c.from, x, mut out)
+        },
+        .Contact { token, .. } => s.find_contact(c.url, token, mut out),
+        .Invite { hash } => s.find_invite(c.url, hash, mut out),
+        .Page(x) => match x.path {
+            "settings/saved-messages" => out.effects.push(.Show { at: out.at, peer: all[out.at.account].data.me, way: .Step }),
+            "chats/search" => {
+                if out.at.window != 0 {
+                    out.effects.push(.Say(.Account { index: out.at.account }))
+                    out.effects.push(.Say(.Shell(.Front)))
+                }
+                out.effects.push(.Say(.Search(app.At { account: out.at.account }, .Typed { text: "" })))
+                out.effects.push(.Say(.Settings(app.At { account: out.at.account }, .Closed)))
+                out.focus(.Main, search.field_id())
+            },
+            "settings/data/proxy" | "settings/data/proxy/add-proxy" | "settings/data/proxy/share-list" => in_main(.Opened, mut out),
+            _ => refuse(p, mut out),
+        },
+        .Proxy(x) => in_main(.Offered(x.clone()), mut out),
+        .Share { url, text } => out.choose(choose.Ask { title: lng.forward_choose.now(p).to_owned(), goal: .Share { url: url.clone(), text: text.clone() } }),
+        .Stickers { name } => out.effects.push(.Say(.Packs(out.at, .Opened(.InputStickerSetShortName(tl.d.InputStickerSetShortName { short_name: tl.Str.of(name) }))))),
+        .Folder { slug } => out.effects.push(.Say(.Folders(out.at, .Offer(.Link { slug: slug.clone() })))),
+        // `Account::handleLoginCode`: only a sign-in that waits for a code listens.
+        .LoginCode { code } => if !is_in { out.effects.push(.Say(.Intro(out.at, .Filled { code: code.clone() }))) },
+
+        // These wait for the section that they lead to. Whoever builds it moves its kind up, with an arm of its own.
+        // Writing to a business, with a text that has marks
+        .ChatLink { .. }
+        // Emoji
+        | .EmojiPack { .. }
+        // Settings
+        | .Theme { .. } | .Wallpaper(_) | .Style { .. } | .Language { .. } | .ConfirmPhone { .. }
+        // Bots, and sites that open inside the program
+        | .SignIn { .. } | .Passport(_) | .Connect(_) | .NewBot { .. } | .BotInvite { .. } | .TonSite { .. }
+        // Calls
+        | .Call { .. }
+        // What costs something
+        | .Boost { .. } | .Invoice { .. } | .Premium { .. } | .GiftPremium | .GiftCode { .. } | .Gift { .. } | .Auction { .. }
+        | .Stars | .TopUp { .. } | .Grams | .SendGrams { .. } | .Transfer { .. } => on_phone(p, mut out),
+    }
+}
+
+/// The proxies are for all accounts, and only the main window has them.
+fn in_main(move m: proxies.Msg, mut out: app.Out) {
+    let at = app.At { account: out.at.account }
+    if out.at.window != 0 {
+        out.effects.push(.Say(.Account { index: at.account }))
+        out.effects.push(.Say(.Shell(.Front)))
+    }
+    out.effects.push(.Say(.Proxies(at, move m)))
+}
+
+const CANT: str = "cannot open"
+/// Only another device of the person can open it, so far.
+fn on_phone(p: lng.Pack, mut out: app.Out) { out.note_with(app.Note { text: lng.intro_qr_step1.now(p).to_owned(), key: CANT }) }
+/// Says that an address cannot be opened. The next click takes the words away.
+pub fn refuse(p: lng.Pack, mut out: app.Out) { out.note_with(app.Note { text: lng.open_link_unsupported.now(p).to_owned(), key: CANT }) }
+
+/// The sites that open without a question in this account.
+fn trusted(d: data.Store) -> Vec<str> { d.config.texts("whitelisted_domains", parse.trusted_sites()) }
+/// `UrlWithoutWebAuthTokens` and `IsUrlSchemeAllowed` believe the servers of all accounts.
+fn sites(all: Vec<app.Account>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in all { for x in trusted(a.data) { if !out.contains(x) { out.push(x.clone()) } } }
+    out
+}
+fn protocols(all: Vec<app.Account>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in all { for x in a.data.config.texts("web_app_allowed_protocols", []) { if !out.contains(x) { out.push(x.clone()) } } }
+    out
+}
+/// `RequiresConfirmationAfterIvFallback`: anybody can write there, and we have no page for it inside the program.
+fn is_article(url: str) -> bool { match parse.site(url) { "telegra.ph" | "te.legra.ph" | "graph.org" => true, _ => false } }
+
+fn State.open_or_ask(mut s: State, all: Vec<app.Account>, asks: bool, move ask: Ask, mut out: app.Out) {
+    if asks { return s.ask(move ask, mut out) }
+    if move ask.then is .Some(t) { open(all, t, mut out) }
+}
+fn State.ask(mut s: State, move ask: Ask, mut out: app.Out) {
+    s.close(out.at)
+    s.asks.push(app.Placed { at: out.at, s: move ask })
+    out.focus(out.at.win(), panel().child("buttons").child("yes"))
+}
+fn State.close(mut s: State, at: app.At) {
+    s.asks.retain({ x => x.at != at })
+    s.invites.retain({ x => x.at != at })
+}
+/// The place is gone. `app.Out` cancels its requests.
+pub fn State.leave(mut s: State, at: app.At) {
+    s.close(at)
+    s.finds.retain({ x => x.at != at })
+    s.joins.retain({ x => x.at != at })
+}
+/// The person has signed out.
+pub fn State.forget(mut s: State, account: u64) {
+    s.asks.retain({ x => x.at.account != account })
+    s.invites.retain({ x => x.at.account != account })
+    s.finds.retain({ x => x.at.account != account })
+    s.joins.retain({ x => x.at.account != account })
+    s.looks.retain({ x => x.0 != account })
+}
+fn State.asked(s: State, at: app.At) -> Option<u64> { s.asks.find_index({ x => x.at == at }) }
+
+/// The person wants it, or need not be asked.
+fn open(all: Vec<app.Account>, t: Target, mut out: app.Out) {
+    let d = all[out.at.account].data
+    match t {
+        .Web(url) => {
+            // `UrlWithAutoLoginToken`: only our own login, and only for a site that this account's server names.
+            let token = d.config.login
+            let is_own = !token.is_empty() && d.config.texts("autologin_domains", []).contains(parse.site(url))
+            out.effects.push(.Browse { url: if is_own { parse.with_login(url, token) } else { url.clone() } })
+        },
+        .Mail(to) => out.effects.push(.Browse { url: "mailto:$to" }),
+        .Other(url) => out.effects.push(.OpenOther { win: out.at.win(), url: url.clone(), allowed: protocols(all) }),
+    }
+}
+
+// What the server knows
+
+/// `ApiWrap::requestDeepLinkInfo`: a new question takes the place of the last one.
+fn State.look(mut s: State, path: str, mut out: app.Out) {
+    let account = out.at.account
+    for x in s.looks { if x.0 == account { out.cancel(x.1) } }
+    s.looks.retain({ x => x.0 != account })
+    s.looks.push((account, out.ask(tl.rpc.help.GetDeepLinkInfo { path: tl.Str.of(path) }) { f => .Links(.Info(f)) }))
+}
+pub fn got(mut s: State, mut d: data.Store, p: lng.Pack, c: lng.Countries, then: Then, a: net.Answer, mut out: app.Out) {
+    match then {
+        .Info(f) => if (try a.read(f)).ok() is .Some(.DeepLinkInfo(x)) {
+            let marks: Vec<tl.MessageEntity> = []
+            if x.entities is .Some(e) { marks = e.clone() }
+            s.ask(Ask { then: .None, text: parts.text.received(x.message.shown(), marks) }, mut out)
+        } else { refuse(p, mut out) },
+        .Who(f, chat) => s.got_who(mut d, p, c, chat, try a.read(f), mut out),
+        .Tagged(f, tag) => s.got_tagged(mut d, p, tag, try a.read(f), mut out),
+        .Channel(f, id, chat) => s.got_channel(mut d, p, id, chat, try a.read(f), mut out),
+        .Contact(f) => s.got_contact(mut d, p, try a.read(f), mut out),
+        .Thread { f, peer, root, goal, new_window } => s.got_thread(mut d, p, peer, root, goal, new_window, try a.read(f), mut out),
+        .Full { f, peer, new_window } => s.got_full(mut d, peer, new_window, try a.read(f), mut out),
+        .Invite(f, hash) => s.got_invite(mut d, p, hash, try a.read(f), mut out),
+        .Joined(f) => s.got_joined(mut d, p, f.id, try a.read(f), mut out),
+    }
+}
+/// A click on a link or a hashtag in the words of the server or of a person.
+fn linked(t: parts.text.Rich, at: u64) -> Option<Click> {
+    for m in t.marks { if m.from <= at && at < m.to {
+        let text = t.text[m.from..m.to].clone()
+        match m.kind {
+            .Link => return .Some(Click { url: m.data.clone(), is_hidden: m.data != text }),
+            .Url | .Email | .Hashtag | .Cashtag => return .Some(Click { url: text }),
+            .Mention => return .Some(Click { url: "tg://resolve?domain=${text[1..]}", is_mention: true }),
+            _ => {},
+        }
+    } }
+    .None
+}
+
+// The question
+
+const WIDTH: f32 = 380.0
+/// Of an address that somebody made very long. Its end scrolls, and the buttons stay.
+const LINES: f32 = 160.0
+
+fn panel() -> ui.Id { ui.Id.root().child("window").child("link").child("center").child("middle").child("panel") }
+
+pub fn settle(mut s: State, all: Vec<app.Account>, windows: shell.State, host: u64, out: app.Out) needs { parts.text.Shaper } {
+    for i in 0..s.invites.len() { s.invites[i].s.settle(all[s.invites[i].at.account].data, host) }
+    for i in 0..s.asks.len() {
+        let width = std.num.min(WIDTH, windows.size(s.asks[i].at.win(), out).w - 40.0)
+        if s.asks[i].s.width == width && s.asks[i].s.host == host { continue }
+        s.asks[i].s.width = width
+        s.asks[i].s.host = host
+        s.asks[i].s.laid = parts.text.lay(host, s.asks[i].s.text, 13.0, width)
+    }
+}
+
+/// Over the whole window, so `app.draw` calls it last.
+pub fn draw(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    if s.invited(at) is .Some(i) { return draw_invite(s.invites[i].s, s.is_joining(at, s.invites[i].s.hash), a, at, mut v, mut seen) }
+    let .Some(i) = s.asked(at) else { return }
+    let x = s.asks[i].s
+    let p = a.pack
+    let theme = a.look.kit()
+    let is_question = x.then.is_some()
+    let title = ""
+    if is_question { title = lng.open_this_link.now(p).to_owned() }
+    ui.kit.dialog(mut v, "link", true, title, theme, .Links(at, .Closed)) { mut v =>
+        v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Links(at, .Copy))
+        v.scroll("address", ui.Box { h: .Fixed(std.num.min(x.laid.h, LINES)) }) { mut v =>
+            v.stack("text", ui.Box.fixed(x.width, x.laid.h)) { mut v =>
+                let ink = a.look.ink()
+                if x.is_marked { ink.link = a.look.tint(.Danger) }
+                parts.text.paint(mut v, x.text, x.laid, ink, parts.text.Look { from: x.chosen.from, to: x.chosen.to })
+            }
+            v.describe_label(x.text.text)
+            let mask = ui.InputMask.of(.Down).with(.Up).with(.Cancel)
+            v.on_input_masked(if x.chosen.is_held { mask.with(.Move) } else { mask }) { move e => match e.kind {
+                .Down { button: .Left, clicks } => .Send(.Links(at, .Down { x: e.x, y: e.y, clicks })),
+                .Move => .Send(.Links(at, .Move { x: e.x, y: e.y })),
+                .Up { .. } => .Send(.Links(at, .Up { x: e.x, y: e.y, has_cmd: e.mods.cmd })),
+                .Cancel => .Send(.Links(at, .Lost)),
+                _ => .Pass,
+            } }
+        }
+        if x.is_marked { v.text_box("warning", lng.open_link_suspicious_chars.now(p), .Fill, .Hug, v.style(ui.Style { color: .Some(a.look.colors().muted) })) }
+        let copy = (if x.chosen.from < x.chosen.to { lng.context_copy_selected } else { lng.context_copy_link }).now(p)
+        let yes = (if is_question { lng.open_link } else { lng.box_ok }).now(p)
+        app.answers(if is_question { [copy.to_owned()] } else { [] }, if is_question { [lng.cancel.now(p).to_owned(), yes.to_owned()] } else { [yes.to_owned()] }, mut v, { mut v =>
+            if is_question { ui.kit.button(mut v, "copy", copy, ui.kit.ButtonStyle { kind: .Ghost }, theme, .Links(at, .Copy)) }
+        }) { mut v =>
+            if is_question { ui.kit.button(mut v, "cancel", lng.cancel.now(p), ui.kit.ButtonStyle {}, theme, .Links(at, .Closed)) }
+            ui.kit.button(mut v, "yes", yes, ui.kit.ButtonStyle { kind: .Primary }, theme, .Links(at, .Yes))
+        }
+    }
+}

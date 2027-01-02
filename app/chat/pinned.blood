@@ -1,0 +1,163 @@
+/// The bar below the head with a pinned message: the last one before the place where a person reads. `HistoryWidget::checkPinnedBarState`,
+/// `updatePinnedViewer`.
+namespace chat
+
+const PIN_BAR: f32 = 44.0
+const PIN_EDGE: f32 = 16.0
+const PIN_GAP: f32 = 8.0
+const PIN_LINE: f32 = 18.0
+const PIN_BUTTON: f32 = 32.0
+/// `st::historyReplyPreview`
+const PIN_PICTURE: f32 = 32.0
+/// `st::historyPinnedBotButtonMaxWidth`: the words of the button of a bot are cut there.
+const PIN_WORDS: f32 = 120.0
+/// What such a button has around its words.
+const PIN_AROUND: f32 = 26.0
+/// So many marks at most, each `MARK_W` wide and all together `MARK_H` high.
+const MARKS: i64 = 4
+const MARK_W: f32 = 2.0
+const MARK_H: f32 = 32.0
+
+struct Pins {
+    at: Option<data.Pin> = .None
+    /// `_aroundId`: the last one before this is shown.
+    around: i64 = data.LAST
+    /// `_pinnedClickedId`: the next click goes to the one before it. 0: a person has scrolled down since, or never clicked.
+    clicked: i64 = 0
+    /// The list goes to the pinned message nearest to this one as soon as it is known, or 0.
+    near: i64 = 0
+    is_shown: bool = false
+    line: Option<PinLine> = .None
+}
+/// It is measured again only when `key` is new.
+/// `button`: the words of the button of a bot as they fit, and `button_w` how wide it is. Without words there is none.
+struct PinLine { key: PinKey, title: parts.text.Short, text: parts.text.Short, button: str = "", button_w: f32 = PIN_BUTTON }
+@derive(Eq) struct PinKey { host: u64, width: f32, title: str, text: parts.text.Rich, button: str, is_off: bool, has_picture: bool }
+
+/// Whether the bar is there, before anybody knows how high the rest is.
+fn State.find_pin(mut s: State, d: data.Store) {
+    if s.goal is .Some(_) { return }
+    let was = s.pins.at
+    // `track_root` says whether it is shown.
+    if s.is_thread(d) { return s.pins.at = .Some(data.Pin { id: s.part.first(), index: 0, count: 1 }) }
+    s.pins.at = d.pin_at(s.room(), s.pins.around, was)
+    // One came or went.
+    if was is .Some(a) && s.pins.at is .Some(b) && a.count != b.count { s.pins.clicked = 0 }
+    s.pins.is_shown = s.pins.at is .Some(p) && d.shows_pins(s.room(), s.pins.is_shown) && !d.is_missing(s.peer, p.id)
+}
+/// `updatePinnedViewer`, after the rows have their places.
+fn State.track(mut s: State, d: data.Store) {
+    if s.goal is .Some(_) || s.is_thread(d) { return }
+    let less = s.read_till(d)
+    let clicked = s.pins.clicked
+    if clicked != 0 && less <= clicked { clicked = 0 }
+    s.pins.clicked = clicked
+    let first = d.first_pin(s.room())
+    // Behind the oldest one comes the newest again.
+    s.pins.around = if clicked == 0 { less } else if first != 0 && first >= clicked { data.LAST } else { std.num.min(less, clicked) }
+    s.pins.at = d.pin_at(s.room(), s.pins.around, s.pins.at)
+}
+/// `findViewForPinnedTracking`: behind the message at the lower edge.
+fn State.read_till(s: State, d: data.Store) -> i64 {
+    let .Some(last) = s.ahead(s.end) else { return data.LAST }
+    for i in last..s.rows.len() {
+        if s.rows[i].under != 0 { continue }
+        if data.is_old(s.rows[i].id) { return 1 }
+        if d.message(s.peer, s.rows[i].id) is .Some(m) && m.is_regular() { return std.num.min(m.id + if i == last { 1 } else { 0 }, data.LAST) }
+    }
+    data.LAST
+}
+
+/// `barClicks`, and with `is_newer` `barRightClicks`.
+fn State.to_pin(mut s: State, mut d: data.Store, pack: lng.Pack, is_newer: bool, mut out: app.Out) {
+    let .Some(p) = s.pins.at else { return }
+    // `showAtStart`
+    if s.is_thread(d) { return if !is_newer { s.open(mut d, pack, 1, mut out) } }
+    if is_newer {
+        let id = d.pin_after(s.room(), if s.pins.clicked != 0 { s.pins.clicked } else { p.id })
+        if id != 0 { s.jump(mut d, pack, id, mut out) }
+        return
+    }
+    if d.message(s.peer, p.id).is_none() { return }
+    let all = d.album(s.peer, p.id)
+    s.jump(mut d, pack, p.id, mut out)
+    s.pins.clicked = if all.is_empty() { p.id } else { all[0] }
+}
+
+/// `WithPinnedTitle`
+fn title(p: data.Pin, pack: lng.Pack) -> str {
+    if p.index + 1 >= p.count { lng.pinned_message.now(pack).to_owned() } else if p.count == 2 { lng.pinned_previous.now(pack).to_owned() } else { "${lng.pinned_message.now(pack)} #${p.index + 1}" }
+}
+fn State.name_pin(mut s: State, d: data.Store, pack: lng.Pack, now: i32) needs { parts.text.Shaper } {
+    let .Some(p) = s.pins.at else { return s.pins.line = .None }
+    if !s.pins.is_shown { return s.pins.line = .None }
+    let is_thread = s.is_thread(d)
+    let text = match d.shown(s.peer, p.id) { .Some(m) => message.in_reply(d, pack, s.peer, m, now).text, .None => parts.text.plain((if is_thread { lng.deleted_message } else { lng.profile_loading }).now(pack).to_owned()) }
+    let (button, is_off) = ("", false)
+    let has_picture = d.shown(s.peer, p.id) is .Some(m) && d.unavailable(m).is_empty() && transfer.has_small(m)
+    if d.message(s.peer, p.id) is .Some(m) && !is_thread { if actions.only_button(d, s.peer, m) is .Some(b) {
+        button = actions.button_says(b)
+        is_off = b.r#type is .InlineButtonTypeDisabled
+    } }
+    let key = PinKey { host: s.host, width: s.size.w, title: if is_thread { s.root_title(d, pack) } else { title(p, pack) }, text: move text, button: move button, is_off, has_picture }
+    if s.pins.line is .Some(l) { if l.key == key { return } }
+    let label = parts.text.Short {}
+    let button_w = PIN_BUTTON
+    if !key.button.is_empty() {
+        label = parts.text.short(s.host, parts.text.Rich { text: key.button.clone(), marks: [parts.text.Mark { from: 0, to: key.button.len(), kind: .Bold }] }, 13.0, PIN_WORDS)
+        button_w = label.laid.w + PIN_AROUND
+    }
+    let width = std.num.max(s.size.w - 2.0 * PIN_EDGE - MARK_W - PIN_GAP - PIN_GAP - button_w - if has_picture { PIN_PICTURE + PIN_GAP } else { 0.0 }, 40.0)
+    let title = parts.text.short(s.host, parts.text.plain(key.title), 13.0, width)
+    let text = parts.text.short(s.host, key.text, 13.0, width)
+    s.pins.line = .Some(PinLine { key: move key, title: move title, text: move text, button: label.text.text.clone(), button_w })
+}
+
+/// Which marks are there and which one is lit: the first one, how many, and the place among them.
+fn marks(p: data.Pin) -> (i64, i64) {
+    let n = std.num.min(p.count, MARKS)
+    (n, p.index - std.num.clamp(p.index - MARKS / 2, 0, p.count - n))
+}
+
+fn draw_pin(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let .Some(l) = s.pins.line else { return }
+    let .Some(p) = s.pins.at else { return }
+    let t = a.look.colors()
+    let link = a.look.tint(.Link)
+    let clear = t.bg.with_alpha(0.0)
+    let ink = parts.text.Ink { text: link, link: t.text, code: clear, quote: clear, selected: clear, cover: t.muted }
+    v.col("pinned", ui.Box { h: .Fixed(PIN_BAR) }) { mut v =>
+        seen.within(v)
+        v.row("bar", ui.Box { h: .Fill, align: .Center, gap: PIN_GAP, pad: ui.Insets.xy(PIN_EDGE, 0.0) }) { mut v =>
+            v.row("to", ui.Box { h: .Fill, align: .Center, gap: PIN_GAP }) { mut v =>
+                // Before what is in it: later it would be for the words only.
+                v.on_click(.Chat(at, .Pinned {}))
+                if l.button.is_empty() { v.on_right_click(.Chat(at, .Pinned { is_newer: true })) }
+                v.describe_label("${l.key.title}, ${parts.text.spoken(l.key.text, "…", false)}")
+                let (n, lit) = marks(p)
+                v.col("marks", ui.Box { w: .Fixed(MARK_W), h: .Fixed(MARK_H), gap: MARK_W }) { mut v => for i in 0..n {
+                    v.row_ix(i.to_u64(), ui.Box { h: .Fill, style: v.style(ui.Style { corners: .Capsule, bg: .Some(if i == lit { link } else { t.subtle }) }) }) { _ => }
+                } }
+                if l.key.has_picture { if a.data(at).message(s.peer, p.id) is .Some(m) { transfer.small(a, at, s.peer, m, "picture", PIN_PICTURE, mut v, mut seen) } }
+                v.col("words", ui.Box {}) { mut v =>
+                    v.row("title", ui.Box { h: .Fixed(PIN_LINE), align: .Center }) { mut v => l.title.draw(mut v, "line", ink) }
+                    v.row("text", ui.Box { h: .Fixed(PIN_LINE), align: .Center }) { mut v => transfer.line(a, at, s.peer, "line", l.text, parts.text.Ink { text: t.muted, ..ink }, mut v, mut seen) }
+                }
+            }
+            // `refreshPinnedBarButton`
+            if !l.button.is_empty() {
+                let (peer, id) = (s.peer, p.id)
+                v.on_input_masked(ui.InputMask.of(.Down)) { move e => match e.kind {
+                    .Down { button, .. } => if button is .Right || (button is .Left && e.mods.ctrl) { .Send(.Actions(at, .Listed { peer, id, x: e.rect.x + e.x, y: e.rect.y + e.y })) } else { .Pass },
+                    _ => .Pass,
+                } }
+                if a.data(at).message(s.peer, p.id) is .Some(m) { if actions.only_button(a.data(at), s.peer, m) is .Some(b) { v.row("bot", ui.Box { w: .Fixed(l.button_w) }) { mut v => ui.kit.button(mut v, "press", l.button, ui.kit.ButtonStyle { fill: true, disabled: l.key.is_off }, a.look.kit(), .Actions(at, .Press { peer: s.peer, id: p.id, button: b.clone() })) } } }
+            } else if a.data(at).is_thread(s.room()) {} else if p.count == 1 {
+                let is_ours = a.data(at).can_pin_in(s.peer)
+                // In a topic nobody can hide it yet.
+                if is_ours || s.part == .Whole { ui.kit.icon_button(mut v, "close", (if is_ours { lng.pinned_unpin } else { lng.pinned_hide_all_hide }).now(a.pack), "xmark", .Md, .Ghost, a.look.kit(), .Actions(at, .Unpin { peer: s.peer, id: p.id })) }
+            } else { ui.kit.icon_button(mut v, "all", lng.settings_events_pinned.now(a.pack), "list.bullet", .Md, .Ghost, a.look.kit(), .Chat(at, .List)) }
+        }
+        v.row("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.border) }) }) { _ => }
+    }
+}

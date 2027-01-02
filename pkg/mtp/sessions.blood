@@ -1,0 +1,156 @@
+/// All sessions of an account with their threads. This is what the main thread holds.
+///
+/// After any call the program asks `next_timer` when it has to call `run_timers`. When `MainThread.notify` was called,
+/// it takes events until `next_event` has none.
+namespace mtp
+
+linear struct Running { place: u64, thread: std.sys.Thread<()>, waker: std.sys.Waker }
+
+pub linear struct Sessions {
+    office: Office
+    hub: Shared<Mutex<Hub>>
+    time: UnixTime
+    /// A thread starts with its first session.
+    running: Vec<Running>
+    /// What was posted to this thread, the last first.
+    turn: Vec<Post>
+}
+
+/// `time` is shared with the rest of the program. `cores` is the number of threads that the machine runs at once.
+/// `number` tells `MainThread` which sessions call: a program can have more than one account.
+pub fn Sessions.new(move net: Net, move options: SessionOptions, time: UnixTime, cores: u64, number: u64) -> Sessions {
+    let files = file_threads_for(cores)
+    Sessions {
+        office: Office.new(move options, files), hub: Shared.new_mutex(Hub.new(move net, files, number)), time: time.share(),
+        running: Vec.new_linear<Running>(), turn: [],
+    }
+}
+
+/// Changes something under the lock: `s.change { mut o, mut h => o.restart_all(mut h) }`. The threads and the main thread
+/// then learn what they have to do.
+pub fn Sessions.change(mut s: Sessions, f: (mut Office, mut Hub) -> ())
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    let routed = Shared.with_mutex(s.hub, { mut h =>
+        f(mut s.office, mut h)
+        h.route(s.time)
+    })
+    for p in routed.places { s.wake(p) }
+    if routed.call_main is .Some(number) { MainThread.notify(number) }
+}
+
+/// `EnsureStarted`, and a wake-up if it runs already.
+fn Sessions.wake(mut s: Sessions, place: u64) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    if s.running.find_index({ x => x.place == place }) is .Some(i) { return s.running[i].waker.wake() }
+    // The first task is the worker of the session that needs this thread.
+    let dc = Shared.with_mutex(s.hub, { mut h => match h.inboxes[place].get_view(0) { .Some(.Begin { worker, .. }) => worker.dc, _ => 0 } })
+    let opened = (try std.sys.Poll.open()).ok()
+    assert opened.is_some()
+    let .Some(poller) = move opened else { return }
+    let made = (try poller.waker(std.sys.Token { raw: WAKE })).ok()
+    assert made.is_some()
+    let .Some(waker) = move made else {
+        let _ = try std.sys.Poll.close(mut poller)
+        return
+    }
+    let crew = Crew.new(place, s.hub.share(), s.time.share(), move poller, waker.share())
+    let started = std.sys.Thread.spawn(move crew, std.sys.Thread.Options { name: .Some(thread_name(place, dc)) }) { move c =>
+        c.run()
+        Crew.release(move c)
+    }
+    // Without a thread the original stops too.
+    match move started {
+        .Ok(thread) => s.running.push_linear(Running { place, thread: move thread, waker: move waker }),
+        .Err(e) => {
+            assert false
+            Crew.release(move e.arg)
+            std.sys.Waker.release(move waker)
+        },
+    }
+}
+
+/// See `Office.send`.
+pub fn Sessions.send(mut s: Sessions, dc: i32, move r: Request, can_wait: i64)
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    let request: Option<Request> = .Some(move r)
+    s.change { mut o, mut h => if std.mem.take(mut request) is .Some(x) { o.send(dc, move x, can_wait, mut h) } }
+}
+
+/// Lets go what `send` has put into the list of this thread. It is the queued `sendAnything` of the original, which comes before the
+/// next picture. Call it behind the last request of a turn, so that all of them go into one container.
+pub fn Sessions.send_waiting(mut s: Sessions)
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    s.change { mut o, mut h => for p in move std.mem.replace(mut h.main, Vec.new<Post>()) { match move p {
+        .SendAnything { dc, can_wait } => o.send_anything(dc, can_wait, mut h),
+        other => h.main.push(move other),
+    } } }
+}
+
+/// The next thing that the instance has to know, in the order it happened.
+pub fn Sessions.next_event(mut s: Sessions) -> Option<Event>
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    loop {
+        if s.turn.is_empty() {
+            s.turn = Shared.with_mutex(s.hub, { mut h =>
+                h.main_called = false
+                std.mem.replace(mut h.main, Vec.new<Post>())
+            })
+            s.turn.reverse()
+        }
+        let .Some(p) = s.turn.try_pop() else { return .None }
+        let e: Option<Event> = .None
+        let u = s.time.share()
+        s.change { mut o, mut h => e = o.receive(p, mut h, u) }
+        UnixTime.release(move u)
+        if e.is_some() { return e }
+    }
+}
+
+/// When `run_timers` has something to do, in milliseconds of `now`, or 0.
+pub fn Sessions.next_timer(s: Sessions) -> i64 { s.office.next_timer() }
+
+pub fn Sessions.run_timers(mut s: Sessions)
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    s.change { mut o, mut h => o.run_timers(mut h) }
+}
+
+/// See `Office.check_proxy`.
+pub fn Sessions.check_proxy(mut s: Sessions, proxy: ProxyData, try_ipv6: bool, timeout: i64 = 0) -> u64
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    let id: u64 = 0
+    s.change { mut o, mut h => id = o.check_proxy(proxy, try_ipv6, timeout, mut h) }
+    id
+}
+
+/// What came back for a request of `Event.Web`.
+pub fn Sessions.web_answer(mut s: Sessions, id: u64, a: WebAnswer)
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    let u = s.time.share()
+    s.change { mut o, mut h => o.web_answer(id, a, mut h, u) }
+    UnixTime.release(move u)
+}
+
+/// What `WebProxyOp.Stream` says. Goes nowhere if the connection is gone.
+pub fn Sessions.stream_news(mut s: Sessions, name: StreamName, move news: StreamNews) {
+    let .Some(i) = s.running.find_index({ x => x.place == name.place }) else { return }
+    let kept: Option<StreamNews> = .Some(move news)
+    Shared.with_mutex(s.hub, { mut h => if std.mem.take(mut kept) is .Some(x) { h.inboxes[name.place].push(.Stream { wire: name.wire, news: move x }) } })
+    s.running[i].waker.wake()
+}
+
+/// `prepareToDestroy`: ends all sessions and waits for the threads. Then call `WebProxy.forget_account`.
+pub fn Sessions.close(move s: Sessions)
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    s.change { mut o, mut h =>
+        for i in o.by_dc(.None) { o.kill(o.seats[i].s.dc, mut h) }
+        h.closing = true
+    }
+    let Sessions { hub, time, running, .. } = move s
+    for x in running.view_linear() { x.waker.wake() }
+    Vec.drain_with(move running, { move x =>
+        let Running { thread, waker, .. } = move x
+        std.sys.Thread.join(move thread)
+        std.sys.Waker.release(move waker)
+    })
+    Shared.release_mutex(move hub)
+    UnixTime.release(move time)
+}

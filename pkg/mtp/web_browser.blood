@@ -1,0 +1,563 @@
+/// The way of web_proxy_transport.cpp for a proxy of type "Web" whose hidden page does not work: the person opens a page of
+/// ours in their own browser. It comes from a small server on 127.0.0.1, holds the page of the proxy in a frame, and brings
+/// the frames over a WebSocket. Who opens that needs the secret of the link, which works once and for five minutes.
+///
+/// The sockets are those of `LocalServer`: `WebProxyOp.Local` goes to its `ask`, and what it tells goes to `local`.
+namespace mtp
+
+const MAX_HTTP_HEADER: u64 = 16384
+const MAX_WEB_SOCKET_MESSAGE: u64 = 2_097_152
+const LOCAL_READ_SIZE: u64 = 65536
+const MAX_LOCAL_CLIENTS: u64 = 32
+const LINK_LIFETIME: i64 = 300_000
+const LOCAL_HANDSHAKE_TIMEOUT: i64 = 10000
+const WELCOME_TIMEOUT: i64 = 30000
+const WRITE_PROGRESS_TIMEOUT: i64 = 30000
+const MAX_BROWSER_NAME: u64 = 160
+const WEB_SOCKET_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+const SOCKET_MORE: u8 = 0x00
+const SOCKET_TEXT: u8 = 0x01
+const SOCKET_BINARY: u8 = 0x02
+const SOCKET_CLOSE: u8 = 0x08
+const SOCKET_PING: u8 = 0x09
+const SOCKET_PONG: u8 = 0x0a
+
+pub enum LocalAsk {
+    /// On 127.0.0.1, at any free port. `server` counts up, and an old one is of no use any more.
+    Listen { server: u64 }
+    /// Who is in already stays.
+    StopListening
+    Write { client: u64, data: Vec<u8> }
+    Drop { client: u64 }
+}
+
+pub enum LocalNews {
+    Listening { server: u64, port: u16 }
+    NotListening { server: u64 }
+    /// A client has the same number for ever.
+    Joined { client: u64 }
+    Came { client: u64, data: Vec<u8> }
+    /// The system took so many bytes.
+    Written { client: u64, bytes: u64 }
+    Left { client: u64 }
+}
+
+@derive(Copy, Eq)
+enum LocalDoor { Shut, Asked, Open }
+
+struct LocalClient {
+    id: u64
+    input: Vec<u8> = []
+    /// A message that comes in pieces, and what it is, or 0.
+    pieces: Vec<u8> = []
+    pieces_opcode: u8 = 0
+    is_web_socket: bool = false
+    /// It knew the secret.
+    is_known: bool = false
+    /// It goes when all is written.
+    is_closing: bool = false
+    unsent: u64 = 0
+}
+
+/// `OpenBrowser`: the person wants to use their browser. `WebProxyOp.Browse` follows with the address.
+pub fn WebProxy.open_browser(mut w: WebProxy, proxy: ProxyData) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    if !w.active.same(proxy) { return }
+    match w.door {
+        .Open => w.make_link(),
+        .Asked => {},
+        .Shut => {
+            w.door = .Asked
+            w.last_server += 1
+            w.ops.push(.Local { what: .Listen { server: w.last_server } })
+        },
+    }
+    w.settle()
+}
+
+/// What `LocalServer` tells.
+pub fn WebProxy.local(mut w: WebProxy, move news: LocalNews) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    match move news {
+        .Listening { server, port } => if server == w.last_server && w.door == .Asked {
+            w.door = .Open
+            w.local_port = port
+            w.make_link()
+        },
+        .NotListening { server } => if server == w.last_server && w.door == .Asked { w.door = .Shut },
+        // It may come after the proxy was turned off.
+        .Joined { client } => if w.proxy.valid() && w.clients.len() < MAX_LOCAL_CLIENTS {
+            w.clients.push(LocalClient { id: client })
+            w.alarms.set(.Handshake { client }, LOCAL_HANDSHAKE_TIMEOUT)
+        } else {
+            w.ops.push(.Local { what: .Drop { client } })
+        },
+        .Came { client, data } => w.client_said(client, data),
+        .Written { client, bytes } => w.client_took(client, bytes),
+        .Left { client } => w.client_gone(client),
+    }
+    w.settle()
+}
+
+/// `mintBrowserUrl`. A new link makes the old one useless.
+fn WebProxy.make_link(mut w: WebProxy) needs { std.sys.Clock, std.sys.Random } {
+    w.link_secret = std.enc.base64_str(random_bytes(32), .UrlNoPad)
+    w.link_until = now() + LINK_LIFETIME
+    w.alarms.set(.Link { until: w.link_until }, LINK_LIFETIME)
+    w.ops.push(.Browse { url: "http://127.0.0.1:${w.local_port}/#${w.link_secret}" })
+}
+
+/// Nobody new can come.
+fn WebProxy.shut_door(mut w: WebProxy) {
+    w.link_secret = ""
+    w.link_until = 0
+    if w.door != .Shut { w.ops.push(.Local { what: .StopListening }) }
+    w.door = .Shut
+}
+
+fn WebProxy.drop_clients(mut w: WebProxy) {
+    for c in std.mem.replace(mut w.clients, Vec.new<LocalClient>()) { w.ops.push(.Local { what: .Drop { client: c.id } }) }
+    w.browser = 0
+}
+
+fn WebProxy.client(w: WebProxy, id: u64) -> Option<u64> { w.clients.find_index({ c => c.id == id }) }
+
+/// Drops a client at once.
+fn WebProxy.drop_client(mut w: WebProxy, id: u64) {
+    if w.client(id).is_none() { return }
+    w.ops.push(.Local { what: .Drop { client: id } })
+    w.client_gone(id)
+}
+
+/// `disconnectFromHost`: what we wrote still goes out.
+fn WebProxy.hang_up(mut w: WebProxy, id: u64) {
+    let .Some(i) = w.client(id) else { return }
+    if w.clients[i].unsent == 0 { w.drop_client(id) } else { w.clients[i].is_closing = true }
+}
+
+fn WebProxy.write_client(mut w: WebProxy, id: u64, move data: Vec<u8>) {
+    let .Some(i) = w.client(id) else { return }
+    w.clients[i].unsent += data.len()
+    w.ops.push(.Local { what: .Write { client: id, data: move data } })
+}
+
+fn WebProxy.client_took(mut w: WebProxy, id: u64, bytes: u64) needs { std.sys.Clock } {
+    let .Some(i) = w.client(id) else { return }
+    w.clients[i].unsent = w.clients[i].unsent.saturating_sub(bytes)
+    if w.browser == id {
+        w.last_progress = now()
+        w.flush_control()
+        w.flush_streams()
+    }
+    let .Some(j) = w.client(id) else { return }
+    if w.clients[j].is_closing && w.clients[j].unsent == 0 { w.drop_client(id) }
+}
+
+/// `clientDisconnected`
+fn WebProxy.client_gone(mut w: WebProxy, id: u64) {
+    let .Some(i) = w.client(id) else { return }
+    let _ = w.clients.try_remove(i)
+    if w.browser != id { return }
+    w.browser = 0
+    w.clear_control()
+    w.lose_browser(w.state == .Failed)
+}
+
+fn WebProxy.client_said(mut w: WebProxy, id: u64, d: [u8]) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    let at: u64 = 0
+    while at < d.len() {
+        let .Some(i) = w.client(id) else { return }
+        if w.clients[i].is_closing { return }
+        let is_web_socket = w.clients[i].is_web_socket
+        let next = std.num.min(d.len(), at + if is_web_socket { LOCAL_READ_SIZE } else { MAX_HTTP_HEADER + 1 })
+        w.clients[i].input.push_bytes(d[at..next])
+        if is_web_socket { w.read_web_socket(id) } else { w.read_http(id, i) }
+        at = next
+    }
+}
+
+// The page over HTTP.
+
+struct LocalRequest { path: Vec<u8>, headers: Map<Vec<u8>, Vec<u8>> }
+
+/// Nothing if the request is not one of a browser that wants a page.
+fn parse_local_request(d: [u8]) -> Option<LocalRequest> {
+    let lines = split_bytes(d, '\n')
+    let first = split_bytes(std.bytes.trim_ascii(lines[0]), ' ')
+    if first.len() != 3 || first[0] != std.bytes.of_str("GET") || first[2] != std.bytes.of_str("HTTP/1.1") { return .None }
+    let headers = Map.new<Vec<u8>, Vec<u8>>()
+    for line in lines[1..lines.len()] {
+        let .Some(colon) = std.bytes.find_byte_opt(line, ':') else { return .None }
+        let name = lower_bytes(std.bytes.trim_ascii(line[0..colon]))
+        if name.is_empty() || headers.contains(name) { return .None }
+        headers.insert(move name, std.bytes.trim_ascii(line[colon + 1..line.len()]).to_vec())
+    }
+    // Nobody sends us a body.
+    if headers.contains(std.bytes.of_str("content-length")) || headers.contains(std.bytes.of_str("transfer-encoding")) { return .None }
+    .Some(LocalRequest { path: first[1].clone(), headers: move headers })
+}
+
+fn split_bytes(d: [u8], by: u8) -> Vec<Vec<u8>> {
+    let r = Vec.new<Vec<u8>>()
+    let from: u64 = 0
+    for i in 0..d.len() {
+        if d[i] != by { continue }
+        r.push(d[from..i].to_vec())
+        from = i + 1
+    }
+    r.push(d[from..d.len()].to_vec())
+    r
+}
+
+fn lower_bytes(d: [u8]) -> Vec<u8> {
+    let r = Vec.with_capacity<u8>(d.len())
+    for c in d { r.push(lower(c)) }
+    r
+}
+
+/// Empty if there is no such line.
+fn LocalRequest.header(r: LocalRequest, name: str) -> Vec<u8> { r.headers.lookup(std.bytes.of_str(name)) ?? [] }
+
+fn LocalRequest.wants_web_socket(r: LocalRequest) -> bool {
+    lower_bytes(r.header("upgrade")) == std.bytes.of_str("websocket") && r.header("sec-websocket-version") == std.bytes.of_str("13")
+        && split_bytes(lower_bytes(r.header("connection")), ',').view_of().any({ x => std.bytes.trim_ascii(x) == std.bytes.of_str("upgrade") })
+}
+
+fn WebProxy.read_http(mut w: WebProxy, id: u64, i: u64) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    let size = w.clients[i].input.len()
+    if size > MAX_HTTP_HEADER { return w.answer(id, "431 Request Header Fields Too Large", "text/plain", "", "") }
+    let .Some(end) = find_header_end(w.clients[i].input) else { return }
+    let input = std.mem.replace(mut w.clients[i].input, Vec.new<u8>())
+    let .Some(r) = parse_local_request(input[0..end]) else { return w.answer(id, "400 Bad Request", "text/plain", "", "") }
+    // Another site whose name leads to 127.0.0.1 has its own name here, and another origin below.
+    let host = "127.0.0.1:${w.local_port}"
+    if r.header("host") != std.bytes.of_str(host) { return w.answer(id, "403 Forbidden", "text/plain", "", "") }
+    if r.path == std.bytes.of_str("/") {
+        let nonce = std.enc.base64_str(random_bytes(18), .UrlNoPad)
+        return w.answer(id, "200 OK", "text/html; charset=utf-8", browser_page(w.proxy, nonce), page_policy(w.proxy, w.local_port, nonce))
+    }
+    if r.path != std.bytes.of_str("/transport") || !r.wants_web_socket() { return w.answer(id, "404 Not Found", "text/plain", "", "") }
+    let key = r.header("sec-websocket-key")
+    let nonce = (try std.enc.base64_decode_vec(key, .Standard)).ok() ?? []
+    if r.header("origin") != std.bytes.of_str("http://$host") || nonce.len() != 16 { return w.answer(id, "403 Forbidden", "text/plain", "", "") }
+    key.push_bytes(std.bytes.of_str(WEB_SOCKET_GUID))
+    let accept = std.enc.base64_str(native.crypto.sha1(key), .Standard)
+    w.write_client(id, std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"))
+    w.clients[i].is_web_socket = true
+    w.clients[i].input = input[end + 4..size].to_vec()
+    w.read_web_socket(id)
+}
+
+fn find_header_end(d: [u8]) -> Option<u64> {
+    let mark = std.bytes.of_str("\r\n\r\n")
+    let at = std.bytes.find(d, 0, d.len(), mark)
+    if at + 4 <= d.len() { .Some(at) } else { .None }
+}
+
+/// `writeHttp`: one answer, then the connection ends.
+fn WebProxy.answer(mut w: WebProxy, id: u64, status: str, kind: str, body: str, more: str) {
+    w.write_client(id, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n${more}Connection: close\r\n\r\n$body"))
+    w.hang_up(id)
+}
+
+/// `pageHeaders`: our page runs its own script, shows the site of the proxy, and talks to us.
+fn page_policy(proxy: ProxyData, port: u16, nonce: str) -> str {
+    "Content-Security-Policy: default-src 'none'; script-src 'nonce-$nonce'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; frame-src https://${ascii_text(proxy.host)}; connect-src ws://127.0.0.1:$port\r\n"
+}
+
+// The WebSocket.
+
+fn web_socket_frame(opcode: u8, payload: [u8]) -> Vec<u8> {
+    let r = std.bytes.Bytes.with_capacity(payload.len() + 10)
+    r.push_byte(0x80 | opcode)
+    if payload.len() < 126 { r.push_byte(payload.len().to_u8()) } else if payload.len() <= 0xffff {
+        r.push_byte(126)
+        r.push_u16_be(payload.len().to_u16())
+    } else {
+        r.push_byte(127)
+        r.push_u64_be(payload.len())
+    }
+    r.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move r)
+}
+
+fn web_socket_header(size: u64) -> u64 { if size < 126 { 2 } else if size <= 0xffff { 4 } else { 10 } }
+
+enum SocketRead {
+    /// It is not here as a whole yet.
+    Part
+    Bad { code: u16 }
+    Frame { is_last: bool, opcode: u8, payload: Vec<u8>, size: u64 }
+}
+
+/// One frame of a browser. `size` is how much of `d` it takes.
+fn read_web_socket_frame(d: [u8]) -> SocketRead {
+    if d.len() < 2 { return .Part }
+    let opcode = d[0] & 0x0f
+    let is_last = d[0] & 0x80 != 0
+    // A browser hides what it sends with a mask, and we agreed on no extensions.
+    if d[0] & 0x70 != 0 || d[1] & 0x80 == 0 { return .Bad { code: 1002 } }
+    let (size, header) = ((d[1] & 0x7f).to_u64(), 2u64)
+    if size == 126 {
+        if d.len() < 4 { return .Part }
+        size = d[2].to_u64() * 256 + d[3].to_u64()
+        header = 4
+        if size < 126 { return .Bad { code: 1002 } }
+    } else if size == 127 {
+        if d.len() < 10 { return .Part }
+        if d[2] & 0x80 != 0 { return .Bad { code: 1002 } }
+        size = 0
+        for i in 2..10 { size = (size << 8) | d[i].to_u64() }
+        header = 10
+        if size <= 0xffff { return .Bad { code: 1002 } }
+    }
+    if size > MAX_WEB_SOCKET_MESSAGE || (opcode & 0x08 != 0 && (!is_last || size > 125)) { return .Bad { code: 1009 } }
+    let from = header + 4
+    if d.len() < from + size { return .Part }
+    let payload = Vec.with_capacity<u8>(size)
+    for i in 0..size { payload.push(d[from + i] ^ d[header + i % 4]) }
+    .Frame { is_last, opcode, payload: move payload, size: from + size }
+}
+
+fn WebProxy.read_web_socket(mut w: WebProxy, id: u64) needs { std.sys.Clock, native.crypto.Sys } {
+    let .Some(first) = w.client(id) else { return }
+    let input = std.mem.replace(mut w.clients[first].input, Vec.new<u8>())
+    let at: u64 = 0
+    // Each message can end the client, and that moves the others.
+    while w.client(id) is .Some(i) {
+        match read_web_socket_frame(input[at..input.len()]) {
+            .Part => {
+                w.clients[i].input = input[at..input.len()].to_vec()
+                return
+            },
+            .Bad { code } => return w.close_socket(id, code),
+            .Frame { is_last, opcode, payload, size } => {
+                at += size
+                if !w.socket_frame(id, i, is_last, opcode, payload) { return }
+            },
+        }
+    }
+}
+
+/// False if nothing more may come.
+fn WebProxy.socket_frame(mut w: WebProxy, id: u64, i: u64, is_last: bool, opcode: u8, payload: [u8]) -> bool needs { std.sys.Clock, native.crypto.Sys } {
+    let kind = w.clients[i].pieces_opcode
+    let fault: u16 = match opcode {
+        SOCKET_CLOSE => {
+            if payload.len() != 1 {
+                w.write_socket(id, SOCKET_CLOSE, payload)
+                w.hang_up(id)
+                return false
+            }
+            1002
+        },
+        SOCKET_PING => {
+            if w.clients[i].is_known { w.write_socket(id, SOCKET_PONG, payload) }
+            0
+        },
+        SOCKET_PONG => 0,
+        SOCKET_MORE => if kind == 0 { 1002 } else {
+            w.clients[i].pieces.push_bytes(payload)
+            if w.clients[i].pieces.len() > MAX_WEB_SOCKET_MESSAGE { 1009 } else {
+                if is_last {
+                    w.clients[i].pieces_opcode = 0
+                    let whole = std.mem.replace(mut w.clients[i].pieces, Vec.new<u8>())
+                    w.socket_message(id, i, kind, whole)
+                }
+                0
+            }
+        },
+        SOCKET_TEXT | SOCKET_BINARY => if kind != 0 { 1002 } else {
+            if is_last { w.socket_message(id, i, opcode, payload) } else {
+                w.clients[i].pieces_opcode = opcode
+                w.clients[i].pieces = payload.to_vec()
+            }
+            0
+        },
+        _ => 1002,
+    }
+    if fault != 0 { w.close_socket(id, fault) }
+    fault == 0
+}
+
+fn WebProxy.socket_message(mut w: WebProxy, id: u64, i: u64, opcode: u8, payload: [u8]) needs { std.sys.Clock, native.crypto.Sys } {
+    if opcode == SOCKET_TEXT { return w.browser_control(id, i, payload) }
+    if !w.clients[i].is_known || w.browser != id { return w.close_socket(id, 1008) }
+    w.relay_payload(payload)
+}
+
+fn WebProxy.browser_control(mut w: WebProxy, id: u64, i: u64, d: [u8]) needs { std.sys.Clock, native.crypto.Sys } {
+    let .Some(doc) = (try std.json.Doc.parse_bytes(d)).ok() else { return w.close_socket(id, 1008) }
+    let v = doc.to_value()
+    if !(v is .Object { .. }) { return w.close_socket(id, 1008) }
+    let kind = text_at(v, "t")
+    if !w.clients[i].is_known {
+        return if kind == "auth" { w.know_browser(id, i, text_at(v, "token"), first_utf16(text_at(v, "browser"), MAX_BROWSER_NAME)) } else { w.close_socket(id, 1008) }
+    }
+    if w.browser != id { return }
+    let state = if kind == "status" { text_at(v, "state") } else { "" }
+    let name = w.carrier_name.clone()
+    match state {
+        "failed" => {
+            w.lose_browser(true)
+            w.close_socket(id, 1000)
+        },
+        "connecting" | "reconnecting" => w.set_state(.Connecting, name),
+        "connected" => w.set_state(if w.is_welcomed { .Connected } else { .Connecting }, name),
+        _ => w.close_socket(id, 1008),
+    }
+}
+
+/// `QString::left`, which counts as UTF-16 does.
+fn first_utf16(s: str, n: u64) -> str {
+    let (r, left) = ("", n)
+    for c in s.chars() {
+        let size: u64 = if c > 0xffff { 2 } else { 1 }
+        if size > left { break }
+        left -= size
+        std.text.push_char(mut r, c)
+    }
+    r
+}
+
+/// `authenticateBrowser`: who knows the secret carries the streams from now on.
+fn WebProxy.know_browser(mut w: WebProxy, id: u64, i: u64, secret: str, name: str) needs { std.sys.Clock, native.crypto.Sys } {
+    if w.link_secret.is_empty() || w.link_until <= now() || secret != w.link_secret { return w.close_socket(id, 1008) }
+    // The hidden page works again.
+    if w.carrier != 0 { return w.close_socket(id, 1000) }
+    let old = w.browser
+    if old != 0 {
+        w.close_all(false)
+        w.close_socket(old, 1000)
+    }
+    let .Some(j) = w.client(id) else { return }
+    w.clients[j].is_known = true
+    w.browser = id
+    w.clear_control()
+    w.last_progress = now()
+    w.carrier_name = name.clone()
+    w.forget_closed()
+    w.is_welcomed = false
+    w.shut_door()
+    w.set_state(.Connecting, name)
+    w.write_socket(id, SOCKET_TEXT, std.bytes.of_str("{\"t\":\"bridge\",\"url\":\"${w.proxy.bridge_url()}\"}"))
+    w.send_frame(FRAME_HELLO, 0, [1])
+    w.alarms.set(.Welcome { client: id }, WELCOME_TIMEOUT)
+}
+
+fn WebProxy.lose_browser(mut w: WebProxy, has_failed: bool) {
+    w.is_welcomed = false
+    w.close_all(has_failed)
+    w.control.clear()
+    w.control_bytes = 0
+    w.forget_closed()
+    let name = w.carrier_name.clone()
+    w.set_state(if w.candidate != 0 { .Connecting } else if has_failed { .Failed } else { .NeedsBrowser }, name)
+}
+
+fn WebProxy.write_socket(mut w: WebProxy, id: u64, opcode: u8, payload: [u8]) {
+    let .Some(i) = w.client(id) else { return }
+    let frame = web_socket_frame(opcode, payload)
+    if w.browser == id && (w.is_write_failed || w.clients[i].unsent + frame.len() > MAX_CARRIER_BYTES) {
+        if !w.is_write_failed { w.calls.push_back(.WriteFailed { client: id }) }
+        w.is_write_failed = true
+        return
+    }
+    w.write_client(id, move frame)
+}
+
+fn WebProxy.close_socket(mut w: WebProxy, id: u64, code: u16) {
+    w.write_socket(id, SOCKET_CLOSE, [(code >> 8).to_u8(), (code & 255).to_u8()])
+    w.hang_up(id)
+}
+
+/// Looks now and then whether the carrier still takes something.
+fn WebProxy.watch_progress(mut w: WebProxy) needs { std.sys.Clock } {
+    if w.is_progress_set || !w.has_carrier() { return }
+    w.is_progress_set = true
+    w.alarms.set(.Progress { page: w.carrier, client: w.browser }, WRITE_PROGRESS_TIMEOUT)
+}
+
+fn WebProxy.check_progress(mut w: WebProxy, page: u64, client: u64) needs { std.sys.Clock } {
+    w.is_progress_set = false
+    if w.carrier != page || w.browser != client || (w.unsent() == 0 && w.control.is_empty()) { return }
+    if now() - w.last_progress >= WRITE_PROGRESS_TIMEOUT { w.protocol_error() } else { w.watch_progress() }
+}
+
+/// `page`: `%1` is the site of the proxy, `%2` the nonce of `page_policy`, `%3` the path of the bridge.
+fn browser_page(proxy: ProxyData, nonce: str) -> str {
+    let site = "https://${ascii_text(proxy.host)}"
+    BROWSER_PAGE.replace("%1", "\"$site\"").replace("%2", nonce).replace("%3", "\"$site${proxy.bridge_path()}\"")
+}
+
+/// The site of the proxy relies on its messages. The pair of connections to itself keeps the browser from putting the tab to
+/// sleep.
+const BROWSER_PAGE: str = r#"<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Telegram Web Proxy</title>
+<style>
+body{font:16px system-ui,sans-serif;margin:0;min-height:100vh;display:grid;place-items:center;background:#f4f6f8;color:#17212b}
+main{width:min(34rem,calc(100% - 4rem));padding:2rem;text-align:center}h1{font-size:1.5rem}#state{color:#5288c1}.traffic{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.75rem;margin:1.5rem 0;text-align:left}.traffic div{padding:1rem;border:1px solid #dce3e9;border-radius:.75rem;background:#fff}.traffic dt{font-size:.8rem;color:#6c7883}.traffic dd{margin:.35rem 0 0;font-size:1.1rem;font-weight:600}.traffic small{display:block;margin-top:.25rem;color:#5288c1;font-size:.8rem;font-weight:400}.note{font-size:.8rem;color:#6c7883}iframe{display:none}
+</style>
+<main><h1>Telegram Web Proxy</h1><p id="state">Connecting to Bloodgram…</p><dl class="traffic"><div><dt>Sent through HTTPS</dt><dd><span id="up-total">0 B</span><small id="up-rate">0 B/s</small></dd></div><div><dt>Received through HTTPS</dt><dd><span id="down-total">0 B</span><small id="down-rate">0 B/s</small></dd></div></dl><p>Keep this tab open while using Telegram.</p><p class="note">Counts obfuscated carrier payload after successful requests; HTTPS overhead is not included.</p></main>
+<script nonce="%2">
+(()=>{
+const relayOrigin=%1,relayBase=%3,state=document.getElementById('state');
+const upTotal=document.getElementById('up-total'),downTotal=document.getElementById('down-total'),upRate=document.getElementById('up-rate'),downRate=document.getElementById('down-rate');
+const traffic={up:0,down:0,lastUp:0,lastDown:0,lastAt:performance.now()};
+const formatBytes=value=>{const units=['B','KiB','MiB','GiB','TiB'];let unit=0;while(value>=1024&&unit<units.length-1){value/=1024;unit++}return value.toFixed(unit&&value<100?1:0)+' '+units[unit]};
+const refreshTraffic=()=>{const now=performance.now(),seconds=Math.max((now-traffic.lastAt)/1000,.001);upTotal.textContent=formatBytes(traffic.up);downTotal.textContent=formatBytes(traffic.down);upRate.textContent=formatBytes((traffic.up-traffic.lastUp)/seconds)+'/s';downRate.textContent=formatBytes((traffic.down-traffic.lastDown)/seconds)+'/s';traffic.lastUp=traffic.up;traffic.lastDown=traffic.down;traffic.lastAt=now};
+setInterval(refreshTraffic,1000);
+const token=location.hash.slice(1);history.replaceState(null,'',location.pathname);
+const browser=(navigator.userAgentData&&navigator.userAgentData.brands)
+ ?navigator.userAgentData.brands.map(x=>x.brand+' '+x.version).join(', ')
+ :navigator.userAgent.slice(0,150);
+const channel=new MessageChannel(),port=channel.port1,pending=[],localQueueLimit=33554432;let initialized=false,localClosed=false,iframe=null;
+port.start();
+const local=new WebSocket('ws://127.0.0.1:'+location.port+'/transport');
+local.binaryType='arraybuffer';
+let rtcGuard=null,rtcRetryTimer=0,rtcFailures=0;
+const disposeRtc=guard=>{if(guard.first)guard.first.onicecandidate=null;if(guard.second){guard.second.onicecandidate=null;guard.second.ondatachannel=null}if(guard.receiver)guard.receiver.close();if(guard.channel)guard.channel.close();if(guard.first)guard.first.close();if(guard.second)guard.second.close()};
+const stopRtc=()=>{if(rtcRetryTimer){clearTimeout(rtcRetryTimer);rtcRetryTimer=0}const guard=rtcGuard;rtcGuard=null;if(guard)disposeRtc(guard)};
+const scheduleRtc=()=>{if(local.readyState!==WebSocket.OPEN||rtcGuard||rtcRetryTimer||rtcFailures>=5)return;const delay=Math.min(1000*(2**Math.max(0,rtcFailures-1)),30000);rtcRetryTimer=setTimeout(()=>{rtcRetryTimer=0;startRtc()},delay)};
+const restartRtc=guard=>{if(rtcGuard!==guard)return;rtcGuard=null;disposeRtc(guard);rtcFailures++;scheduleRtc()};
+const startRtc=async()=>{if(local.readyState!==WebSocket.OPEN||rtcGuard||rtcRetryTimer||rtcFailures>=5)return;if(typeof RTCPeerConnection!=='function'){rtcFailures=5;return}
+ const guard={first:null,second:null,channel:null,receiver:null};rtcGuard=guard;
+ try{
+  guard.first=new RTCPeerConnection({iceServers:[]});guard.second=new RTCPeerConnection({iceServers:[]});guard.channel=guard.first.createDataChannel('tab-lifecycle');
+  const toFirst=[],toSecond=[];
+  const loopbackCandidate=candidate=>{const value=candidate.toJSON(),parts=value.candidate.split(/\s+/);if(parts.length<6)return null;parts[4]='127.0.0.1';value.candidate=parts.join(' ');return value};
+  const relayCandidate=(peer,queue,candidate)=>{candidate=candidate&&loopbackCandidate(candidate);if(!candidate)return;if(peer.remoteDescription)peer.addIceCandidate(candidate).catch(()=>{});else queue.push(candidate)};
+  guard.first.onicecandidate=event=>relayCandidate(guard.second,toSecond,event.candidate);
+  guard.second.onicecandidate=event=>relayCandidate(guard.first,toFirst,event.candidate);
+  guard.second.ondatachannel=event=>{guard.receiver=event.channel};
+  const opened=new Promise((resolve,reject)=>{const check=()=>{if(guard.first.connectionState==='failed'||guard.first.connectionState==='closed'||guard.second.connectionState==='failed'||guard.second.connectionState==='closed')reject()};guard.channel.addEventListener('open',resolve,{once:true});guard.channel.addEventListener('close',reject,{once:true});guard.first.addEventListener('connectionstatechange',check);guard.second.addEventListener('connectionstatechange',check)});
+  const offer=await guard.first.createOffer();await guard.first.setLocalDescription(offer);
+  await guard.second.setRemoteDescription(offer);
+  await Promise.all(toSecond.splice(0).map(candidate=>guard.second.addIceCandidate(candidate)));
+  const answer=await guard.second.createAnswer();await guard.second.setLocalDescription(answer);
+  await guard.first.setRemoteDescription(answer);
+  await Promise.all(toFirst.splice(0).map(candidate=>guard.first.addIceCandidate(candidate)));
+  let timeout=0;try{await Promise.race([opened,new Promise((resolve,reject)=>{timeout=setTimeout(reject,10000)})])}finally{clearTimeout(timeout)}
+  if(rtcGuard!==guard||local.readyState!==WebSocket.OPEN){restartRtc(guard);return}
+  rtcFailures=0;
+  const check=()=>{if(guard.channel.readyState==='closed'||guard.first.connectionState==='failed'||guard.first.connectionState==='closed'||guard.second.connectionState==='failed'||guard.second.connectionState==='closed')restartRtc(guard)};
+  guard.channel.addEventListener('close',check,{once:true});guard.first.addEventListener('connectionstatechange',check);guard.second.addEventListener('connectionstatechange',check);
+ }catch(error){restartRtc(guard)}};
+local.onopen=()=>{local.send(JSON.stringify({t:'auth',token,browser}));startRtc()};
+local.onclose=()=>{stopRtc();localClosed=true;state.textContent='Bloodgram disconnected. Reopen the browser from Proxy Settings.';if(initialized)port.postMessage({t:'close'})};
+local.onerror=()=>{state.textContent='Could not connect to Bloodgram.'};
+const openBridge=url=>{if(iframe||localClosed)return;iframe=document.createElement('iframe');iframe.sandbox='allow-scripts allow-same-origin';iframe.referrerPolicy='no-referrer';
+ iframe.onload=()=>{if(localClosed)return;if(initialized){state.textContent='The proxy page reloaded. Reopen the browser from Proxy Settings.';local.close();return}iframe.contentWindow.postMessage({t:'tproxy-init',v:1},relayOrigin,[channel.port2]);initialized=true;while(pending.length){const data=pending.shift();port.postMessage(data,[data])}};
+ iframe.src=url;document.body.appendChild(iframe)};
+local.onmessage=e=>{if(e.data instanceof ArrayBuffer){if(initialized)port.postMessage(e.data,[e.data]);else pending.push(e.data);return}
+ if(typeof e.data!=='string')return;let control=null;try{control=JSON.parse(e.data)}catch(error){return}
+ if(!control||typeof control!=='object'||control.t!=='bridge'||typeof control.url!=='string'||!control.url.startsWith(relayBase+'?bridge='))return;openBridge(control.url)};
+port.onmessage=e=>{if(e.data instanceof ArrayBuffer){if(local.readyState===WebSocket.OPEN){if(local.bufferedAmount>localQueueLimit-e.data.byteLength){state.textContent='Bloodgram is not consuming proxy data.';local.close();return}try{local.send(e.data)}catch(error){local.close()}}return}
+ if(e.data&&e.data.t==='status'){const s=e.data.state;state.textContent=s==='connected'?'Connected. Keep this tab open.':s==='failed'?'The proxy site is unavailable.':'Connecting to the proxy site…';if(local.readyState===WebSocket.OPEN)local.send(JSON.stringify(e.data));return}
+ if(e.data&&e.data.t==='traffic'){const up=e.data.up,down=e.data.down;if(Number.isSafeInteger(up)&&up>=0&&Number.isSafeInteger(down)&&down>=0){traffic.up+=up;traffic.down+=down}return}
+ if(e.data&&e.data.t==='close'){state.textContent='The proxy site closed the connection.';local.close()}}
+addEventListener('pagehide',stopRtc,{once:true});
+addEventListener('pageshow',startRtc);
+})();
+</script>"#

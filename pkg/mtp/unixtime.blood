@@ -1,0 +1,131 @@
+/// lib_base/base/unixtime.cpp: the server's time, and message ids. All threads share one `UnixTime`.
+namespace mtp
+
+/// The clock behind message ids. Unlike `std.sys.Clock` it goes on while the machine sleeps.
+pub shareable service Uptime {
+    /// `mach_continuous_time`
+    fn ticks() -> u64
+    /// How to turn ticks into nanoseconds.
+    fn timebase() -> Timebase
+}
+
+@repr(C) @derive(Copy)
+pub struct Timebase { pub numer: u32, pub denom: u32 }
+
+pub shareable extern service Mach {
+    fn mach_continuous_time() -> u64 = "mach_continuous_time"
+    fn mach_timebase_info(mut info: Timebase) -> i32 = "mach_timebase_info"
+}
+
+pub layer MacUptime: Uptime needs { Mach } {
+    fn ticks() -> u64 { Mach.mach_continuous_time() }
+    fn timebase() -> Timebase {
+        let t = Timebase { numer: 1, denom: 1 }
+        let _ = Mach.mach_timebase_info(mut t)
+        t
+    }
+}
+
+const IGNORE_TIME_DIFFERENCE: i32 = 3
+/// In the year 2036. Whoever says a later time is wrong or wants to do harm, and a sum with it would not fit.
+const LAST_TIME: i32 = 2_100_000_000
+
+@derive(Copy)
+struct TimeState {
+    updated: bool
+    shift: i32
+    http_valid: bool
+    http_shift: i32
+    /// `updates()` has to fire on the main thread.
+    changed: bool
+    start_id: u64
+    start_ticks: u64
+    incremented: u32
+    random_part: u32
+    multiplier: f64
+}
+
+pub linear struct UnixTime { priv state: std.sync.Shared<std.sync.Mutex<TimeState>> }
+
+/// `random_part` comes from the system and not from the scripted random bytes, as in the original.
+pub fn UnixTime.new(random_part: u32) -> UnixTime needs { std.sys.Clock, Uptime } {
+    let t = Uptime.timebase()
+    let frequency = t.numer.to_f64() / t.denom.to_f64() / 1000000.0
+    let s = TimeState {
+        updated: false, shift: 0, http_valid: false, http_shift: 0, changed: false,
+        start_id: 0, start_ticks: 0, incremented: 0, random_part,
+        // Slightly slower than the server's clock.
+        multiplier: frequency * (0xffff0000u32.to_f64() / 1000.0),
+    }
+    start_ids(mut s)
+    UnixTime { state: std.sync.Shared.new_mutex(s) }
+}
+
+pub fn UnixTime.share(u: UnixTime) -> UnixTime { UnixTime { state: u.state.share() } }
+
+pub fn UnixTime.release(move u: UnixTime) {
+    let UnixTime { state } = move u
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn local() -> i32 needs { std.sys.Clock } { std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000_000).to_i32() }
+
+@overflow(wrap)
+priv fn start_ids(mut s: TimeState) needs { std.sys.Clock, Uptime } {
+    s.start_ticks = Uptime.ticks()
+    s.start_id = ((local() + s.shift).to_u32().to_u64() << 32) | s.random_part.to_u64()
+}
+
+/// Seconds, as the server counts them.
+pub fn UnixTime.now(u: UnixTime) -> i32 needs { std.sys.Clock } {
+    local() + std.sync.Shared.with_mutex(u.state, { mut s => s.shift })
+}
+
+/// The server said it is `now`. Without `force` a time that goes back is taken only once.
+pub fn UnixTime.update(u: UnixTime, now: i32, force: bool = false) needs { std.sys.Clock, Uptime } {
+    let shift = std.num.clamp(now, 0, LAST_TIME) - local()
+    std.sync.Shared.with_mutex(u.state, { mut s =>
+        let old = s.shift
+        if !force && shift <= old && (s.updated || (shift - old).abs() < IGNORE_TIME_DIFFERENCE) { return }
+        s.updated = true
+        s.shift = shift
+        s.http_shift = 0
+        s.http_valid = false
+        if force || old != shift { start_ids(mut s) }
+        if old != shift { s.changed = true }
+    })
+}
+
+/// Whether `updates()` has to fire. Asking clears the mark.
+pub fn UnixTime.take_changed(u: UnixTime) -> bool {
+    std.sync.Shared.with_mutex(u.state, { mut s => std.mem.replace(mut s.changed, false) })
+}
+
+pub fn UnixTime.http_valid(u: UnixTime) -> bool { std.sync.Shared.with_mutex(u.state, { mut s => s.http_valid }) }
+
+pub fn UnixTime.http_now(u: UnixTime) -> i32 needs { std.sys.Clock } {
+    local() + std.sync.Shared.with_mutex(u.state, { mut s => s.shift + s.http_shift })
+}
+
+pub fn UnixTime.http_update(u: UnixTime, now: i32) needs { std.sys.Clock } {
+    let here = local()
+    std.sync.Shared.with_mutex(u.state, { mut s =>
+        s.http_shift = std.num.clamp(now, 0, LAST_TIME) - (here + s.shift)
+        s.http_valid = true
+    })
+}
+
+pub fn UnixTime.http_invalidate(u: UnixTime) { std.sync.Shared.with_mutex(u.state, { mut s => s.http_valid = false }) }
+
+/// `mtproto_msg_id`: a multiple of 4 that grows with every call.
+pub fn UnixTime.msg_id(u: UnixTime) -> u64 needs { Uptime } {
+    let ticks = Uptime.ticks()
+    std.sync.Shared.with_mutex(u.state, { mut s => next_id(mut s, ticks) })
+}
+
+@overflow(wrap)
+priv fn next_id(mut s: TimeState, ticks: u64) -> u64 {
+    s.incremented += 4
+    let id = s.start_id + ((ticks - s.start_ticks).to_f64() * s.multiplier).floor().to_u64()
+    (id & ~3u64) + s.incremented.to_u64()
+}

@@ -1,0 +1,490 @@
+/// What a note of the service says: `HistoryItem::setServiceMessageByAction`. Money and gifts are in `service_gifts.blood`.
+namespace message
+
+/// `now` is the time of the server. Names are marks of the kind `MentionName` with the raw id of the peer, and a message
+/// that is meant is a `Link` with the address that `parse` understands. Some notes say nothing, then the text is empty.
+pub fn service(d: data.Store, pack: lng.Pack, peer: data.PeerId, m: data.Message, now: i32) -> parts.text.Rich {
+    let .Some(more) = m.more.get() else { return parts.text.plain("") }
+    let s = Note { d, pack, peer, m, now }
+    if m.has_vanished() { return s.vanished() }
+    let .Some(a) = more.action else { return parts.text.plain("") }
+    if s.money(a) is .Some(t) { return t }
+    if s.gift(a) is .Some(t) { return t }
+    s.about(a)
+}
+
+/// The same in the chat itself. Where the original has a button or a page for an answer, it leads to the phone.
+pub fn service_here(d: data.Store, pack: lng.Pack, peer: data.PeerId, m: data.Message, now: i32) -> parts.text.Rich {
+    let t = service(d, pack, peer, m, now)
+    let .Some(more) = m.more.get() else { return t }
+    let .Some(a) = more.action else { return t }
+    let n = Note { d, pack, peer, m, now }
+    if !t.text.is_empty() && n.wants_answer(a) { t.text.push("\n${lng.intro_qr_step1.now(pack)}") }
+    t
+}
+fn Note.wants_answer(s: Note, a: tl.MessageAction) -> bool {
+    !s.is_me() && match a {
+        .MessageActionNoForwardsRequest(x) => !s.is_over(x) && !s.has_answer(),
+        .MessageActionSuggestProfilePhoto(_) | .MessageActionSuggestBirthday(_) => true,
+        .MessageActionGiftPremium(_) | .MessageActionGiftStars(_) | .MessageActionGiftTon(_) | .MessageActionGiftCode(_) | .MessageActionPrizeStars(_) => true,
+        .MessageActionStarGift(_) | .MessageActionStarGiftUnique(_) | .MessageActionStarGiftPurchaseOffer(_) => true,
+        .MessageActionStarGiftOnchainOffer(x) => !x.is_buyer() && !x.is_accepted() && !x.is_declined() && !x.is_cancelled(),
+        _ => false,
+    }
+}
+fn Note.is_over(s: Note, x: tl.d.MessageActionNoForwardsRequest) -> bool { x.is_expired() || s.m.date.to_i64() + ASKS <= s.now.to_i64() }
+
+/// `createServiceFromMtp`: what is left of a photo or a file that could be looked at once. With the mark of what is new it was not looked
+/// at here, but this device does not get it.
+fn Note.vanished(s: Note) -> parts.text.Rich {
+    let (is_new, is_out) = (s.m.is_unplayed(), s.m.is_out())
+    let from = s.sender()
+    match s.m.media() {
+        .Some(.MessageMediaPhoto(_)) => if !is_new { s.words(lng.ttl_photo_expired) } else if is_out { s.words(lng.ttl_photo_sent) } else { s.by(lng.TtlPhotoReceived { r#from: from }.pieces(s.pack)) },
+        .Some(.MessageMediaDocument(x)) => if x.is_video() {
+            if !is_new { s.words(lng.ttl_video_expired) } else if is_out { s.words(lng.ttl_video_sent) } else { s.by(lng.TtlVideoReceived { r#from: from }.pieces(s.pack)) }
+        } else if is_new && !is_out { parts.text.plain("") } else if x.is_voice() { s.words(if is_new { lng.ttl_voice_sent } else { lng.ttl_voice_expired }) }
+            else if x.is_round() { s.words(if is_new { lng.ttl_round_sent } else { lng.ttl_round_expired }) } else { s.words(lng.message_empty) },
+        _ => parts.text.plain(""),
+    }
+}
+
+struct Note { d: view data.Store, pack: view lng.Pack, peer: data.PeerId, m: view data.Message, now: i32 }
+
+/// The marks for the value of a tag. A mark that ends at `ALL` covers the whole value.
+struct Put { tag: lng.Tag, marks: Vec<parts.text.Mark> }
+const ALL: u64 = std.u64.MAX
+
+fn fill(pieces: Vec<lng.Piece>, puts: [Put]) -> parts.text.Rich {
+    let out = parts.text.plain("")
+    let marks: Vec<parts.text.Mark> = []
+    for p in pieces {
+        let at = out.text.len()
+        out.text.push(p.text)
+        if p.bold { marks.push(parts.text.Mark { from: at, to: at + p.text.len(), kind: .Bold }) }
+        if p.italic { marks.push(parts.text.Mark { from: at, to: at + p.text.len(), kind: .Italic }) }
+        let .Some(tag) = p.tag else { continue }
+        for x in puts { if x.tag == tag { for k in x.marks { marks.push(parts.text.Mark { from: at + k.from, to: at + std.num.min(k.to, p.text.len()), kind: k.kind, data: k.data.clone() }) } } }
+    }
+    for k in marks { out.mark(k.from, k.to, k.kind, k.data) }
+    out
+}
+
+fn whole(tag: lng.Tag, kind: parts.text.Kind, data: str = "") -> Put { Put { tag, marks: [parts.text.Mark { from: 0, to: ALL, kind, data: data.clone() }] } }
+fn who(tag: lng.Tag, id: data.PeerId) -> Put { whole(tag, .MentionName { user: id.raw.to_i64() }) }
+
+/// `st::wrap_rtl`: a name written from right to left must not turn the phrase around.
+fn wrapped(name: str) -> str {
+    for c in name.chars() {
+        let u: u32 = c
+        if (u >= 0x590 && u < 0x900) || (u >= 0xfb1d && u < 0xfe00) || (u >= 0xfe70 && u < 0xff00) { return "\u{200e}\u{2068}$name\u{2069}" }
+    }
+    name.clone()
+}
+
+fn Note.words(s: Note, k: lng.Key) -> parts.text.Rich { fill(k.pieces(s.pack), []) }
+fn Note.say(s: Note, k: lng.Key) -> str { k.now(s.pack).to_owned() }
+fn Note.name(s: Note, id: data.PeerId) -> str { if s.d.about(id).is_deleted { s.say(lng.deleted) } else { wrapped(s.d.name(id).to_owned()) } }
+fn Note.short(s: Note, id: data.PeerId) -> str { if s.d.about(id).is_deleted { s.say(lng.deleted) } else { wrapped(s.d.short_name(id).to_owned()) } }
+fn Note.sender(s: Note) -> str { s.name(s.m.from) }
+/// A phrase whose only name is that of the sender.
+fn Note.by(s: Note, pieces: Vec<lng.Piece>) -> parts.text.Rich { fill(pieces, [who(.From, s.m.from)]) }
+fn Note.by_and(s: Note, pieces: Vec<lng.Piece>, tag: lng.Tag, id: data.PeerId) -> parts.text.Rich { fill(pieces, [who(.From, s.m.from), who(tag, id)]) }
+/// `_from->isSelf()`
+fn Note.is_me(s: Note) -> bool { s.m.from == s.d.me }
+/// The one on the other side.
+fn Note.other(s: Note) -> data.PeerId { if s.is_me() { s.peer } else { s.m.from } }
+fn Note.is_broadcast(s: Note) -> bool { s.d.about(s.peer).kind == .Channel }
+/// `updateDependentServiceText`: the message that the note is about, if it is here. An id of 0 is none.
+fn Note.meant(s: Note) -> (data.PeerId, i64) { s.m.meant(s.peer) ?? (s.peer, 0) }
+/// The address of a message in this program.
+fn address(peer: data.PeerId, id: i64) -> str { if peer.is_channel() { "tg://privatepost?channel=${peer.bare()}&post=$id" } else { "tg://openmessage?${if peer.raw >> 48 == 1 { "chat_id" } else { "user_id" }}=${peer.bare()}&message_id=$id" } }
+
+/// "Ann, Ben and Eve", and the marks of the names.
+fn Note.names(s: Note, ids: [data.PeerId], tag: lng.Tag, invited: bool = false) -> (str, Put) {
+    let all = parts.text.plain("")
+    for i in 0..ids.len() {
+        let (user, id) = (s.name(ids[i]), who(.User, ids[i]))
+        if i == 0 {
+            all = parts.text.plain(user)
+            all.mark(0, user.len(), .MentionName { user: ids[0].raw.to_i64() })
+            continue
+        }
+        let accumulated = all.text.clone()
+        let is_last = i + 1 == ids.len()
+        let pieces = if invited {
+            if is_last { lng.ActionInviteUsersAndLast { accumulated, user }.pieces(s.pack) } else { lng.ActionInviteUsersAndOne { accumulated, user }.pieces(s.pack) }
+        } else if is_last { lng.ActionAddUsersAndLast { accumulated, user }.pieces(s.pack) } else { lng.ActionAddUsersAndOne { accumulated, user }.pieces(s.pack) }
+        all = fill(pieces, [Put { tag: .Accumulated, marks: all.marks.clone() }, id])
+    }
+    (all.text.clone(), Put { tag, marks: all.marks.clone() })
+}
+
+fn Note.about(s: Note, a: tl.MessageAction) -> parts.text.Rich {
+    let p = s.pack
+    let (is_me, from) = (s.is_me(), s.sender())
+    match a {
+        .MessageActionChatAddUser(x) => {
+            if x.users.len() == 1 && data.PeerId.user(x.users[0]) == s.m.from { return s.by(lng.ActionUserJoined { r#from: from }.pieces(p)) }
+            if x.users.is_empty() { return s.by(lng.ActionAddUser { r#from: from, user: "somebody" }.pieces(p)) }
+            if x.users.len() == 1 {
+                let id = data.PeerId.user(x.users[0])
+                return s.by_and(lng.ActionAddUser { r#from: from, user: s.name(id) }.pieces(p), .User, id)
+            }
+            let (users, put) = s.names([data.PeerId.user(id) for id in x.users], .Users)
+            fill(lng.ActionAddUsersMany { r#from: from, users }.pieces(p), [who(.From, s.m.from), put])
+        },
+        .MessageActionChatDeleteUser(x) => {
+            let id = data.PeerId.user(x.user_id)
+            if id == s.m.from { return s.by(lng.ActionUserLeft { r#from: from }.pieces(p)) }
+            s.by_and(lng.ActionKickUser { r#from: from, user: s.name(id) }.pieces(p), .User, id)
+        },
+        .MessageActionChatJoinedByLink(_) => s.by(lng.ActionUserJoinedByLink { r#from: from }.pieces(p)),
+        .MessageActionChatJoinedByRequest => s.by(lng.ActionUserJoinedByRequest { r#from: from }.pieces(p)),
+        .MessageActionChatJoinedViaCommunity(x) => {
+            let id = data.PeerId.channel(x.community_id)
+            if !s.is_known(id) { return s.by(lng.ActionUserJoinedViaCommunityUnknown { r#from: from }.pieces(p)) }
+            s.by_and(lng.ActionUserJoinedViaCommunity { r#from: from, community: s.name(id) }.pieces(p), .Community, id)
+        },
+        .MessageActionChatCreate(x) => {
+            if s.d.about(s.peer).kind == .Monoforum { return s.words(lng.action_created_monoforum) }
+            s.by(lng.ActionCreatedChat { r#from: from, title: x.title.shown() }.pieces(p))
+        },
+        .MessageActionChannelCreate(x) => {
+            if s.d.about(s.peer).kind == .Monoforum { return s.words(lng.action_created_monoforum) }
+            if is_post(s.m) { return s.words(lng.action_created_channel) }
+            s.by(lng.ActionCreatedChat { r#from: from, title: x.title.shown() }.pieces(p))
+        },
+        .MessageActionChatEditTitle(x) => if is_post(s.m) { fill(lng.ActionChangedTitleChannel { title: x.title.shown() }.pieces(p), []) } else { s.by(lng.ActionChangedTitle { r#from: from, title: x.title.shown() }.pieces(p)) },
+        .MessageActionChatEditPhoto(_) => if is_post(s.m) { s.words(lng.action_changed_photo_channel) } else { s.by(lng.ActionChangedPhoto { r#from: from }.pieces(p)) },
+        .MessageActionChatDeletePhoto => if is_post(s.m) { s.words(lng.action_removed_photo_channel) } else { s.by(lng.ActionRemovedPhoto { r#from: from }.pieces(p)) },
+        .MessageActionChatMigrateTo(_) | .MessageActionChannelMigrateFrom(_) | .MessageActionHistoryClear | .MessageActionRequestedPeerSentMe(_) => parts.text.plain(""),
+        .MessageActionPinMessage => s.pinned(),
+        .MessageActionGameScore(x) => s.game(x),
+        .MessageActionPhoneCall(x) => {
+            let state = match x.reason.get() { .Some(r) => match r { .PhoneCallDiscardReasonMissed => Call.Missed, .PhoneCallDiscardReasonBusy => Call.Busy, _ => Call.Over }, .None => Call.Over }
+            s.call(state, if x.is_video() { .Video } else { .Voice }, x.duration ?? 0)
+        },
+        .MessageActionConferenceCall(x) => {
+            let n = x.duration ?? 0
+            s.call(if n != 0 { .Over } else if x.is_missed() { .Missed } else if x.is_active() { .Active } else { .Invitation }, .Group, n)
+        },
+        .MessageActionGroupCall(x) => s.group_call(x),
+        .MessageActionGroupCallScheduled(x) => {
+            let date = s.starts(x.schedule_date.to_i64())
+            if s.is_broadcast() { fill(lng.ActionGroupCallScheduledChannel { date }.pieces(p), []) } else { s.by(lng.ActionGroupCallScheduledGroup { r#from: from, date }.pieces(p)) }
+        },
+        .MessageActionInviteToGroupCall(x) => {
+            let chat = s.say(lng.action_invite_user_chat)
+            if x.users.is_empty() { return s.by(lng.ActionInviteUser { r#from: from, user: "somebody", chat }.pieces(p)) }
+            if x.users.len() == 1 {
+                let id = data.PeerId.user(x.users[0])
+                return s.by_and(lng.ActionInviteUser { r#from: from, user: s.name(id), chat }.pieces(p), .User, id)
+            }
+            let (users, put) = s.names([data.PeerId.user(id) for id in x.users], .Users, true)
+            fill(lng.ActionInviteUsersMany { r#from: from, users, chat }.pieces(p), [who(.From, s.m.from), put])
+        },
+        .MessageActionScreenshotTaken => if s.m.is_out() { s.words(lng.action_you_took_screenshot) } else { s.by(lng.ActionTookScreenshot { r#from: from }.pieces(p)) },
+        .MessageActionCustomAction(x) => parts.text.plain(x.message.shown()),
+        .MessageActionBotAllowed(x) => {
+            if x.is_attach_menu() { return s.words(lng.action_attach_menu_bot_allowed) }
+            if x.is_from_request() { return s.words(lng.action_webapp_bot_allowed) }
+            if x.app.get() is .Some(app) { return fill(lng.ActionBotAllowedFromApp { app: match app { .BotApp(b) => b.title.shown(), _ => "App" } }.pieces(p), [whole(.App, .Bold)]) }
+            let domain = match x.domain { .Some(t) => t.shown(), .None => "" }
+            fill(lng.ActionBotAllowedFromDomain { domain: domain.clone() }.pieces(p), [whole(.Domain, .Link, "http://$domain")])
+        },
+        .MessageActionSecureValuesSent(x) => {
+            let documents = std.text.join([s.say(document(t)) for t in x.types], ", ")
+            fill(lng.ActionSecureValuesSent { user: s.name(s.peer), documents }.pieces(p), [who(.User, s.peer)])
+        },
+        .MessageActionContactSignUp => s.by(lng.ActionUserRegistered { r#from: from }.pieces(p)),
+        .MessageActionGeoProximityReached(x) => {
+            let (one, other) = (data.PeerId.of(x.from_id), data.PeerId.of(x.to_id))
+            let n = x.distance.to_i64()
+            let distance = if n >= 1000 { lng.ActionProximityDistanceKm { count: lng.Count { n: (n / 10).to_f64() / 100.0, form: .Plain } }.now(p) } else { lng.ActionProximityDistanceM { count: lng.Count.of(n) }.now(p) }
+            if one == s.d.me { return fill(lng.ActionYouProximityReached { distance, user: s.name(other) }.pieces(p), [who(.User, other)]) }
+            if other == s.d.me { return fill(lng.ActionProximityReachedYou { r#from: s.name(one), distance }.pieces(p), [who(.From, one)]) }
+            fill(lng.ActionProximityReached { r#from: s.name(one), distance, user: s.name(other) }.pieces(p), [who(.From, one), who(.User, other)])
+        },
+        .MessageActionSetMessagesTTL(x) => s.ttl(x),
+        .MessageActionSetChatTheme(x) => match x.theme {
+            .ChatTheme(t) => {
+                let emoji = t.emoticon.shown()
+                if emoji.is_empty() { return if is_me { s.words(lng.action_you_theme_disabled) } else { s.by(lng.ActionThemeDisabled { r#from: from }.pieces(p)) } }
+                if is_me { fill(lng.ActionYouThemeChanged { emoji }.pieces(p), []) } else { s.by(lng.ActionThemeChanged { r#from: from, emoji }.pieces(p)) }
+            },
+            .ChatThemeUniqueGift(t) => {
+                let name = unique_name(t.gift)
+                if name.is_empty() { return parts.text.plain("") }
+                if is_me { fill(lng.ActionYouGiftThemeChanged { name }.pieces(p), [whole(.Name, .Bold)]) } else { fill(lng.ActionGiftThemeChanged { r#from: from, name }.pieces(p), [who(.From, s.m.from), whole(.Name, .Bold)]) }
+            },
+        },
+        .MessageActionSetChatWallPaper(x) => {
+            let id = s.other()
+            let user = s.short(id)
+            if is_me && x.is_for_both() && !x.is_same() { return fill(lng.ActionSetWallpaperBothMe { user }.pieces(p), [who(.User, id)]) }
+            if is_me { return s.words(if x.is_same() { lng.action_set_same_wallpaper_me } else { lng.action_set_wallpaper_me }) }
+            fill(if x.is_same() { lng.ActionSetSameWallpaper { user }.pieces(p) } else { lng.ActionSetWallpaper { user }.pieces(p) }, [who(.User, id)])
+        },
+        .MessageActionWebViewDataSent(x) => fill(lng.ActionWebviewDataDone { text: x.text.shown() }.pieces(p), []),
+        .MessageActionTopicCreate(x) => fill(lng.ActionTopicCreated { topic: x.title.shown() }.pieces(p), [whole(.Topic, .Link, "https://t.me/c/${s.peer.bare()}/${s.m.id}")]),
+        .MessageActionTopicEdit(x) => s.topic(x),
+        .MessageActionSuggestProfilePhoto(x) => {
+            let id = s.other()
+            let user = s.short(id)
+            let is_video = match x.photo { .Photo(f) => match f.video_sizes { .Some(v) => !v.is_empty(), .None => false }, _ => false }
+            let pieces = if is_me { if is_video { lng.ActionSuggestedVideoMe { user }.pieces(p) } else { lng.ActionSuggestedPhotoMe { user }.pieces(p) } } else if is_video { lng.ActionSuggestedVideo { user }.pieces(p) } else { lng.ActionSuggestedPhoto { user }.pieces(p) }
+            fill(pieces, [who(.User, id)])
+        },
+        .MessageActionSuggestBirthday(_) => {
+            let id = s.other()
+            let user = s.short(id)
+            fill(if is_me { lng.ActionSuggestedBirthdayMe { user }.pieces(p) } else { lng.ActionSuggestedBirthday { user }.pieces(p) }, [who(.User, id)])
+        },
+        .MessageActionRequestedPeer(x) => {
+            let (chat, put) = s.names([data.PeerId.of(q) for q in x.peers], .Chat)
+            fill(lng.ActionSharedChatWithBot { chat, bot: s.name(s.peer) }.pieces(p), [put, who(.Bot, s.peer)])
+        },
+        .MessageActionTodoCompletions(x) => {
+            let is_done = !x.completed.is_empty()
+            let tasks = s.tasks(if is_done { x.completed } else { x.incompleted })
+            if s.m.is_out() { return fill(if is_done { lng.ActionTodoMarkedDoneSelf { tasks }.pieces(p) } else { lng.ActionTodoMarkedNotDoneSelf { tasks }.pieces(p) }, []) }
+            s.by(if is_done { lng.ActionTodoMarkedDone { r#from: from, tasks }.pieces(p) } else { lng.ActionTodoMarkedNotDone { r#from: from, tasks }.pieces(p) })
+        },
+        .MessageActionTodoAppendTasks(x) => {
+            let tasks = s.task_list([t.title.text.shown() for t in x.list], x.list.len())
+            if s.m.is_out() { fill(lng.ActionTodoAddedSelf { tasks }.pieces(p), []) } else { s.by(lng.ActionTodoAdded { r#from: from, tasks }.pieces(p)) }
+        },
+        .MessageActionPollAppendAnswer(x) => {
+            let option = answer(x.answer)
+            if s.m.is_out() { fill(lng.ActionPollAddedAnswerSelf { option }.pieces(p), []) } else { s.by(lng.ActionPollAddedAnswer { r#from: from, option }.pieces(p)) }
+        },
+        .MessageActionPollDeleteAnswer(x) => {
+            let option = answer(x.answer)
+            if s.m.is_out() { fill(lng.ActionPollDeletedAnswerSelf { option }.pieces(p), []) } else { s.by(lng.ActionPollDeletedAnswer { r#from: from, option }.pieces(p)) }
+        },
+        .MessageActionNewCreatorPending(x) => {
+            let id = data.PeerId.user(x.new_creator_id)
+            s.by_and(lng.ActionNewCreatorPending { user: s.name(id), r#from: from }.pieces(p), .User, id)
+        },
+        .MessageActionChangeCreator(x) => {
+            let id = data.PeerId.user(x.new_creator_id)
+            s.by_and(lng.ActionChangeCreator { r#from: from, user: s.name(id) }.pieces(p), .User, id)
+        },
+        .MessageActionNoForwardsToggle(x) => {
+            if x.new_value == x.prev_value { return s.words(lng.action_no_forwards_still_disabled) }
+            if s.m.is_out() { return s.words(if x.new_value { lng.action_no_forwards_you_disabled } else { lng.action_no_forwards_you_enabled }) }
+            s.by(if x.new_value { lng.ActionNoForwardsDisabled { r#from: from }.pieces(p) } else { lng.ActionNoForwardsEnabled { r#from: from }.pieces(p) })
+        },
+        .MessageActionNoForwardsRequest(x) => {
+            if s.is_over(x) && !s.has_answer() { return s.words(lng.action_no_forwards_request_expired) }
+            if is_me { s.words(lng.action_no_forwards_request_you) } else { s.by(lng.ActionNoForwardsRequest { r#from: from }.pieces(p)) }
+        },
+        .MessageActionManagedBotCreated(x) => {
+            let id = data.PeerId.user(x.bot_id)
+            s.by_and(lng.ActionManagedBotCreated { r#from: from, bot: s.name(id) }.pieces(p), .Bot, id)
+        },
+        .MessageActionBotInvite(x) => {
+            let id = data.PeerId.user(x.inviter_id)
+            if s.d.about(s.m.from).kind == .Bot { return fill(lng.ActionBotInvitedYou { user: s.name(id) }.pieces(p), [who(.User, id)]) }
+            s.by_and(lng.ActionBotInvitedUser { r#from: from, user: s.name(id) }.pieces(p), .User, id)
+        },
+        .MessageActionChangeCommunity(x) => s.community(x),
+        // `PrepareErrorText`
+        _ => s.words(lng.message_empty),
+    }
+}
+/// `HistoryServiceNoForwardsRequest::actionTaken`: the next message says that sharing was switched.
+fn Note.has_answer(s: Note) -> bool {
+    let next = s.d.between(s.peer, s.m.id + 1, data.END)
+    if next.is_empty() { return false }
+    match next[0].more.get() { .Some(x) => match x.action { .Some(.MessageActionNoForwardsToggle(_)) => true, _ => false }, .None => false }
+}
+/// `no_forwards_request_expire_period`
+const ASKS: i64 = 86400
+
+fn Note.is_known(s: Note, id: data.PeerId) -> bool { s.d.peers.get(id).is_some() && !s.d.name(id).is_empty() }
+
+fn answer(a: tl.PollAnswer) -> str { match a { .PollAnswer(x) => x.text.text.shown(), _ => "" } }
+
+fn document(t: tl.SecureValueType) -> lng.Key {
+    match t {
+        .SecureValueTypePersonalDetails => lng.action_secure_personal_details,
+        .SecureValueTypePassport | .SecureValueTypeDriverLicense | .SecureValueTypeIdentityCard | .SecureValueTypeInternalPassport => lng.action_secure_proof_of_identity,
+        .SecureValueTypeAddress => lng.action_secure_address,
+        .SecureValueTypePhone => lng.action_secure_phone,
+        .SecureValueTypeEmail => lng.action_secure_email,
+        _ => lng.action_secure_proof_of_address,
+    }
+}
+
+/// `preparePinnedText`
+fn Note.pinned(s: Note) -> parts.text.Rich {
+    let p = s.pack
+    let from = s.sender()
+    let (peer, id) = s.meant()
+    if id == 0 { return s.by(lng.ActionPinnedDeleted { r#from: from }.pieces(p)) }
+    let link = address(peer, id)
+    // `updateServiceDependent` with `force`: nobody gave it to us.
+    if s.d.message(peer, id).is_none() && s.d.is_missing(peer, id) { return s.by(lng.ActionPinnedDeleted { r#from: from }.pieces(p)) }
+    let .Some(m) = s.d.message(peer, id) else { return fill(lng.ActionPinnedMedia { r#from: from, media: s.say(lng.contacts_loading) }.pieces(p), [who(.From, s.m.from), whole(.Media, .Link, link)]) }
+    // What this person may not read is not told here either.
+    let reason = s.d.unavailable(m)
+    let media = if reason.is_empty() { s.pinned_media(m) } else { "" }
+    let words = if reason.is_empty() { m.text.clone() } else { parts.text.Rich { text: reason.clone(), marks: [parts.text.Mark { from: 0, to: reason.len(), kind: .Italic }] } }
+    if !media.is_empty() { return fill(lng.ActionPinnedMedia { r#from: from, media }.pieces(p), [who(.From, s.m.from), whole(.Media, .Link, link)]) }
+    // `kPinnedMessageTextLimit`
+    let (end, n): (u64, u64) = (0, 0)
+    let text = words.text.replace("\n", " ")
+    while end < text.len() && n < 15 {
+        end += std.text.decode_char(text, end).len
+        n += 1
+    }
+    let is_cut = end + 5 < text.len()
+    let t = words.slice(0, if is_cut { end } else { text.len() })
+    let marks = [k.clone() for k in t.marks if k.kind is .Spoiler || k.kind is .Strike || k.kind is .Italic || k.kind is .Emoji { .. }]
+    marks.push(parts.text.Mark { from: 0, to: ALL, kind: .Link, data: move link })
+    fill(lng.ActionPinnedMessage { r#from: from, text: if is_cut { "${text[0..end]}…" } else { move text } }.pieces(p), [who(.From, s.m.from), Put { tag: .Text, marks }])
+}
+
+/// `Media::pinnedTextSubstring`. Empty where the text of the message stands instead.
+fn Note.pinned_media(s: Note, m: data.Message) -> str {
+    let .Some(media) = m.media() else { return "" }
+    match media {
+        .MessageMediaPhoto(_) => s.say(lng.action_pinned_media_photo),
+        .MessageMediaContact(_) => s.say(lng.action_pinned_media_contact),
+        .MessageMediaGeo(_) | .MessageMediaVenue(_) | .MessageMediaGeoLive(_) => s.say(lng.action_pinned_media_location),
+        .MessageMediaGame(x) => lng.ActionPinnedMediaGame { game: x.game.title.shown() }.now(s.pack),
+        .MessageMediaInvoice(x) => "«${x.title.shown()}»",
+        .MessageMediaPoll(x) => "«${x.poll.question.text.shown()}»",
+        .MessageMediaToDo(x) => "«${x.todo.title.text.shown()}»",
+        .MessageMediaDice(x) => "«${x.emoticon.shown()}»",
+        .MessageMediaStory(_) => s.say(lng.action_pinned_media_story),
+        .MessageMediaDocument(x) => {
+            let (is_round, is_video, is_voice, is_moving, is_song) = (x.is_round(), x.is_video(), x.is_voice(), false, false)
+            if x.document.get() is .Some(f) { if f is .Document(f) { for a in f.attributes { match a {
+                .DocumentAttributeSticker(k) => return if k.alt.shown().is_empty() { s.say(lng.action_pinned_media_sticker) } else { lng.ActionPinnedMediaEmojiSticker { emoji: k.alt.shown() }.now(s.pack) },
+                .DocumentAttributeAnimated => is_moving = true,
+                .DocumentAttributeVideo(v) => if v.is_round_message() { is_round = true } else { is_video = true },
+                .DocumentAttributeAudio(v) => if v.is_voice() { is_voice = true } else { is_song = true },
+                _ => {},
+            } } } }
+            s.say(if is_round { lng.action_pinned_media_video_message } else if is_moving { lng.action_pinned_media_gif } else if is_video { lng.action_pinned_media_video } else if is_voice { lng.action_pinned_media_voice } else if is_song { lng.action_pinned_media_audio } else { lng.action_pinned_media_file })
+        },
+        _ => "",
+    }
+}
+
+/// `prepareGameScoreText`
+fn Note.game(s: Note, x: tl.d.MessageActionGameScore) -> parts.text.Rich {
+    let p = s.pack
+    let count = lng.Count.of(x.score.to_i64())
+    let from = s.sender()
+    let (peer, id) = s.meant()
+    let game = if id == 0 { "" } else { match s.d.message(peer, id) {
+        .Some(m) => match m.media() { .Some(k) => match k { .MessageMediaGame(g) => g.game.title.shown(), _ => s.say(lng.deleted_message) }, .None => s.say(lng.deleted_message) },
+        .None => if s.d.is_missing(peer, id) { "" } else { s.say(lng.contacts_loading) },
+    } }
+    let link = whole(.Game, .Link, address(peer, id))
+    if s.is_me() { return if game.is_empty() { fill(lng.ActionGameYouScoredNoGame { count }.pieces(p), []) } else { fill(lng.ActionGameYouScored { count, game }.pieces(p), [link]) } }
+    if game.is_empty() { s.by(lng.ActionGameScoreNoGame { count, r#from: from }.pieces(p)) } else { fill(lng.ActionGameScore { count, r#from: from, game }.pieces(p), [who(.From, s.m.from), link]) }
+}
+
+@derive(Copy, Eq) enum Call { Over, Missed, Busy, Active, Invitation }
+@derive(Copy, Eq) enum By { Group, Video, Voice }
+
+/// `MediaCall::Text`, with how long it was.
+fn Note.call(s: Note, state: Call, by: By, seconds: i32) -> parts.text.Rich {
+    let kind: u64 = match by { .Group => 0, .Video => 1, .Voice => 2 }
+    let what = s.say(if state == .Invitation { lng.call_invitation } else if state == .Active { lng.call_ongoing } else if s.m.is_out() {
+        if state == .Missed { [lng.call_group_declined, lng.call_video_cancelled, lng.call_cancelled][kind] } else { [lng.call_group_outgoing, lng.call_video_outgoing, lng.call_outgoing][kind] }
+    } else if state == .Missed { [lng.call_group_missed, lng.call_video_missed, lng.call_missed][kind] } else if state == .Busy { if by == .Video { lng.call_video_declined } else { lng.call_declined } } else {
+        [lng.call_group_incoming, lng.call_video_incoming, lng.call_incoming][kind]
+    })
+    if seconds <= 0 || state == .Missed || state == .Busy { return parts.text.plain(what) }
+    fill(lng.CallTypeAndDuration { r#type: what, duration: s.pack.duration_words(seconds.to_i64()) }.pieces(s.pack), [])
+}
+fn Note.lasted(s: Note, n: i64) -> str {
+    let p = s.pack
+    if n / 86400 > 1 { return lng.Days { count: lng.Count.of(n / 86400) }.now(p) }
+    if n / 3600 > 1 { return lng.Hours { count: lng.Count.of(n / 3600) }.now(p) }
+    if n / 60 > 1 { lng.Minutes { count: lng.Count.of(n / 60) }.now(p) } else { lng.Seconds { count: lng.Count.of(n) }.now(p) }
+}
+
+fn Note.group_call(s: Note, x: tl.d.MessageActionGroupCall) -> parts.text.Rich {
+    let p = s.pack
+    let from = s.sender()
+    let .Some(n) = x.duration else { return if s.is_broadcast() { s.words(lng.action_group_call_started_channel) } else { s.by(lng.ActionGroupCallStartedGroup { r#from: from }.pieces(p)) } }
+    let duration = s.lasted(n.to_i64())
+    if s.is_broadcast() { fill(lng.ActionGroupCallFinished { duration }.pieces(p), []) } else { s.by(lng.ActionGroupCallFinishedGroup { r#from: from, duration }.pieces(p)) }
+}
+/// `prepareCallScheduledText`: "tomorrow at 10:00".
+fn Note.starts(s: Note, at: i64) -> str {
+    let p = s.pack
+    let time = p.locale.short_time(at)
+    let (day, now) = (p.locale.moment(at).date, s.now.to_i64())
+    if p.locale.moment(now).date == day { return lng.GroupCallStartsToday { time }.now(p) }
+    if at > now && p.locale.moment(now + 86400).date == day { return lng.GroupCallStartsTomorrow { time }.now(p) }
+    lng.GroupCallStartsDate { date: p.day_of_month_full(at, now), time }.now(p)
+}
+
+fn Note.ttl(s: Note, x: tl.d.MessageActionSetMessagesTTL) -> parts.text.Rich {
+    let p = s.pack
+    let from = s.sender()
+    let is_off = x.period == 0
+    let duration = if x.period == 5 { "5 seconds" } else { p.ttl(x.period.to_i64()) }
+    if x.auto_setting_from is .Some(id) { if !is_off {
+        let id = data.PeerId.user(id)
+        if id == s.d.me { return fill(lng.ActionTtlGlobalMe { duration }.pieces(p), []) }
+        return fill(lng.ActionTtlGlobal { r#from: s.name(id), duration }.pieces(p), [who(.From, id)])
+    } }
+    if is_post(s.m) { return if is_off { s.words(lng.action_ttl_removed_channel) } else { fill(lng.ActionTtlChangedChannel { duration }.pieces(p), []) } }
+    if s.is_me() { return if is_off { s.words(lng.action_ttl_removed_you) } else { fill(lng.ActionTtlChangedYou { duration }.pieces(p), []) } }
+    s.by(if is_off { lng.ActionTtlRemoved { r#from: from }.pieces(p) } else { lng.ActionTtlChanged { r#from: from, duration }.pieces(p) })
+}
+
+fn Note.topic(s: Note, x: tl.d.MessageActionTopicEdit) -> parts.text.Rich {
+    let p = s.pack
+    let from = s.sender()
+    let link = s.say(if s.d.about(s.peer).kind == .Bot { lng.action_topic_bot_thread } else { lng.action_topic_placeholder })
+    if x.closed is .Some(is_closed) { return s.by(if is_closed { lng.ActionTopicClosedInsideBy { r#from: from }.pieces(p) } else { lng.ActionTopicReopenedInsideBy { r#from: from }.pieces(p) }) }
+    if x.hidden is .Some(is_hidden) { return s.words(if is_hidden { lng.action_topic_hidden_inside } else { lng.action_topic_unhidden_inside }) }
+    if x.title is .Some(title) { return s.by(lng.ActionTopicRenamed { r#from: from, link, title: title.shown() }.pieces(p)) }
+    let .Some(icon) = x.icon_emoji_id else { return s.words(lng.message_empty) }
+    if icon == 0 { return s.by(lng.ActionTopicIconRemoved { r#from: from, link }.pieces(p)) }
+    fill(lng.ActionTopicIconChanged { r#from: from, link, emoji: "🙂" }.pieces(p), [who(.From, s.m.from), whole(.Emoji, .Emoji { id: icon })])
+}
+
+/// `ComposeTodoTasksList`. The names are in the list that the note answers.
+fn Note.tasks(s: Note, ids: [i32]) -> str {
+    let names: Vec<str> = []
+    let (peer, id) = s.meant()
+    if s.d.message(peer, id) is .Some(m) { if m.media() is .Some(k) { if k is .MessageMediaToDo(t) {
+        for id in ids { for x in t.todo.list { if x.id == id { names.push(x.title.text.shown()) } } }
+    } } }
+    if names.len() != ids.len() { names.clear() }
+    s.task_list(names, ids.len())
+}
+fn Note.task_list(s: Note, names: [str], n: u64) -> str {
+    let p = s.pack
+    if names.is_empty() { return lng.ActionTodoTasksFallback { count: lng.Count.of(n.to_i64()) }.now(p) }
+    let tasks = lng.ActionTodoTaskQuote { task: names[0].clone() }.now(p)
+    for i in 1..names.len() {
+        let task = lng.ActionTodoTaskQuote { task: names[i].clone() }.now(p)
+        tasks = if i + 1 == names.len() { lng.ActionTodoTasksAndLast { tasks, task }.now(p) } else { lng.ActionTodoTasksAndOne { tasks, task }.now(p) }
+    }
+    tasks
+}
+
+fn Note.community(s: Note, x: tl.d.MessageActionChangeCommunity) -> parts.text.Rich {
+    let p = s.pack
+    let from = s.sender()
+    // `fromChatItself`
+    let (is_chat, is_channel) = (s.m.from == s.peer, s.is_broadcast())
+    let .Some(id) = x.community_id else { return if !is_chat { s.by(lng.ActionCommunityRemoved { r#from: from }.pieces(p)) } else { s.words(if is_channel { lng.action_community_removed_channel } else { lng.action_community_removed_chat }) } }
+    let id = data.PeerId.channel(id)
+    if !s.is_known(id) { return if !is_chat { s.by(lng.ActionCommunityAddedUnknown { r#from: from }.pieces(p)) } else { s.words(if is_channel { lng.action_community_added_unknown_channel } else { lng.action_community_added_unknown_chat }) } }
+    let community = s.name(id)
+    if !is_chat { return s.by_and(lng.ActionCommunityAdded { r#from: from, community }.pieces(p), .Community, id) }
+    fill(if is_channel { lng.ActionCommunityAddedChannel { community }.pieces(p) } else { lng.ActionCommunityAddedChat { community }.pieces(p) }, [who(.Community, id)])
+}

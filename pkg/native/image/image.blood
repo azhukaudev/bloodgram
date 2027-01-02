@@ -1,0 +1,173 @@
+/// Reads pictures with macOS ImageIO, and writes them byte for byte as the original does.
+///
+/// Whatever comes in from outside goes through `measure` and `read`: they take the kind from the first bytes and our own
+/// list, and refuse a file by its size, before anything is decoded.
+namespace native.image
+
+/// Thread-safe.
+pub shareable extern service Sys {
+    priv fn c_head(kind: i32, data: [u8], mut head: RawHead) -> i32 = "rg_image_head"
+    priv fn c_read(kind: i32, data: [u8], most_side: i32, mut width: i32, mut height: i32, mut opaque: i32) -> u64 = "rg_image_read"
+
+    priv fn c_jpeg_encode(pixels: [u8], unit: i32, width: i32, height: i32, format: i32, quality: i32, progressive: i32, dots_x: i32, dots_y: i32, icc: [u8], comments: [u8], sizes: [u32]) -> u64 = "rg_jpeg_encode"
+    priv fn c_jpeg_encode_words(pixels: [u32], unit: i32, width: i32, height: i32, format: i32, quality: i32, progressive: i32, dots_x: i32, dots_y: i32, icc: [u8], comments: [u8], sizes: [u32]) -> u64 = "rg_jpeg_encode"
+    priv fn c_jpeg_is_progressive(data: [u8]) -> i32 = "rg_jpeg_is_progressive"
+    priv fn c_jpeg_make_progressive(data: [u8]) -> u64 = "rg_jpeg_make_progressive"
+    priv fn c_webp_encode(pixels: [u8], width: i32, height: i32, alpha: i32, quality: i32, icc: [u8]) -> u64 = "rg_webp_encode"
+    priv fn c_result_size(id: u64) -> i64 = "rg_result_size"
+    priv fn c_result_take(id: u64, mut out: [u8]) -> i32 = "rg_result_take"
+}
+
+/// There is no picture in the file, or it is too large, so there is no more to say.
+@derive(Copy)
+pub struct Unreadable {}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Jpeg, Webp, Png, Gif, Bmp, Avif, Heif, Jxl }
+
+fn Kind.code(k: Kind) -> i32 {
+    match k { .Jpeg => 1, .Webp => 2, .Png => 3, .Gif => 4, .Bmp => 5, .Avif => 6, .Heif => 7, .Jxl => 8 }
+}
+
+fn has(data: [u8], at: u64, magic: [u8]) -> bool { data.len >= at + magic.len && data[at..at + magic.len] == magic }
+
+fn brand(data: [u8], at: u64, name: str) -> bool { has(data, at, std.bytes.of_str(name)) }
+
+/// DetectFormat in image_prepare.cpp, with the start of the file or all of it. AVIF and HEIF need 144 bytes. The
+/// original also reads QOI, which macOS does not.
+pub fn Kind.of(data: [u8]) -> Option<Kind> {
+    if has(data, 0, [0xFFu8, 0xD8]) { return .Some(.Jpeg) }
+    if brand(data, 0, "RIFF") && brand(data, 8, "WEBP") { return .Some(.Webp) }
+    if has(data, 0, [0x89u8, 'P', 'N', 'G', 13, 10, 26, 10]) { return .Some(.Png) }
+    if brand(data, 0, "GIF8") { return .Some(.Gif) }
+    if brand(data, 0, "BM") { return .Some(.Bmp) }
+    if brand(data, 4, "ftyp") { return of_brands(data) }
+    if has(data, 0, [0xFFu8, 0x0A]) || brand(data, 4, "JXL ") { return .Some(.Jxl) }
+    .None
+}
+
+/// The first box holds its size, "ftyp", the main brand, a version and the brands it also is.
+fn of_brands(data: [u8]) -> Option<Kind> {
+    let size = data[0].to_u64() << 24 | data[1].to_u64() << 16 | data[2].to_u64() << 8 | data[3].to_u64()
+    let end = std.num.min(std.num.min(size, data.len), 144)
+    let at: u64 = 8
+    while at + 4 <= end {
+        if brand(data, at, "avif") || brand(data, at, "avis") { return .Some(.Avif) }
+        at += if at == 8 { 8 } else { 4 }
+    }
+    for name in ["heic", "heis", "heix", "mif1", "mif2", "msf1"] {
+        if brand(data, 8, name) { return .Some(.Heif) }
+    }
+    .None
+}
+
+@repr(C)
+@derive(Copy)
+struct RawHead { width: i32, height: i32, frames: i32 }
+
+/// What a file says about itself.
+@derive(Copy)
+pub struct Head {
+    pub kind: Kind
+    /// Upright.
+    pub width: u32
+    pub height: u32
+    /// ReadResult::animated. For an AVIF macOS counts its tiles too, so there the main brand must say it. For a JPEG XL
+    /// macOS does not say it.
+    pub animated: bool
+}
+
+/// Decodes nothing.
+pub fn measure(data: [u8]) -> Head needs { Sys } fails { Unreadable } {
+    let .Some(kind) = Kind.of(data) else { fail Unreadable {} }
+    let raw = RawHead { width: 0, height: 0, frames: 0 }
+    if Sys.c_head(kind.code(), data, mut raw) != 0 { fail Unreadable {} }
+    let moves = match kind { .Gif | .Webp => true, .Avif => brand(data, 8, "avis"), _ => false }
+    Head { kind, width: raw.width.to_u32(), height: raw.height.to_u32(), animated: moves && raw.frames > 1 }
+}
+
+pub struct Picture {
+    pub width: u32
+    pub height: u32
+    /// Every pixel covers what is behind it.
+    pub opaque: bool
+    /// Red, green, blue and alpha in sRGB, not multiplied with the alpha. `Window.upload_image` takes them as they are.
+    pub rgba: Vec<u8>
+}
+
+/// Slow: 12 megapixels take 30 ms, so call it on a worker. The picture is upright, the first one of an animation. With
+/// `most_side` it is made smaller until no side is longer, which also takes less time and memory. A JPEG that is cut
+/// off gives what is there, so a photo can be shown while it loads.
+pub fn read(data: [u8], most_side: u32 = 0) -> Picture needs { Sys } fails { Unreadable } {
+    let .Some(kind) = Kind.of(data) else { fail Unreadable {} }
+    let d: (i32, i32, i32) = (0, 0, 0)
+    let side = std.num.min(most_side, 1u32 << 30).to_i32()
+    let id = Sys.c_read(kind.code(), data, side, mut d.0, mut d.1, mut d.2)
+    if id == 0 { fail Unreadable {} }
+    Picture { width: d.0.to_u32(), height: d.1.to_u32(), opaque: d.2 != 0, rgba: taken(id)? }
+}
+
+fn taken(id: u64) -> Vec<u8> needs { Sys } fails { Unreadable } {
+    let size = Sys.c_result_size(id)
+    if size < 0 { fail Unreadable {} }
+    let out = Vec.filled(size.to_u64(), 0u8)
+    if Sys.c_result_take(id, mut out) != 0 { fail Unreadable {} }
+    out
+}
+
+// QImage::Format.
+const RGB32: i32 = 4
+const RGB888: i32 = 13
+const GRAY8: i32 = 24
+
+/// What QImage holds besides its pixels, and how QImageWriter is set.
+pub struct JpegOptions {
+    /// Below 0 is 75.
+    pub quality: i32 = -1
+    pub progressive: bool = false
+    /// QImage::dotsPerMeterX. Qt fills in the screen's if the image has none.
+    pub dots_x: i32
+    pub dots_y: i32
+    /// QImage::colorSpace().iccProfile(), empty if it has none. QImage only holds one that fits its pixels.
+    pub icc: Vec<u8> = []
+    /// "key: value" for each text of the image, sorted by key.
+    pub comments: Vec<str> = []
+}
+
+fn joined(comments: [str]) -> (Vec<u8>, Vec<u32>) {
+    let bytes = std.bytes.Bytes.new()
+    let sizes: Vec<u32> = []
+    for c in comments {
+        bytes.push_str(c)
+        sizes.push(c.len().to_u32())
+    }
+    (std.bytes.Bytes.into_vec(move bytes), sizes)
+}
+
+fn whether(on: bool) -> i32 { if on { 1 } else { 0 } }
+
+/// QImage::save(..., "JPG", quality) for a picture whose pixels are 0xAARRGGBB. The alpha is ignored.
+pub fn jpeg_of_words(pixels: [u32], width: i32, height: i32, options: JpegOptions) -> Vec<u8> needs { Sys } fails { Unreadable } {
+    let c = joined(options.comments)
+    taken(Sys.c_jpeg_encode_words(pixels, 4, width, height, RGB32, options.quality, whether(options.progressive), options.dots_x, options.dots_y, options.icc, c.0, c.1))?
+}
+
+/// The same for one byte a pixel if `gray`, and for red, green and blue if not.
+pub fn jpeg_of_bytes(pixels: [u8], width: i32, height: i32, gray: bool, options: JpegOptions) -> Vec<u8> needs { Sys } fails { Unreadable } {
+    let c = joined(options.comments)
+    taken(Sys.c_jpeg_encode(pixels, 1, width, height, if gray { GRAY8 } else { RGB888 }, options.quality, whether(options.progressive), options.dots_x, options.dots_y, options.icc, c.0, c.1))?
+}
+
+/// Images::IsProgressiveJpeg.
+pub fn is_progressive_jpeg(data: [u8]) -> bool needs { Sys } { Sys.c_jpeg_is_progressive(data) != 0 }
+
+/// Images::MakeProgressiveJpeg. The original gives an empty array where this fails.
+pub fn make_progressive_jpeg(data: [u8]) -> Vec<u8> needs { Sys } fails { Unreadable } {
+    taken(Sys.c_jpeg_make_progressive(data))?
+}
+
+/// QImage::save(..., "WEBP", quality). The pixels are RGBA8888 if the image has an alpha channel and RGB888 if not:
+/// Qt converts to these first. Quality 100 is lossless, below 0 is 75.
+pub fn webp_of(pixels: [u8], width: i32, height: i32, alpha: bool, quality: i32, icc: [u8]) -> Vec<u8> needs { Sys } fails { Unreadable } {
+    taken(Sys.c_webp_encode(pixels, width, height, whether(alpha), quality, icc))?
+}

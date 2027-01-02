@@ -1,0 +1,132 @@
+/// The lines of native/proof/audio.cpp, through the door.
+namespace native.proof
+
+fn audio(job: Job) -> str needs { Digest, native.audio.Sys } {
+    let out = ""
+    if job.what == "live" {
+        if job.shard == 0 { failed_audio(try live(mut out), mut out) }
+        return out
+    }
+    let index: u64 = 0
+    for device in [[48000i32, 2], [44100, 2], [48000, 1]] {
+        for format in [native.audio.MONO8, native.audio.MONO16, native.audio.STEREO8, native.audio.STEREO16] {
+            for rate in [48000i32, 44100, 22050] {
+                if job.mine(index) { failed_audio(try mixer(device[0], device[1], format, rate, mut out), mut out) }
+                index += 1
+            }
+        }
+    }
+    out
+}
+
+fn failed_audio(run: Result<(), native.audio.NoDevice>, mut out: str) {
+    if run.is_err() { out.push("no device\n") }
+}
+
+fn fill(buffer: native.audio.Buffer, format: i32, from: i64, count: i64, rate: i32) needs { native.audio.Sys } {
+    let channels: i64 = if format == native.audio.STEREO8 || format == native.audio.STEREO16 { 2 } else { 1 }
+    let wide = format == native.audio.MONO16 || format == native.audio.STEREO16
+    let data = std.bytes.Bytes.new()
+    for i in from..from + count {
+        for c in 0..channels {
+            let value = tone(i, c)
+            if wide { data.push_u16_le((value & 0xFFFF).to_u16()) } else { data.push_byte(((value >> 8) + 128).to_u8()) }
+        }
+    }
+    buffer.fill(format, data.view_of(), rate)
+}
+
+struct Ear { frequency: i32, channels: u64, sha: Sha, steps: str }
+
+fn Ear.hear(mut e: Ear, source: native.audio.Source) needs { Digest, native.audio.Sys } {
+    let part = Vec.filled(1024 * e.channels, 0i16)
+    if !native.audio.render(mut part) { e.steps.push("nothing, ") }
+    e.sha.samples(part)
+    let state: u32 = match source.state() { .Initial => 0, .Playing => 1, .Paused => 2, .Stopped => 3 }
+    let o = source.offset(e.frequency)
+    e.steps.push("$state ${source.processed()} ${source.position()} ${o.offset}+${o.latency}, ")
+}
+
+fn mixer(frequency: i32, channels: i32, format: i32, rate: i32, mut out: str) needs { Digest, native.audio.Sys } fails { native.audio.NoDevice } {
+    let _ = native.audio.open_loopback(frequency, channels)?
+    defer native.audio.close()
+    let kind = match format { 0x1100 => "1100", 0x1101 => "1101", 0x1102 => "1102", _ => "1103" }
+    out.push("device $frequency $channels, sound $kind $rate\n")
+    let source = native.audio.Source.streaming()
+    let ear = Ear { frequency, channels: channels.to_u64(), sha: Sha.new(), steps: "" }
+    let at: i64 = 0
+    let buffers: Vec<native.audio.Buffer> = [native.audio.Buffer.new() for _ in 0u32..3]
+    for buffer in buffers {
+        fill(buffer, format, at, 2400, rate)
+        at += 2400
+        source.queue(buffer)
+    }
+    source.seek(700)
+    source.gain(0.7)
+    source.play()
+    for step in 0u32..16 {
+        if step == 5 { source.pause() }
+        if step == 7 {
+            source.gain(0.2)
+            source.play()
+        }
+        ear.hear(source)
+        while step < 10 && source.processed() > 0 {
+            let buffer = source.unqueue()
+            fill(buffer, format, at, 2400, rate)
+            at += 2400
+            source.queue(buffer)
+        }
+    }
+    source.stop()
+    source.set_buffer(.None)
+    ear.hear(source)
+    for buffer in buffers { buffer.free() }
+    source.free()
+    out.push(" stream ${ear.steps}${if source.exists() { 1u32 } else { 0 }}, error ${native.audio.error()}, ${ear.sha.hex()}\n")
+
+    let one = native.audio.Source.single()
+    let buffer = native.audio.Buffer.new()
+    fill(buffer, format, 0, 3000, rate)
+    one.set_buffer(.Some(buffer))
+    one.stop()
+    one.repeat(true)
+    one.gain(0.3)
+    one.play()
+    let ear2 = Ear { frequency, channels: channels.to_u64(), sha: Sha.new(), steps: "" }
+    for step in 0u32..12 {
+        if step == 6 { one.repeat(false) }
+        ear2.hear(one)
+    }
+    one.stop()
+    one.set_buffer(.None)
+    buffer.free()
+    one.free()
+    native.audio.Source { name: 12345 }.play()
+    out.push(" single ${ear2.steps}${if one.exists() { 1u32 } else { 0 }}, error ${native.audio.error()}, ${ear2.sha.hex()}\n")
+}
+
+fn live(mut out: str) needs { Digest, native.audio.Sys } fails { native.audio.NoDevice } {
+    for recording in [false, true] {
+        let names = native.audio.devices(recording)
+        let all = ""
+        for name in names { all.push("$name\n") }
+        let main = native.audio.default_device(recording)
+        out.push("${names.len()} devices ${sha_of(std.bytes.of_str(all))}, default ${sha_of(std.bytes.of_str(main))}\n")
+    }
+    let frequency = native.audio.open("")?
+    defer native.audio.close()
+    let connected: u32 = if native.audio.connected() { 1 } else { 0 }
+    let source = native.audio.Source.single()
+    let buffer = native.audio.Buffer.new()
+    buffer.fill(native.audio.STEREO16, Vec.filled((frequency / 10).to_u64() * 4, 0u8), frequency)
+    source.queue(buffer)
+    source.play()
+    let looks: u64 = 0
+    while looks < 20000000 && source.state() == .Playing { looks += 1 }
+    let state: u32 = match source.state() { .Initial => 0, .Playing => 1, .Paused => 2, .Stopped => 3 }
+    out.push("open $frequency $connected, silence played: $state ${source.processed()}\n")
+    source.stop()
+    source.free()
+    buffer.free()
+}

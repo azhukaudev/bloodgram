@@ -1,0 +1,353 @@
+/// Photos in messages: which files of a photo there are, which of them load by themselves, and how a photo lies in its message:
+/// `PhotoData`, `PhotoMedia`, `AutoDownload`.
+namespace transfer
+
+/// Files up to so many bytes load by themselves, by where they were sent. 0 is none. `kDefaultMaxSize`
+@derive(Copy, std.Json) pub struct Auto { pub people: i64 = 8388608, pub groups: i64 = 8388608, pub channels: i64 = 8388608 }
+const AUTO_PHOTOS: disk.Kept<Auto> = disk.Kept { name: "auto_photos", of: .Account, first: Auto {} }
+
+/// `AutoDownload::Should`
+fn Auto.takes(a: Auto, about: data.About, size: u64) -> bool {
+    let limit = if about.is_group() { a.groups } else if about.kind == .Channel { a.channels } else { a.people }
+    limit > 0 && size.to_i64() <= limit
+}
+
+/// One of the sizes of a photo.
+@derive(Copy, Eq, Show) struct Shape { at: u64, w: u32, h: u32, size: u64, is_progressive: bool = false }
+
+fn letter_of(p: tl.PhotoSize) -> str {
+    match p {
+        .PhotoSize(x) => x.r#type.shown(),
+        .PhotoCachedSize(x) => x.r#type.shown(),
+        .PhotoSizeProgressive(x) => x.r#type.shown(),
+        _ => "",
+    }
+}
+fn shape_of(at: u64, p: tl.PhotoSize) -> Option<Shape> {
+    match p {
+        .PhotoSize(x) => shape(at, x.w, x.h, x.size.to_i64()),
+        .PhotoCachedSize(x) => shape(at, x.w, x.h, x.bytes.len().to_i64()),
+        .PhotoSizeProgressive(x) => if x.sizes.is_empty() { .None } else { match shape(at, x.w, x.h, x.sizes[x.sizes.len() - 1].to_i64()) { .Some(s) => .Some(Shape { is_progressive: true, ..s }), .None => .None } },
+        _ => .None,
+    }
+}
+fn shape(at: u64, w: i32, h: i32, size: i64) -> Option<Shape> { if w <= 0 || h <= 0 || size < 0 { .None } else { .Some(Shape { at, w: w.to_u32(), h: h.to_u32(), size: size.to_u64() }) } }
+
+/// The first of these letters that the photo has.
+fn best(p: tl.d.Photo, letters: str) -> Option<Shape> {
+    for k in 0..letters.len() { for i in 0..p.sizes.len() {
+        let l = letter_of(p.sizes[i])
+        if l.len() > 0 && l.byte(0) == letters.byte(k) { return shape_of(i, p.sizes[i]) }
+    } }
+    .None
+}
+/// `LargeLevels`, `SmallLevels`
+const LARGE: str = "ydxcwmbsa"
+const SMALL: str = "sa"
+
+/// `Session::photoApplyFields`: the largest progressive one, if there is any.
+fn large(p: tl.d.Photo) -> Option<Shape> {
+    let found: Option<Shape> = .None
+    for i in 0..p.sizes.len() { if shape_of(i, p.sizes[i]) is .Some(s) { if s.is_progressive {
+        if match found { .Some(f) => s.w.to_u64() * s.h.to_u64() > f.w.to_u64() * f.h.to_u64(), .None => true } { found = .Some(s) }
+    } } }
+    if found is .Some(_) { found } else { best(p, LARGE) }
+}
+
+/// The photo of a message, or of the page of its link if that has nothing better.
+fn photo_here(m: data.Message) -> Option<view tl.Photo> from { m } {
+    match m.media() { .Some(x) => photo_on(x), .None => .None }
+}
+fn photo_on(x: tl.MessageMedia) -> Option<view tl.Photo> from { x } {
+    match x {
+        // Also one that people may not see yet. Who draws it covers it: `veil`.
+        .MessageMediaPhoto(p) => match p.photo { .Some(v, _) => .Some(v), .None => .None },
+        .MessageMediaWebPage(p) => match p.webpage { .WebPage(w) => if w.document.is_some() { .None } else { match w.photo { .Some(v, _) => .Some(v), .None => .None } }, _ => .None },
+        _ => .None,
+    }
+}
+/// The number of the photo of a message, and its largest size.
+fn photo_in(m: data.Message) -> Option<(i64, Shape)> {
+    let .Some(.Photo(p)) = photo_here(m) else { return .None }
+    let .Some(s) = large(p) else { return .None }
+    .Some((p.id, s))
+}
+
+/// `FindPhotoInlineThumbnail`
+fn stripped(sizes: [tl.PhotoSize]) -> Option<Vec<u8>> {
+    for x in sizes { if x is .PhotoStrippedSize(s) { return .Some(s.bytes.clone()) } }
+    .None
+}
+
+/// `mtpInputFileLocation` of one size, or its bytes if the message has them.
+fn file_of(p: tl.d.Photo, s: Shape, reference: [u8]) -> From {
+    if p.sizes[s.at] is .PhotoCachedSize(x) { return .Bytes(x.bytes.clone()) }
+    let letter = letter_of(p.sizes[s.at])
+    let place = Place.File(.InputPhotoFileLocation(tl.d.InputPhotoFileLocation { id: p.id, access_hash: p.access_hash, file_reference: reference.to_vec(), thumb_size: tl.Str.of(letter) }))
+    .File { dc: p.dc_id, place: move place, size: s.size, name: "photo ${p.dc_id} ${p.id} $letter" }
+}
+
+/// `PhotoMedia::automaticLoad`, and `Photo::dataMediaCreated` for a photo without the tiny picture.
+fn State.photo_sources(s: State, d: data.Store, peer: data.PeerId, message: i64, auto: Auto) -> Vec<Source> {
+    let .Some(m) = d.message(peer, message) else { return [] }
+    let .Some(.Photo(p)) = photo_here(m) else { return [] }
+    let .Some(whole) = large(p) else { return [] }
+    let reference = match s.fresh.get_cloned(p.id) { .Some(x) => x, .None => p.file_reference.clone() }
+    let all = Vec.new<Source>()
+    if stripped(p.sizes) is .Some(bytes) { all.push(Source { stage: .Tiny, from: .Bytes(bytes) }) } else if best(p, SMALL) is .Some(small) {
+        if small.at != whole.at && !whole.is_progressive { all.push(Source { stage: .Part, from: file_of(p, small, reference) }) }
+    }
+    let is_wanted = s.wanted == .Some(What.Photo { peer, message, photo: p.id })
+    all.push(Source { stage: .Whole, from: file_of(p, whole, reference), is_auto: is_wanted || auto.takes(d.about(peer), whole.size) })
+    all
+}
+
+/// `st::maxMediaSize`, `st::minPhotoSize`
+const TALLEST: f32 = 430.0
+const SHORTEST: f32 = 100.0
+/// The widest place for a photo in a message.
+const WIDEST: f32 = 480.0
+
+/// Width and height of the photo of a message in pixels, also of one that is covered.
+pub fn shape_in(m: data.Message) -> Option<(u32, u32)> {
+    if m.media() is .Some(.MessageMediaPhoto(x)) {
+        let .Some(.Photo(p)) = x.photo() else { return .None }
+        let .Some(s) = large(p) else { return .None }
+        return .Some((s.w, s.h))
+    }
+    let .Some((_, s)) = photo_in(m) else { return .None }
+    .Some((s.w, s.h))
+}
+/// The size of a picture with so many pixels in a message that has so much room.
+pub fn laid(w: u32, h: u32, most: f32) -> ui.Size {
+    let c = parts.pictures.fit(w, h, ui.Size { w: most, h: TALLEST }, 1.0)
+    ui.Size { w: std.num.min(std.num.max(std.f32.ceil(c.w), SHORTEST), most), h: std.num.max(std.f32.ceil(c.h), SHORTEST) }
+}
+
+/// The photo of a message in a box of `size`, or what stands for its video. It loads when it can be seen and the rules allow it; else `press` does it. Who
+/// draws it takes the clicks, because a drag that begins on a photo may be for something else. With `is_wide` it has the whole width
+/// of its message: a smaller part of an album does not play. `is_veiled`: under a spoiler that nobody has lifted, or it vanishes.
+pub fn photo(a: app.State, at: app.At, peer: data.PeerId, m: data.Message, key: str, size: ui.Size, corners: ui.CornerRadii, is_wide: bool, mut v: ui.View<app.Msg>, mut seen: app.Seen, is_pointed: bool = false, is_veiled: bool = false) {
+    if film_in(m) is .Some(f) { return film(a, at, peer, m, f, key, size, corners, is_wide, is_pointed, mut v, mut seen, is_veiled) }
+    let .Some((id, s)) = photo_in(m) else { return }
+    // As many pixels as in a wide window, so a photo does not load again with every width. A part of an album is cut, so it may need more.
+    let (whole, cut) = (parts.pictures.side_for(s.w, s.h, laid(s.w, s.h, WIDEST), 1.0), parts.pictures.side_for(s.w, s.h, size, 1.0))
+    let (what, side) = (What.Photo { peer, message: m.id, photo: id }, if cut > whole { (cut + STEP - 1) / STEP * STEP } else { whole })
+    if !is_veiled { return drawn(a, at, what, key, size, side, corners, mut v, mut seen) }
+    let gone = going(a, at, peer, m.id)
+    veil(a, at, peer, m, Picture { account: at.account, what, side }, key, size, corners, match gone { .Some(done) => .Busy { done }, .None => .None }, mut v, mut seen)
+    v.describe_label("${lng.attach_photo.now(a.pack)}, ${if gone.is_some() { lng.context_cancel_upload.now(a.pack).to_owned() } else { cover_name(a, at, peer, m) }}")
+}
+const STEP: u32 = 128
+/// So few pixels that nobody knows what they show.
+const HIDDEN: u32 = 12
+/// A picture on the disk, after `State.own`. It has so many pixels. `is_hidden`: as under a spoiler.
+pub fn own_photo(a: app.State, at: app.At, file: i64, w: u32, h: u32, key: str, size: ui.Size, corners: ui.CornerRadii, mut v: ui.View<app.Msg>, mut seen: app.Seen, is_hidden: bool = false) {
+    drawn(a, at, .Own { file }, key, size, if is_hidden { HIDDEN } else { (parts.pictures.side_for(w, h, size, 1.0) + STEP - 1) / STEP * STEP }, corners, mut v, mut seen)
+}
+/// The photo of a message with all its pixels, for the viewer.
+pub fn large_photo(a: app.State, at: app.At, peer: data.PeerId, m: data.Message, key: str, size: ui.Size, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let .Some((id, s)) = photo_in(m) else { return }
+    drawn(a, at, .Photo { peer, message: m.id, photo: id }, key, size, (std.num.min(std.num.max(s.w, s.h), MOST_SIDE) + SCALE - 1) / SCALE, ui.CornerRadii.new(0.0, 0.0, 0.0, 0.0), mut v, mut seen)
+}
+/// In pixels. The server makes none above 2,560.
+const MOST_SIDE: u32 = 4096
+/// Can the viewer show it now?
+pub fn can_view(a: app.Account, m: data.Message) -> bool { photo_in(m).is_some() || a.transfer.playable(m).is_some() }
+/// Width and height of the photo or video of a message in pixels, or none if it cannot be shown.
+pub fn pixels(m: data.Message) -> Option<ui.Size> {
+    if photo_in(m) is .Some((_, s)) { return .Some(ui.Size { w: s.w.to_f32(), h: s.h.to_f32() }) }
+    match film_in(m) { .Some(f) => .Some(ui.Size { w: f.width.to_f32(), h: f.height.to_f32() }), .None => .None }
+}
+
+fn drawn(a: app.State, at: app.At, what: What, key: str, size: ui.Size, side: u32, corners: ui.CornerRadii, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    v.stack(key, ui.Box.fixed(size.w, size.h)) { mut v =>
+        let shown = seen.picture(v, Picture { account: at.account, what, side })
+        let is_whole = if shown is .Some(x) { x.stage == .Whole } else { false }
+        let gone: Option<f32> = if what is .Photo { peer, message, .. } { going(a, at, peer, message) } else { .None }
+        let mark = if gone is .Some(done) { parts.pictures.Mark.Busy { done } } else if is_whole { parts.pictures.Mark.None } else { a.accounts[at.account].transfer.mark(what) }
+        parts.pictures.photo(mut v, "photo", size, corners, shown, mark)
+        v.describe_label(match mark {
+            _ if gone.is_some() => "${lng.attach_photo.now(a.pack)}, ${lng.context_cancel_upload.now(a.pack)}",
+            .Busy { .. } => "${lng.attach_photo.now(a.pack)}, ${lng.sr_message_downloading.now(a.pack)}",
+            .Load => "${lng.attach_photo.now(a.pack)}, ${lng.media_download.now(a.pack)}",
+            _ => lng.attach_photo.now(a.pack).to_owned(),
+        })
+    }
+}
+
+/// `Photo::draw`: what lies on a photo that is not whole. While only the cache is asked it says nothing.
+fn State.mark(s: State, what: What) -> parts.pictures.Mark {
+    if s.coming_at(what, .Whole) is .Some(i) { return if s.coming[i].is_quiet { .None } else { .Busy { done: s.progress(s.coming[i].task) } } }
+    if s.failed.contains((what, parts.pictures.Stage.Whole)) { .Load } else { .None }
+}
+
+/// `ThumbnailLevels`
+const THUMBNAIL: str = "mbsa"
+/// `ensurePhotoMediaCreated`: it loads whatever the rules say.
+fn State.thumb_sources(s: State, d: data.Store, peer: data.PeerId, message: i64) -> Vec<Source> {
+    let .Some(m) = d.message(peer, message) else { return [] }
+    let .Some(.Photo(p)) = photo_here(m) else { return [] }
+    let all = Vec.new<Source>()
+    if stripped(p.sizes) is .Some(bytes) { all.push(Source { stage: .Tiny, from: .Bytes(bytes) }) }
+    let size: Option<Shape> = if best(p, THUMBNAIL) is .Some(s) { .Some(s) } else { large(p) }
+    let .Some(x) = size else { return all }
+    all.push(Source { stage: .Whole, from: file_of(p, x, s.fresh.get_cloned(p.id) ?? p.file_reference.clone()) })
+    all
+}
+/// The photo in the page of a message as a square, cut from the middle.
+pub fn thumb(at: app.At, peer: data.PeerId, m: data.Message, key: str, side: f32, corners: ui.CornerRadii, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let .Some((id, s)) = photo_in(m) else { return }
+    let size = ui.Size { w: side, h: side }
+    v.stack(key, ui.Box.fixed(side, side)) { mut v =>
+        let shown = seen.picture(v, Picture { account: at.account, what: .Thumb { peer, message: m.id, photo: id }, side: parts.pictures.side_for(s.w, s.h, size, 1.0) })
+        parts.pictures.photo(mut v, "photo", size, corners, shown, .None)
+        v.decorative()
+    }
+}
+
+/// A person clicked on the photo or video of a message, or on a time in its words.
+pub fn press(peer: data.PeerId, m: data.Message, mut out: app.Out, from_ms: Option<i64> = .None) {
+    // `createSpoilerLink`: the viewer loads it, and tells the other side.
+    if m.is_fleeting() && !m.has_own_file() {
+        if fleeting(peer, m) is .Some(what) { out.effects.push(.View { at: out.at, what, from_ms }) }
+        return
+    }
+    // A video message has a still, too, but `player` takes the click.
+    if !has_round(m) && still_in(m) is .Some((file, is_cover)) { out.effects.push(.Press { at: out.at, what: .Still { peer, message: m.id, file, is_cover }, from_ms }) }
+    if photo_in(m) is .Some((photo, _)) { out.effects.push(.Press { at: out.at, what: .Photo { peer, message: m.id, photo } }) }
+}
+fn fleeting(peer: data.PeerId, m: data.Message) -> Option<What> {
+    if film_in(m).is_some() {
+        let (file, is_cover) = still_in(m)?
+        return .Some(.Still { peer, message: m.id, file, is_cover })
+    }
+    .Some(.Photo { peer, message: m.id, photo: photo_in(m)?.0 })
+}
+fn State.press(mut s: State, d: data.Store, at: app.At, what: What, from_ms: Option<i64>, mut out: app.Out) {
+    if what is .Still { peer, message, .. } { return s.press_film(d, at, peer, message, what, from_ms, mut out) }
+    match s.mark(what) {
+        .Busy { .. } => s.drop_now(what, mut out),
+        .Load => s.bring_now(d, what, mut out),
+        // Only the cache is asked yet. Else the photo is whole.
+        _ => if s.coming_at(what, .Whole).is_some() { s.bring_now(d, what, mut out) } else { out.effects.push(.View { at, what }) },
+    }
+}
+
+/// Whatever the rules say: `PhotoSaveClickHandler`.
+fn State.bring_now(mut s: State, d: data.Store, what: What, mut out: app.Out) {
+    let _ = s.failed.remove((what, parts.pictures.Stage.Whole))
+    for x in move s.sources(d, what, out) { if x.stage == .Whole { s.bring(what, Source { stage: .Whole, from: move x.from }, mut out) } }
+    if s.coming_at(what, .Whole) is .Some(i) {
+        s.coming[i].is_quiet = false
+        s.coming[i].is_auto = true
+    }
+}
+
+/// The viewer shows the photo of this message: it loads whatever the rules say, also if it failed before.
+pub fn want_photo(mut a: app.Account, peer: data.PeerId, message: i64, mut out: app.Out) { a.transfer.want_whole(a.data, peer, message, mut out) }
+fn State.want_whole(mut s: State, d: data.Store, peer: data.PeerId, message: i64, mut out: app.Out) {
+    let .Some(m) = d.message(peer, message) else { return }
+    let .Some((photo, _)) = photo_in(m) else { return }
+    s.want_what(d, What.Photo { peer, message, photo }, mut out)
+}
+fn State.want_what(mut s: State, d: data.Store, what: What, mut out: app.Out) {
+    s.wanted = .Some(what)
+    // Else the window of the viewer asks for it when it is there.
+    if s.failed.contains((what, parts.pictures.Stage.Whole)) || s.coming_at(what, .Whole).is_some() { s.bring_now(d, what, mut out) }
+}
+/// Loading the photo of this message did not work.
+pub fn State.has_failed(s: State, m: data.Message, peer: data.PeerId) -> bool { if photo_in(m) is .Some((photo, _)) { s.failed.contains((What.Photo { peer, message: m.id, photo }, parts.pictures.Stage.Whole)) } else { false } }
+/// The viewer may show these next: they load now, whatever the rules say (`preloadData`). It may be called on every turn.
+pub fn want_next(mut a: app.Account, peer: data.PeerId, messages: Vec<i64>, mut out: app.Out) { a.transfer.want_next(a.data, peer, messages, mut out) }
+fn State.want_next(mut s: State, d: data.Store, peer: data.PeerId, messages: Vec<i64>, mut out: app.Out) {
+    let next = Vec.new<What>()
+    for message in messages { if d.message(peer, message) is .Some(m) { if photo_in(m) is .Some((photo, _)) { next.push(.Photo { peer, message, photo }) } } }
+    s.want_all(d, next, mut out)
+}
+fn State.want_all(mut s: State, d: data.Store, next: Vec<What>, mut out: app.Out) {
+    let was = std.mem.replace(mut s.next, next.clone())
+    for what in next { if !was.contains(what) && s.wanted != .Some(what) { s.bring_now(d, what, mut out) } }
+}
+pub fn State.want_none(mut s: State) {
+    s.wanted = .None
+    s.next = []
+}
+
+/// `PhotoCancelClickHandler`. It does not load by itself again.
+fn State.drop_now(mut s: State, what: What, mut out: app.Out) {
+    let .Some(i) = s.coming_at(what, .Whole) else { return }
+    let task = s.coming[i].task
+    let _ = s.coming.try_remove(i)
+    s.spoil(what, .Whole)
+    s.drop_task(task, mut out)
+}
+
+/// A request that waits for a new reference of its file.
+@derive(Copy) struct Renewal { peer: data.PeerId, message: i64, task: u64, ticket: u64 }
+
+/// `ApiWrap::refreshFileReference` for a message.
+fn State.renew(mut s: State, d: data.Store, r: Renewal, mut out: app.Out) {
+    if d.message(r.peer, r.message).is_none() { return s.refreshed(r.task, r.ticket, [], mut out) }
+    let is_asked = s.renewals.find_index({ x => x.peer == r.peer && x.message == r.message }).is_some()
+    s.renewals.push(r)
+    if is_asked { return }
+    let (peer, message) = (r.peer, r.message)
+    // One that is on its way has the reference that it was sent with.
+    let .Some(number) = data.server_id(message) else { return s.renewed(peer, message, .None, mut out) }
+    if data.is_plan(message) {
+        let _ = out.ask(tl.rpc.messages.GetScheduledMessages { peer: d.input(peer), id: [number] }) { f => .Transfer(.Renewed { peer, message, f }) }
+        return
+    }
+    // `Data::FileOriginSavedGifs`
+    if peer == data.FILMS {
+        let _ = out.ask(tl.rpc.messages.GetSavedGifs { hash: 0 }) { f => .Transfer(.RenewedGifs { message, f }) }
+        return
+    }
+    let id: Vec<tl.InputMessage> = [.InputMessageID(tl.d.InputMessageID { id: number })]
+    let _ = if peer.is_channel() { out.ask(tl.rpc.channels.GetMessages { channel: d.input_channel(peer), id: move id }) { f => .Transfer(.Renewed { peer, message, f }) } }
+        else { out.ask(tl.rpc.messages.GetMessages { id: move id }) { f => .Transfer(.Renewed { peer, message, f }) } }
+}
+
+fn State.renewed(mut s: State, peer: data.PeerId, message: i64, answer: Option<tl.messages.Messages>, mut out: app.Out) {
+    if answer is .Some(page) { match page {
+        .Messages(x) => s.learn(x.messages),
+        .MessagesSlice(x) => s.learn(x.messages),
+        .ChannelMessages(x) => s.learn(x.messages),
+        _ => {},
+    } }
+    let mine = [r for r in s.renewals if r.peer == peer && r.message == message]
+    s.renewals.retain({ r => r.peer != peer || r.message != message })
+    for r in mine {
+        if r.task == 0 {
+            s.report_again(r.ticket, mut out)
+            continue
+        }
+        let reference = Vec.new<u8>()
+        if s.coming.find_index({ x => x.task == r.task }) is .Some(i) { match s.coming[i].what {
+            .Photo { photo, .. } | .Portrait { photo, .. } | .Thumb { photo, .. } | .Still { file: photo, is_cover: true, .. } | .Small { file: photo, is_photo: true, .. } => reference = s.fresh.get_cloned(photo) ?? [],
+            .Still { file, .. } | .Small { file, .. } | .Sticker { id: file, .. } => reference = s.fresh_files.get_cloned(file) ?? [],
+            .Face { .. } | .Own { .. } | .Page { .. } | .Emoji { .. } => {},
+        } }
+        if s.grabs.find_index({ x => x.task == r.task }) is .Some(i) { reference = s.fresh.get_cloned(s.grabs[i].photo) ?? [] }
+        if s.saving(r.task) is .Some(x) { reference = s.fresh_files.get_cloned(x.document) ?? [] }
+        if s.stream_of(r.task) is .Some(x) { reference = s.fresh_files.get_cloned(x.document) ?? [] }
+        s.refreshed(r.task, r.ticket, reference, mut out)
+    }
+}
+fn State.learn_of(mut s: State, m: data.Message) {
+    if photo_shown(m) is .Some(p) { let _ = s.fresh.insert(p.id, p.file_reference.clone()) }
+    if m.face() is .Some(p) { let _ = s.fresh.insert(p.id, p.file_reference.clone()) }
+    if file_shown(m) is .Some(f) { let _ = s.fresh_files.insert(f.id, f.file_reference.clone()) }
+}
+fn State.renewed_gifs(mut s: State, message: i64, answer: Option<tl.messages.SavedGifs>, mut out: app.Out) {
+    if answer is .Some(.SavedGifs(x)) { for y in x.gifs { if y is .Document(f) { let _ = s.fresh_files.insert(f.id, f.file_reference.clone()) } } }
+    s.renewed(data.FILMS, message, .None, mut out)
+}
+/// `GetFileReferences`
+fn State.learn(mut s: State, messages: Vec<tl.Message>) {
+    for x in messages { if data.Message.of(x) is .Some(m) {
+        s.learn_of(m)
+        if brought(m) is .Some(b) { s.learn_of(b) }
+    } }
+}

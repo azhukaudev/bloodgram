@@ -1,0 +1,133 @@
+/// What the box of a shared folder looks like.
+namespace folders
+
+/// The box without its rows, and some of the window around it.
+const OFFER_REST: f32 = 300.0
+/// The longest name in the strip.
+const NEAR: f32 = 90.0
+const STRIP: f32 = 36.0
+/// The longest text of the button, and what `ui.kit.button` leaves free around it.
+const WORD: f32 = 240.0
+const BESIDE: f32 = 12.0
+/// Of the folder that is not here yet.
+const COMING: i32 = -1
+
+fn offer_panel() -> ui.Id { ui.Id.root().child("window").child("offer").child("center").child("middle").child("panel") }
+
+fn Offer.count(o: Offer) -> u64 { o.fresh.len() + o.there.len() + o.lost.len() }
+/// `ToggleChatsController::prepare`: what one can choose, what one has, what is lost.
+fn Offer.peer(o: Offer, i: u64) -> data.PeerId {
+    let (a, b) = (o.fresh.len(), o.there.len())
+    if i < a { o.fresh[i] } else if i < a + b { o.there[i - a] } else { o.lost[i - a - b] }
+}
+/// `FilterChatStatusText`
+fn Offer.says(o: Offer, d: data.Store, p: lng.Pack, peer: data.PeerId) -> str {
+    let is_channel = d.about(peer).kind == .Channel
+    if o.lost.contains(peer) { return lng.filters_link_inaccessible.now(p).to_owned() }
+    if o.there.contains(peer) { return (if is_channel { lng.filters_link_already_channel } else { lng.filters_link_already_group }).now(p).to_owned() }
+    members(d, p, peer)
+}
+fn State.settle_offer(mut s: State, all: Vec<app.Account>, p: lng.Pack, windows: shell.State, host: u64, out: app.Out) needs { parts.text.Shaper } {
+    let .Some(was) = move std.mem.replace(mut s.offer, .None) else { return }
+    let o = move was
+    let d = all[o.at.account].data
+    if o.is_open {
+        o.settle_near(d, p, host)
+        o.settle_word(p, host)
+        let rows = move std.mem.replace(mut o.rows, Picks {})
+        rows.settle(o.count(), d, p, host, windows.size(o.at.win(), out), OFFER_REST) { i =>
+            let peer = o.peer(i)
+            Pick { peer, more: o.says(d, p, peer), sign: if o.chosen.contains(peer) { .On } else if o.there.contains(peer) { .There } else if i < o.fresh.len() { .Off } else { .No } }
+        }
+        o.rows = move rows
+    }
+    s.offer = .Some(move o)
+}
+/// The folder among those that will stand beside it.
+fn Offer.settle_near(mut o: Offer, d: data.Store, p: lng.Pack, host: u64) needs { parts.text.Shaper } {
+    let order = d.folder_order()
+    if o.folder == 0 { order.push(COMING) }
+    let at = order.find_index({ id => id == if o.folder == 0 { COMING } else { o.folder } }) ?? 0
+    let first = if at + 1 < order.len() { at - std.num.min(at, 1) } else { at - std.num.min(at, 2) }
+    let old = std.mem.replace(mut o.tabs, [])
+    for i in first..std.num.min(first + 3, order.len()) {
+        let id = order[i]
+        let title = if id == COMING || id == o.folder && id != 0 { o.title.clone() } else if id == 0 { parts.text.plain(lng.filters_all_short.now(p).to_owned()) } else { match d.folder(id) { .Some(f) => f.title.clone(), .None => continue } }
+        if old.find_index({ x => x.id == id && x.title == title && x.host == host }) is .Some(k) {
+            if move old.try_remove(k) is .Some(x) { o.tabs.push(move x) }
+            continue
+        }
+        o.tabs.push(Near { id, name: parts.text.short(host, title, 13.0, NEAR), title, host })
+    }
+}
+/// `FilterLinkProcessButton`: "Add" and the name with its emoji.
+fn Offer.settle_word(mut o: Offer, p: lng.Pack, host: u64) needs { parts.text.Shaper } {
+    let old = move std.mem.replace(mut o.word, .None)
+    if o.folder != 0 || !o.title.marks.any({ m => m.kind is .Emoji { .. } }) { return }
+    let title = message.fill(lng.FiltersByLinkAddButton { folder: o.title.text.clone() }.pieces(p), [message.Put { tag: .Folder, marks: o.title.marks.clone() }])
+    if !o.chosen.is_empty() { title.splice(title.text.len(), title.text.len(), parts.text.plain(" (${o.chosen.len()})")) }
+    if old is .Some(x) && x.title == title && x.host == host { o.word = move old } else { o.word = .Some(Near { id: COMING, name: parts.text.short(host, title, 13.0, WORD), title, host }) }
+}
+
+/// Over the whole window, like `draw`, but in every window that has a chat.
+pub fn draw_offer(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let .Some(o) = s.offer else { return }
+    if o.at != at || !o.is_open { return }
+    let p = a.pack
+    let (t, kit) = (a.look.colors(), a.look.kit())
+    let title = if o.is_whole() { lng.filters_by_link_already } else if o.folder == 0 { lng.filters_by_link_title } else { lng.filters_by_link_more }
+    ui.kit.dialog(mut v, "offer", true, title.now(p), kit, .Folders(at, .Offer(.Closed))) { mut v =>
+        draw_near(o, a, at, mut v, mut seen)
+        v.row("head", ui.Box { h: .Fixed(28.0), align: .Center }) { mut v =>
+            let n = o.fresh.len() + o.lost.len()
+            ui.kit.section_heading(mut v, "says", if n == 0 { lng.FiltersByLinkIn { count: lng.Count.of(o.there.len().to_i64()) }.now(p) } else { lng.FiltersByLinkJoin { count: lng.Count.of(n.to_i64()) }.now(p) }, kit)
+            v.space()
+            if !o.fresh.is_empty() { ui.kit.button(mut v, "all", (if o.chosen.len() == o.fresh.len() { lng.filters_by_link_deselect } else { lng.filters_by_link_select }).now(p), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, kit, .Folders(at, .Offer(.All))) }
+        }
+        // `previewable`
+        draw_picks(o.rows, a, at, mut v, mut seen, { x => if x.sign == .On || x.sign == .Off { .Some(.Folders(at, .Offer(.Pressed(x.peer)))) } else { .None } }
+            { x => if (x.sign == .On || x.sign == .Off) && x.peer.is_channel() && a.data(at).has_username(x.peer) { .Some(.Folders(at, .Offer(.Apart(x.peer)))) } else { .None } }, { by => .Folders(at, .Offer(.Scrolled { by })) })
+        if !o.fresh.is_empty() { v.text_box("about", lng.filters_by_link_about.now(p), .Fill, .Hug, v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })) }
+        v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            if o.is_whole() { return ui.kit.button(mut v, "ok", lng.box_ok.now(p), ui.kit.ButtonStyle { kind: .Primary }, kit, .Folders(at, .Offer(.Closed))) }
+            ui.kit.button(mut v, "cancel", lng.cancel.now(p), ui.kit.ButtonStyle {}, kit, .Folders(at, .Offer(.Closed)))
+            let n = o.chosen.len()
+            let word = if o.folder == 0 { lng.FiltersByLinkAddButton { folder: o.title.text.clone() }.now(p) } else { lng.FiltersByLinkAndJoinButton { count: lng.Count.of(std.num.max(n, 1).to_i64()) }.now(p) }
+            let says = if n == 0 { word } else { "$word ($n)" }
+            let look = ui.kit.ButtonStyle { kind: .Primary, disabled: n == 0 || o.ticket != 0, fill: true }
+            let .Some(x) = o.word else { return ui.kit.button(mut v, "join", says, ui.kit.ButtonStyle { fill: false, ..look }, kit, .Folders(at, .Offer(.Join))) }
+            v.stack("join", ui.Box { w: .Fixed(x.name.laid.w + BESIDE * 2.0), h: .Hug }) { mut v =>
+                // Not a part of the list above it.
+                seen.within(v)
+                ui.kit.button(mut v, "action", "", look, kit, .Folders(at, .Offer(.Join)))
+                v.describe_label(says)
+                let clear = t.bg.with_alpha(0.0)
+                let ink = ui.Color.from_rgb(0xffffff, 1.0)
+                // `DISABLED_OPACITY` of `ui.kit`
+                v.row("says", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { opacity: if look.disabled { 0.45 } else { 1.0 } }) }) { mut v =>
+                    v.decorative()
+                    transfer.line(a, at, a.data(at).me, "word", x.name, parts.text.Ink { text: ink, link: ink, code: clear, quote: clear, selected: clear, cover: ink }, mut v, mut seen, o.is_still)
+                }
+            }
+        }
+    }
+}
+/// `GeneratePreview`: only to look at.
+fn draw_near(o: Offer, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let t = a.look.colors()
+    let clear = t.bg.with_alpha(0.0)
+    v.row("near", ui.Box { h: .Fixed(STRIP), justify: .Center, style: v.style(ui.Style { bg: .Some(t.bg), radius: 6.0, clip_children: true }) }) { mut v =>
+        seen.within(v)
+        for x in o.tabs {
+            let is_it = x.id == COMING || (o.folder != 0 && x.id == o.folder)
+            let ink = if is_it { t.text } else { t.muted }
+            v.stack("t${x.id}", ui.Box { w: .Hug, h: .Fill }) { mut v =>
+                v.row("says", ui.Box { h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(PAD + 2.0, 0.0) }) { mut v =>
+                    transfer.line(a, at, a.data(at).me, "name", x.name, parts.text.Ink { text: ink, link: ink, code: clear, quote: clear, selected: clear, cover: t.muted }, mut v, mut seen, if is_it { o.is_still } else { match a.data(at).folder(x.id) { .Some(f) => f.is_still, .None => false } })
+                    if is_it && o.folder != 0 && !o.chosen.is_empty() { ui.kit.badge(mut v, "new", "+${o.chosen.len()}", .Accent, a.look.kit()) }
+                }
+                if is_it { v.col("bar", ui.Box { h: .Fill, justify: .End, pad: ui.Insets.xy(PAD + 2.0, 0.0) }) { mut v => v.rect("bar", ui.Box { h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(t.accent), radius: 1.0 }) }) } }
+            }
+        }
+    }
+}

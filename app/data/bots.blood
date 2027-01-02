@@ -1,0 +1,134 @@
+/// Starting a bot, what it says of itself before that, and where bots can be, which decides what a word like "/help" is.
+/// The commands that the bots of a chat know, and which bots are in a large group.
+/// Still to come: the picture beside the description, adding a bot to a group, and commands whose answer only we see (`ephemeral`).
+namespace data
+
+/// An address brought this word for the bot (`BotInfo::startToken`). Without one it takes the last one away.
+pub fn Store.bring_word(mut d: Store, bot: PeerId, word: str) {
+    if d.about(bot).kind != .Bot { return }
+    let i = d.full_of(bot)
+    d.full.items[i].start = word.clone()
+}
+
+/// `HistoryWidget::isBotStart`: there is a word for the bot, or nobody has written yet. Whether one may write is not asked here.
+pub fn Store.waits_for_start(d: Store, peer: PeerId) -> bool {
+    if d.about(peer).kind != .Bot { return false }
+    if d.full.get(peer) is .Some(f) {
+        // What the bot answers is not here yet.
+        if f.starting != 0 { return false }
+        if !f.start.is_empty() { return true }
+    }
+    match d.chat(peer) { .Some(c) => c.messages.is_empty() && c.last() == .Some(Range { from: 0, till: END }), .None => false }
+}
+
+/// What the bot can do, in its own words. Empty: it does not say.
+pub fn Store.bot_says(d: Store, peer: PeerId) -> str { match d.full.get(peer) { .Some(f) => f.can_do.clone(), .None => "" } }
+
+/// `ApiWrap::sendBotStart`. The word goes to the bot unseen; without one it is a message like any other.
+pub fn Store.start_bot(mut d: Store, bot: PeerId, mut out: app.Out) {
+    let i = d.full_of(bot)
+    if d.full.items[i].starting != 0 { return }
+    let word = std.mem.replace(mut d.full.items[i].start, "")
+    if word.is_empty() {
+        // `messages.startBot` cannot pay, a message can.
+        let .Some(paid) = d.pay([(bot, 1)], .Compose(out.at, .Start), mut out) else { return }
+        let _ = d.send_text(Room.whole(bot), parts.text.plain("/start"), Link {}, mut out, .None, false, paid.manner(bot, Manner {}))
+        return
+    }
+    let random_id = out.random()
+    let ticket = out.ask(tl.rpc.messages.StartBot { bot: d.input_user(bot), peer: .InputPeerEmpty, random_id, start_param: tl.Str.of(word) }) { f => .Data(.Full(.Started(f, bot, word.clone()))) }
+    d.full.items[i].starting = ticket
+    d.owe(ticket, out)
+}
+fn Store.started(mut d: Store, f: net.For<tl.Updates>, bot: PeerId, word: str, a: net.Answer, mut out: app.Out) {
+    let i = d.full_of(bot)
+    d.full.items[i].starting = 0
+    match move (try a.read(f)) {
+        .Ok(u) => d.apply(move u, mut out),
+        // The original says nothing, and the word is gone. Here the button is back, unless the server does not want this word.
+        .Err(e) => {
+            if e.code != 400 && d.full.items[i].start.is_empty() { d.full.items[i].start = word.clone() }
+            out.effects.push(.Say(.Privacy(app.At { account: out.at.account }, .Refused { needs_premium: false })))
+        },
+    }
+}
+
+/// `botStatus`: false only if we know who is in the group, and none of them is a bot. A channel and a person have none.
+pub fn Store.may_have_bots(d: Store, peer: PeerId) -> bool {
+    match d.about(peer).kind {
+        .Group => match d.who.get(peer) { .Some(w) => w.people.is_empty() || w.people.any({ x => d.about(x).kind == .Bot }), .None => true },
+        .Supergroup => match d.who.get(peer) { .Some(w) => w.bots is .None || w.bots is .Some(all) && !all.is_empty(), .None => true },
+        .Monoforum => true,
+        _ => false,
+    }
+}
+
+/// `UseBotTextOptions`: whether a command in a message is a link. Everywhere else it is a word like any other: the server marks it
+/// always. `by`: `HistoryItem::author`, who is the one that forwards a message and not the one who wrote it first.
+pub fn Store.has_commands(d: Store, peer: PeerId, by: PeerId) -> bool {
+    let a = d.about(peer)
+    if a.kind == .Bot || d.may_have_bots(peer) { return true }
+    // `isPostHidingAuthor`: then the channel says it.
+    if a.kind == .Channel && !a.has_signature_profiles { return false }
+    d.about(by).kind == .Bot
+}
+
+/// `PeerData::hideLinks`, turned around: the server has said that they are nobody to report.
+pub fn Store.is_trusted(d: Store, peer: PeerId) -> bool { match d.stranger(peer) { .Some(x) => x.flags is .Some(f) && f & tl.PeerSettings.REPORT_SPAM == 0, .None => false } }
+
+/// `Data::BotCommand`, without its sign.
+@derive(Eq) pub struct Command { pub bot: PeerId, pub word: str, pub says: str }
+fn commands_of(all: Vec<tl.BotInfo>) -> Vec<Command> {
+    let out: Vec<Command> = []
+    for b in all { if b.user_id is .Some(id) { for c in b.commands ?? [] { out.push(Command { bot: PeerId.user(id), word: c.command.shown(), says: c.description.shown() }) } } }
+    out
+}
+/// `updateBotCommands`: of this bot they are others now.
+fn Store.new_commands(mut d: Store, x: tl.d.UpdateBotCommands) {
+    let i = d.full.find(PeerId.of(x.peer)) ?? return
+    let bot = PeerId.user(x.bot_id)
+    d.full.items[i].commands.retain({ c => c.bot != bot })
+    for c in x.commands { d.full.items[i].commands.push(Command { bot, word: c.command.shown(), says: c.description.shown() }) }
+}
+/// Of the bots that are there. In a group the one that wrote last comes first.
+pub fn Store.commands_in(d: Store, peer: PeerId) -> Vec<Command> {
+    let .Some(f) = d.full.get(peer) else { return [] }
+    if f.commands.is_empty() { return [] }
+    if d.about(peer).kind == .Bot { return f.commands.clone() }
+    let there = d.bots_in(peer)
+    let order = [x for x in d.writers(peer) if there.contains(x)]
+    for x in there { if !order.contains(x) { order.push(x) } }
+    let out: Vec<Command> = []
+    for x in order { for c in f.commands { if c.bot == x { out.push(c.clone()) } } }
+    out
+}
+pub fn Store.has_commands_in(d: Store, peer: PeerId) -> bool {
+    let .Some(f) = d.full.get(peer) else { return false }
+    if f.commands.is_empty() { return false }
+    if d.about(peer).kind == .Bot { return true }
+    let there = d.bots_in(peer)
+    f.commands.any({ c => there.contains(c.bot) })
+}
+fn Store.bots_in(d: Store, peer: PeerId) -> Vec<PeerId> {
+    let .Some(w) = d.who.get(peer) else { return [] }
+    match d.about(peer).kind { .Group => [x for x in w.people if d.about(x).kind == .Bot], .Supergroup => match w.bots { .Some(all) => all.clone(), .None => [] }, _ => [] }
+}
+/// `requestBots`: once for each large group that is open, and again after an error when somebody asks for a command.
+pub fn Store.look_bots(mut d: Store, peer: PeerId, mut out: app.Out) {
+    if d.about(peer).kind == .Group { return d.look_members(peer, mut out) }
+    if d.about(peer).kind != .Supergroup { return }
+    let i = d.who_at(peer)
+    if d.who.items[i].asks_bots != 0 || d.who.items[i].bots is .Some(_) { return }
+    d.who.items[i].asks_bots = out.ask(tl.rpc.channels.GetParticipants { channel: d.input_channel(peer), filter: .ChannelParticipantsBots, offset: 0, limit: d.config.most_in_group, hash: 0 }) { f => .Data(.Who(.Bots(f, peer))) }
+}
+/// `ApplyBotsList`
+fn Store.got_bots(mut d: Store, f: net.For<tl.channels.ChannelParticipants>, peer: PeerId, a: net.Answer) {
+    let i = d.who_at(peer)
+    if d.who.items[i].asks_bots != f.id { return }
+    d.who.items[i].asks_bots = 0
+    let .Ok(.ChannelParticipants(x)) = move try a.read(f) else { return }
+    d.add_people(x.users, x.chats)
+    d.who.items[i].bots = .Some([id for id in people_of(x.participants) if d.about(id).kind == .Bot])
+    // See `Store.has_commands`.
+    d.who.items[i].version += 1
+}

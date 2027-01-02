@@ -1,0 +1,127 @@
+/// Buttons that a bot has put under its message (`Api::ActivateBotButton`): those that open an address or a page, copy a text or ask the
+/// bot. Web apps, games, payments, signing in on a site, inline bots and what asks for the password lead to the phone.
+namespace actions
+
+/// The bot has not answered yet (`requestId`). When it has changed its button meanwhile, the new one can be pressed.
+struct Pressed { ticket: u64, account: u64, peer: data.PeerId, id: i64, data: Vec<u8> }
+struct Tapped { account: u64, peer: data.PeerId, at: u64 }
+/// Tells the journal when a bot took long to change its chat.
+pub fn bot_changed(mut s: State, account: u64, d: data.Store, n: data.News, mut out: app.Out) {
+    let .Some(t) = s.tapped else { return }
+    let has_changed = match n {
+        .Changed { peer, .. } | .Gone { peer, .. } => peer == t.peer,
+        .New { peer, id } => peer == t.peer && match d.message(peer, id) { .Some(m) => !m.is_out(), .None => false },
+        _ => false,
+    }
+    if !has_changed || account != t.account { return }
+    let ms = (out.now - std.num.min(t.at, out.now)) / 1_000_000
+    s.tapped = .None
+    // Later than that it is hardly because of the press.
+    if ms.to_i64() >= journal.SLOW && ms < 30_000 { out.journal.push(.Bot { ms }) }
+}
+/// What a bot wants to be read before anything else.
+struct Alert { at: app.At, title: str = "", text: str }
+
+/// The rows of buttons that a bot has put under this message, or nothing. Those that only a bot could send are not among them.
+pub fn buttons(d: data.Store, peer: data.PeerId, m: data.Message) -> Vec<Vec<tl.KeyboardInlineButton>> {
+    let .Some(x) = m.more.get() else { return [] }
+    let .Some(.ReplyInlineMarkup(k)) = x.reply_markup.get() else { return [] }
+    if hides_buttons(d, peer) && !m.is_out() { return [] }
+    // `ParseInlineButton`
+    let rows = [[b.clone() for b in r.buttons if !(b.r#type is .InputInlineButtonTypeUrlAuth(_)) && !(b.r#type is .InputInlineButtonTypeUserProfile(_))] for r in k.rows]
+    rows.retain({ r => !r.is_empty() })
+    // `HistoryMessageReplyMarkup::hiddenBy`: what has to be paid for says so itself.
+    if rows.len() == 1 && rows[0].len() == 1 && rows[0][0].r#type is .InlineButtonTypeBuy { match m.media() {
+        .Some(.MessageMediaPaidMedia(_)) => return [],
+        .Some(.MessageMediaInvoice(i)) => if i.extended_media.get().is_some() && i.receipt_msg_id.is_none() { return [] },
+        _ => {},
+    } }
+    rows
+}
+/// In one line, with a star for the money of Telegram (`kCreditsCurrency`).
+pub fn button_says(b: tl.KeyboardInlineButton) -> str {
+    let text = b.text.shown().replace("\n", " ").trim()
+    if b.r#type is .InlineButtonTypeBuy { std.text.join([if x == "XTR" { "⭐" } else { x.clone() } for x in text.split(" ")], " ") } else { text }
+}
+/// `LoadsOnActivate`: the bot is asked, and says something.
+pub fn asks_bot(b: tl.KeyboardInlineButton) -> bool { b.r#type is .InlineButtonTypeCallback(x) && !x.is_requires_password() }
+/// `CreatePinnedBarCustomButton`: the button of this message, if it is the only one.
+pub fn only_button(d: data.Store, peer: data.PeerId, m: data.Message) -> Option<tl.KeyboardInlineButton> {
+    let rows = buttons(d, peer, m)
+    if rows.len() == 1 && rows[0].len() == 1 && !button_says(rows[0][0]).is_empty() { .Some(rows[0][0].clone()) } else { .None }
+}
+/// `hideInlineKeyboard`: of a person who is no contact, as long as the server offers to report them or has not said yet.
+/// Still to come: the same in a group that a stranger has added us to.
+pub fn hides_buttons(d: data.Store, peer: data.PeerId) -> bool {
+    let a = d.about(peer)
+    peer.is_user() && peer != d.me && a.kind == .Person && !a.is_contact && !d.is_trusted(peer)
+}
+/// Whether both are the same button: a bot may have changed its message since the person saw it.
+fn is_same_button(a: tl.KeyboardInlineButton, b: tl.KeyboardInlineButton) -> bool { a.text.text == b.text.text && kind_bytes(a.r#type) == kind_bytes(b.r#type) }
+fn kind_bytes(x: tl.InlineButtonType) -> Vec<u8> {
+    let w = tl.Out.new()
+    tl.InlineButtonType.write(x, mut w)
+    std.bytes.Bytes.into_vec(move w.b)
+}
+/// The bot has been asked by this button, and has not answered.
+pub fn State.waits_for_bot(s: State, account: u64, peer: data.PeerId, id: i64, b: tl.KeyboardInlineButton) -> bool {
+    let .InlineButtonTypeCallback(x) = b.r#type else { return false }
+    s.pressed.any({ p => p.account == account && p.peer == peer && p.id == id && p.data == x.data })
+}
+/// `getMessageBot`
+fn bot_of(d: data.Store, peer: data.PeerId, m: data.Message) -> Option<data.PeerId> {
+    if m.more.get() is .Some(x) { if x.via_bot_id is .Some(id) { return .Some(data.PeerId.user(id)) } }
+    let who = if m.from.is_user() { m.from } else { peer }
+    if d.about(who).kind == .Bot { .Some(who) } else { .None }
+}
+
+/// `button`: the one that the person has seen. Another one in its place is not pressed.
+fn State.press(mut s: State, d: data.Store, pack: lng.Pack, peer: data.PeerId, id: i64, button: tl.KeyboardInlineButton, mut out: app.Out) {
+    let .Some(m) = d.message(peer, id) else { return }
+    if !buttons(d, peer, m).any({ r => r.any({ b => is_same_button(b, button) }) }) { return }
+    let b = button
+    match b.r#type {
+        .InlineButtonTypeUrl(x) => {
+            let is_verified = match bot_of(d, peer, m) { .Some(who) => d.about(who).is_verified, .None => false }
+            out.open(links.Click { url: x.url.text.clone(), is_hidden: !is_verified, from: .Message { peer, id } })
+        },
+        .InlineButtonTypeCopy(x) => if !x.copy_text.text.is_empty() {
+            out.effects.push(.Copy { at: out.at, what: mac.Copied { text: x.copy_text.text.clone() } })
+            out.note(lng.text_copied.now(pack))
+        },
+        .InlineButtonTypeCallback(x) => if x.is_requires_password() { on_phone(pack, mut out) } else if m.is_regular() {
+            let account = out.at.account
+            s.pressed.retain({ p => out.waits_for(p.ticket) })
+            if s.pressed.any({ p => p.account == account && p.peer == peer && p.id == id && p.data == x.data }) { return }
+            let ticket = out.ask(tl.rpc.messages.GetBotCallbackAnswer { peer: d.input(peer), msg_id: id.to_i32(), data: .Some(x.data.clone()) }) { f => .Actions(.Pressed(f, peer, id)) }
+            s.pressed.push(Pressed { ticket, account, peer, id, data: x.data.clone() })
+            s.tapped = .Some(Tapped { account, peer, at: out.now })
+        },
+        .InlineButtonTypeUserProfile(x) => {
+            let who = data.PeerId.user(x.user_id)
+            if d.knows(who) { out.effects.push(.Profile { at: out.at, room: data.Room.whole(who) }) } else { on_phone(pack, mut out) }
+        },
+        .InlineButtonTypeDisabled => {},
+        // Not its address alone: the site or the bot would not know who comes.
+        .InlineButtonTypeUrlAuth(_) | .InlineButtonTypeWebView(_) | .InlineButtonTypeGame | .InlineButtonTypeBuy | .InlineButtonTypeSwitchInline(_) | .InputInlineButtonTypeUrlAuth(_) | .InputInlineButtonTypeUserProfile(_) => on_phone(pack, mut out),
+    }
+}
+fn on_phone(pack: lng.Pack, mut out: app.Out) { out.note(lng.intro_qr_step1.now(pack)) }
+/// `SendBotCallbackData`. No error says anything, as in the original: many bots do what was asked and never answer, and then the server
+/// says `BOT_RESPONSE_TIMEOUT`.
+fn State.hear(mut s: State, d: data.Store, f: net.For<tl.messages.BotCallbackAnswer>, peer: data.PeerId, id: i64, a: net.Answer, mut out: app.Out) {
+    s.pressed.retain({ p => p.ticket != f.id })
+    if d.message(peer, id).is_none() { return }
+    let .Some(x) = (move try a.read(f)).ok() else { return }
+    let text = match x.message() { .Some(t) => t.text.clone(), .None => "" }
+    if !text.is_empty() {
+        if x.is_alert() { s.said = .Some(Alert { at: out.at, text: move text }) } else { out.note(text) }
+    } else if x.url() is .Some(url) && !url.text.is_empty() { out.open(links.Click { url: url.text.clone(), from: .Message { peer, id } }) }
+}
+fn draw_said(q: Alert, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    ui.kit.dialog(mut v, "said", true, q.title, a.look.kit(), .Actions(at, .Away)) { mut v =>
+        v.text("text", q.text, v.style(ui.Style { color: .Some(a.look.colors().text) }))
+        v.row("buttons", ui.Box { justify: .End }) { mut v => ui.kit.button(mut v, "ok", lng.box_ok.now(a.pack), ui.kit.ButtonStyle { kind: .Primary }, a.look.kit(), .Actions(at, .Away)) }
+        v.key(.Enter, ui.Mods {}, .Actions(at, .Away))
+    }
+}

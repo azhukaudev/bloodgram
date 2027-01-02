@@ -1,0 +1,148 @@
+/// What the server says about a chat with somebody who is no contact, and the bar that stands above it for that: `PeerBarSettings`,
+/// `PeerBarDetails`, `ContactStatus::PeerState`.
+/// Still to come: the bars for the picture of a bot of one's own and for a bot that answers in one's name.
+namespace data
+
+pub struct Stranger {
+    /// Of `tl.PeerSettings`. None: the server has not said. 0: nothing to show, or the person has closed the bar.
+    flags: Option<u32> = .None
+    ticket: u64 = 0
+    /// `notSpamRequestId`: it stays after the server has said yes.
+    unspam: u64 = 0
+    /// Of the number, in two letters.
+    pub country: str = ""
+    /// Since when they are on Telegram, or 0.
+    pub month: i32 = 0
+    pub year: i32 = 0
+    pub renamed: i32 = 0
+    pub pictured: i32 = 0
+    /// Who brought us to this bot, and whose it is.
+    pub inviter: Option<PeerId> = .None
+    pub owner: Option<PeerId> = .None
+    /// They are an admin of this group, or this channel, that we asked to join.
+    pub asked_in: str = ""
+    pub is_asked_channel: bool = false
+}
+/// `ContactStatus::State::Type`
+@derive(Copy, Eq, Show) pub enum Bar {
+    Add
+    /// The person can be added or blocked.
+    Meet
+    /// They are a contact and do not see our number.
+    Share
+    /// The server has put the chat into the archive.
+    Archived
+    Spam
+    Invited
+    Report
+    Asked
+}
+
+pub fn Store.stranger(d: Store, peer: PeerId) -> Option<view Stranger> { match d.full.get(peer) { .Some(f) => .Some(f.stranger), .None => .None } }
+fn Store.bar_flags(d: Store, peer: PeerId) -> u32 { match d.full.get(peer) { .Some(f) => f.stranger.flags ?? 0, .None => 0 } }
+/// The server asks whether they send spam.
+pub fn Store.offers_report(d: Store, peer: PeerId) -> bool { d.bar_flags(peer) & tl.PeerSettings.REPORT_SPAM != 0 }
+/// `NeedContactsException`: they do not see our number, and adding them can change that.
+pub fn Store.wants_number(d: Store, peer: PeerId) -> bool { d.bar_flags(peer) & tl.PeerSettings.NEED_CONTACTS_EXCEPTION != 0 }
+
+/// `ContactStatus::PeerState`
+pub fn Store.bar(d: Store, peer: PeerId) -> Option<Bar> {
+    let x = d.stranger(peer)?
+    let flags = x.flags ?? 0
+    let a = d.about(peer)
+    if !peer.is_user() { return if flags & tl.PeerSettings.AUTOARCHIVED != 0 { .Some(.Archived) } else if flags & tl.PeerSettings.REPORT_SPAM != 0 { .Some(.Report) } else { .None } }
+    if flags == 0 || d.is_blocked(peer) == .Some(true) { return .None }
+    if a.kind == .Bot && x.inviter.is_some() { return .Some(.Invited) }
+    if a.is_contact { return if flags & tl.PeerSettings.SHARE_CONTACT != 0 { .Some(.Share) } else { .None } }
+    if !x.asked_in.is_empty() { return .Some(.Asked) }
+    if flags & tl.PeerSettings.SPAM != 0 { return .Some(.Spam) }
+    if flags & tl.PeerSettings.AUTOARCHIVED != 0 { return .Some(.Archived) }
+    if flags & tl.PeerSettings.BLOCK_CONTACT != 0 { return .Some(.Meet) }
+    if flags & tl.PeerSettings.ADD_CONTACT != 0 { .Some(.Add) } else { .None }
+}
+/// `BarCurrentlyHidden`: the server is not asked again about what the person has settled.
+fn Store.is_settled(d: Store, peer: PeerId) -> bool {
+    let flags = match d.stranger(peer) { .Some(x) => x.flags ?? return false, .None => return false }
+    if flags == 0 { return true }
+    if peer.is_user() { d.is_blocked(peer) == .Some(true) || (d.about(peer).is_contact && flags & tl.PeerSettings.SHARE_CONTACT == 0) } else { flags & tl.PeerSettings.REPORT_SPAM == 0 }
+}
+
+/// A chat is opened: `ApiWrap::requestPeerSettings`.
+pub fn Store.want_bar(mut d: Store, peer: PeerId, mut out: app.Out) {
+    if d.is_settled(peer) { return }
+    let i = d.full_of(peer)
+    if d.full.items[i].stranger.ticket != 0 { return }
+    if d.about(peer).kind == .Monoforum { return d.full.items[i].stranger.flags = .Some(0) }
+    d.full.items[i].stranger.ticket = out.ask(tl.rpc.messages.GetPeerSettings { peer: d.input(peer) }) { f => .Data(.Full(.Bar(f, peer))) }
+}
+fn Store.got_bar(mut d: Store, f: net.For<tl.messages.PeerSettings>, peer: PeerId, a: net.Answer) {
+    let i = d.full_of(peer)
+    d.full.items[i].stranger.ticket = 0
+    match move try a.read(f) {
+        .Ok(x) => {
+            d.add_people(x.users, x.chats)
+            d.set_bar(peer, x.settings)
+        },
+        .Err(_) => d.full.items[i].stranger.flags = .Some(0),
+    }
+}
+/// `PeerData::setBarSettings`
+fn Store.set_bar(mut d: Store, peer: PeerId, x: tl.PeerSettings) {
+    let i = d.full_of(peer)
+    let was = std.mem.replace(mut d.full.items[i].stranger, Stranger {})
+    let (month, year) = month_of(words_of(x.registration_month()))
+    // With the same words about spam the answer to "Not spam" still counts.
+    let is_same = (was.flags ?? 0) & tl.PeerSettings.SPAM == x.flags & tl.PeerSettings.SPAM
+    // A bot can have nothing but the one who invited us.
+    let named: u32 = if x.bot_inviter_id.is_some() || x.request_chat_title().is_some() { HAS_NAME } else { 0 }
+    d.full.items[i].stranger = Stranger { flags: .Some(x.flags | named), ticket: was.ticket, unspam: if is_same { was.unspam } else { 0 }
+        country: words_of(x.phone_country()), month, year, renamed: x.name_change_date ?? 0, pictured: x.photo_change_date ?? 0
+        inviter: match x.bot_inviter_id { .Some(id) => .Some(PeerId.user(id)), .None => .None }, owner: match x.bot_owner_id { .Some(id) => .Some(PeerId.user(id)), .None => .None }
+        asked_in: words_of(x.request_chat_title()), is_asked_channel: x.is_request_chat_broadcast() }
+}
+/// `HasBotInviter`, `RequestChat`. No flag of the server.
+const HAS_NAME: u32 = 0x8000_0000
+fn words_of(x: Option<view tl.Str>) -> str { match x { .Some(t) => t.shown(), .None => "" } }
+/// `ParseRegistrationDate`: "MM.YYYY"
+fn month_of(text: str) -> (i32, i32) {
+    if text.len() != 7 || text.byte(2) != '.' { return (0, 0) }
+    let (m, y) = ((try std.num.parse_i64(text[0..2])).ok() ?? 0, (try std.num.parse_i64(text[3..7])).ok() ?? 0)
+    if y > 2012 && y < 2100 && m > 0 && m <= 12 { (m.to_i32(), y.to_i32()) } else { (0, 0) }
+}
+
+/// Without these the bar is another one, or none.
+fn Store.drop_flags(mut d: Store, peer: PeerId, flags: u32) {
+    let i = d.full_of(peer)
+    if d.full.items[i].stranger.flags is .Some(was) { d.full.items[i].stranger.flags = .Some(was & (std.u32.MAX ^ flags)) }
+}
+/// The person closes the bar: `setupCloseHandler`.
+pub fn Store.hide_bar(mut d: Store, peer: PeerId, mut out: app.Out) {
+    d.drop_flags(peer, std.u32.MAX)
+    d.owe(out.ask(tl.rpc.messages.HidePeerSettingsBar { peer: d.input(peer) }) { f => .Data(.Full(.Reported(f))) }, out)
+}
+/// `setupUnarchiveHandler`
+pub fn Store.welcome(mut d: Store, peer: PeerId, text: str, mut out: app.Out) {
+    if d.is_archived(peer) { d.from_archive([peer], text, mut out) }
+    d.drop_exception(peer, mut out)
+    d.drop_flags(peer, tl.PeerSettings.AUTOARCHIVED | tl.PeerSettings.BLOCK_CONTACT | tl.PeerSettings.REPORT_SPAM)
+}
+/// `setupShareHandler`: our number goes to them.
+pub fn Store.share_number(mut d: Store, peer: PeerId, mut out: app.Out) {
+    d.drop_flags(peer, std.u32.MAX)
+    d.owe(out.ask(tl.rpc.contacts.AcceptContact { id: d.input_user(peer) }) { f => .Strangers(.Shared(f, peer)) }, out)
+}
+/// `setupNotSpamHandler`
+pub fn Store.not_spam(mut d: Store, peer: PeerId, mut out: app.Out) {
+    let i = d.full_of(peer)
+    if d.full.items[i].stranger.unspam != 0 || d.bar_flags(peer) & tl.PeerSettings.SPAM == 0 { return }
+    let ticket = out.ask(tl.rpc.messages.ReportNotSpam { peer: d.input(peer) }) { f => .Strangers(.Cleared(f, peer)) }
+    d.full.items[i].stranger.unspam = ticket
+    d.owe(ticket, out)
+}
+fn Store.still_spam(mut d: Store, peer: PeerId) { d.full.items[d.full_of(peer)].stranger.unspam = 0 }
+/// `ApiWrap::deleteConversation` without a way back, also of the group that it was before.
+pub fn Store.delete_now(mut d: Store, peer: PeerId, mut out: app.Out) {
+    out.effects.push(.Close { account: out.at.account, peer })
+    if peer.is_channel() { if d.moved_from(peer) is .Some(old) { d.delete_chat(old, false, mut out) } }
+    d.delete_chat(peer, false, mut out)
+}

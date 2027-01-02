@@ -1,0 +1,104 @@
+namespace data
+
+/// The store only knows posts by their chat, so any chat will do.
+const CHAT_ONE: PeerId = PeerId.user(1)
+const CHAT_TWO: PeerId = PeerId.user(2)
+
+fn note(hash: i64, text: str = "", is_ready: bool = false) -> tl.FactCheck {
+    let said: tl.Opt<tl.TextWithEntities> = if text.is_empty() { .None } else { tl.Opt.of(tl.TextWithEntities { text: tl.Str.of(text), entities: [] }) }
+    let country: Option<tl.Str> = if text.is_empty() { .None } else { .Some(tl.Str.of("DE")) }
+    tl.FactCheck { flags: if is_ready { 0 } else { tl.FactCheck.NEED_CHECK }, country, text: move said, hash }
+}
+fn just(x: tl.FactCheck) -> Vec<tl.FactCheck> { [x.clone()] }
+fn checked(chat: i64, id: i32, move x: tl.Opt<tl.FactCheck>) -> tl.Message {
+    .Message(tl.d.Message { id, from_id: .Some(app.fake.peer(chat)), peer_id: app.fake.peer(chat), date: 1_700_000_000 + id, message: tl.Str.of("Post $id"), factcheck: move x })
+}
+/// Two chats with posts that have a note, and one without.
+fn posts() -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(2)
+    for id in [1101i32, 1102, 1103] { d.s.accounts[0].data.add_newest(checked(1, id, if id == 1103 { .None } else { tl.Opt.of(note(id.to_i64())) }), false) }
+    d.s.accounts[0].data.add_newest(checked(2, 2101, tl.Opt.of(note(7))), false)
+    d
+}
+fn see(mut d: app.Drive, peer: PeerId, ids: Vec<i64>) needs { parts.text.Shaper } {
+    for id in ids { d.s.accounts[0].data.want_factcheck(peer, id, mut d.s.out) }
+    d.say(.Woke)
+}
+/// The text of the note, "-" for none.
+fn note_text(d: app.Drive, peer: PeerId, id: i64) -> str {
+    let .Some(m) = d.s.accounts[0].data.message(peer, id) else { return "no message" }
+    let .Some(x) = m.more.get() else { return "-" }
+    match x.factcheck.get() { .Some(c) => match c.text.get() { .Some(t) => t.text.shown(), .None => "" }, .None => "-" }
+}
+fn edited(mut d: app.Drive, pts: i32, m: tl.Message) needs { parts.text.Shaper } {
+    d.take(.Updates { account: 0, updates: packet([.UpdateEditMessage(tl.d.UpdateEditMessage { message: m.clone(), pts, pts_count: 1 })]) })
+}
+fn asks_checks(d: app.Drive) -> Vec<i32> { match d.asked<tl.rpc.messages.GetFactCheck>() { .Some((_, q)) => q.msg_id.clone(), .None => [] } }
+
+test "the notes of a chat are asked for together, a second after the first is seen, and only once" { provide { parts.text.Shaper.Fixed } {
+    let d = posts()
+    assert note_text(d, CHAT_ONE, 1101) == "" && note_text(d, CHAT_ONE, 1103) == "-"
+    // Most messages have nothing else to tell.
+    assert d.s.accounts[0].data.message(CHAT_ONE, 1103) is .Some(m) && m.more is .None
+    see(mut d, CHAT_ONE, [1101, 1103])
+    d.wait(999)
+    see(mut d, CHAT_ONE, [1101, 1102])
+    assert asks_checks(d) == []
+    d.wait(1)
+    assert asks_checks(d) == [1101, 1102]
+    // The server leaves the second out.
+    assert d.answer { q: tl.rpc.messages.GetFactCheck =>
+        assert q.peer is .InputPeerUser(p) && p.user_id == 1
+        just(note(1101, "Not true", true))
+    }
+    assert note_text(d, CHAT_ONE, 1101) == "Not true" && note_text(d, CHAT_ONE, 1102) == "-"
+    // The same page once more, with the short form in it.
+    for id in [1101i32, 1102] { d.s.accounts[0].data.add_newest(checked(1, id, tl.Opt.of(note(id.to_i64()))), false) }
+    see(mut d, CHAT_ONE, [1101, 1102])
+    d.wait(5000)
+    assert asks_checks(d) == [] && note_text(d, CHAT_ONE, 1101) == "Not true"
+} }
+
+test "what a window shows is asked for, also while the person looks elsewhere" { provide { parts.text.Shaper.Fixed } {
+    let d = posts()
+    d.s.accounts[0].data.watch_posts(CHAT_ONE, [Strip { id: 1103, y: 0.0, h: 50.0 }, Strip { id: 1102, y: 50.0, h: 50.0 }], 600.0, false, mut d.s.out)
+    d.say(.Woke)
+    d.wait(1000)
+    assert asks_checks(d) == [1102]
+} }
+
+test "a post of another chat does not wait, and the next request waits for the answer" { provide { parts.text.Shaper.Fixed } {
+    let d = posts()
+    see(mut d, CHAT_ONE, [1101])
+    see(mut d, CHAT_TWO, [2101])
+    assert asks_checks(d) == [1101]
+    see(mut d, CHAT_ONE, [1102])
+    d.wait(3000)
+    assert asks_checks(d) == [1101]
+    assert d.refuse<tl.rpc.messages.GetFactCheck>(400, "CHANNEL_PRIVATE")
+    assert note_text(d, CHAT_ONE, 1101) == "-"
+    // A post that is gone is not asked for.
+    d.s.accounts[0].data.drop_message(CHAT_TWO, 2101)
+    assert asks_checks(d) == [2101]
+    assert d.answer { _q: tl.rpc.messages.GetFactCheck => just(note(7, "Late", true)) }
+    assert note_text(d, CHAT_TWO, 2101) == "no message" && asks_checks(d) == [1102]
+} }
+
+test "an edit brings another note, keeps this one or takes it away" { provide { parts.text.Shaper.Fixed } {
+    let d = posts()
+    see(mut d, CHAT_ONE, [1101])
+    d.wait(1000)
+    assert d.answer { _q: tl.rpc.messages.GetFactCheck => just(note(1101, "Not true", true)) }
+    edited(mut d, 2, checked(1, 1101, tl.Opt.of(note(1101))))
+    see(mut d, CHAT_ONE, [1101])
+    d.wait(1000)
+    assert note_text(d, CHAT_ONE, 1101) == "Not true" && asks_checks(d) == []
+    edited(mut d, 3, checked(1, 1101, tl.Opt.of(note(5))))
+    see(mut d, CHAT_ONE, [1101])
+    d.wait(1000)
+    assert note_text(d, CHAT_ONE, 1101) == "" && asks_checks(d) == [1101]
+    assert d.answer { _q: tl.rpc.messages.GetFactCheck => just(note(5, "Half true", true)) }
+    assert note_text(d, CHAT_ONE, 1101) == "Half true"
+    edited(mut d, 4, checked(1, 1101, .None))
+    assert note_text(d, CHAT_ONE, 1101) == "-"
+} }

@@ -1,0 +1,117 @@
+/// How a file is closed. Nothing in it can be read without the key, and any change to it shows.
+///
+///     "RDG1"   16 random bytes   the text, AES-256-CTR   HMAC-SHA256 of the place and of all that comes before
+///
+/// The place is the path in the folder: a file that was moved to another place does not open there. AES and HMAC have a key
+/// of their own each, both made from the one key.
+namespace disk
+
+const MAGIC: str = "RDG1"
+const HEAD: u64 = 20
+const SUM: u64 = 32
+
+pub struct Key { bytes: [u8; 32] }
+
+pub fn Key.random() -> Key needs { std.sys.Random } fails { std.sys.IoError } { Key.of(noise(32)?) }
+fn noise(n: u64) -> Vec<u8> needs { std.sys.Random } fails { std.sys.IoError } {
+    std.sys.Random.bytes(n) catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+}
+fn Key.of(b: [u8]) -> Key requires b.len == 32 {
+    let k = Key { bytes: [0u8; 32] }
+    for i in 0..32 { k.bytes[i] = b[i] }
+    k
+}
+/// The key of files that must open before the passcode is typed, as `settings` in the original. Everybody can make it, so it
+/// keeps no secret: it only finds damage. The word is the first name of the program. It stays for good: with another one nobody
+/// could open the accounts that are on the disk.
+pub fn Key.known() -> Key needs { native.crypto.Sys } { Key.of(native.crypto.sha256(std.bytes.of_str("Redgram"))) }
+/// A key for one purpose. Whoever has it learns nothing about the others.
+pub fn Key.sub(k: Key, purpose: str) -> Key needs { native.crypto.Sys } { Key.of(k.sum(std.bytes.of_str(purpose))) }
+fn Key.sum(k: Key, what: [u8]) -> [u8; 32] needs { native.crypto.Sys } { native.crypto.hmac_sha256(k.bytes, what) }
+
+/// The length in front keeps the place and the file apart.
+fn Key.check(k: Key, place: str, file: [u8]) -> [u8; 32] needs { native.crypto.Sys } {
+    let b = std.bytes.Bytes.with_capacity(8 + place.len() + file.len)
+    b.push_u64_le(place.len())
+    b.push_str(place)
+    b.push_bytes(file)
+    k.sub("check").sum(b.view_of())
+}
+
+pub fn Key.seal(k: Key, place: str, text: [u8]) -> Vec<u8> needs { std.sys.Random, native.crypto.Sys } fails { std.sys.IoError } {
+    let iv = noise(16)?
+    let r = std.bytes.of_str(MAGIC)
+    r.push_bytes(iv)
+    r.push_bytes(text)
+    k.hide(iv, mut r.items.slice_mut(HEAD, r.len()))?
+    let sum = k.check(place, r)
+    r.push_bytes(sum)
+    r
+}
+
+/// Hides and shows.
+fn Key.hide(k: Key, iv: [u8], mut text: [u8]) needs { native.crypto.Sys } fails { std.sys.IoError } {
+    let c = native.crypto.Ctr.new(k.sub("hide").bytes, iv)
+    c.xor(mut text) catch { native.crypto.CryptoFailed { op } => fail std.sys.io_of(std.os.EIO, op) }
+}
+
+/// What is in a file, or nothing if one bit of it is another one, if it was for another place, or if it is not one of ours.
+pub fn Key.open(k: Key, place: str, file: [u8]) -> Option<Vec<u8>> needs { native.crypto.Sys } {
+    if file.len < HEAD + SUM { return .None }
+    let end = file.len - SUM
+    if !mtp.ct_eq(k.check(place, file[0..end]), file[end..file.len]) || file[0..4] != std.bytes.of_str(MAGIC).view_of() { return .None }
+    let r = file[HEAD..end].to_vec()
+    if (try k.hide(file[4..HEAD], mut r)).is_err() { return .None }
+    .Some(move r)
+}
+
+/// How a passcode becomes a key. It stands in the file, so that a later version can take another way.
+@derive(std.Json, Eq, Show) pub enum Way {
+    /// There is no passcode: `kind == 0` with an empty one.
+    Open
+    /// `kPasscodeKdfArgon2id`, with memory in KiB
+    Argon2id { memory: u32, time: u32, lanes: u32 }
+}
+/// `kPasscodeArgon2MemoryKiB`, `kPasscodeArgon2Time`, `kPasscodeArgon2Lanes`
+pub const STRONG: Way = .Argon2id { memory: 65536, time: 8, lanes: 1 }
+
+/// Nothing when the file asks for more than `costWithinLimits` and `valid` let through: a bad file must not take all memory.
+fn Way.key(w: Way, passcode: str, salt: [u8]) -> Option<Key> needs { native.crypto.Sys } {
+    let out: [u8; 32] = [0u8; 32]
+    match w {
+        .Open => if !passcode.is_empty() || (try native.crypto.pbkdf2_sha512([], salt, 1, mut out)).is_err() { return .None },
+        .Argon2id { memory, time, lanes } => {
+            if passcode.is_empty() || salt.len < 16 || time == 0 || time > 64 || lanes == 0 || lanes > 16 || memory < 8 * lanes || memory > 262144 { return .None }
+            if (try native.crypto.argon2id(std.bytes.of_str(passcode), salt, memory, time, lanes, mut out)).is_err() { return .None }
+        },
+    }
+    .Some(Key { bytes: out })
+}
+
+/// The file `key`: the key of all other files, closed with one that is made from the passcode.
+@derive(std.Json) struct Lock {
+    /// The passcode opens one of these. More than one is there only while it changes (`PasscodeWrap`).
+    ways: Vec<Wrap>
+}
+@derive(std.Json) struct Wrap { way: Way, salt: str, key: str }
+/// `LocalEncryptSaltSize`
+const SALT: u64 = 32
+
+fn Wrap.new(k: Key, passcode: str, way: Way) -> Wrap needs { std.sys.Random, native.crypto.Sys } fails { std.sys.IoError } {
+    let salt = noise(SALT)?
+    let .Some(outer) = way.key(passcode, salt) else { fail std.sys.io(.Invalid, "passcode") }
+    Wrap { way: way.clone(), salt: std.enc.hex_str(salt), key: std.enc.hex_str(outer.seal("key", k.bytes)?) }
+}
+fn Wrap.open(w: Wrap, passcode: str) -> Option<Key> needs { native.crypto.Sys } {
+    let .Some(salt) = unhex(w.salt) else { return .None }
+    let .Some(inner) = unhex(w.key) else { return .None }
+    let .Some(outer) = w.way.key(passcode, salt) else { return .None }
+    let .Some(k) = outer.open("key", inner) else { return .None }
+    if k.len() == 32 { .Some(Key.of(k)) } else { .None }
+}
+
+/// Bytes that were written with `std.enc.hex_str`.
+pub fn unhex(s: str) -> Option<Vec<u8>> {
+    let r = Vec.filled(s.len() / 2, 0u8)
+    if (try std.enc.hex_decode(s, mut r)).is_ok() { .Some(move r) } else { .None }
+}

@@ -1,0 +1,433 @@
+/// Who is in a group or a channel. `mentions`: as far as somebody who writes there needs it, to name them after "@" (`FieldAutocomplete::updateFiltered`).
+/// A small group tells all its members in its full info. A larger one is asked for those who were there last, or for its admins
+/// if it hides the others (`ChatParticipants::requestLast`, `requestAdmins`).
+/// `members`: all of them, page by page (`ParticipantsBoxController::loadMoreRows`).
+/// Of a person it holds the groups in common, which come page by page too (`Info::CommonGroups::ListController`).
+/// `role_in`, `rank_in`: who made a group, who is an admin of it, and the words that stand beside their names. A small group says it
+/// with its members. The admins of a large one are asked for when it opens (`HistoryWidget::handlePeerUpdate`).
+/// What each of them may do there, and since when, is in `admins.blood`.
+namespace data
+
+pub enum WhoThen {
+    Some(net.For<tl.channels.ChannelParticipants>, PeerId)
+    Admins(net.For<tl.channels.ChannelParticipants>, PeerId)
+    /// Of `Store.look_bots`.
+    Bots(net.For<tl.channels.ChannelParticipants>, PeerId)
+    /// A page of all members, and whether it is the first one.
+    Page(net.For<tl.channels.ChannelParticipants>, PeerId, bool)
+    /// A page of groups in common, and whether it is the first one.
+    Common(net.For<tl.messages.Chats>, PeerId, bool)
+    /// See `admins.blood`.
+    One(net.For<tl.channels.ChannelParticipant>, PeerId, PeerId)
+    Removed(net.For<tl.Updates>, PeerId, PeerId)
+    /// See `removed.blood`. A page of those who were removed, and whether it is the first one.
+    Away(net.For<tl.channels.ChannelParticipants>, PeerId, bool)
+    Lifted(net.For<tl.Updates>, PeerId, PeerId)
+}
+
+struct Who {
+    /// The request on its way, or 0.
+    ticket: u64 = 0
+    /// Empty: nobody has told us.
+    people: Vec<PeerId> = []
+    /// It changes with `people` and `admins`: see `Store.mentions_by`.
+    lists: u64 = 0
+    /// With the owner. None: nobody has told us, `adminsLoaded`.
+    admins: Option<Vec<PeerId>> = .None
+    asks_admins: u64 = 0
+    /// Of a large group: `botStatus`. None: nobody has told us.
+    bots: Option<Vec<PeerId>> = .None
+    asks_bots: u64 = 0
+    owner: Option<PeerId> = .None
+    /// Of a large group or a channel: `lastAdmins`. Those of the owner may be there too.
+    jobs: Map<PeerId, Job> = Map.new<PeerId, Job>()
+    /// How those stand to it whom a list has named, or the answer about one of them.
+    stands: Map<PeerId, Standing> = Map.new<PeerId, Standing>()
+    asks_one: u64 = 0
+    /// `invitedByMe`, of a small group.
+    brought: Vec<PeerId> = []
+    removed: Removals = Removals {}
+    /// `memberRanks`
+    ranks: Map<PeerId, str> = Map.new<PeerId, str>()
+    /// It changes with what stands beside the names.
+    version: u64 = 0
+    /// `LastParticipantsCountOutdated`: something happened that we were not told. The list stays until the new one is here.
+    is_old: bool = false
+    /// Of a large group: how many were in it when the list came, and its newest message then.
+    count: i32 = 0
+    till: i64 = 0
+    all: Members = Members {}
+}
+/// Of a large group or a channel, in the order of the server. Of a person: the groups in common.
+struct Members {
+    ticket: u64 = 0
+    people: Vec<PeerId> = []
+    /// `_offset`: how many of the list of the server have been here, also those that nobody can show.
+    offset: i32 = 0
+    /// `_preloadGroupId`: the last group in common that was here, also one that nobody can show.
+    last: i64 = 0
+    /// `_allLoaded`
+    is_whole: bool = false
+}
+/// `kParticipantsFirstPageCount`, `kParticipantsPerPage`
+const FIRST_MEMBERS: i32 = 16
+const MORE_MEMBERS: i32 = 200
+/// `kCommonGroupsPerPage`
+const MORE_COMMON: i32 = 40
+
+/// How many groups both of us are in. 0 until the full info of the person is here.
+pub fn common_with(d: Store, peer: PeerId) -> i32 { match d.full.get(peer) { .Some(f) if peer.is_user() => f.common, _ => 0 } }
+/// Those that are here, which may be channels, too. Of a small group they come with its full info.
+pub fn members_of(d: Store, peer: PeerId) -> [PeerId] from { d } {
+    match d.who.get(peer) { .Some(w) => if d.about(peer).kind == .Group { w.people.view_of() } else { w.all.people.view_of() }, .None => d.no_members.view_of() }
+}
+/// There are no more. False also after an error.
+pub fn has_all_members(d: Store, peer: PeerId) -> bool {
+    match d.who.get(peer) { .Some(w) => if d.about(peer).kind == .Group { !w.people.is_empty() } else { w.all.is_whole }, .None => false }
+}
+/// The next page is on its way.
+pub fn is_asking_members(d: Store, peer: PeerId) -> bool { match d.who.get(peer) { .Some(w) => w.all.ticket != 0, .None => false } }
+/// `ParticipantsOnlineSorter::sort`: those who are online come first, but not in a channel or in a group that is too large for it.
+pub fn members_in_order(d: Store, peer: PeerId, now: i32) -> Option<Vec<PeerId>> {
+    let a = d.about(peer)
+    if !(a.kind == .Group || (a.kind == .Supergroup && a.members <= d.config.most_in_group)) { return .None }
+    let all = members_of(d, peer)
+    let rest = [(d.seen_at(all[i], now), i) for i in 0..all.len()]
+    // Those who were there at the same moment stay as they came.
+    rest.sort_by({ a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } })
+    .Some([all[i] for (_, i) in rest])
+}
+/// Somebody wants to see them, from the beginning. Those that are here stay until the new ones come.
+pub fn open_members(mut d: Store, peer: PeerId, mut out: app.Out) {
+    if may_ask_members(mut d, peer, mut out) { ask_members(mut d, peer, true, mut out) }
+}
+/// The end of those that are here comes into sight. After an error the next call asks again, so do not call it by a clock.
+pub fn more_members(mut d: Store, peer: PeerId, mut out: app.Out) {
+    if !may_ask_members(mut d, peer, mut out) { return }
+    let i = d.who_at(peer)
+    if d.who.items[i].all.ticket == 0 && !d.who.items[i].all.is_whole { ask_members(mut d, peer, d.who.items[i].all.offset == 0 && d.who.items[i].all.last == 0, mut out) }
+}
+/// Without the full info nobody knows, so it is asked for, and the caller has to come again.
+priv fn may_ask_members(mut d: Store, peer: PeerId, mut out: app.Out) -> bool {
+    match d.about(peer).kind {
+        .Group => d.look_members(peer, mut out),
+        .Supergroup | .Channel => {
+            if d.sees_members(peer) is .Some(sees) { return sees }
+            d.want_full(peer, mut out)
+        },
+        _ => return peer.is_user(),
+    }
+    false
+}
+priv fn ask_members(mut d: Store, peer: PeerId, is_first: bool, mut out: app.Out) {
+    let i = d.who_at(peer)
+    out.cancel(d.who.items[i].all.ticket)
+    if peer.is_user() {
+        d.who.items[i].all.ticket = out.ask(tl.rpc.messages.GetCommonChats { user_id: d.input_user(peer), max_id: if is_first { 0 } else { d.who.items[i].all.last }, limit: MORE_COMMON }) { f => .Data(.Who(.Common(f, peer, is_first))) }
+        return
+    }
+    let offset = if is_first { 0 } else { d.who.items[i].all.offset }
+    d.who.items[i].all.ticket = out.ask(tl.rpc.channels.GetParticipants {
+        channel: d.input_channel(peer), filter: .ChannelParticipantsRecent, offset, limit: if is_first { FIRST_MEMBERS } else { MORE_MEMBERS }, hash: 0
+    }) { f => .Data(.Who(.Page(f, peer, is_first))) }
+}
+fn Store.got_members(mut d: Store, f: net.For<tl.channels.ChannelParticipants>, peer: PeerId, is_first: bool, a: net.Answer, mut out: app.Out) {
+    let i = d.who_at(peer)
+    if d.who.items[i].all.ticket != f.id { return }
+    d.who.items[i].all.ticket = 0
+    let .Ok(.ChannelParticipants(x)) = move try a.read(f) else { return }
+    d.add_people(x.users, x.chats)
+    let had: Vec<PeerId> = if is_first { [] } else { std.mem.replace(mut d.who.items[i].all.people, []) }
+    let seen = Set.new<PeerId>()
+    for id in had { let _ = seen.insert(id) }
+    let count = had.len()
+    for p in x.participants {
+        if member_of(p) is .Some(id) { if d.has_peer(id) && seen.insert(id) { had.push(id) } }
+        d.who.items[i].take_rank(p)
+        d.who.items[i].take_standing(p)
+    }
+    let n = x.participants.len().to_i32()
+    d.who.items[i].all.offset = if is_first { n } else { d.who.items[i].all.offset + n }
+    // The original waits for an empty page, and gives up when a page brings nobody new.
+    d.who.items[i].all.is_whole = n == 0 || (!is_first && had.len() == count)
+    d.who.items[i].all.people = move had
+    // `reloadFullPeer`: the group has more members than its info says.
+    if is_first && n == x.count && x.count > d.about(peer).members && d.about(peer).kind == .Supergroup { d.ask_full(peer, mut out) }
+}
+fn Store.got_common(mut d: Store, f: net.For<tl.messages.Chats>, peer: PeerId, is_first: bool, a: net.Answer) {
+    let i = d.who_at(peer)
+    if d.who.items[i].all.ticket != f.id { return }
+    d.who.items[i].all.ticket = 0
+    let .Ok(x) = move try a.read(f) else { return }
+    let chats = match move x { .Chats(x) => x.chats, .ChatsSlice(x) => x.chats }
+    d.add_people([], chats)
+    let all: Vec<PeerId> = if is_first { [] } else { std.mem.replace(mut d.who.items[i].all.people, []) }
+    for c in chats {
+        let id = match c { .Chat(x) => PeerId.chat(x.id), .ChatForbidden(x) => PeerId.chat(x.id), .Channel(x) => PeerId.channel(x.id), .ChannelForbidden(x) => PeerId.channel(x.id), .ChatEmpty(x) => PeerId.chat(x.id), .Community(x) => PeerId.channel(x.id), .CommunityForbidden(x) => PeerId.channel(x.id) }
+        d.who.items[i].all.last = id.bare()
+        // `migrateTo`: the large group that it has become is in the list too.
+        if d.has_peer(id) && d.about(id).moved_to is .None && !all.contains(id) { all.push(id) }
+    }
+    d.who.items[i].all.is_whole = chats.is_empty()
+    d.who.items[i].all.people = move all
+}
+fn member_of(p: tl.ChannelParticipant) -> Option<PeerId> {
+    match p { .ChannelParticipantBanned(x) => .Some(PeerId.of(x.peer)), .ChannelParticipantLeft(_) => .None, _ => user_of(p) }
+}
+
+/// Those whom one may want to name there, the likeliest first. Empty while nobody has told us.
+pub fn Store.mentions(d: Store, peer: PeerId, now: i32) -> Vec<PeerId> {
+    let all = match d.about(peer).kind {
+        .Group => {
+            let all = d.writers(peer)
+            let known: Vec<PeerId> = match d.who.get(peer) { .Some(w) => w.people.clone(), .None => [] }
+            let rest = [(d.seen_at(x, now), x) for x in known if !all.contains(x)]
+            rest.sort_by({ a, b => b.0.cmp(a.0) })
+            for (_, x) in rest { all.push(x) }
+            all
+        },
+        .Supergroup => match d.who.get(peer) {
+            .Some(w) => if d.sees_members(peer) ?? false { d.were_there(peer, w) } else if w.admins is .Some(x) { x.clone() } else { [] },
+            .None => [],
+        },
+        _ => [],
+    }
+    all.retain({ x => d.peers.find(x).is_some() && !d.about(x).is_deleted })
+    all
+}
+/// What `mentions` is made of, beside the messages. As long as this is the same, a list that somebody looks at stays as it is, as in
+/// the original: who has written since then comes first with the next letter.
+@derive(Copy, Eq) pub struct MentionsBy { peer: PeerId, sees: Option<bool>, lists: u64 }
+pub fn Store.mentions_by(d: Store, peer: PeerId) -> MentionsBy { MentionsBy { peer, sees: d.sees_members(peer), lists: match d.who.get(peer) { .Some(w) => w.lists, .None => 0 } } }
+/// Sends the request that is missing for it, or none. After an error the next call asks again, so call it for what a person does.
+pub fn Store.look_members(mut d: Store, peer: PeerId, mut out: app.Out) {
+    let (kind, count) = (d.about(peer).kind, d.about(peer).members)
+    if kind == .Group {
+        // `noParticipantInfo`
+        let is_known = match d.who.get(peer) { .Some(w) => !w.people.is_empty(), .None => false }
+        if !is_known && (count > 0 || d.is_in(peer)) { d.ask_full(peer, mut out) }
+        return
+    }
+    if kind != .Supergroup { return }
+    let .Some(sees) = d.sees_members(peer) else { return d.want_full(peer, mut out) }
+    if !sees { return d.look_admins(peer, mut out) }
+    let i = d.who_at(peer)
+    let w = d.who.items[i]
+    // `lastParticipantsRequestNeeded`
+    if w.ticket != 0 || !(w.people.is_empty() || w.is_old || w.count != count) { return }
+    d.who.items[i].ticket = out.ask(tl.rpc.channels.GetParticipants { channel: d.input_channel(peer), filter: .ChannelParticipantsRecent, offset: 0, limit: d.config.most_in_group, hash: 0 }) { f => .Data(.Who(.Some(f, peer))) }
+}
+/// `HistoryWidget::handlePeerUpdate`: once for each group that is open. Of a small one its full info has them.
+pub fn Store.look_admins(mut d: Store, peer: PeerId, mut out: app.Out) {
+    if d.about(peer).kind == .Group { return d.look_members(peer, mut out) }
+    if d.about(peer).kind != .Supergroup { return }
+    let i = d.who_at(peer)
+    if d.who.items[i].asks_admins != 0 || d.who.items[i].admins is .Some(_) { return }
+    d.who.items[i].asks_admins = out.ask(tl.rpc.channels.GetParticipants { channel: d.input_channel(peer), filter: .ChannelParticipantsAdmins, offset: 0, limit: d.config.most_in_group, hash: 0 }) { f => .Data(.Who(.Admins(f, peer))) }
+}
+
+fn Store.got_who(mut d: Store, t: WhoThen, a: net.Answer, mut out: app.Out) {
+    let (f, peer) = match t {
+        .Some(f, peer) => (f, peer),
+        .Admins(f, peer) => return d.got_admins(f, peer, a),
+        .Bots(f, peer) => return d.got_bots(f, peer, a),
+        .Page(f, peer, is_first) => return d.got_members(f, peer, is_first, a, mut out),
+        .Common(f, peer, is_first) => return d.got_common(f, peer, is_first, a),
+        .One(f, peer, id) => return d.got_member(f, peer, id, a),
+        .Removed(f, peer, id) => return d.got_removed(f, peer, id, a, mut out),
+        .Away(f, peer, is_first) => return d.got_away(f, peer, is_first, a, mut out),
+        .Lifted(f, peer, id) => return d.got_lifted(f, peer, id, a, mut out),
+    }
+    let i = d.who_at(peer)
+    // We have left the group since.
+    if d.who.items[i].ticket != f.id { return }
+    d.who.items[i].ticket = 0
+    let .Ok(.ChannelParticipants(x)) = move try a.read(f) else { return }
+    d.add_people(x.users, x.chats)
+    d.who.items[i].people = people_of(x.participants)
+    d.who.items[i].lists += 1
+    d.who.items[i].is_old = false
+    d.who.items[i].count = d.about(peer).members
+    d.who.items[i].till = match d.chat(peer) { .Some(c) => c.newest(), .None => 0 }
+    // `ApplyLastList`
+    for p in x.participants {
+        d.who.items[i].take_rank(p)
+        d.who.items[i].take_standing(p)
+    }
+}
+/// `ApplyMegagroupAdmins`. After an error nobody asks again.
+fn Store.got_admins(mut d: Store, f: net.For<tl.channels.ChannelParticipants>, peer: PeerId, a: net.Answer) {
+    let i = d.who_at(peer)
+    if d.who.items[i].asks_admins != f.id { return }
+    d.who.items[i].asks_admins = 0
+    d.who.items[i].admins = .Some([])
+    d.who.items[i].lists += 1
+    let .Ok(.ChannelParticipants(x)) = move try a.read(f) else { return }
+    d.add_people(x.users, x.chats)
+    d.who.items[i].admins = .Some(people_of(x.participants))
+    d.who.items[i].owner = .None
+    d.who.items[i].jobs = Map.new<PeerId, Job>()
+    d.who.items[i].version += 1
+    for p in x.participants { d.who.items[i].take_rank(p) }
+}
+fn people_of(from: Vec<tl.ChannelParticipant>) -> Vec<PeerId> {
+    let all: Vec<PeerId> = []
+    for p in from { if user_of(p) is .Some(id) { if !all.contains(id) { all.push(id) } } }
+    all
+}
+
+@derive(Copy, Eq, Show) pub enum Role { Member, Admin, Owner }
+/// What somebody is in a group, as far as anybody has told us.
+pub fn role_in(d: Store, peer: PeerId, id: PeerId) -> Role {
+    let .Some(w) = d.who.get(peer) else { return .Member }
+    if w.owner == .Some(id) { .Owner } else if w.admins is .Some(all) && all.contains(id) { .Admin } else { .Member }
+}
+/// Whether we may choose the words beside our own name: `canEditSelf` in `TagInfoBox`.
+pub fn may_choose_rank(d: Store, peer: PeerId) -> bool { role_in(d, peer, d.me) != .Member || !d.about(peer).rights.holds(tl.ChatBannedRights.EDIT_RANK) }
+/// The words of their own beside a name, or nothing.
+pub fn rank_in(d: Store, peer: PeerId, id: PeerId) -> str { match d.who.get(peer) { .Some(w) => w.ranks.lookup(id) ?? "", .None => "" } }
+/// When it changes, something else stands beside a name in this group.
+pub fn ranks_version(d: Store, peer: PeerId) -> u64 { match d.who.get(peer) { .Some(w) => w.version, .None => 0 } }
+
+fn Who.set_rank(mut w: Who, id: PeerId, rank: str) {
+    if (w.ranks.lookup(id) ?? "") == rank { return }
+    w.version += 1
+    if rank.is_empty() { let _ = w.ranks.remove(id) } else { w.ranks.insert(id, rank.clone()) }
+}
+fn Who.take_rank(mut w: Who, p: tl.ChannelParticipant) {
+    let .Some(id) = user_of(p) else { return }
+    let rank: Option<tl.Str> = match p { .ChannelParticipant(x) => x.rank, .ChannelParticipantSelf(x) => x.rank, .ChannelParticipantCreator(x) => x.rank, .ChannelParticipantAdmin(x) => x.rank, _ => .None }
+    if p is .ChannelParticipantCreator(_) && w.owner != .Some(id) {
+        w.owner = .Some(id)
+        w.version += 1
+    }
+    w.take_job(id, p)
+    w.set_rank(id, shown_rank(rank))
+}
+fn shown_rank(rank: Option<tl.Str>) -> str { match rank { .Some(r) => r.shown(), .None => "" } }
+/// `ApplyChatUpdate`, of a small group.
+fn Store.set_rank(mut d: Store, peer: PeerId, id: PeerId, rank: str) {
+    let i = d.who.find(peer) ?? return
+    d.who.items[i].set_rank(id, rank)
+}
+fn Store.set_admin_of(mut d: Store, peer: PeerId, id: PeerId, is_admin: bool) {
+    let i = d.who.find(peer) ?? return
+    let .Some(was) = d.who.items[i].admins else { return }
+    let all = [x for x in was if x != id]
+    if is_admin { all.push(id) }
+    d.who.items[i].admins = .Some(move all)
+    d.who.items[i].lists += 1
+    d.who.items[i].version += 1
+}
+fn user_of(p: tl.ChannelParticipant) -> Option<PeerId> {
+    match p {
+        .ChannelParticipant(x) => .Some(PeerId.user(x.user_id)),
+        .ChannelParticipantSelf(x) => .Some(PeerId.user(x.user_id)),
+        .ChannelParticipantCreator(x) => .Some(PeerId.user(x.user_id)),
+        .ChannelParticipantAdmin(x) => .Some(PeerId.user(x.user_id)),
+        .ChannelParticipantBanned(_) | .ChannelParticipantLeft(_) => .None,
+    }
+}
+
+fn Store.who_at(mut d: Store, peer: PeerId) -> u64 { d.who.find(peer) ?? d.who.put(peer, Who {}) }
+/// The whole list of a small group.
+fn Store.set_members(mut d: Store, peer: PeerId, all: Vec<tl.ChatParticipant>) {
+    let i = d.who_at(peer)
+    let (people, admins, brought): (Vec<PeerId>, Vec<PeerId>, Vec<PeerId>) = ([], [], [])
+    d.who.items[i].owner = .None
+    d.who.items[i].ranks = Map.new<PeerId, str>()
+    for p in all {
+        let (id, rank) = match p { .ChatParticipant(x) => (x.user_id, x.rank.clone()), .ChatParticipantCreator(x) => (x.user_id, x.rank.clone()), .ChatParticipantAdmin(x) => (x.user_id, x.rank.clone()) }
+        let id = PeerId.user(id)
+        people.push(id)
+        let by = match p { .ChatParticipant(x) => x.inviter_id, .ChatParticipantAdmin(x) => x.inviter_id, .ChatParticipantCreator(_) => 0 }
+        if by != 0 && PeerId.user(by) == d.me { brought.push(id) }
+        match p {
+            .ChatParticipantCreator(_) => d.who.items[i].owner = .Some(id),
+            .ChatParticipantAdmin(_) => admins.push(id),
+            .ChatParticipant(_) => {},
+        }
+        d.who.items[i].set_rank(id, shown_rank(rank))
+    }
+    d.who.items[i].people = move people
+    d.who.items[i].brought = move brought
+    d.who.items[i].admins = .Some(move admins)
+    d.who.items[i].lists += 1
+    d.who.items[i].version += 1
+}
+/// One came into a small group, or went.
+fn Store.member_changed(mut d: Store, peer: PeerId, id: PeerId, is_in: bool) {
+    let i = d.who.find(peer) ?? return
+    if d.who.items[i].people.is_empty() { return }
+    d.who.items[i].people.retain({ x => x != id })
+    if is_in { d.who.items[i].people.push(id) }
+    d.who.items[i].lists += 1
+    // See `Store.has_commands`.
+    d.who.items[i].version += 1
+}
+fn Store.forget_who(mut d: Store, peer: PeerId) { if d.who.find(peer) is .Some(i) { d.who.items[i] = Who { lists: d.who.items[i].lists + 1 } } }
+fn Store.doubt_who(mut d: Store, peer: PeerId) { if d.who.find(peer) is .Some(i) { d.who.items[i].is_old = true } }
+
+/// `canViewMembers`. None: the full info is not here yet.
+fn Store.sees_members(d: Store, peer: PeerId) -> Option<bool> {
+    let f = d.full.get(peer)?
+    let is_shown = f.shows_members?
+    .Some(is_shown || (f.hides_members && d.about(peer).rights.is_admin))
+}
+/// `lastAuthors`: who has written what we have of a chat, the last one first.
+fn Store.writers(d: Store, peer: PeerId) -> Vec<PeerId> {
+    let (all, seen): (Vec<PeerId>, Set<PeerId>) = ([], Set.new<PeerId>())
+    let messages = d.between(peer, std.i64.MIN, END)
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        let id = messages[i].from
+        if id.is_user() && seen.insert(id) { all.push(id) }
+    }
+    all
+}
+/// `lastParticipants`: the list of the server, and what has happened since.
+fn Store.were_there(d: Store, peer: PeerId, w: Who) -> Vec<PeerId> {
+    if w.people.is_empty() { return [] }
+    // Whoever has the highest number comes first.
+    let (place, first) = (Map.new<PeerId, i64>(), 0i64)
+    for i in 0..w.people.len() { place.insert(w.people[i], 0 - i.to_i64()) }
+    let count = d.about(peer).members
+    for m in d.between(peer, w.till + 1, END) {
+        let had = place.len().to_i32()
+        // Whoever is not in a list of all may not be a member.
+        let is_all = count > 0 && count <= d.config.most_in_group && had >= count
+        if m.from.is_user() && (!is_all || place.contains(m.from)) {
+            first += 1
+            place.insert(m.from, first)
+        }
+        let .Some(more) = m.more.get() else { continue }
+        match more.action {
+            .Some(.MessageActionChatAddUser(x)) => for id in x.users { put_first(mut place, mut first, PeerId.user(id)) },
+            .Some(.MessageActionChatJoinedByLink(_)) => if m.from.is_user() { put_first(mut place, mut first, m.from) },
+            .Some(.MessageActionChatDeleteUser(x)) => { let _ = place.remove(PeerId.user(x.user_id)) },
+            _ => {},
+        }
+    }
+    let all: Vec<(i64, PeerId)> = []
+    place.for_each { id, n => all.push((n, id)) }
+    all.sort_by({ a, b => b.0.cmp(a.0) })
+    [id for (_, id) in all]
+}
+fn put_first(mut place: Map<PeerId, i64>, mut first: i64, id: PeerId) {
+    if place.contains(id) { return }
+    first += 1
+    place.insert(id, first)
+}
+/// `SortByOnlineValue`
+fn Store.seen_at(d: Store, id: PeerId, now: i32) -> i64 {
+    if d.about(id).kind == .Bot { return -1 }
+    let day: i64 = 86_400
+    match d.about(id).seen {
+        .Till(at) | .TillHidden(at) => at,
+        .Recently => now.to_i64() - 3 * day,
+        .WithinWeek => now.to_i64() - 7 * day,
+        .WithinMonth => now.to_i64() - 30 * day,
+        .LongAgo => 0,
+    }
+}

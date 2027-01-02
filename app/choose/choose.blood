@@ -1,0 +1,450 @@
+/// The one list for choosing chats or people. A section asks from `on` or `got`:
+///
+///     out.choose(choose.Ask { title: lng.forward_choose.now(p).to_owned(), goal: .Share { url, text } })
+///
+/// What a goal shows, refuses and does with the answer stands in `goals.blood`, one arm for each user. Closing the list tells nobody.
+namespace choose
+
+pub struct Ask {
+    /// "Forward to…" if it has no word of its own.
+    pub title: str = ""
+    /// Below the title.
+    pub about: str = ""
+    pub goal: Goal
+    /// The button that ends it, with `many`. "Save" if it has no word of its own.
+    pub done: str = ""
+    /// Without it the first press is the answer.
+    pub many: bool = false
+    pub from: From = .Chats
+    /// Rows of the one who asks, above the chats.
+    pub kinds: Vec<Kind> = []
+    /// Chosen from the beginning.
+    pub chosen: Vec<Item> = []
+    /// So many chats at most. Kinds do not count.
+    pub most: Option<u64> = .None
+    /// These and no others, and the server is not asked.
+    pub only: Option<Vec<data.PeerId>> = .None
+}
+@derive(Copy, Eq, Show) pub enum From { Chats, People }
+pub struct Kind { pub key: str, pub name: str, pub symbol: str }
+@derive(Eq, Show) pub enum Item { Kind(str), Chat(data.PeerId) }
+
+pub struct State {
+    /// At most one for each place.
+    boxes: Vec<app.Placed<List>> = []
+}
+struct List {
+    ask: Ask
+    query: str = ""
+    /// The words of the query, by which the server is asked once and not for each space: `_normalizedSearchQuery`.
+    words: Vec<str> = []
+    /// `PeerListGlobalSearchController::_cache`, by query. A ticket while the server has not answered.
+    answers: Map<str, Answer> = Map.new<str, Answer>()
+    marked: Option<Item> = .None
+    /// What goes along to each chat, and what is left out. Only with `Goal.sends`.
+    comment: parts.writing.State = parts.writing.State {}
+    how: data.How = .Named
+    /// Only with `Goal.Contacts`.
+    sorted: Sorted = Sorted {}
+    /// Without a sound.
+    quiet: bool = false
+    /// The one that is open, and how far the folders are moved.
+    folder: i32 = 0
+    aside: f32 = 0.0
+    menu: Option<FolderMenu> = .None
+    scroll: f32 = 0.0
+    // From `settle`
+    /// When the next members of the group were asked for.
+    near: Option<Near> = .None
+    names: search.State = search.State {}
+    rows: Vec<Item> = []
+    /// What the rows were made from.
+    made: Made = Made {}
+    shown: Vec<Shown> = []
+    chips: Vec<Chip> = []
+    tabs: Vec<Tab> = []
+    /// Of the chips.
+    height: f32 = 0.0
+    size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+}
+struct Answer {
+    ticket: u64
+    peers: Vec<data.PeerId> = []
+    /// Of the group, by name. The server gives them page by page, and `is_wide` when there are no more: then everybody else is looked for.
+    members: Vec<data.PeerId> = []
+    offset: i32 = 0
+    is_wide: bool = true
+    is_done: bool = false
+}
+/// The end of the members that are here is in sight. The next ones are asked for once at each of these, so an error waits for the person to move.
+@derive(Copy, Eq) struct Near { members: u64, is_told: bool, scroll: f32 }
+@derive(Eq) struct Made { folder: i32 = 0, comings: u64 = 0, people: u64 = 0, words: Vec<str> = [], found: Vec<data.PeerId> = [], members: Vec<data.PeerId> = [], is_wide: bool = true, is_made: bool = false, contacts: Vec<data.PeerId> = [] }
+
+pub enum Msg {
+    Opened(Ask)
+    Typed { text: str }
+    /// The person stopped typing.
+    Stopped
+    Pressed(Item)
+    /// More than one chat: from now on a press marks. `Select` in the menu of a row.
+    Many
+    /// The same, and this one is the first.
+    Marked(Item)
+    Comment(parts.writing.Msg)
+    Hide(data.How)
+    /// With a sound, or without.
+    Hush
+    /// The contacts by name, or by when they were here.
+    Ordered
+    /// The link, in place of sending.
+    CopyLink { is_private: bool }
+    Folder(i32)
+    /// The next folder, or the one before.
+    Turned { is_back: bool }
+    Aside { to: f32 }
+    /// The folders as a menu, and a row of it.
+    Menued { x: f32, y: f32 }
+    Reached { is_down: bool }
+    Picked(u64)
+    Unmenued
+    /// A chip goes.
+    Removed(Item)
+    Stepped { step: chatlist.Step, height: f32 }
+    Entered { has_cmd: bool }
+    /// The pointer moved over the rows.
+    Pointed
+    Scrolled { by: f32 }
+    Done
+    Closed
+    /// What was over it is gone.
+    Back
+    /// First what was typed goes, then the list.
+    Escaped
+    /// A press beside the list.
+    Beside
+    /// Not of the list: the person pays for what goes to this chat at once, or the price is known now.
+    AtOnce(Hurry)
+}
+pub enum Then {
+    Found(net.For<tl.contacts.Found>, str)
+    Members(net.For<tl.channels.ChannelParticipants>, str)
+}
+
+/// `AutoSearchTimeout`, in milliseconds
+const DELAY: u64 = 900
+/// `SearchPeopleLimit`
+const LIMIT: i32 = 5
+/// `kParticipantsPerPage`
+const MEMBERS: i32 = 200
+
+/// Shows the list where this section stands.
+pub fn app.Out.choose(mut o: app.Out, move a: Ask) { o.effects.push(.Say(.Choose(o.at, .Opened(move a)))) }
+
+fn State.placed(s: State, at: app.At) -> Option<u64> { s.boxes.find_index({ x => x.at == at }) }
+
+pub fn on(mut s: State, mut d: data.Store, p: lng.Pack, move msg: Msg, mut out: app.Out) {
+    if msg is .AtOnce(x) {
+        let _ = x.send(mut d, p, mut out)
+        return
+    }
+    let at = s.placed(out.at)
+    if at is .None { if msg is .Opened(_) {} else { return } }
+    let i = at ?? 0
+    match move msg {
+        .Opened(a) => {
+            s.close(out.at, mut out)
+            let how = a.goal.how()
+            if a.goal.group() is .Some(group) { data.open_members(mut d, group, mut out) }
+            s.boxes.push(app.Placed { at: out.at, s: List { ask: move a, how, quiet: out.kept(data.SILENCE), folder: d.folder_order()[0] } })
+            out.focus(out.at.win(), panel().child("query"))
+        },
+        .Typed { text } => s.boxes[i].s.typed(move text, mut out),
+        .Stopped => s.boxes[i].s.ask_server(d, mut out),
+        .AtOnce(_) => {},
+        .Pressed(x) => {
+            // The field goes on with the keyboard.
+            out.focus(out.at.win(), panel().child("query"))
+            s.press(i, mut d, p, x, mut out)
+        },
+        .Many => s.boxes[i].s.ask.many = s.boxes[i].s.ask.many || s.boxes[i].s.ask.goal.sends(),
+        .Marked(x) => if s.boxes[i].s.ask.goal.sends() || s.boxes[i].s.ask.many {
+            s.boxes[i].s.ask.many = true
+            s.press(i, mut d, p, x, mut out)
+        },
+        .Comment(m) => {
+            let asks = Vec.new<parts.writing.Ask>()
+            s.boxes[i].s.comment.on(m, mut asks)
+            for a in move asks { match move a {
+                .Copy { text } => out.effects.push(.Copy { at: out.at, what: parts.text.copied(text, d.me.raw.to_i64(), { id => d.hash_of(data.PeerId.user(id)) }) }),
+                .Paste { plain } => out.effects.push(.Take { at: out.at, is_plain: plain }),
+                .Send => return s.finish(i, mut d, p, mut out),
+                .Link { .. } | .Language { .. } | .Date { .. } | .Menu { .. } | .Suggest { .. } => {},
+            } }
+        },
+        .Hide(how) => s.boxes[i].s.how = how,
+        .CopyLink { is_private } => {
+            let g = s.boxes[i].s.ask.goal.clone()
+            g.take_link(is_private, mut d, p, mut out)
+        },
+        .Ordered => {
+            out.focus(out.at.win(), panel().child("query"))
+            s.boxes[i].s.turn_order()
+        },
+        .Hush => s.boxes[i].s.quiet = !s.boxes[i].s.quiet,
+        .Folder(id) => {
+            out.focus(out.at.win(), panel().child("query"))
+            s.boxes[i].s.open_folder(id)
+        },
+        .Turned { is_back } => s.boxes[i].s.turn(is_back),
+        .Aside { to } => s.boxes[i].s.aside = to,
+        .Menued { x, y } => s.boxes[i].s.ask_folder(x, y, mut out),
+        .Reached { is_down } => s.boxes[i].s.reach_folder(d, is_down),
+        .Picked(k) => {
+            out.focus(out.at.win(), panel().child("query"))
+            s.boxes[i].s.pick_folder(k)
+        },
+        .Unmenued => {
+            out.focus(out.at.win(), panel().child("query"))
+            s.boxes[i].s.menu = .None
+        },
+        .Removed(x) => {
+            out.focus(out.at.win(), panel().child("query"))
+            s.boxes[i].s.ask.chosen.retain({ y => y != x })
+        },
+        .Stepped { step, height } => s.boxes[i].s.step(step, height),
+        .Entered { has_cmd } => {
+            let b = s.boxes[i].s
+            if has_cmd && b.ask.many { return s.finish(i, mut d, p, mut out) }
+            // `PeerListContent::submitted`
+            let x: Option<Item> = if b.marked is .Some(x) { .Some(x.clone()) } else if !b.words.is_empty() && !b.rows.is_empty() { .Some(b.rows[0].clone()) } else { .None }
+            if x is .Some(x) { s.press(i, mut d, p, x, mut out) } else if b.ask.many && b.query.is_empty() { s.finish(i, mut d, p, mut out) }
+        },
+        .Pointed => s.boxes[i].s.marked = .None,
+        .Scrolled { by } => s.boxes[i].s.scroll = std.num.max(s.boxes[i].s.scroll + by, 0.0),
+        .Done => if s.boxes[i].s.ask.many { s.finish(i, mut d, p, mut out) },
+        .Closed => s.give_up(i, mut out),
+        .Back => out.focus(out.at.win(), panel().child("query")),
+        .Escaped => if s.boxes[i].s.query.is_empty() { s.give_up(i, mut out) } else { s.boxes[i].s.typed("", mut out) },
+        // `setCloseByOutsideClick(false)`: work would be lost.
+        .Beside => if !s.boxes[i].s.ask.many { s.give_up(i, mut out) },
+    }
+}
+
+fn State.press(mut s: State, i: u64, mut d: data.Store, p: lng.Pack, x: Item, mut out: app.Out) {
+    let has = s.boxes[i].s.ask.chosen.contains(x)
+    if !has { if x is .Chat(peer) { if s.boxes[i].s.ask.goal.refuses(d, p, peer) is .Some(why) { return out.note(why) } } }
+    if !s.boxes[i].s.ask.many {
+        s.boxes[i].s.ask.chosen = [x.clone()]
+        return s.finish(i, mut d, p, mut out)
+    }
+    if has { return s.boxes[i].s.ask.chosen.retain({ y => y != x }) }
+    if x is .Chat(_) && s.boxes[i].s.ask.most is .Some(most) { if s.boxes[i].s.count() >= most { return s.boxes[i].s.ask.goal.too_many(p, most, mut out) } }
+    s.boxes[i].s.ask.chosen.push(x.clone())
+    // `clearQuery`: the next name begins at once.
+    if !s.boxes[i].s.query.is_empty() { s.boxes[i].s.typed("", mut out) }
+}
+/// After `Effect.Take`, for the comment.
+pub fn pasted(mut s: State, d: data.Store, what: mac.Copied, is_plain: bool, at: app.At) {
+    let .Some(i) = s.placed(at) else { return }
+    let t = parts.text.pasted(what, d.me.raw.to_i64(), is_plain)
+    if !t.text.is_empty() { s.boxes[i].s.comment.paste(t) }
+}
+pub fn State.has_comment(s: State, at: app.At) -> bool { match s.placed(at) { .Some(i) => s.boxes[i].s.has_comment(), .None => false } }
+fn List.has_comment(b: List) -> bool { b.ask.many && b.ask.goal.sends() }
+
+/// How many chats are chosen.
+fn List.count(b: List) -> u64 {
+    let n: u64 = 0
+    for x in b.ask.chosen { if x is .Chat(_) { n += 1 } }
+    n
+}
+fn State.finish(mut s: State, i: u64, mut d: data.Store, p: lng.Pack, mut out: app.Out) {
+    let (goal, chosen) = (s.boxes[i].s.ask.goal.clone(), s.boxes[i].s.ask.chosen.clone())
+    if s.boxes[i].s.ask.many && goal.sends() {
+        if chosen.is_empty() { return }
+        let (comment, how, quiet) = (parts.text.typed(s.boxes[i].s.comment.text), s.boxes[i].s.how, s.boxes[i].s.quiet)
+        if goal.stops(chosen, comment, d, p, out.date) is .Some(why) { return out.note(why) }
+        // The list stays open until the person has said yes.
+        let .Some(paid) = d.pay(goal.messages(chosen, comment, d), .Choose(out.at, .Done), mut out) else { return }
+        s.close(out.at, mut out)
+        return goal.send(chosen, comment, how, data.Manner { quiet: .Some(quiet) }, paid, mut d, p, mut out)
+    }
+    if !goal.stays() { s.close(out.at, mut out) }
+    goal.done(chosen, mut d, p, mut out)
+}
+
+/// The person wants none of them. What was selected in the chat stays, and has the keyboard again.
+fn State.give_up(mut s: State, i: u64, mut out: app.Out) {
+    let goal = s.boxes[i].s.ask.goal.clone()
+    s.close(out.at, mut out)
+    goal.given_up(mut out)
+}
+fn State.close(mut s: State, at: app.At, mut out: app.Out) {
+    let .Some(i) = s.placed(at) else { return }
+    s.boxes[i].s.answers.for_each { _q, a => if a.ticket != 0 { out.cancel(a.ticket) } }
+    let _ = s.boxes.try_remove(i)
+    out.never("choose")
+}
+/// The place is gone. `app.Out` cancels its requests.
+pub fn State.leave(mut s: State, at: app.At) { s.boxes.retain({ x => x.at != at }) }
+/// The person has signed out.
+pub fn State.forget(mut s: State, account: u64) { s.boxes.retain({ x => x.at.account != account }) }
+
+/// `PeerListContent::searchQueryChanged`, `PeerListGlobalSearchController::searchQuery`
+fn List.typed(mut b: List, move text: str, mut out: app.Out) {
+    b.query = move text
+    let words = search.words(b.query)
+    if words == b.words { return }
+    b.words = move words
+    b.marked = .None
+    b.scroll = 0.0
+    if b.is_asking() && !b.answers.contains(b.asked()) { out.later("choose", DELAY, .Choose(out.at, .Stopped)) } else { out.never("choose") }
+}
+fn List.is_asking(b: List) -> bool { b.ask.only is .None && !b.words.is_empty() }
+fn List.asked(b: List) -> str { b.query.trim() }
+fn List.ask_server(mut b: List, d: data.Store, mut out: app.Out) {
+    let q = b.asked()
+    if !b.is_asking() || b.answers.contains(q) { return }
+    // The members of a small group are known, and everybody else waits until the end of the list is near.
+    let group = b.ask.goal.group()
+    let is_wide = match group { .Some(x) => !x.is_channel(), .None => true }
+    let _ = b.answers.insert(q, Answer { ticket: 0, is_wide })
+    if group is .None || !is_wide { b.ask_more(d, mut out) }
+}
+/// `AddSpecialBoxController::loadMoreRows`
+fn List.want_members(mut b: List, mut d: data.Store, mut out: app.Out) {
+    let .Some(group) = b.ask.goal.group() else { return }
+    if !group.is_channel() || !b.is_near_end() || data.has_all_members(d, group) { return }
+    let near = Near { members: data.members_of(d, group).len(), is_told: d.sees_members(group).is_some(), scroll: b.scroll }
+    if b.near == .Some(near) { return }
+    b.near = .Some(near)
+    // Of a group that hides its members the admins are known.
+    if d.sees_members(group) == .Some(false) { d.look_members(group, mut out) } else { data.more_members(mut d, group, mut out) }
+}
+/// `PeerListContent::checkScrollForPreload`
+fn List.is_near_end(b: List) -> bool { b.top() + b.size.h * 5.0 >= b.rows.len().to_f32() * ROW }
+/// `AddSpecialBoxSearchController::loadMoreRows`
+fn List.ask_more(mut b: List, d: data.Store, mut out: app.Out) {
+    let q = b.asked()
+    let .Some(a) = b.answers.lookup(q) else { return }
+    if a.ticket != 0 || a.is_done { return }
+    let group: Option<data.PeerId> = if a.is_wide { .None } else { b.ask.goal.group() }
+    a.ticket = match group {
+        .Some(group) => out.ask(tl.rpc.channels.GetParticipants {
+            channel: d.input_channel(group), filter: .ChannelParticipantsSearch(tl.d.ChannelParticipantsSearch { q: tl.Str.of(q) }), offset: a.offset, limit: MEMBERS, hash: 0
+        }) { f => .Choose(.Members(f, q.clone())) },
+        .None => out.ask(tl.rpc.contacts.Search { q: tl.Str.of(q), limit: LIMIT }) { f => .Choose(.Found(f, q.clone())) },
+    }
+    let _ = b.answers.insert(q, move a)
+}
+pub fn got(mut s: State, mut d: data.Store, then: Then, a: net.Answer, mut out: app.Out) {
+    let .Some(i) = s.placed(out.at) else { return }
+    match then {
+        .Found(f, q) => {
+            let .Some(was) = s.boxes[i].s.answers.lookup(q) else { return }
+            was.ticket = 0
+            was.is_done = true
+            if move (try a.read(f)).ok() is .Some(x) {
+                d.add_people(x.users, x.chats)
+                was.peers = [data.PeerId.of(p) for p in x.my_results]
+                for p in x.results { was.peers.push(data.PeerId.of(p)) }
+            } else if s.boxes[i].s.ask.goal.group() is .None {
+                // Typing the same once more asks again.
+                let _ = s.boxes[i].s.answers.remove(q)
+                return
+            }
+            let _ = s.boxes[i].s.answers.insert(q.clone(), move was)
+        },
+        // `searchParticipantsDone`. After an error everybody else is looked for.
+        .Members(f, q) => {
+            let .Some(was) = s.boxes[i].s.answers.lookup(q) else { return }
+            was.ticket = 0
+            was.is_wide = true
+            if move (try a.read(f)).ok() is .Some(.ChannelParticipants(x)) {
+                d.add_people(x.users, x.chats)
+                for p in x.participants { if data.user_of(p) is .Some(id) { was.members.push(id) } }
+                let count = x.participants.len().to_i32()
+                was.offset += count
+                was.is_wide = count < MEMBERS
+            }
+            let _ = s.boxes[i].s.answers.insert(q.clone(), move was)
+        },
+    }
+}
+
+fn List.step(mut b: List, step: chatlist.Step, height: f32) {
+    if b.rows.is_empty() { return }
+    let was: Option<u64> = match b.marked { .Some(x) => b.rows.find_index({ y => y == x }), .None => .None }
+    // Its pages are of rows of the chat list.
+    let i = step.from(was, b.rows.len(), height * chatlist.ROW / ROW)
+    b.marked = .Some(b.rows[i].clone())
+    b.scroll = std.num.max(std.num.min(b.scroll, i.to_f32() * ROW), (i + 1).to_f32() * ROW - height)
+}
+
+/// Who can be chosen, in the order of the list: `ChatsListBoxController::rebuildRows`.
+fn List.find(mut b: List, d: data.Store, p: lng.Pack, now: i32) {
+    let group = b.ask.goal.group()
+    let (members, theirs, found): (Vec<data.PeerId>, Vec<data.PeerId>, Vec<data.PeerId>) = ([], [], [])
+    let is_wide = group is .None
+    if b.is_asking() { if b.answers.get_view(b.asked()) is .Some(a) {
+        theirs = a.members.clone()
+        found = a.peers.clone()
+        is_wide = a.is_wide
+    } }
+    if group is .Some(x) {
+        // For the admins who write in its name: `SearchFromController::prepare`.
+        if x.is_channel() { members.push(x) }
+        let all = if x.is_channel() { data.members_of(d, x).to_vec() } else { [] }
+        members.append_copy(if all.is_empty() { d.mentions(x, now) } else { all })
+    }
+    let folder = b.folder_now(d)
+    let known = theirs.clone()
+    known.append_copy(found)
+    let made = Made { folder, comings: d.folder_comings(folder), people: d.peers.items.len(), words: b.words.clone(), found: move known, members: members.clone(), is_wide, is_made: true, contacts: b.sorted.all.clone() }
+    if made == b.made { return }
+    b.made = move made
+    b.rows = []
+    for k in b.ask.kinds { if b.words.is_empty() || search.fits(b.words, search.index([k.name.clone()])) { b.rows.push(.Kind(k.key.clone())) } }
+    let seen = Set.new<data.PeerId>()
+    b.add(d, p, members, true, mut seen)
+    b.add(d, p, theirs, false, mut seen)
+    if is_wide { b.add(d, p, b.everybody(d, folder), true, mut seen) }
+    // What the server knows comes behind, also if its name has other words.
+    b.add(d, p, found, false, mut seen)
+    if b.marked is .Some(m) { if !b.rows.contains(m) { b.marked = .None } }
+}
+fn List.everybody(b: List, d: data.Store, folder: i32) -> Vec<data.PeerId> {
+    if b.is_contacts() { return b.sorted.all.clone() }
+    let all: Vec<data.PeerId> = [d.me]
+    if folder != 0 {
+        all = [r.peer for r in d.folder_rows(folder)]
+        all.reverse()
+    } else { all.append_copy(d.listed()) }
+    let contacts = [x.id for x in d.peers.items if x.about.is_contact && x.id != d.me && !is_listed(d, x.id)]
+    contacts.sort_by({ x, y => std.text.lower(d.name(x)).cmp(std.text.lower(d.name(y))) })
+    if folder == 0 { all.append_copy(contacts) }
+    if b.ask.only is .Some(only) {
+        all.retain({ x => only.contains(x) })
+        for x in only { if !all.contains(x) { all.push(x) } }
+    }
+    all
+}
+/// `by_name`: only those whose name has the words.
+fn List.add(mut b: List, d: data.Store, p: lng.Pack, all: Vec<data.PeerId>, by_name: bool, mut seen: Set<data.PeerId>) {
+    for x in all {
+        if seen.contains(x) || (!by_name && !d.has_peer(x)) || !b.offers(d, x) { continue }
+        if by_name && !b.words.is_empty() {
+            b.names.name(d, p, x)
+            let .Some(n) = b.names.names.get_view(x) else { continue }
+            if !search.fits(b.words, n.words) { continue }
+        }
+        let _ = seen.insert(x)
+        b.rows.push(.Chat(x))
+    }
+}
+fn is_listed(d: data.Store, peer: data.PeerId) -> bool { match d.chat(peer) { .Some(c) => c.sort != 0, .None => false } }
+fn List.offers(b: List, d: data.Store, peer: data.PeerId) -> bool {
+    let a = d.about(peer)
+    if a.moved_to.is_some() || (b.ask.from == .People && a.kind != .Person && a.kind != .Bot) { return false }
+    !b.ask.goal.hides(d, peer)
+}

@@ -1,0 +1,193 @@
+/// The order and the pieces in which the original sends marks.
+namespace parts.text
+
+// Styles in the order in which the original closes them. It opens them the other way round.
+priv const STYLES: u64 = 6
+priv const PRE: u64 = 6
+priv const QUOTE: u64 = 7
+/// Links, mentions, custom emoji and dates: one at a time.
+priv const LINK: u64 = 8
+
+fn Kind.slot(k: Kind) -> Option<u64> {
+    match k {
+        .Bold => .Some(0)
+        .Italic => .Some(1)
+        .Underline => .Some(2)
+        .Strike => .Some(3)
+        .Spoiler => .Some(4)
+        .Code => .Some(5)
+        .Pre => .Some(PRE)
+        .Quote { .. } => .Some(QUOTE)
+        .Link | .MentionName { .. } | .Emoji { .. } | .Date { .. } => .Some(LINK)
+        .Url | .Email | .Phone | .Mention | .Hashtag | .Cashtag | .Command | .Card | .Ton => .None
+    }
+}
+
+/// `openingRank`
+priv fn Kind.rank(k: Kind) -> u64 {
+    if k is .Emoji { .. } | .Date { .. } { return STYLES + 1 }
+    let slot = k.slot() ?? LINK
+    if slot < STYLES { STYLES - slot } else { 0 }
+}
+
+/// `EntityReplacesText`
+fn Kind.replaces(k: Kind) -> bool {
+    match k { .Emoji { .. } => true, .Date { flags, .. } => flags != 0, _ => false }
+}
+
+/// Which mark covers a stretch, for each slot.
+@derive(Copy)
+priv struct Cover { of: [Option<u64>; 9] = [.None; 9] }
+
+priv struct Nest {
+    marks: Vec<Mark>
+    out: Vec<Mark> = []
+    /// Marks of `out` without an end so far, the innermost last.
+    open: Vec<u64> = []
+    now: Cover = Cover {}
+    at: u64 = 0
+    /// The block that closed at this place, and what closed after it, so what was around it.
+    block: Option<u64> = .None
+    around: Vec<u64> = []
+}
+
+/// `ConvertTextTagsToEntities`: marks as entities that lie one inside the other. A mark that crosses another is cut.
+/// A draft is sent like this; a message is also cleaned, see `outgoing`.
+pub fn nested(t: Rich) -> Rich {
+    let n = Nest { marks: joined([m.clone() for m in t.marks if m.kind.slot() is .Some(_) && m.sent()]) }
+    let places: Vec<u64> = []
+    for m in n.marks { places.push(m.from); places.push(m.to) }
+    places.sort()
+    places.dedup()
+    for at in places {
+        n.at = at
+        let next = n.cover()
+        n.step(next)
+    }
+    Rich { text: t.text.clone(), marks: [m.clone() for m in n.out if m.from < m.to] }
+}
+
+/// `ParseLinkTag`: what is no link for the original is not sent.
+fn Mark.sent(m: Mark) -> bool {
+    match m.kind {
+        .Link => !inside(m.data.trim()) && (m.data.contains(".") || m.data.contains(":") || (m.data.len() > 1 && m.data.starts_with("#")))
+        .Emoji { id } => id != 0
+        .Date { at, .. } => at > 0
+        _ => true
+    }
+}
+
+priv fn Nest.cover(n: Nest) -> Cover {
+    let out = Cover {}
+    for i in 0..n.marks.len() {
+        let k = n.marks[i].kind
+        if n.marks[i].from > n.at { break }
+        if n.marks[i].to <= n.at { continue }
+        let slot = k.slot() ?? continue
+        if slot == LINK && out.of[LINK] is .Some(o) {
+            // A custom emoji wins, a date loses.
+            let was = n.marks[o].kind
+            if was is .Emoji { .. } || (k is .Date { .. } && !(was is .Date { .. })) { continue }
+        }
+        out.of[slot] = .Some(i)
+    }
+    out
+}
+
+/// `closeOne`
+priv fn Nest.close_last(mut n: Nest) {
+    let i = n.open.pop() ?? return
+    n.out[i].to = n.at
+    let slot = n.out[i].kind.slot() ?? LINK
+    if n.block is .Some(_) {
+        n.around.push(i)
+    } else if slot == PRE || slot == QUOTE {
+        n.block = .Some(i)
+    }
+    n.now.of[slot] = .None
+}
+
+/// `closeType`: closes the innermost mark of this slot, and all that is inside it.
+priv fn Nest.close(mut n: Nest, slot: u64, keep_date: bool = false) {
+    let level = n.open.len()
+    while level > 0 && n.out[n.open[level - 1]].kind.slot() != .Some(slot) { level -= 1 }
+    if level == 0 { return }
+    level -= 1
+    let started = n.out[n.open[level]].from
+    while n.open.len() > level {
+        let last = n.open[n.open.len() - 1]
+        if keep_date && n.out[last].kind is .Date { .. } && n.out[last].from == started {
+            // The date began at the same place, so it can be around the style.
+            let style = n.open.remove(level) ?? return
+            n.open.push(style)
+            n.close_last()
+            return
+        }
+        n.close_last()
+    }
+}
+
+priv fn Nest.start(mut n: Nest, i: u64) {
+    n.open.push(n.out.len())
+    n.out.push(Mark { from: n.at, to: n.at, kind: n.marks[i].kind, data: n.marks[i].data.clone() })
+}
+
+/// `keepClosedBlock`: a block that goes on is not cut because a style around it ends. The style is.
+priv fn Nest.keep_block(mut n: Nest, before: Cover, next: Cover) {
+    let block = n.block ?? return
+    let slot = n.out[block].kind.slot() ?? return
+    let i = next.of[slot] ?? return
+    if before.of[slot] != .Some(i) { return }
+    let from = n.out[block].from
+    for a in n.around {
+        let k = n.out[a].kind
+        if k.replaces() || k is .Pre | .Quote { .. } { return }
+    }
+    n.open.push(block)
+    n.now.of[slot] = .Some(i)
+    for a in n.around {
+        let piece = Mark { from, to: n.at, kind: n.out[a].kind, data: n.out[a].data.clone() }
+        n.out[a].to = std.num.min(n.out[a].to, from)
+        let at = block + 1
+        while at < n.out.len() && n.out[at].from == from && n.out[at].kind.rank() <= piece.kind.rank() { at += 1 }
+        n.out.insert(at, piece) ?? return
+    }
+}
+
+/// `processState`
+priv fn Nest.step(mut n: Nest, next: Cover) {
+    n.block = .None
+    n.around.clear()
+    let before = n.now
+    let was = n.kind_of(n.now.of[LINK])
+    let will = n.kind_of(next.of[LINK])
+    let changed = next.of[LINK] != n.now.of[LINK]
+    if changed && was is .Some(.Emoji { .. }) { n.close(LINK) }
+    for slot in 0..STYLES {
+        if n.now.of[slot] is .Some(_) && next.of[slot] is .None { n.close(slot, !changed) }
+    }
+    if changed && was is .Some(_) && !(was is .Some(.Emoji { .. })) { n.close(LINK) }
+    for slot in PRE..=QUOTE {
+        if n.now.of[slot] is .Some(_) && next.of[slot] is .None { n.close(slot) }
+    }
+    n.keep_block(before, next)
+
+    // A date with a format takes the place of its words, so two pieces would show it twice.
+    let again = match will { .Some(.Date { flags, .. }) => flags == 0, _ => true }
+    let opens = changed || (n.now.of[LINK] is .None && again)
+    let inner = will is .Some(.Emoji { .. }) | .Some(.Date { .. })
+    for slot in [QUOTE, PRE] {
+        if n.now.of[slot] is .None && next.of[slot] is .Some(i) { n.start(i) }
+    }
+    if opens && !inner && next.of[LINK] is .Some(i) { n.start(i) }
+    for s in 0..STYLES {
+        let slot = STYLES - 1 - s
+        if n.now.of[slot] is .None && next.of[slot] is .Some(i) { n.start(i) }
+    }
+    if opens && inner && next.of[LINK] is .Some(i) { n.start(i) }
+    n.now = next
+}
+
+priv fn Nest.kind_of(n: Nest, mark: Option<u64>) -> Option<Kind> {
+    match mark { .Some(i) => .Some(n.marks[i].kind), .None => .None }
+}

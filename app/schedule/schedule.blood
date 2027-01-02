@@ -1,0 +1,302 @@
+/// When a message goes out: `ScheduleBox`. Who wants to know asks from `on`:
+///
+///     out.schedule(peer)
+///     out.schedule(peer, plans)
+///     out.choose_date(at)
+///     out.remind(from, id, at)
+///
+/// The first is for the field, which gets `.Compose(at, .Later(manner))`. The second gives these plans another time.
+/// The third is for a moment in the text of the field, which gets `.Compose(at, .Dated(moment))`. The fourth sends this message of
+/// the chat `from` to oneself then. Closing the box tells nobody. Still to come: an effect, and the pictures of what
+/// waits already behind the days of the month.
+namespace schedule
+
+pub struct State {
+    /// At most one for each place.
+    boxes: Vec<app.Placed<Box>> = []
+    /// Of `timer.blood`. At most one for each place, and never beside a `Box`.
+    timers: Vec<app.Placed<Timer>> = []
+}
+struct Box {
+    peer: data.PeerId
+    /// They get another time. Without them it is for the field.
+    plans: Vec<i64> = []
+    /// This message goes to oneself.
+    brings: Option<(data.PeerId, i64)> = .None
+    /// Nothing goes out: any moment can be chosen, and nothing else.
+    is_date: bool = false
+    month: parts.month.Month
+    day: std.time.Date
+    /// Hours and minutes, as typed.
+    time: ui.TextField
+    /// The time cannot be read, has gone by, or is too far away.
+    is_wrong: bool = false
+    quiet: bool = false
+    /// Of `PERIODS`.
+    every: u64 = 0
+    /// The one that has the keyboard while their list is open.
+    marked: Option<u64> = .None
+    /// How far the wheel went over the field since the last step.
+    rolled: f32 = 0.0
+}
+
+pub enum Msg {
+    Opened { peer: data.PeerId, plans: Vec<i64> }
+    /// 0: none yet.
+    Dated { at: i32 }
+    Reminded { from: data.PeerId, id: i64, at: i32 }
+    /// Shows what goes out later to oneself. `there`: where that chat opens, because the window of another one never shows it.
+    Reminders { there: app.At }
+    Timer(TimerMsg)
+    Month(parts.month.Act)
+    Typed(ui.FieldChange)
+    /// Up or down in the field.
+    Stepped { is_later: bool }
+    Rolled { dy: f32 }
+    /// With a sound, or without.
+    Hush
+    /// Opens the list of `PERIODS`, or closes it.
+    Periods
+    Marked { is_down: bool }
+    Every(u64)
+    WhenOnline
+    /// "Hold Ctrl key to send a silent scheduled message": Cmd here.
+    Done { has_cmd: bool }
+    Closed
+}
+
+/// `kMinimalSchedule` and `DefaultScheduleTime`, in seconds from now
+const LEAST: i64 = 10
+const FIRST: i64 = 600
+/// A moment that is nearer than this is no moment for a reminder.
+const SOON: i32 = 60
+/// The wheel goes this far for one step.
+const ROLL: f32 = 40.0
+/// `ChooseRepeatPeriod`, in seconds
+const PERIODS: [i32; 8] = [0, 86400, 604800, 1209600, 2592000, 7862400, 15724800, 31536000]
+
+pub fn app.Out.schedule(mut o: app.Out, peer: data.PeerId, move plans: Vec<i64> = []) { o.effects.push(.Say(.Schedule(o.at, .Opened { peer, plans: move plans }))) }
+
+pub fn app.Out.choose_date(mut o: app.Out, at: i32) { o.effects.push(.Say(.Schedule(o.at, .Dated { at }))) }
+
+/// `FormattedDateClickHandler`
+pub fn app.Out.remind(mut o: app.Out, from: data.PeerId, id: i64, at: i32) { o.effects.push(.Say(.Schedule(o.at, .Reminded { from, id, at }))) }
+
+fn State.placed(s: State, at: app.At) -> Option<u64> { s.boxes.find_index({ x => x.at == at }) }
+/// The place shows something else, or its window closed.
+pub fn State.leave(mut s: State, at: app.At) {
+    s.boxes.retain({ x => x.at != at })
+    s.timers.retain({ x => x.at != at })
+}
+/// The account is gone.
+pub fn State.forget(mut s: State, account: u64) {
+    s.boxes.retain({ x => x.at.account != account })
+    s.timers.retain({ x => x.at.account != account })
+}
+
+pub fn on(mut s: State, mut d: data.Store, p: lng.Pack, move msg: Msg, mut out: app.Out) {
+    if msg is .Opened { peer, plans } {
+        s.leave(out.at)
+        let day = p.locale.moment(out.date.to_i64()).date
+        let b = Box { peer, plans: plans.clone(), day, month: parts.month.Month.of(day), time: ui.TextField {}, quiet: out.kept(data.SILENCE) }
+        b.set(p, out.date.to_i64() + FIRST)
+        // `AddRescheduleAction`: what the first of them has now.
+        if !plans.is_empty() {
+            let first = plans[0]
+            for id in plans { first = std.num.min(first, id) }
+            let .Some(m) = d.message(peer, first) else { return }
+            if m.date != data.UNTIL_ONLINE { b.set(p, m.date.to_i64()) }
+            if m.every() is .Some(n) { b.every = PERIODS.find_index({ x => x >= n }) ?? PERIODS.len() - 1 }
+        }
+        b.begin_time(mut out)
+        s.boxes.push(app.Placed { at: out.at, s: move b })
+        return
+    }
+    if msg is .Dated { at } {
+        s.leave(out.at)
+        let day = p.locale.moment(out.date.to_i64()).date
+        let (from, to) = limits(p, out.date, true)
+        let b = Box { peer: data.PeerId { raw: 0 }, is_date: true, day, month: parts.month.Month.of(day), time: ui.TextField {} }
+        b.set(p, if at > 0 { std.num.clamp(at.to_i64(), from, to) } else { noon(p, day) })
+        b.begin_time(mut out)
+        s.boxes.push(app.Placed { at: out.at, s: move b })
+        return
+    }
+    if msg is .Reminded { from, id, at } {
+        s.leave(out.at)
+        let day = p.locale.moment(out.date.to_i64()).date
+        let b = Box { peer: d.me, brings: .Some((from, id)), day, month: parts.month.Month.of(day), time: ui.TextField {}, quiet: out.kept(data.SILENCE) }
+        b.set(p, if at > out.date + SOON { at.to_i64() } else { out.date.to_i64() + FIRST })
+        b.begin_time(mut out)
+        s.boxes.push(app.Placed { at: out.at, s: move b })
+        return
+    }
+    if msg is .Reminders { there } {
+        out.effects.push(.Show { at: out.at, peer: d.me })
+        return out.effects.push(.Say(.Chat(there, .Plans {})))
+    }
+    if msg is .Timer(x) { return s.on_timer(mut d, p, x, mut out) }
+    let .Some(i) = s.placed(out.at) else {
+        if msg is .Closed { s.close(mut out) }
+        return
+    }
+    let (from, to) = limits(p, out.date, s.boxes[i].s.is_date)
+    match move msg {
+        .Opened { .. } | .Dated { .. } | .Reminded { .. } | .Reminders { .. } | .Timer(_) => {},
+        .Month(act) => match s.boxes[i].s.month.act(act, p.locale.moment(from).date, p.locale.moment(to).date) {
+            .Seen => {},
+            .Focus(day) => out.focus(out.at.win(), s.boxes[i].s.month.id_of(month_id(), day)),
+            .Holds => out.later("month", parts.month.HOLD, .Schedule(out.at, .Month(.Held))),
+            .Picked(day) => {
+                s.boxes[i].s.day = day
+                s.boxes[i].s.is_wrong = false
+                s.boxes[i].s.begin_time(mut out)
+            },
+        },
+        .Typed(x) => {
+            s.boxes[i].s.is_wrong = false
+            let _ = s.boxes[i].s.time.apply_change(x)
+        },
+        .Stepped { is_later } => s.boxes[i].s.step(p, is_later, from, to),
+        .Rolled { dy } => {
+            // The other way begins anew.
+            let rolled = if s.boxes[i].s.rolled * dy < 0.0 { dy } else { s.boxes[i].s.rolled + dy }
+            if rolled.abs() >= ROLL {
+                s.boxes[i].s.step(p, rolled < 0.0, from, to)
+                rolled = 0.0
+            }
+            s.boxes[i].s.rolled = rolled
+        },
+        .Hush => {
+            s.boxes[i].s.quiet = !s.boxes[i].s.quiet
+            out.note((if s.boxes[i].s.quiet { lng.schedule_notify_off } else { lng.schedule_notify_on }).now(p))
+        },
+        .Periods => if s.boxes[i].s.marked is .Some(_) { s.boxes[i].s.end_list(mut out) } else { s.boxes[i].s.mark(s.boxes[i].s.every, mut out) },
+        .Marked { is_down } => if s.boxes[i].s.marked is .Some(n) { s.boxes[i].s.mark((n + if is_down { 1 } else { PERIODS.len() - 1 }) % PERIODS.len(), mut out) },
+        .Every(n) => {
+            s.boxes[i].s.end_list(mut out)
+            if n == 0 || d.about(d.me).is_premium { s.boxes[i].s.every = n } else {
+                out.note(lng.ScheduleRepeatPromo { link: lng.schedule_repeat_promo_link.now(p).to_owned() }.now(p).replace("**", ""))
+            }
+        },
+        .WhenOnline => s.finish(mut d, p, i, data.UNTIL_ONLINE, false, mut out),
+        .Done { has_cmd } => match s.boxes[i].s.moment(p) {
+            .Some(at) if at >= from && at <= to => s.finish(mut d, p, i, at.to_i32(), has_cmd, mut out),
+            _ => {
+                s.boxes[i].s.is_wrong = true
+                s.boxes[i].s.begin_time(mut out)
+            },
+        },
+        .Closed => s.close(mut out),
+    }
+}
+fn State.close(mut s: State, mut out: app.Out) {
+    s.leave(out.at)
+    out.effects.push(.Say(.Compose(out.at, .Focus)))
+}
+fn State.finish(mut s: State, mut d: data.Store, p: lng.Pack, i: u64, at: i32, has_cmd: bool, mut out: app.Out) {
+    let b = s.boxes[i].s
+    if b.is_date {
+        s.leave(out.at)
+        return out.effects.push(.Say(.Compose(out.at, .Dated(at))))
+    }
+    let manner = data.Manner { at, every: PERIODS[b.every], quiet: .Some(b.quiet || has_cmd) }
+    let (peer, ids, brings) = (b.peer, b.plans.clone(), b.brings)
+    s.leave(out.at)
+    if brings is .Some((from, id)) {
+        // `DoneSetReminder`
+        if d.forward(from, [id], data.Room.whole(peer), .Named, mut out, false, manner) {
+            let there = if from == peer { out.at } else { app.At { account: out.at.account } }
+            let link = lng.saved_messages.now(p).to_owned()
+            out.note_with(app.Note { text: lng.ReminderScheduledIn { link }.now(p), button: .Some((lng.reminder_messages.now(p).to_owned(), .Schedule(out.at, .Reminders { there }))) })
+        }
+        return out.effects.push(.Say(.Compose(out.at, .Focus)))
+    }
+    if ids.is_empty() { return out.effects.push(.Say(.Compose(out.at, .Later(manner)))) }
+    out.effects.push(.Say(.Data(out.at, .Plans(.Move { peer, ids: move ids, manner }))))
+    out.effects.push(.Say(.Chat(out.at, .Touch(.Clear))))
+}
+
+/// Nobody gives another time to a plan that is gone.
+pub fn State.heard(mut s: State, account: u64, d: data.Store, n: data.News) {
+    if n is .Plans { peer } { s.boxes.retain({ x => x.at.account != account || x.s.peer != peer || x.s.plans.all({ id => d.message(peer, id).is_some() }) }) }
+}
+
+/// The first and the last moment that the server takes: ten seconds from now, and a year. `DefaultEditLinkCallback` has others for a date in a text.
+fn limits(p: lng.Pack, now: i32, is_date: bool = false) -> (i64, i64) {
+    if is_date { return (1, std.num.min(now.to_i64() + 1098 * 86400, 2114380800)) }
+    let t = p.locale.moment(now.to_i64())
+    (now.to_i64() + LEAST, p.locale.unix(std.time.DateTime { date: std.time.add_months(t.date, 12), time: t.time }) - 1)
+}
+
+fn Box.set(mut b: Box, p: lng.Pack, at: i64) {
+    let t = p.locale.moment(at)
+    b.day = t.date
+    b.month = parts.month.Month.of(t.date)
+    b.time.set(clock(t.time.hour.to_u64(), t.time.minute.to_u64()))
+    b.is_wrong = false
+}
+fn clock(hour: u64, minute: u64) -> str { "$hour:${if minute < 10 { "0" } else { "" }}$minute" }
+fn Box.begin_time(mut b: Box, mut out: app.Out) {
+    b.time.select_all()
+    out.focus(out.at.win(), time_id())
+}
+fn Box.mark(mut b: Box, n: u64, mut out: app.Out) {
+    b.marked = .Some(n)
+    out.focus(out.at.win(), period_id(n))
+}
+fn Box.end_list(mut b: Box, mut out: app.Out) {
+    b.marked = .None
+    out.focus(out.at.win(), every_id())
+}
+/// The chosen moment, if there is such a time.
+fn Box.moment(b: Box, p: lng.Pack) -> Option<i64> {
+    let time = time_of(b.time.value)?
+    .Some(p.locale.unix(std.time.DateTime { date: b.day, time }))
+}
+
+/// "9:30", "0930", "930" and "9".
+fn time_of(text: str) -> Option<std.time.TimeOfDay> {
+    let digits = text.trim().replace(":", "")
+    if text.trim().len() > digits.len() + 1 { return .None }
+    let colon = (try text.trim().find(":")).ok() ?? if digits.len() > 2 { digits.len() - 2 } else { digits.len() }
+    for c in digits.chars() { let u: u32 = c; if u < '0' || u > '9' { return .None } }
+    if colon == 0 || colon > 2 || (digits.len() != colon + 2 && (digits.len() != colon || text.contains(":"))) { return .None }
+    let hour = std.time.Hour.check(number(digits[..colon]))?
+    let minute = std.time.Minute.check(number(digits[colon..]))?
+    .Some(std.time.TimeOfDay { hour, minute, second: 0, nano: 0 })
+}
+/// Two digits at most.
+fn number(digits: str) -> u8 {
+    let n: u8 = 0
+    for i in 0..digits.len() { n = n * 10 + (digits.byte(i) - '0') }
+    n
+}
+
+/// `TimeInput`: an hour, or ten minutes when the caret stands behind the colon. The day goes along.
+fn Box.step(mut b: Box, p: lng.Pack, is_later: bool, from: i64, to: i64) {
+    let .Some(t) = time_of(b.time.value) else { return }
+    let caret = b.time.selection.caret
+    let colon = (try b.time.value.find(":")).ok() ?? b.time.value.len()
+    let by: i64 = if caret > colon { 10 } else { 60 }
+    // By the clock and not by the moments: when it changes, an hour comes twice or never, and the steps would not get past it.
+    let minutes = t.hour.to_i64() * 60 + t.minute.to_i64() + if is_later { by } else { -by }
+    let days = minutes.div_floor(1440)
+    b.day = std.time.add_days(b.day, days)
+    b.month = parts.month.Month.of(b.day)
+    let left = (minutes - days * 1440).to_u64()
+    b.time.set(clock(left / 60, left % 60))
+    let next = b.moment(p) ?? from
+    // The first whole minute that is allowed, or the last.
+    if next < from { b.set(p, (from + 59) / 60 * 60) } else if next > to { b.set(p, to) }
+    b.is_wrong = false
+    let now = (try b.time.value.find(":")).ok() ?? b.time.value.len()
+    b.time.selection.caret = if caret > colon { b.time.value.len() } else { now }
+    b.time.selection.anchor = b.time.selection.caret
+}
+
+/// `CanScheduleUntilOnline`
+pub fn can_wait(d: data.Store, peer: data.PeerId) -> bool {
+    let a = d.about(peer)
+    a.kind == .Person && peer != d.me && peer != data.NOTIFICATIONS && a.seen is .Till(_) && d.price(peer) == 0
+}

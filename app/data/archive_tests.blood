@@ -1,0 +1,237 @@
+namespace data
+
+fn into(peers: Vec<i64>, folder: i32) -> tl.Update { .UpdateFolderPeers(tl.d.UpdateFolderPeers { folder_peers: [tl.FolderPeer { peer: app.fake.peer(p), folder_id: folder } for p in peers], pts: 0, pts_count: 0 }) }
+/// From the top.
+fn stored_away(d: app.Drive) -> Vec<u64> {
+    let xs = [r.peer.raw for r in d.s.accounts[0].data.archive]
+    xs.reverse()
+    xs
+}
+fn has_row(d: app.Drive) -> bool { let o = d.s.accounts[0].data.order; !o.is_empty() && o[o.len() - 1].peer == ARCHIVE }
+fn folder_row(chats: i32, messages: i32, first: i64 = 4) -> tl.Dialog {
+    .DialogFolder(tl.d.DialogFolder { flags: tl.d.DialogFolder.PINNED, folder: tl.Folder { id: 1, title: tl.Str.of("Archive"), photo: .None }, peer: app.fake.peer(first), top_message: 0,
+        unread_muted_peers_count: chats, unread_unmuted_peers_count: 0, unread_muted_messages_count: messages, unread_unmuted_messages_count: 0 })
+}
+fn entries_of(rows: Vec<tl.Dialog>) -> tl.messages.PeerDialogs { tl.messages.PeerDialogs { dialogs: rows.clone(), messages: [], chats: [], users: [], state: app.fake.state() } }
+/// The list with the archive in it, of which nothing else is here.
+fn with_archive(chats: i32, messages: i32) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(3)
+    d.s.accounts[0].data.ask_pins_of(.List, mut d.s.out)
+    let _ = d.answer { _q: tl.rpc.messages.GetPinnedDialogs => tl.messages.PeerDialogs { messages: [app.fake.message(4, 997, "Hello from 4")], ..entries_of([folder_row(chats, messages)]) } }
+    d
+}
+fn badge(d: app.Drive) -> i32 { d.s.accounts[0].data.archive_badges().count }
+
+test "the archive is loaded after the list, page by page" { provide { parts.text.Shaper.Fixed } {
+    let d = with_archive(5, 40)
+    assert has_row(d) && stored_away(d) == [4] && badge(d) == 5
+    // Its first page, and what is pinned in it.
+    assert d.asked<tl.rpc.messages.GetPinnedDialogs>() is .Some((_, q)) && q.folder_id == 1
+    assert d.answer { q: tl.rpc.messages.GetDialogs =>
+        assert q.folder_id == .Some(1) && q.limit == 20 && q.flags & tl.rpc.messages.GetDialogs.EXCLUDE_PINNED != 0
+        // 4, 7 and 10 have two that nobody has read.
+        app.fake.dialogs_slice(4, 8)
+    }
+    assert stored_away(d) == [4, 5, 6, 7, 8, 9, 10, 11] && badge(d) == 5 && d.s.accounts[0].data.archive_size() == 1000
+    // It goes on by itself, and whoever looks at it asks no second time.
+    d.s.accounts[0].data.load_archive(mut d.s.out)
+    d.s.accounts[0].data.load_archive(mut d.s.out)
+    assert d.answer { q: tl.rpc.messages.GetDialogs =>
+        assert q.folder_id == .Some(1) && q.limit == 500 && q.offset_id == 990
+        app.fake.dialogs(0)
+    }
+    // Now everything is here, and what we count ourselves is right.
+    assert d.s.accounts[0].data.archived.list.is_whole && badge(d) == 3 && d.s.accounts[0].data.archive_size() == 8
+    d.s.accounts[0].data.load_archive(mut d.s.out)
+    assert d.asked<tl.rpc.messages.GetDialogs>().is_none()
+} }
+
+test "chats move between the lists when the server says so" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(5)
+    assert !has_row(d)
+    hear(mut d, into([2, 4], 1))
+    assert has_row(d) && stored_away(d) == [2, 4] && [r.peer.raw for r in d.s.accounts[0].data.order].len() == 4
+    // The first one asks what else is in there.
+    assert d.answer { q: tl.rpc.messages.GetPeerDialogs =>
+        assert q.peers.len() == 1 && q.peers[0] is .InputDialogPeerFolder(f) && f.folder_id == 1
+        entries_of([folder_row(1, 9, 2)])
+    }
+    assert badge(d) == 1
+    // The server brings back a chat that is not muted when somebody writes.
+    hear(mut d, into([2, 4], 0))
+    assert !has_row(d) && stored_away(d).is_empty()
+    // A chat that nobody has heard of stays out.
+    hear(mut d, into([77], 1))
+    assert stored_away(d).is_empty()
+    // An empty archive is told with nobody in it.
+    hear(mut d, into([3], 1))
+    d.s.accounts[0].data.add_dialogs([folder_row(0, 0, 0)], [], [], [], false, mut d.s.out)
+    assert !has_row(d) && stored_away(d).is_empty() && badge(d) == 0
+} }
+
+/// What the server is asked: who, and into which list.
+fn moves(q: tl.rpc.folders.EditPeerFolders) -> Vec<(i64, i32)> { [(if p.peer is .InputPeerUser(u) { u.user_id } else { 0 }, p.folder_id) for p in q.folder_peers] }
+fn heard_of(us: Vec<tl.Update>) -> tl.Updates { .Updates(tl.d.Updates { updates: us.clone(), users: [], chats: [], date: 1_700_002_000, seq: 0 }) }
+fn archive(mut d: app.Drive, peers: Vec<i64>, hint: Option<str> = .None) {
+    d.s.out.at = app.At {}.of_account()
+    d.s.accounts[0].data.to_archive([PeerId.user(p) for p in peers], hint, d.s.pack, mut d.s.out)
+}
+
+test "archiving, and taking it back with its pin" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(6)
+    hear(mut d, order([5, 3, 6]))
+    archive(mut d, [3])
+    assert stored_away(d) == [3] && pinned(d) == [5, 6]
+    assert d.answer { q: tl.rpc.folders.EditPeerFolders =>
+        assert moves(q) == [(3, 1)]
+        heard_of([into([3], 1)])
+    }
+    d.wait(1)
+    assert d.s.notes.all.len() == 1 && d.s.notes.all[0].note.text == "Chat archived"
+    let id = d.s.accounts[0].data.archived.backs
+    d.say(.Data(app.At {}.of_account(), .Unarchive(id)))
+    assert stored_away(d).is_empty() && pinned(d) == [5, 6]
+    assert d.answer { q: tl.rpc.folders.EditPeerFolders =>
+        assert moves(q) == [(3, 0)]
+        heard_of([into([3], 0)])
+    }
+    // Where it was among the pins.
+    assert pinned(d) == [5, 3, 6]
+    assert d.answer { q: tl.rpc.messages.ReorderPinnedDialogs =>
+        assert q.folder_id == 0 && q.flags == tl.rpc.messages.ReorderPinnedDialogs.FORCE && q.order.len() == 3
+        true
+    }
+    // Only once.
+    d.say(.Data(app.At {}.of_account(), .Unarchive(id)))
+    assert d.asked<tl.rpc.folders.EditPeerFolders>().is_none()
+} }
+
+test "a move that the server refuses is undone, unless the person has moved the chat again" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(6)
+    hear(mut d, order([2]))
+    archive(mut d, [2, 4])
+    assert d.refuse<tl.rpc.folders.EditPeerFolders>(400, "FOLDER_ID_INVALID")
+    assert stored_away(d).is_empty()
+    // The pin went with it, so the pins are asked for.
+    assert d.asked<tl.rpc.messages.GetPinnedDialogs>() is .Some((_, q)) && q.folder_id == 0
+    // There and back before the first answer: an old answer moves nothing.
+    archive(mut d, [5, 6])
+    d.s.accounts[0].data.from_archive([PeerId.user(5)], "Back", mut d.s.out)
+    assert stored_away(d) == [6]
+    assert d.answer { q: tl.rpc.folders.EditPeerFolders =>
+        assert moves(q) == [(5, 1), (6, 1)]
+        heard_of([into([5, 6], 1)])
+    }
+    assert stored_away(d) == [6]
+    assert d.answer { q: tl.rpc.folders.EditPeerFolders =>
+        assert moves(q) == [(5, 0)]
+        heard_of([into([5], 0)])
+    }
+    assert stored_away(d) == [6] && d.asked<tl.rpc.folders.EditPeerFolders>().is_none()
+} }
+
+test "the archive has pins and a limit of its own" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(9)
+    hear(mut d, into([1, 2, 3, 4, 5, 6, 7], 1))
+    for i in 1..=6 { assert pin(mut d, i.to_i64(), true) }
+    assert pinned(d).is_empty() && stored_away(d) == [6, 5, 4, 3, 2, 1, 7]
+    assert d.s.accounts[0].data.pin_limit(.Archive) == 100 && d.s.accounts[0].data.pin_limit_for(true, .Archive) == 200
+    // Out of the archive nothing is pinned any more.
+    hear(mut d, into([6], 0))
+    assert stored_away(d) == [5, 4, 3, 2, 1, 7] && pinned(d).is_empty()
+} }
+
+test "the first word to somebody shows in the list that the server names" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    d.s.accounts[0].data.add_people([app.fake.user(70, "New")], [])
+    assert send(mut d, "Hello", PeerId.user(70)) && store(d).order.len() == 3
+    // A chat that is changing is asked for when that is done.
+    assert d.answer { _q: tl.rpc.messages.SendMessage => short(1500) }
+    assert d.answer { _q: tl.rpc.messages.GetPeerDialogs => entries_of([app.fake.dialog(70, 1500, 0)]) }
+    assert store(d).order[store(d).order.len() - 1].peer == PeerId.user(70)
+} }
+
+test "the number on the icon counts what waits in the archive" { provide { parts.text.Shaper.Fixed } {
+    let d = with_archive(5, 40)
+    assert store(d).unseen() == 40
+    // 4, 7 and 10 have two each, and they were in the 40.
+    let _ = d.answer { _q: tl.rpc.messages.GetDialogs => app.fake.dialogs_slice(4, 8) }
+    assert store(d).unseen() == 34 && store(d).unread_archived() == (3, 6)
+} }
+
+/// One chat, as the server would have it.
+@derive(Copy) struct Known { unread: i32 = 0, is_marked: bool = false, place: Place = .List, pin: bool = false, is_muted: bool = false }
+
+/// Random news and moves: both lists, the row and the numbers stay what the rules of the original say.
+test "the numbers of muted, archived and marked chats" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let r = std.rand.seeded(seed)
+    let n: u64 = 9
+    let d = app.Drive.with_chats(n.to_i64())
+    // Nothing is in there yet, and the server says so.
+    d.s.accounts[0].data.archived.is_told = true
+    d.s.accounts[0].data.archived.list.is_whole = true
+    let all = [Known { unread: if i % 3 == 0 { 2 } else { 0 } } for i in 0..n]
+    let newest: i32 = 1000
+    for _ in 0..80 {
+        let i = r.below(n)
+        let (id, x) = (i.to_i64() + 1, all[i])
+        let peer = PeerId.user(id)
+        match r.below(9) {
+            0 => {
+                let to: Place = if r.below(2) == 0 { .Archive } else { .List }
+                hear(mut d, into([id], to.folder()))
+                if to != x.place { all[i] = Known { place: to, pin: false, ..x } }
+            },
+            1 => {
+                hear(mut d, .UpdateDialogUnreadMark(tl.d.UpdateDialogUnreadMark { flags: if x.is_marked { 0 } else { tl.d.UpdateDialogUnreadMark.UNREAD }, peer: row(id) }))
+                all[i].is_marked = !x.is_marked
+            },
+            2 | 3 => {
+                newest += 1
+                d.s.accounts[0].data.add_newest(app.fake.message(id, newest, "Hi"), true)
+                all[i].unread += 1
+            },
+            4 => {
+                hear(mut d, .UpdateReadHistoryInbox(tl.d.UpdateReadHistoryInbox { peer: app.fake.peer(id), max_id: newest, still_unread_count: 0, pts: 0, pts_count: 0 }))
+                all[i].unread = 0
+            },
+            5 => {
+                hear(mut d, mute(one(id), .Some(if x.is_muted { 0 } else { std.i32.MAX })))
+                all[i].is_muted = !x.is_muted
+            },
+            6 => {
+                hear(mut d, .UpdateDialogPinned(tl.d.UpdateDialogPinned { flags: if x.pin { 0 } else { 1 }, folder_id: if x.place == .Archive { .Some(1) } else { .None }, peer: row(id) }))
+                all[i].pin = !x.pin
+            },
+            7 => {
+                archive(mut d, [id])
+                let is_ok = r.below(3) != 0
+                if is_ok { let _ = d.answer { _q: tl.rpc.folders.EditPeerFolders => heard_of([into([id], 1)]) } } else { let _ = d.refuse<tl.rpc.folders.EditPeerFolders>(400, "X") }
+                if x.place != .Archive { all[i] = Known { pin: false, place: if is_ok { .Archive } else { .List }, ..x } } else if !is_ok { all[i] = Known { pin: false, place: .List, ..x } }
+            },
+            _ => {
+                d.s.accounts[0].data.from_archive([peer], "Back", mut d.s.out)
+                let is_ok = r.below(3) != 0
+                if is_ok { let _ = d.answer { _q: tl.rpc.folders.EditPeerFolders => heard_of([into([id], 0)]) } } else { let _ = d.refuse<tl.rpc.folders.EditPeerFolders>(400, "X") }
+                if x.place == .Archive { all[i] = Known { pin: false, place: if is_ok { .List } else { .Archive }, ..x } } else if !is_ok { all[i] = Known { pin: false, place: .Archive, ..x } }
+            },
+        }
+        let s = d.s.accounts[0].data
+        let (chats, inner, outer) = (0i32, 0u64, 0u64)
+        for k in 0..n {
+            let (x, peer) = (all[k], PeerId.user(k.to_i64() + 1))
+            let b = s.badges(peer, d.s.out.date)
+            assert b.count == x.unread && b.is_unread == (x.unread > 0 || x.is_marked) && b.is_muted == x.is_muted
+            assert s.is_archived(peer) == (x.place == .Archive) && s.pins(x.place).contains(peer) == x.pin
+            if x.place == .Archive {
+                inner += 1
+                if b.is_unread { chats += 1 }
+            } else { outer += 1 }
+        }
+        let a = s.archive_badges()
+        assert a.count == chats && a.is_unread == (chats > 0) && a.is_muted
+        assert s.archive.len() == inner && s.order.len() == outer + (if inner > 0 { 1 } else { 0 }) && has_row(d) == (inner > 0)
+        for k in 1..s.archive.len() { assert s.archive[k - 1].sort < s.archive[k].sort }
+        for k in 1..s.order.len() { assert s.order[k - 1].sort < s.order[k].sort }
+    }
+} }

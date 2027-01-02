@@ -1,0 +1,179 @@
+/// The page "Data and storage": how much of the disk the files take that the server can give again, clearing them, and their
+/// limits. `LocalStorage` of settings/sections/settings_local_storage.cpp, without its chart.
+namespace storage
+
+const MB: u64 = 1 << 20
+/// `kTotalSizeLimitsCount`, `kMediaSizeLimitsCount`, `kTimeLimitsCount`
+const SIZES: u64 = 18
+const TIMES: u64 = 16
+/// `kMinimalSizeLimit`: so much stays for pictures and files beside the videos.
+const LEAST: u64 = 100 * MB
+const DAY: u64 = 86400
+
+pub struct State {
+    /// None until the thread has counted.
+    size: Option<u64> = .None
+    /// While the cache is cleared: what it had.
+    was: Option<u64> = .None
+    /// A panel is open.
+    asks: bool = false
+    /// Of the list of downloads.
+    scroll: f32 = 0.0
+}
+@derive(Copy) pub enum Msg {
+    Opened
+    Clear
+    /// Places on the sliders.
+    Total(u64)
+    Videos(u64)
+    Time(u64)
+    /// Where downloads go: a panel for the folder, and back to the usual one.
+    Folder
+    Usual
+    AskEach(bool)
+    Downloads(ListMsg)
+}
+
+/// `TotalSizeLimit`: 200 MB to 900 MB, 1 GB to 10 GB.
+fn total_at(i: u64) -> u64 { if i < 8 { (i + 2) * 100 * MB } else { (i - 7) * 1024 * MB } }
+/// `MediaSizeLimit`: 100 MB to 900 MB, 1 GB to 9 GB.
+fn videos_at(i: u64) -> u64 { if i < 9 { (i + 1) * 100 * MB } else { (i - 8) * 1024 * MB } }
+/// `TimeLimit`: one to three weeks, 1 to 12 months, never.
+fn time_at(i: u64) -> u64 {
+    let months: [u64; 12] = [31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365]
+    if i < 3 { (i + 1) * 7 * DAY } else if i < 15 { months[i - 3] * DAY } else { 0 }
+}
+/// The first place that is not below this.
+fn place(x: u64, n: u64, at: fn(u64) -> u64) -> u64 {
+    for i in 0..n { if at(i) >= x { return i } }
+    n - 1
+}
+
+/// `updateMediaLimit`
+fn with_total(r: transfer.Room, total: u64) -> transfer.Room {
+    let videos = r.videos
+    if videos + LEAST > total {
+        let i: u64 = 1
+        while i < SIZES && videos_at(i) * 2 <= total { i += 1 }
+        videos = videos_at(i - 1)
+    }
+    transfer.Room { files: total - videos, videos, ..r }
+}
+/// `updateTotalLimit`
+fn with_videos(r: transfer.Room, videos: u64) -> transfer.Room {
+    let total = r.files + r.videos
+    if videos + LEAST > total {
+        let i = SIZES - 1
+        while i > 0 && total_at(i - 1) >= videos * 2 { i -= 1 }
+        total = total_at(i)
+    }
+    transfer.Room { files: total - videos, videos, ..r }
+}
+
+pub fn State.on(mut s: State, m: Msg, files: transfer.State, mut out: app.Out) {
+    let r = out.kept(transfer.CACHE_ROOM)
+    match m {
+        .Opened => out.effects.push(.Cache { account: out.at.account, wish: .Measure }),
+        .Clear => if s.was is .None { if s.size is .Some(n) { if n > 0 {
+            s.was = .Some(n)
+            out.effects.push(.Cache { account: out.at.account, wish: .Clear })
+        } } },
+        .Total(i) => set(with_total(r, total_at(i)), mut out),
+        .Videos(i) => set(with_videos(r, videos_at(i)), mut out),
+        .Folder => if !s.asks {
+            s.asks = true
+            let own = out.kept(transfer.OWN_FOLDER)
+            out.effects.push(.AskFolder { win: out.at.win(), folder: if own.is_empty() { out.saving.path.clone() } else { move own } })
+        },
+        .Usual => out.keep(transfer.OWN_FOLDER, ""),
+        .Downloads(m) => s.on_list(m, files, mut out),
+        .AskEach(is_on) => out.keep(transfer.ASKS_PLACE, is_on),
+        .Time(i) => set(transfer.Room { seconds: time_at(i), ..r }, mut out),
+    }
+}
+/// No panel came.
+pub fn State.unasked(mut s: State) { s.asks = false }
+/// `DownloadPathBox::setPathType`. Without a path the person has changed their mind.
+pub fn State.chosen(mut s: State, path: str, mut out: app.Out) {
+    if !std.mem.replace(mut s.asks, false) || !path.starts_with("/") { return }
+    out.keep(transfer.OWN_FOLDER, if path == out.saving.path { "" } else { path.clone() })
+}
+
+/// `applyLimits`
+fn set(r: transfer.Room, mut out: app.Out) {
+    if r == out.kept(transfer.CACHE_ROOM) { return }
+    out.keep(transfer.CACHE_ROOM, r)
+    out.effects.push(.Cache { account: out.at.account, wish: .Limit(r) })
+}
+
+/// The thread has counted, or cleared.
+pub fn State.measured(mut s: State, bytes: u64, is_cleared: bool, pack: lng.Pack, mut out: app.Out) {
+    s.size = .Some(bytes)
+    if !is_cleared { return }
+    if move std.mem.replace(mut s.was, .None) is .Some(was) { if was > bytes { out.note(lng.LocalStorageCleared { size: pack.storage_size((was - bytes).to_i64()) }.now(pack)) } }
+}
+
+const PAD: f32 = 16.0
+
+pub fn draw(a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut _seen: app.Seen) {
+    let s: view State = a.storage
+    let (t, kit, r) = (a.look.colors(), a.look.kit(), a.out.values.get(transfer.CACHE_ROOM, at.account))
+    v.scroll("storage", ui.Box { h: .Hug, max_h: settings.room(a), gap: 16.0, style: v.style(ui.Style { pad: ui.Insets.xy(0.0, 8.0) }) }) { mut v =>
+        v.col("files", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+            let asks = a.out.kept(transfer.ASKS_PLACE)
+            ui.kit.switch(mut v, "asks", lng.download_path_ask.now(a.pack), asks, .Storage(at, .AskEach(!asks)), kit)
+            if !asks { folder(a, at, mut v) }
+        }
+        settings.leads("downloads", a, at, mut v)
+        v.col("space", ui.Box { h: .Hug, gap: 16.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+            v.row("cache", ui.Box { h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                v.col("what", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text_box("name", lng.local_storage_title.now(a.pack), .Fill, .Hug, v.style(ui.Style { color: .Some(t.text) }))
+                    // Something stands there from the start, so that nothing below moves.
+                    let now = if s.was is .Some(_) { lng.local_storage_clearing.now(a.pack).to_owned() } else { match s.size { .Some(n) => a.pack.storage_size(n.to_i64()), .None => "\u{2026}" } }
+                    v.text_box("size", now, .Fill, .Hug, v.style(ui.Style { color: .Some(t.muted), font: ui.Font { size_pt: 13.0, tabular_digits: true } }))
+                }
+                if s.was is .Some(_) { ui.kit.spinner(mut v, "waits", 16.0, t.muted) } else if s.size is .Some(n) { if n > 0 { ui.kit.button(mut v, "clear", lng.local_storage_clear.now(a.pack), ui.kit.ButtonStyle {}, kit, .Storage(at, .Clear)) } }
+            }
+            let total = r.files + r.videos
+            limit("total", lng.local_storage_size_limit_title, limit_text(a.pack, total), place(total, SIZES, total_at), SIZES, a, mut v) { i => .Storage(at, .Total(i)) }
+            limit("videos", lng.local_storage_media_limit_title, limit_text(a.pack, r.videos), place(r.videos, SIZES, videos_at), SIZES, a, mut v) { i => .Storage(at, .Videos(i)) }
+            limit("time", lng.local_storage_time_limit_title, time_text(a.pack, r.seconds), if r.seconds == 0 { TIMES - 1 } else { place(r.seconds, TIMES - 1, time_at) }, TIMES, a, mut v) { i => .Storage(at, .Time(i)) }
+        }
+    }
+}
+/// Where the files go. The path of the folder is for the panel that the button opens.
+fn folder(a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let (t, kit, own) = (a.look.colors(), a.look.kit(), a.out.kept(transfer.OWN_FOLDER))
+    v.row("folder", ui.Box { h: .Hug, gap: 4.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        v.col("what", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text_box("name", lng.download_path.now(a.pack), .Fill, .Hug, v.style(ui.Style { color: .Some(t.text) }))
+            v.text_box("path", if own.is_empty() { lng.download_path_default.now(a.pack).to_owned() } else { std.path.file_name(own) ?? own }, .Fill, .Fixed(18.0), v.style(ui.Style { color: .Some(t.muted), font: ui.Font { size_pt: 13.0 } }))
+        }
+        if !own.is_empty() { ui.kit.icon_button(mut v, "usual", lng.download_path_default.now(a.pack), "arrow.uturn.backward", .Md, .Ghost, kit, .Storage(at, .Usual)) }
+        ui.kit.icon_button(mut v, "choose", lng.download_path_choose.now(a.pack), "folder", .Md, .Ghost, kit, .Storage(at, .Folder))
+    }
+}
+/// `createLimitsSlider`
+fn limit(key: str, name: lng.Key, now: str, i: u64, n: u64, a: app.State, mut v: ui.View<app.Msg>, to: |u64| -> app.Msg) {
+    let t = a.look.colors()
+    let w = settings.width(a) - 2.0 * PAD
+    v.col(key, ui.Box { w: .Fixed(w), h: .Hug, gap: 4.0 }) { mut v =>
+        v.row("line", ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
+            v.text_box("name", name.now(a.pack), .Fill, .Hug, v.style(ui.Style { color: .Some(t.text) }))
+            v.text("now", now, v.style(ui.Style { color: .Some(t.muted) }))
+        }
+        // VoiceOver says the percent of the slider otherwise.
+        ui.kit.slider(mut v, "slider", "${name.now(a.pack)}, $now", i.to_f32(), ui.kit.SliderSpec { min: 0.0, max: (n - 1).to_f32(), step: 1.0, width: w }, a.look.kit()) { x => to(std.f32.round(x).to_u64()) }
+    }
+}
+/// `SizeLimitText`
+fn limit_text(p: lng.Pack, bytes: u64) -> str {
+    let mb = bytes / MB
+    if mb >= 1024 { "${mb / 1024} ${lng.size_gigabytes.now(p)}" } else { "$mb ${lng.size_megabytes.now(p)}" }
+}
+/// `TimeLimitText`
+fn time_text(p: lng.Pack, seconds: u64) -> str {
+    let days = (seconds / DAY).to_i64()
+    if seconds == 0 { lng.local_storage_limit_never.now(p).to_owned() } else if days >= 29 { lng.Months { count: lng.Count.of(days / 29) }.now(p) } else { lng.Weeks { count: lng.Count.of(days / 7) }.now(p) }
+}

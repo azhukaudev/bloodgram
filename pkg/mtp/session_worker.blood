@@ -1,0 +1,823 @@
+/// mtproto/session_private.cpp without threads and sockets. The thread that owns a `Worker` tells it what happened;
+/// the worker answers with `ops` for its connections and with posts for everybody else.
+namespace mtp
+
+const WAIT_FOR_BETTER_TIMEOUT: i64 = 2000
+const MIN_CONNECTED_TIMEOUT: i64 = 1000
+const MAX_CONNECTED_TIMEOUT: i64 = 8000
+const OUTAGE_RETRY_INTERVAL: i64 = 4000
+const CHECK_CONNECTION_TIMEOUT: i64 = 1000
+const MIN_RECEIVE_TIMEOUT: i64 = 4000
+const MAX_RECEIVE_TIMEOUT: i64 = 64000
+const MARK_CONNECTION_OLD_TIMEOUT: i64 = 192000
+const PING_DELAY_DISCONNECT: i32 = 60
+const PING_SEND_AFTER: i64 = 30000
+const PING_SEND_AFTER_FORCE: i64 = 45000
+const TEMPORARY_EXPIRES_IN: i32 = 86400
+const BIND_KEY_ADDITIONAL_EXPIRES_TIMEOUT: i32 = 30
+const KEY_OLD_ENOUGH_FOR_DESTROY: i64 = 60000
+const SENT_CONTAINER_LIVES: i64 = 600000
+/// After this long without a connection the instance looks for a new config.
+const REQUEST_CONFIG_TIMEOUT: i64 = 8000
+
+/// `base::Timer`. `next` is 0 while it does not run.
+@derive(Copy)
+struct Timer { next: i64 = 0, timeout: i64 = 0, each: bool = false }
+
+fn Timer.once(mut t: Timer, ms: i64) needs { std.sys.Clock } { t = Timer { next: now() + ms, timeout: ms } }
+fn Timer.cancel(mut t: Timer) { t.next = 0 }
+fn Timer.is_active(t: Timer) -> bool { t.next != 0 }
+fn Timer.remaining(t: Timer) -> i64 needs { std.sys.Clock } { if t.is_active() { std.num.max(t.next - now(), 0) } else { -1 } }
+
+const RETRY: u64 = 0
+const OLD_CONNECTION: u64 = 1
+const WAIT_FOR_CONNECTED: u64 = 2
+const WAIT_FOR_RECEIVED: u64 = 3
+const WAIT_FOR_BETTER: u64 = 4
+const PING_SENDER: u64 = 5
+const CHECK_SENT: u64 = 6
+const CLEAR_CONTAINERS: u64 = 7
+
+@derive(Copy, Eq)
+enum Listener { Nobody, KeyCreator, Worker }
+
+/// What the worker knows about one connection.
+struct Link {
+    id: u64
+    priority: i32
+    is_connected: bool = false
+    ping_time: i64 = 0
+    full_connect_timeout: i64 = FULL_CONNECTION_TIMEOUT
+    /// HTTP: every message asks the server to hold the line.
+    using_http_wait: bool = false
+    /// Its name for a person.
+    transport: str
+    is_through: bool = false
+    listener: Listener = .Nobody
+    received: Vec<Vec<u8>> = []
+    check_answer: Option<tl.ResPQ> = .None
+}
+
+/// For the thread to do right away.
+pub enum LinkOp {
+    Send { link: u64, packet: Vec<u8> }
+    /// `plain` has to be sealed first.
+    Seal { link: u64, key: AuthKey, plain: Vec<u8> }
+    TimedOut { link: u64 }
+    Close { link: u64 }
+}
+
+struct SentContainer { sent: i64, messages: Vec<u64> }
+
+/// mtproto/details/mtproto_bound_key_creator.cpp
+struct BoundKeyCreator {
+    request: DcKeyRequest
+    creator: Option<DcKeyCreator> = .None
+    /// The key to tie to, once there is a temporary one.
+    persistent: Option<AuthKey> = .None
+}
+
+pub struct Worker {
+    pub id: u64
+    pub dc: i32
+    pub ops: Vec<LinkOp> = []
+    timers: [Timer; 8] = [Timer {}; 8]
+    state: i32 = DISCONNECTED
+    real_type: DcType
+    current_type: DcType
+    needs_session_reset: bool = false
+    destroy_answer_queued: bool = false
+    link: Option<Link> = .None
+    tests: Vec<Link> = []
+    last_link: u64 = 0
+    started_connecting_at: i64 = 0
+    attempt_started_at: i64 = 0
+    retry_timeout: i64 = 1
+    transport_flood: bool = false
+    old_connection: bool = true
+    wait_for_received: i64 = MIN_RECEIVE_TIMEOUT
+    allow_fast_check_at: i64 = 0
+    wait_for_connected: i64 = MIN_CONNECTED_TIMEOUT
+    first_sent_at: i64 = -1
+    ping_id: u64 = 0
+    ping_id_to_send: u64 = 0
+    ping_send_at: i64 = 0
+    ping_msg_id: u64 = 0
+    options: SessionOptions = SessionOptions {}
+    generation: u64
+    key: Option<AuthKey> = .None
+    key_id: u64 = 0
+    session_id: u64 = 0
+    salt: u64 = 0
+    messages_counter: u32 = 0
+    is_started: bool = false
+    to_ack: Vec<u64> = []
+    to_resend: Vec<u64> = []
+    to_ask_state: Flat<bool> = Flat.new<bool>()
+    received_ids: ReceivedIds = ReceivedIds.new()
+    /// Message id to request id, for requests that wait to go out again.
+    resending: Flat<i32> = Flat.new<i32>()
+    acked: Flat<i32> = Flat.new<i32>()
+    state_requests: Flat<Request> = Flat.new<Request>()
+    containers: Flat<SentContainer> = Flat.new<SentContainer>()
+    creator: Option<BoundKeyCreator> = .None
+    /// See `start_key`.
+    pub starts_key: bool = false
+    bind_msg_id: u64 = 0
+    bind_sent: i64 = 0
+}
+
+/// The first job, `Start`, is posted at once.
+pub fn Worker.new(id: u64, d: SessionData, mut n: Net) -> Worker {
+    let kind = n.options.dc_type(d.dc)
+    n.posts.push(.Work { dc: d.dc, worker: id, job: .Start })
+    Worker { id, dc: d.dc, real_type: kind, current_type: kind, generation: d.generation }
+}
+
+fn Worker.post(w: Worker, mut n: Net, move job: Job) { n.posts.push(.Work { dc: w.dc, worker: w.id, job: move job }) }
+
+fn random_u64() -> u64 needs { std.sys.Random } { std.bytes.load_u64_le(random_bytes(8), 0) }
+
+/// The end of the worker.
+pub fn Worker.finish(mut w: Worker, mut n: Net, mut d: SessionData) needs { std.sys.Clock } {
+    let had_creator = w.creator.is_some()
+    w.release_key_creation_on_fail(mut n, mut d)
+    w.disconnect(mut n, mut d)
+    if had_creator { w.wake_key_waiters(mut n) }
+}
+
+/// Runs one job that was posted to this worker. `Open` and `Finish` are not for the worker but for the thread around it.
+pub fn Worker.run(mut w: Worker, job: Job, mut n: Net, mut d: SessionData, u: UnixTime)
+    needs { std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys } {
+    match job {
+        .Start => {
+            w.timers[CLEAR_CONTAINERS] = Timer { next: now() + SENT_CONTAINER_LIVES, timeout: SENT_CONTAINER_LIVES, each: true }
+            w.connect_to_server(false, mut n, mut d)
+        },
+        .Connect { after_config } => w.connect_to_server(after_config, mut n, mut d),
+        .TryToSend => w.try_to_send(mut n, mut d, u),
+        .SendPing => if w.ping_id == 0 {
+            w.ping_send_at = 0
+            w.try_to_send(mut n, mut d, u)
+        },
+        .UpdateKey => w.update_auth_key(mut n, mut d, u),
+        .Restart { generation } => {
+            w.reset_retry_timeout()
+            w.cancel_retry_timer(mut d)
+            w.restart(mut n, mut d)
+            w.generation = generation
+        },
+        .CheckConnection => w.check_connection(mut n, mut d, u),
+        .OptionsChanged => {
+            w.reset_retry_timeout()
+            w.connect_to_server(true, mut n, mut d)
+        },
+        .CdnConfigChanged => w.connect_to_server(true, mut n, mut d),
+        .Open { .. } | .DomainResolved { .. } | .Check { .. } | .Finish => {},
+    }
+}
+
+/// When `run_timer` has something to do, or 0.
+pub fn Worker.next_timer(w: Worker) -> i64 {
+    let next: i64 = 0
+    for t in w.timers { if t.is_active() && (next == 0 || t.next < next) { next = t.next } }
+    next
+}
+
+/// Runs the first timer that is due.
+pub fn Worker.run_timer(mut w: Worker, mut n: Net, mut d: SessionData, u: UnixTime)
+    needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    let next = w.next_timer()
+    if next == 0 || next > now() { return }
+    let i: u64 = 0
+    while w.timers[i].next != next { i += 1 }
+    w.timers[i].next = if w.timers[i].each { now() + w.timers[i].timeout } else { 0 }
+    match i {
+        RETRY => w.retry_by_timer(mut n, mut d),
+        OLD_CONNECTION => {
+            w.old_connection = true
+            w.wait_for_received = MIN_RECEIVE_TIMEOUT
+        },
+        WAIT_FOR_CONNECTED | WAIT_FOR_BETTER => w.confirm_best_connection(mut n, mut d, u),
+        WAIT_FOR_RECEIVED => w.wait_received_failed(mut n, mut d),
+        PING_SENDER => w.send_ping_by_timer(mut n, mut d),
+        CHECK_SENT => w.check_sent_requests(mut n, mut d),
+        _ => w.clear_old_containers(mut n, mut d),
+    }
+}
+
+/// Returns false if the state was `state` already, or was not `only_from`.
+fn Worker.set_state(mut w: Worker, state: i32, mut n: Net, mut d: SessionData, only_from: Option<i32> = .None) -> bool needs { std.sys.Clock } {
+    if only_from is .Some(from) { if w.state != from { return false } }
+    if w.state == state { return false }
+    w.state = state
+    d.state_of = w.id
+    d.state = state
+    if state < 0 {
+        w.timers[RETRY].once(-state.to_i64())
+        d.retry_will_finish = now() - state.to_i64()
+    }
+    // `SessionPrivate::transport`
+    let transport = if state < 0 { "" } else { match w.link { .Some(l) => l.transport.clone(), .None => "" } }
+    let is_through = match w.link { .Some(l) => state >= 0 && l.is_through, .None => false }
+    d.post(mut n, .StateChanged { dc: w.dc, state, transport, is_through })
+    true
+}
+
+fn Worker.is_connected(w: Worker) -> bool { w.state == CONNECTED }
+
+fn Worker.wake_key_waiters(w: Worker, mut n: Net) { n.posts.push(.TemporaryKeyChanged { dc: real_dc_id(w.dc) }) }
+
+fn Worker.protocol_dc_id(w: Worker, n: Net) -> i16 {
+    let id = real_dc_id(w.dc) + (if n.is_test_mode { TEST_MODE_DC_ID_SHIFT } else { 0 })
+    (if w.current_type == .MediaCluster { -id } else { id }).to_i16()
+}
+
+/// IPv4 is better than IPv6, TCP better than HTTP, and a secret better than none.
+fn Worker.append_test(mut w: Worker, protocol: Protocol, ip: str, port: i32, secret: [u8], mut n: Net) needs { std.sys.Clock } {
+    let address: i32 = if ip.contains(".") || !ip.contains(":") { 1 } else if n.prefer_ipv6 { 2 } else { 0 }
+    let priority = address + (if protocol == .Tcp { 1 } else { 0 }) + (if secret.is_empty() { 0 } else { 1 })
+    w.last_link += 1
+    let check_for_key = match w.creator { .Some(c) => c.persistent.is_none(), .None => false }
+    let goal = if w.options.proxy.is_mtproto() { w.options.proxy.host.clone() } else { std.bytes.of_str(ip) }
+    w.tests.push(Link { id: w.last_link, priority, full_connect_timeout: full_connect_timeout(w.options.proxy), using_http_wait: protocol == .Http, transport: transport_name(protocol, goal) })
+    w.first_sent_at = 0
+    w.old_connection = false
+    w.timers[OLD_CONNECTION].once(MARK_CONNECTION_OLD_TIMEOUT)
+    w.post(mut n, .Open {
+        link: w.last_link, protocol, ip: ip.clone(), port, secret: secret.to_vec(), protocol_dc_id: w.protocol_dc_id(n),
+        check_for_key, proxy: w.options.proxy.clone(),
+    })
+}
+
+/// `AbstractConnection::tag`, where `ip` is the address on the other side: that of the proxy if it is one for Telegram.
+fn transport_name(protocol: Protocol, ip: [u8]) -> str { "${if protocol == .Tcp { "TCP" } else { "HTTP" }}/${if is_ipv6(ip) { "IPv6" } else { "IPv4" }}" }
+
+/// The proxy has a name, and `link` tries this address of it now.
+fn Worker.goes_to(mut w: Worker, link: u64, ip: [u8]) {
+    if w.find_test(link) is .Some(i) { w.tests[i].transport = transport_name(.Tcp, ip) }
+}
+
+/// A proxy is on the way of `link`.
+fn Worker.goes_through(mut w: Worker, link: u64) { if w.find_test(link) is .Some(i) { w.tests[i].is_through = true } }
+
+fn Worker.check_sent_requests(mut w: Worker, mut n: Net, mut d: SessionData) needs { std.sys.Clock, std.sys.Random } {
+    let at = now()
+    let check_time = at - CHECK_SENT_REQUEST_TIMEOUT
+    if w.bind_msg_id != 0 && w.bind_sent < check_time {
+        w.restart(mut n, mut d)
+        w.timers[CHECK_SENT].once(CHECK_SENT_REQUEST_TIMEOUT)
+        return
+    }
+    let requesting = false
+    let next_timeout = CHECK_SENT_REQUEST_TIMEOUT
+    for i in 0..d.have_sent.len() {
+        let checked = std.num.max(d.have_sent.values[i].last_sent_time, d.have_sent.values[i].last_state_check_time)
+        if checked <= check_time {
+            d.have_sent.values[i].last_state_check_time = at
+            if w.to_ask_state.insert(d.have_sent.keys[i], true) { requesting = true }
+        } else {
+            next_timeout = std.num.min(checked - check_time, next_timeout)
+        }
+    }
+    if requesting { d.post(mut n, .SendAnything { dc: w.dc, can_wait: SEND_STATE_REQUEST_WAITING }) }
+    if d.have_sent.len() > 0 { w.timers[CHECK_SENT].once(next_timeout) }
+}
+
+fn Worker.clear_old_containers(mut w: Worker, mut n: Net, mut d: SessionData) needs { std.sys.Clock } {
+    let resent = false
+    let next_timeout = SENT_CONTAINER_LIVES
+    let check_time = now() - SENT_CONTAINER_LIVES
+    let i: u64 = 0
+    while i < w.containers.len() {
+        let sent = w.containers.values[i].sent
+        if sent <= check_time {
+            if w.containers.take_at(i) is .Some(c) {
+                if !c.messages.is_empty() { resent = true }
+                for id in c.messages { w.resend(id, -1, mut n, mut d) }
+            }
+        } else {
+            next_timeout = std.num.min(sent - check_time, next_timeout)
+            i += 1
+        }
+    }
+    i = 0
+    while i < w.state_requests.len() {
+        let sent = w.state_requests.values[i].last_sent_time
+        if sent <= check_time {
+            let _ = w.state_requests.take_at(i)
+        } else {
+            next_timeout = std.num.min(sent - check_time, next_timeout)
+            i += 1
+        }
+    }
+    if resent { d.post(mut n, .ResumeAndSend { dc: w.dc }) }
+    if next_timeout < SENT_CONTAINER_LIVES {
+        w.timers[CLEAR_CONTAINERS].once(next_timeout)
+    } else if !w.timers[CLEAR_CONTAINERS].is_active() {
+        w.timers[CLEAR_CONTAINERS] = Timer { next: now() + next_timeout, timeout: next_timeout, each: true }
+    }
+}
+
+/// The last goes first, as in `std::vector::clear` of libc++.
+fn Worker.close_tests(mut w: Worker) {
+    while w.tests.len() > 0 {
+        let i = w.tests.len() - 1
+        w.ops.push(.Close { link: w.tests[i].id })
+        let _ = w.tests.try_remove(i)
+    }
+}
+
+fn Worker.destroy_all_connections(mut w: Worker) {
+    if w.creator is .Some(_) { w.stop_creator() }
+    w.timers[WAIT_FOR_BETTER].cancel()
+    w.timers[WAIT_FOR_RECEIVED].cancel()
+    w.timers[WAIT_FOR_CONNECTED].cancel()
+    w.close_tests()
+    if w.link is .Some(l) { w.ops.push(.Close { link: l.id }) }
+    w.link = .None
+}
+
+fn Worker.stop_creator(mut w: Worker) {
+    if std.mem.take(mut w.creator) is .Some(c) {
+        if c.creator is .Some(k) { DcKeyCreator.wipe(move k) }
+        w.creator = .Some(BoundKeyCreator { request: c.request, persistent: c.persistent.clone() })
+    }
+    if std.mem.take(mut w.link) is .Some(l) {
+        let kept = l
+        if kept.listener == .KeyCreator { kept.listener = .Nobody }
+        w.link = .Some(move kept)
+    }
+}
+
+fn Worker.reset_session(mut w: Worker, mut n: Net, d: SessionData) needs { std.sys.Random } {
+    w.needs_session_reset = false
+    w.change_session_id()
+    d.post(mut n, .ResetDone { dc: w.dc })
+}
+
+fn Worker.change_session_id(mut w: Worker) needs { std.sys.Random } {
+    let was = w.session_id
+    loop {
+        w.session_id = random_u64()
+        if w.session_id != was { break }
+    }
+    w.messages_counter = 0
+    w.is_started = false
+    w.to_ack.clear()
+    w.to_resend.clear()
+    w.to_ask_state.clear()
+    w.state_requests.clear()
+    w.received_ids.clear()
+}
+
+fn Worker.next_seq_no(mut w: Worker, need_ack: bool) -> u32 {
+    let r = w.messages_counter * 2
+    if !need_ack { return r }
+    w.messages_counter += 1
+    r + 1
+}
+
+fn Worker.retry_by_timer(mut w: Worker, mut n: Net, mut d: SessionData) needs { std.sys.Clock, std.sys.Random } {
+    w.cancel_retry_timer(mut d)
+    if w.retry_timeout < 3 {
+        w.retry_timeout += 1
+    } else if w.retry_timeout == 3 {
+        w.retry_timeout = 1000
+    } else if w.retry_timeout < 64000 {
+        w.retry_timeout *= 2
+    }
+    w.connect_to_server(false, mut n, mut d)
+}
+
+fn Worker.reset_retry_timeout(mut w: Worker) {
+    w.retry_timeout = 1
+    w.transport_flood = false
+}
+
+fn Worker.cancel_retry_timer(mut w: Worker, mut d: SessionData) {
+    w.timers[RETRY].cancel()
+    d.retry_will_finish = 0
+}
+
+fn Worker.connect_to_server(mut w: Worker, after_config: bool, mut n: Net, mut d: SessionData) needs { std.sys.Clock, std.sys.Random } {
+    if after_config && (!w.tests.is_empty() || w.link.is_some()) { return }
+    w.attempt_started_at = 0
+    w.destroy_all_connections()
+
+    let kind = n.options.dc_type(w.dc)
+    if kind != w.real_type {
+        w.real_type = kind
+        if w.creator.is_some() { return w.destroy_temporary_key(mut n, mut d) }
+    }
+    w.options = d.options.clone()
+    let bare = bare_dc_id(w.dc)
+    w.current_type = w.try_acquire_key_creation(mut n, mut d)
+    if w.current_type == .Cdn && !n.is_keys_destroyer && !n.options.has_cdn_keys(bare) {
+        n.posts.push(.RequestCdnConfig)
+        return
+    }
+    if w.options.proxy.is_mtproto() {
+        w.append_test(.Tcp, "", 0, [], mut n)
+    } else {
+        let special = w.current_type == .Temporary
+        for r in n.options.lookup(bare, w.current_type, w.options.proxy.kind != .None) {
+            // One address type and one protocol at most are skipped.
+            let use_ipv4 = special || w.options.use_ipv4
+            let use_ipv6 = !special && w.options.use_ipv6
+            let use_tcp = special || w.options.use_tcp
+            let use_http = !special && w.options.use_http
+            if r.ipv6 { if use_ipv4 && !use_ipv6 { continue } } else if !use_ipv4 { continue }
+            if r.protocol == .Http { if use_tcp && !use_http { continue } } else if !use_tcp { continue }
+            w.append_test(r.protocol, r.endpoint.ip, r.endpoint.port, r.endpoint.secret, mut n)
+        }
+    }
+    if w.tests.is_empty() {
+        if n.is_keys_destroyer { return w.key_was_possibly_destroyed(mut n) }
+        if after_config { return w.restart(mut n, mut d) }
+        n.posts.push(.RequestConfig)
+        return
+    }
+
+    if w.started_connecting_at == 0 {
+        w.started_connecting_at = now()
+    } else if now() - w.started_connecting_at > REQUEST_CONFIG_TIMEOUT {
+        n.posts.push(.RequestConfigIfOld)
+    }
+    w.cancel_retry_timer(mut d)
+    w.timers[WAIT_FOR_CONNECTED].cancel()
+    let _ = w.set_state(CONNECTING, mut n, mut d)
+    w.bind_msg_id = 0
+    w.ping_id = 0
+    w.ping_msg_id = 0
+    w.ping_id_to_send = 0
+    w.ping_send_at = 0
+    w.timers[PING_SENDER].cancel()
+    w.wait_for_connected = std.num.max(w.wait_for_connected, n.timeout_hint(bare))
+    w.attempt_started_at = now()
+    w.timers[WAIT_FOR_CONNECTED].once(w.wait_for_connected)
+}
+
+fn Worker.restart(mut w: Worker, mut n: Net, mut d: SessionData) needs { std.sys.Clock, std.sys.Random } {
+    let started = std.mem.replace(mut w.attempt_started_at, 0)
+    w.timers[WAIT_FOR_RECEIVED].cancel()
+    w.timers[WAIT_FOR_CONNECTED].cancel()
+    w.disconnect(mut n, mut d)
+    if w.needs_session_reset { w.reset_session(mut n, d) }
+    if w.timers[RETRY].is_active() { return }
+    let elapsed = if started != 0 { now() - started } else { 0 }
+    let wait = if w.transport_flood || w.retry_timeout <= OUTAGE_RETRY_INTERVAL {
+        w.retry_timeout
+    } else {
+        std.num.max(OUTAGE_RETRY_INTERVAL - elapsed, 1)
+    }
+    let _ = w.set_state(-wait.to_i32(), mut n, mut d)
+}
+
+fn Worker.disconnect(mut w: Worker, mut n: Net, mut d: SessionData) needs { std.sys.Clock } {
+    w.destroy_all_connections()
+    let _ = w.set_state(DISCONNECTED, mut n, mut d)
+}
+
+fn Worker.sent_some(mut w: Worker, size: u64, behind_unanswered: bool, d: SessionData) needs { std.sys.Clock } {
+    if !w.timers[WAIT_FOR_RECEIVED].is_active() {
+        let remain = w.wait_for_received
+        if !w.old_connection {
+            // An answer may wait for requests that are still on their way.
+            let bytes = if behind_unanswered { std.num.max(size, have_sent_bytes(d)) } else { size }
+            // 8 KB a second, so 512 KB have 64 seconds.
+            let by_size = (bytes * w.wait_for_received.to_u64() / 8192).to_i64()
+            remain = std.num.clamp(by_size, remain, MAX_RECEIVE_TIMEOUT)
+        }
+        w.timers[WAIT_FOR_RECEIVED].once(remain)
+    }
+    if w.first_sent_at == 0 { w.first_sent_at = now() }
+}
+
+fn Worker.received_some(mut w: Worker) needs { std.sys.Clock } {
+    w.old_connection = false
+    w.timers[OLD_CONNECTION].once(MARK_CONNECTION_OLD_TIMEOUT)
+    w.timers[WAIT_FOR_RECEIVED].cancel()
+    if w.first_sent_at > 0 {
+        let ms = now() - w.first_sent_at
+        if ms > 0 && ms * 2 < w.wait_for_received { w.wait_for_received = std.num.max(ms * 2, MIN_RECEIVE_TIMEOUT) }
+        w.first_sent_at = -1
+    }
+}
+
+fn Worker.send_ping_by_timer(mut w: Worker, mut n: Net, mut d: SessionData) needs { std.sys.Clock, std.sys.Random } {
+    if w.ping_id == 0 { return d.post(mut n, .ResumeAndSend { dc: w.dc }) }
+    let must_send_till = w.ping_send_at + PING_SEND_AFTER_FORCE - PING_SEND_AFTER
+    if must_send_till < now() + 1000 { w.restart(mut n, mut d) } else { w.timers[PING_SENDER].once(must_send_till - now()) }
+}
+
+fn Worker.check_connection(mut w: Worker, mut n: Net, mut d: SessionData, u: UnixTime)
+    needs { std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys } {
+    let .Some(link) = w.link else { return }
+    if w.key_id == 0 || w.creator.is_some() || !w.is_connected() { return }
+    let budget = std.num.max(CHECK_CONNECTION_TIMEOUT, 2 * link.ping_time)
+    if w.ping_id == 0 || !w.timers[WAIT_FOR_RECEIVED].is_active() {
+        if w.ping_id_to_send == 0 { w.ping_id_to_send = random_u64() }
+        w.try_to_send(mut n, mut d, u)
+    }
+    if w.ping_id != 0 && w.timers[WAIT_FOR_RECEIVED].remaining() > budget && w.first_sent_at < 0
+        && w.allow_fast_check_at <= now() && have_sent_bytes(d) == 0 {
+        w.timers[WAIT_FOR_RECEIVED].once(budget)
+    }
+}
+
+fn Worker.wait_received_failed(mut w: Worker, mut n: Net, mut d: SessionData) needs { std.sys.Clock } {
+    if w.wait_for_received < MAX_RECEIVE_TIMEOUT { w.wait_for_received = std.num.min(w.wait_for_received * 2, MAX_RECEIVE_TIMEOUT) }
+    w.allow_fast_check_at = now() + PING_SEND_AFTER
+    w.disconnect(mut n, mut d)
+    if w.timers[RETRY].is_active() { return }
+    w.post(mut n, .Connect { after_config: false })
+    n.posts.push(.RestartedByTimeout { dc: w.dc })
+}
+
+fn Worker.wait_connected_failed(mut w: Worker, mut n: Net, mut d: SessionData) needs { std.sys.Clock } {
+    let max_timeout = MAX_CONNECTED_TIMEOUT
+    for t in w.tests { max_timeout = std.num.max(max_timeout, t.full_connect_timeout) }
+    if w.wait_for_connected < max_timeout { w.wait_for_connected = std.num.min(max_timeout, 2 * w.wait_for_connected) }
+    for t in w.tests { w.ops.push(.TimedOut { link: t.id }) }
+    w.disconnect(mut n, mut d)
+    w.post(mut n, .Connect { after_config: false })
+}
+
+fn Worker.find_test(w: Worker, link: u64) -> Option<u64> {
+    for i in 0..w.tests.len() { if w.tests[i].id == link { return .Some(i) } }
+    .None
+}
+
+fn Worker.has_link(w: Worker, link: u64) -> bool { w.find_test(link).is_some() || w.is_main_link(link) }
+fn Worker.is_main_link(w: Worker, link: u64) -> bool { match w.link { .Some(l) => l.id == link, .None => false } }
+
+/// The connection works. `check_answer` is what it got for its fake `req_pq_multi`.
+pub fn Worker.connected(mut w: Worker, link: u64, ping_time: i64, move check_answer: Option<tl.ResPQ>, mut n: Net, mut d: SessionData, u: UnixTime)
+    needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    let .Some(i) = w.find_test(link) else { return }
+    w.tests[i].is_connected = true
+    w.tests[i].ping_time = ping_time
+    w.tests[i].check_answer = move check_answer
+    let learned: i64 = 0
+    let started = std.mem.replace(mut w.attempt_started_at, 0)
+    if started != 0 {
+        let ms = now() - started
+        let enough = ms + ms / 4
+        learned = MIN_CONNECTED_TIMEOUT
+        while learned < enough && learned < MAX_CONNECTED_TIMEOUT { learned *= 2 }
+        n.set_timeout_hint(bare_dc_id(w.dc), learned)
+    }
+    for t in w.tests {
+        if t.priority > w.tests[i].priority {
+            w.timers[WAIT_FOR_BETTER].once(WAIT_FOR_BETTER_TIMEOUT)
+            return
+        }
+    }
+    w.use_test(i, learned, mut n, mut d, u)
+}
+
+pub fn Worker.disconnected(mut w: Worker, link: u64, mut n: Net, mut d: SessionData, u: UnixTime)
+    needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    if !w.has_link(link) { return }
+    w.remove_test(link)
+    if !w.tests.is_empty() { return w.confirm_best_connection(mut n, mut d, u) }
+    w.destroy_all_connections()
+    w.restart(mut n, mut d)
+}
+
+/// The connection reported a flood without an error.
+pub fn Worker.flood_received(mut w: Worker, link: u64) { if w.has_link(link) { w.transport_flood = true } }
+
+pub fn Worker.some_received(mut w: Worker, link: u64) needs { std.sys.Clock } { if w.has_link(link) { w.received_some() } }
+
+pub fn Worker.failed(mut w: Worker, link: u64, code: i32, mut n: Net, mut d: SessionData, u: UnixTime)
+    needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    if !w.has_link(link) { return }
+    if code == -429 {
+        w.transport_flood = true
+    } else if code == -444 && w.options.proxy.is_mtproto() {
+        n.posts.push(.BadConfiguration { proxy: w.options.proxy.clone() })
+    }
+    w.remove_test(link)
+    if !w.tests.is_empty() { return w.confirm_best_connection(mut n, mut d, u) }
+    w.destroy_all_connections()
+    if code == -404 { w.destroy_temporary_key(mut n, mut d) } else { w.restart(mut n, mut d) }
+}
+
+/// The connection learned how many addresses it has to try.
+fn Worker.set_full_timeout(mut w: Worker, link: u64, timeout: i64) { if w.find_test(link) is .Some(i) { w.tests[i].full_connect_timeout = timeout } }
+
+fn Worker.remove_test(mut w: Worker, link: u64) {
+    if w.find_test(link) is .Some(i) {
+        let _ = w.tests.try_remove(i)
+        w.ops.push(.Close { link })
+    }
+}
+
+fn Worker.confirm_best_connection(mut w: Worker, mut n: Net, mut d: SessionData, u: UnixTime)
+    needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    let best: u64 = 0
+    let priority: i32 = -2
+    for i in 0..w.tests.len() {
+        let p = if w.tests[i].is_connected { w.tests[i].priority } else { -1 }
+        if p > priority {
+            best = i
+            priority = p
+        }
+    }
+    if priority < 0 {
+        if !w.timers[WAIT_FOR_CONNECTED].is_active() { w.wait_connected_failed(mut n, mut d) }
+        return
+    }
+    if !w.timers[WAIT_FOR_BETTER].is_active() { w.use_test(best, 0, mut n, mut d, u) }
+}
+
+fn Worker.use_test(mut w: Worker, i: u64, learned: i64, mut n: Net, mut d: SessionData, u: UnixTime)
+    needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    w.timers[WAIT_FOR_BETTER].cancel()
+    w.timers[WAIT_FOR_CONNECTED].cancel()
+    w.wait_for_connected = if learned != 0 { learned } else { n.timeout_hint(bare_dc_id(w.dc)) }
+    w.link = w.tests.try_remove(i)
+    w.close_tests()
+    if w.key_id != 0 {
+        w.auth_key_checked(mut n, mut d)
+    } else {
+        let key = if n.is_keys_destroyer { d.persistent_key(n) } else { d.temporary_key(n, w.current_type) }
+        w.apply_auth_key(move key, mut n, mut d, u)
+    }
+}
+
+fn Worker.update_auth_key(mut w: Worker, mut n: Net, mut d: SessionData, u: UnixTime)
+    needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    if n.is_keys_destroyer || w.creator.is_some() || w.link.is_none() { return }
+    let key = d.temporary_key(n, w.current_type)
+    w.apply_auth_key(move key, mut n, mut d, u)
+}
+
+fn Worker.set_key_id(mut w: Worker, id: u64) needs { std.sys.Random } {
+    if w.key_id == id { return }
+    w.key_id = id
+    w.change_session_id()
+}
+
+fn Worker.apply_auth_key(mut w: Worker, move key: Option<AuthKey>, mut n: Net, mut d: SessionData, u: UnixTime)
+    needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    let id = key_id_of(key)
+    w.key = move key
+    if w.key_id != 0 {
+        if w.key_id == id { return }
+        w.set_key_id(0)
+        if w.link.is_some() { w.restart(mut n, mut d) }
+        return
+    }
+    if w.link.is_none() { return }
+    w.set_key_id(id)
+    if w.key_id != 0 { return w.auth_key_checked(mut n, mut d) }
+    if n.is_keys_destroyer {
+        w.key_was_possibly_destroyed(mut n)
+    } else if w.creator.is_none() {
+        let kind = w.try_acquire_key_creation(mut n, mut d)
+        if w.creator.is_some() && kind != w.current_type {
+            w.current_type = kind
+            return w.restart(mut n, mut d)
+        }
+    }
+    // Without a creator somebody else makes the key, and `UpdateKey` comes.
+    let .Some(c) = std.mem.take(mut w.creator) else { return }
+    let creator = DcKeyCreator.new(real_dc_id(w.dc), w.protocol_dc_id(n), c.request)
+    w.creator = .Some(BoundKeyCreator { request: c.request, creator: .Some(move creator), persistent: c.persistent.clone() })
+    if std.mem.take(mut w.link) is .Some(l) {
+        let link = l
+        link.listener = .KeyCreator
+        w.link = .Some(move link)
+    }
+    w.starts_key = true
+}
+
+/// The rest of `applyAuthKey` for a new key. It can take some milliseconds, so it runs without the lock: whoever sees
+/// `starts_key` calls this at once, and gives the answer to `arrived`.
+pub fn Worker.start_key(mut w: Worker, keys: [RsaPublicKey], u: UnixTime) -> Arrival needs { Uptime, std.sys.Random, native.crypto.Sys } {
+    w.starts_key = false
+    let .Some(taken) = std.mem.take(mut w.creator) else { return .Nothing }
+    let c = taken
+    let answer: Option<tl.ResPQ> = .None
+    if std.mem.take(mut w.link) is .Some(l) {
+        let link = l
+        answer = std.mem.take(mut link.check_answer)
+        w.link = .Some(move link)
+    }
+    let step = failed()
+    if std.mem.take(mut c.creator) is .Some(k) {
+        let creator = k
+        step = creator.start(move answer, keys, u)
+        c.creator = .Some(move creator)
+    }
+    w.creator = .Some(move c)
+    .Key { step: move step }
+}
+
+fn Worker.key_step(mut w: Worker, move step: KeyStep, mut n: Net, mut d: SessionData, u: UnixTime)
+    needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } {
+    match step {
+        .Send { packet } => {
+            let .Some(l) = w.link else { return }
+            let size = packet.len() + 8
+            w.ops.push(.Send { link: l.id, packet: packet.clone() })
+            w.sent_some(size, false, d)
+        },
+        .Failed { error } => {
+            w.release_key_creation_on_fail(mut n, mut d)
+            if error == .UnknownPublicKey && w.real_type == .Cdn {
+                n.posts.push(.RequestCdnConfig)
+                return
+            }
+            w.wake_key_waiters(mut n)
+            w.restart(mut n, mut d)
+        },
+        .Done { result } => {
+            w.salt = result.temporary_server_salt
+            let temporary = result.temporary_key.clone()
+            temporary.expires_at = u.now() + TEMPORARY_EXPIRES_IN + BIND_KEY_ADDITIONAL_EXPIRES_TIMEOUT
+            if w.real_type != .Cdn {
+                let persistent = if result.persistent_key.is_some() { result.persistent_key.clone() } else { d.persistent_key(n) }
+                if persistent.is_none() {
+                    w.release_key_creation_on_fail(mut n, mut d)
+                    w.wake_key_waiters(mut n)
+                    return w.restart(mut n, mut d)
+                }
+                w.stop_creator()
+                w.creator = .Some(BoundKeyCreator { request: DcKeyRequest { temporary_expires_in: TEMPORARY_EXPIRES_IN, persistent_needed: false }, persistent: move persistent })
+            }
+            w.apply_auth_key(.Some(move temporary), mut n, mut d, u)
+            if w.real_type == .Cdn {
+                w.stop_creator()
+                w.creator = .None
+                let .Some(key) = w.key else { return }
+                if d.release_key_creation_on_done(mut n, key, .None) {
+                    d.post(mut n, .ResumeAndSend { dc: w.dc })
+                } else {
+                    w.restart(mut n, mut d)
+                }
+            }
+        },
+    }
+}
+
+/// False for a key that is too new: the server may not know it yet.
+fn Worker.destroy_old_enough_persistent_key(w: Worker, mut n: Net) -> bool needs { std.sys.Clock } {
+    let .Some(c) = w.creator else { return false }
+    let .Some(key) = c.persistent else { return false }
+    if key.creation_time > 0 && now() - key.creation_time < KEY_OLD_ENOUGH_FOR_DESTROY { return false }
+    n.posts.push(.KeyDestroyedOnServer { dc: w.dc, key_id: key.key_id })
+    true
+}
+
+fn Worker.try_acquire_key_creation(mut w: Worker, mut n: Net, mut d: SessionData) -> DcType {
+    if w.creator.is_some() || (w.key_id != 0 && w.real_type == .MediaCluster && w.current_type == .Regular) { return w.current_type }
+    if n.is_keys_destroyer { return w.real_type }
+    let acquired = d.acquire_key_creation(mut n, w.real_type)
+    if acquired == .None { return w.real_type }
+    w.creator = .Some(BoundKeyCreator {
+        request: DcKeyRequest { temporary_expires_in: TEMPORARY_EXPIRES_IN, persistent_needed: acquired == .Persistent },
+    })
+    if w.real_type == .MediaCluster && acquired != .TemporaryMediaCluster { .Regular } else { w.real_type }
+}
+
+fn Worker.auth_key_checked(mut w: Worker, mut n: Net, mut d: SessionData) needs { std.sys.Clock, std.sys.Random } {
+    if std.mem.take(mut w.link) is .Some(l) {
+        let link = l
+        link.listener = .Worker
+        w.link = .Some(move link)
+    }
+    // Without a salt the first ping brings one, and then everything goes out.
+    if w.salt != 0 && w.set_state(CONNECTED, mut n, mut d) { w.resend_all(mut n, mut d) }
+    w.ping_id_to_send = random_u64()
+    d.post(mut n, .ResumeAndSend { dc: w.dc })
+}
+
+fn Worker.destroy_temporary_key(mut w: Worker, mut n: Net, mut d: SessionData) needs { std.sys.Clock, std.sys.Random } {
+    if n.is_keys_destroyer { return w.key_was_possibly_destroyed(mut n) }
+    let had_creator = w.creator.is_some()
+    w.release_key_creation_on_fail(mut n, mut d)
+    if w.key is .Some(k) { d.destroy_temporary_key(mut n, k.key_id) }
+    // `applyAuthKey(nullptr)`. There is no connection here without a key.
+    w.key = .None
+    if w.key_id != 0 {
+        w.set_key_id(0)
+        if w.link.is_some() { w.restart(mut n, mut d) }
+    }
+    if had_creator { w.wake_key_waiters(mut n) }
+    w.restart(mut n, mut d)
+}
+
+fn Worker.key_was_possibly_destroyed(w: Worker, mut n: Net) {
+    if !w.destroy_answer_queued { n.posts.push(.KeyPossiblyDestroyed { dc: w.dc }) }
+}
+
+fn Worker.release_key_creation_on_fail(mut w: Worker, mut n: Net, mut d: SessionData) {
+    if w.creator.is_none() { return }
+    w.stop_creator()
+    w.creator = .None
+    d.release_key_creation_on_fail(mut n)
+}

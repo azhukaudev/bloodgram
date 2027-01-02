@@ -1,0 +1,330 @@
+/// The text of any TL bytes, for the log of requests and answers: mtproto_dump_to_text.cpp and what
+/// `addTextSerialize` in generate_tl.py makes. It needs no types, only the lines of the scheme.
+namespace tl
+
+/// A line of the scheme. `fields` is its text, such as `flags:# id:long from:flags.0?Peer`.
+struct Line { id: u32, name: str, fields: str }
+
+const ID_INT: u32 = 0xa8509bda
+const ID_LONG: u32 = 0x22076cba
+const ID_INT128: u32 = 0x4bb5362b
+const ID_INT256: u32 = 0x0929c32f
+const ID_DOUBLE: u32 = 0x2210c154
+const ID_STRING: u32 = 0xb5286e24
+const ID_VECTOR: u32 = 0x1cb5c415
+const ID_GZIP: u32 = 0x3072cfa1
+const ID_CORE_MESSAGE: u32 = 0xffffffff
+
+/// `mtpLayers`. The original starts its search at the second one.
+const LAYERS: [u32; 17] = [
+    0x289dd1f6, 0xb7475268, 0xdea0d430, 0x417a57ae, 0x3a64d54d, 0xa5be56d3, 0xe9abd9fd, 0x76715a63, 0x39620c41,
+    0xa6b88fdf, 0xdda60d3c, 0x427c8ea2, 0x2b9b08fa, 0xb4418b64, 0xcf5f0987, 0x50858a19, 0x1c900537,
+]
+
+/// Values that do not go into the log (`hiddenValues` in codegen_scheme.py).
+const HIDDEN: (str, str) = ("agent_connect", "key")
+
+/// The name of a request or a value, as `messages.sendMessage`, or nothing.
+pub fn name_of(id: u32) -> str {
+    let all: [Line] = LINES
+    match line_of(id) { .Some(i) => all[i].name.replace("_", "."), .None => "" }
+}
+
+priv fn line_of(id: u32) -> Option<u64> {
+    let all: [Line] = LINES
+    let low: u64 = 0
+    let high = all.len
+    while low < high {
+        let middle = (low + high) / 2
+        if all[middle].id < id { low = middle + 1 } else { high = middle }
+    }
+    if low < all.len && all[low].id == id { .Some(low) } else { .None }
+}
+
+/// One open value. Id 0 means that the id comes next in the input.
+struct Open {
+    id: u32
+    /// For a vector the id of what is in it.
+    inner: u32 = 0
+    stage: u64 = 0
+    flags: u64 = 0
+    fields: Vec<str> = []
+}
+
+struct Dump {
+    to: std.bytes.Bytes
+    hide: bool = false
+}
+
+/// The packet from its message id on, as `DumpToText`. An error is part of the text.
+pub fn dump(message: [u8]) -> str {
+    let d = Dump { to: std.bytes.Bytes.new() }
+    let r = In.new(message.to_vec())
+    let _ = d.value(mut r, ID_CORE_MESSAGE, 0, 0)
+    d.to.to_str() ?? ""
+}
+
+priv fn Dump.add(mut d: Dump, s: str) { d.to.push_str(s) }
+priv fn Dump.hex(mut d: Dump, n: u32) {
+    if n > 15 { d.hex(n >> 4) }
+    d.to.push_byte(std.enc.hex_digit_lower((n & 15).to_u64()))
+}
+priv fn Dump.spaces(mut d: Dump, level: u64) { for _ in 0..level * 2 { d.to.push_byte(' ') } }
+
+/// `DumpToTextType`
+priv fn Dump.value(mut d: Dump, mut r: In, id: u32, level: u64, inner: u32) -> bool {
+    let open: Vec<Open> = [Open { id, inner }]
+    while !open.is_empty() {
+        let top = open.len() - 1
+        if open[top].id == 0 {
+            // A stage above 0 with the id 0 cannot happen here: a value without an id has no fields.
+            let got = (try r.u32()).ok()
+            let .Some(id) = got else {
+                d.add("[ERROR] (insufficient data)")
+                return false
+            }
+            open[top].id = id
+        }
+        if line_of(open[top].id) is .Some(at) {
+            if !d.field(r, at, level + top, mut open) {
+                d.add("[ERROR] (could not decode type)")
+                return false
+            }
+        } else if d.core(mut r, open[top].id, level + top, open[top].inner) {
+            open.pop() catch { NotFound => break }
+        } else {
+            d.add("[ERROR] (could not decode type)(ERROR_SCHEME_BAD_CONS:0x")
+            d.hex(open[top].id)
+            d.add(")")
+            return false
+        }
+    }
+    true
+}
+
+/// `(bit, type)` of a field such as `flags2.3?true`; the bit is -1 without a condition.
+priv fn split_condition(ty: str) -> (i64, str) {
+    let q = ty.find("?") ?? 0
+    if q == 0 { return (-1, ty.clone()) }
+    let bit = std.num.parse_i64(ty[(ty.find(".") ?? 0) + 1..q]) ?? 0
+    (if ty.starts_with("flags2.") { bit + 32 } else { bit }, ty[q + 1..].clone())
+}
+
+/// The id of a type whose name is that of a constructor, or 0 when the id is in the input.
+priv fn id_of(ty: str) -> u32 {
+    match ty {
+        "int" => ID_INT
+        "long" => ID_LONG
+        "double" => ID_DOUBLE
+        "string" | "bytes" => ID_STRING
+        "int128" => ID_INT128
+        "int256" => ID_INT256
+        "future_salt" => FutureSalt.ID
+        "core_message" => ID_CORE_MESSAGE
+        _ => 0
+    }
+}
+
+/// `Serialize_*`: writes the name of the next field and opens its value, or closes the whole value.
+priv fn Dump.field(mut d: Dump, r: In, at: u64, level: u64, mut open: Vec<Open>) -> bool {
+    let all: [Line] = LINES
+    let top = open.len() - 1
+    if all[at].fields.is_empty() {
+        d.add("{ ")
+        d.add(all[at].name)
+        d.add(" }")
+        open.truncate(top)
+        return true
+    }
+    let first = open[top].stage == 0
+    if first { open[top].fields = all[at].fields.split(" ") }
+    let count = open[top].fields.len()
+    let name: str = ""
+    let ty: str = ""
+    let bit: i64 = -1
+    while open[top].stage < count {
+        let f = open[top].fields[open[top].stage].clone()
+        let colon = f.find(":") ?? 0
+        name = f[0..colon].clone()
+        let (on, rest) = split_condition(f[colon + 1..].clone())
+        bit = on
+        ty = rest
+        if bit < 0 || (open[top].flags >> bit.to_u64()) & 1 != 0 { break }
+        open[top].stage += 1
+    }
+    if first {
+        d.add("{ ")
+        d.add(all[at].name)
+        d.add("\n")
+    } else {
+        d.add(",\n")
+    }
+    d.spaces(level)
+    if open[top].stage == count {
+        d.add("}")
+        open.truncate(top)
+        return true
+    }
+    d.add("  ")
+    d.add(name)
+    d.add(": ")
+    open[top].stage += 1
+    if ty == "true" {
+        d.add(if bit >= 32 { "YES [ BY BIT ${bit - 32} IN FIELD flags2 ]" } else { "YES [ BY BIT $bit IN FIELD flags ]" })
+        return true
+    }
+    if ty == "#" || ty == "##" {
+        let next = r.d.view_of()[r.at..r.d.len()]
+        if next.len < (if ty == "#" { 4u64 } else { 8 }) { return false }
+        let low = std.bytes.load_u32_le(next, 0)
+        open[top].flags = low.to_u64()
+        // The original adds a signed first word: its bit 31 takes one from the second word.
+        if ty == "##" { open[top].flags = with_signed_low(low, std.bytes.load_u32_le(next, 4)) }
+        open.push(Open { id: if ty == "#" { ID_INT } else { ID_LONG } })
+        return true
+    }
+    if HIDDEN.0 == all[at].name && HIDDEN.1 == name { d.hide = true }
+    let boxed = ty.starts_with("Vector<")
+    if boxed || ty.starts_with("vector<") {
+        open.push(Open { id: if boxed { 0 } else { ID_VECTOR }, inner: id_of(ty[7..ty.len() - 1].clone()) })
+    } else {
+        open.push(Open { id: id_of(ty) })
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn with_signed_low(low: u32, high: u32) -> u64 { low.to_i32().to_i64().to_u64() + (high.to_u64() << 32) }
+
+/// `DumpToTextCore`
+priv fn Dump.core(mut d: Dump, mut r: In, id: u32, level: u64, inner: u32) -> bool {
+    let hidden = std.mem.replace(mut d.hide, false)
+    try {
+        match id {
+            ID_INT => d.add("${r.i32()?} [INT]")
+            ID_LONG => d.add("${r.u64()?} [LONG]")
+            ID_INT128 => {
+                let v = Int128.read(mut r)?
+                d.add("${v.hi} * 2^64 + ${v.lo} [INT128]")
+            }
+            ID_INT256 => {
+                let v = Int256.read(mut r)?
+                d.add("${v.hi.hi} * 2^192 + ${v.hi.lo} * 2^128 + ${v.lo.hi} * 2 ^ 64 + ${v.lo.lo} [INT256]")
+            }
+            ID_DOUBLE => {
+                d.add("${r.f64()?} [DOUBLE]")
+            }
+            ID_STRING => {
+                let v = r.bytes()?
+                if hidden { d.add("[HIDDEN]") } else { d.string(v.view_of()) }
+            }
+            ID_VECTOR => return d.vector(mut r, level, inner)?
+            ID_GZIP => {
+                let .Some(all) = gunzip(r.bytes()?.view_of()) else { return false }
+                d.add("[GZIPPED] ")
+                let from = In.new(move all)
+                return d.value(mut from, 0, level, 0)
+            }
+            _ => {
+                for i in 0..LAYERS.len() {
+                    if LAYERS[i] == id {
+                        d.add("[LAYER${i + 2}] ")
+                        return d.value(mut r, 0, level, 0)
+                    }
+                }
+                return false
+            }
+        }
+        true
+    } catch {
+        Bad { .. } => false
+    }
+}
+
+priv fn Dump.string(mut d: Dump, v: [u8]) {
+    // What Qt gives back unchanged from UTF-8: it drops a byte order mark.
+    let marked = v.len >= 3 && v[0] == 0xef && v[1] == 0xbb && v[2] == 0xbf
+    if !marked && std.bytes.is_valid_utf8(v) {
+        d.add("\"")
+        for c in v {
+            match c {
+                '\\' => d.add("\\\\")
+                '"' => d.add("\\\"")
+                '\n' => d.add("\\n")
+                _ => d.to.push_byte(c)
+            }
+        }
+        d.add("\" [STRING]")
+        return
+    }
+    let shown = if v.len < 64 { v.len } else { 16 }
+    for i in 0..shown {
+        if i > 0 { d.add(" ") }
+        d.to.push_byte("0123456789ABCDEF".byte((v[i] >> 4).to_u64()))
+        d.to.push_byte("0123456789ABCDEF".byte((v[i] & 15).to_u64()))
+    }
+    d.add(if v.len < 64 { " [${v.len} BYTES]" } else { "... [${v.len} BYTES]" })
+}
+
+priv fn Dump.vector(mut d: Dump, mut r: In, level: u64, inner: u32) -> bool fails { Bad } {
+    let count = r.i32()?
+    d.add("[ vector<0x")
+    d.hex(inner)
+    d.add("> ($count)")
+    if count == 0 {
+        d.add(" ]")
+        return true
+    }
+    d.add("\n")
+    d.spaces(level)
+    for _ in 0..std.num.max(count, 0) {
+        d.add("  ")
+        if !d.value(mut r, inner, level + 1, 0) { return false }
+        d.add(",\n")
+        d.spaces(level)
+    }
+    d.add("]")
+    true
+}
+
+/// zlib as the original calls it: a cut stream gives what is there, unless that fills the buffer exactly.
+priv fn gunzip(packed: [u8]) -> Option<Vec<u8>> {
+    if packed.len < 10 || packed[0] != 0x1f || packed[1] != 0x8b || packed[2] != 8 || packed[3] & 0xe0 != 0 { return .None }
+    let kind = packed[3]
+    let at: u64 = 10
+    if kind & 4 != 0 {
+        if at + 2 > packed.len { return .None }
+        at += 2 + packed[at].to_u64() + packed[at + 1].to_u64() * 256
+    }
+    for bit in [8u8, 16] {
+        if kind & bit == 0 { continue }
+        while at < packed.len && packed[at] != 0 { at += 1 }
+        at += 1
+    }
+    if kind & 2 != 0 {
+        if at + 2 > packed.len { return .None }
+        let sum = std.hash.crc32(packed[0..at]) & 0xffff
+        if sum != packed[at].to_u32() + packed[at + 1].to_u32() * 256 { return .None }
+        at += 2
+    }
+    if at >= packed.len { return .None }
+    let out: Vec<u8> = []
+    let body = packed[at..packed.len]
+    let whole = std.compress.deflate.Options { max_out: std.u32.MAX.to_u64(), max_blocks: std.u64.MAX }
+    let end = (try std.compress.deflate.inflate_prefix_into(body, whole, 32768, mut out)).ok()
+    let cut = true
+    match end {
+        .Some(.Complete { consumed, .. }) => {
+            let sum = body[consumed..std.num.min(consumed + 8, body.len)]
+            if sum.len >= 4 && std.bytes.load_u32_le(sum, 0) != std.hash.crc32(out) { return .None }
+            if sum.len == 8 {
+                if std.bytes.load_u32_le(sum, 4) != out.len().to_u32() { return .None }
+                cut = false
+            }
+        }
+        .Some(_) => {}
+        .None => return .None
+    }
+    if out.is_empty() || out.len() % 4 != 0 || (cut && out.len() % (packed.len * 4) == 0) { return .None }
+    .Some(move out)
+}

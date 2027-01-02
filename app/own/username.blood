@@ -1,0 +1,161 @@
+/// The box for one's own username: boxes/username_box.cpp. What can be wrong with a name is the same as in `app/manage`.
+/// Still to come: the order of several usernames, and turning them on and off.
+namespace own
+
+struct Link {
+    at: app.At
+    /// `editableUsername`, when the box was opened.
+    was: str
+    field: ui.TextField
+    said: manage.Said = .Nothing
+    /// Somebody has it and sells it.
+    is_sold: bool = false
+    check: u64 = 0
+    saving: u64 = 0
+}
+pub enum LinkMsg {
+    Open
+    Typed(ui.FieldChange)
+    /// The person has not typed for a moment.
+    Check
+    /// To the shop that sells it.
+    Buy
+    Save
+    Closed
+}
+pub enum LinkThen {
+    Checked(net.For<bool>, str)
+    Saved(net.For<tl.User>, app.At, str)
+}
+
+fn link_id() -> ui.Id { ui.Id.root().child("window").child("own-link").child("center").child("middle").child("panel").child("link").child("field") }
+fn link_row() -> ui.Id { page_id().child("username").child("choose") }
+/// `getName`
+fn Link.name(x: Link) -> str { x.field.value.replace("@", "").trim() }
+
+fn State.on_link(mut s: State, move m: LinkMsg, d: data.Store, mut out: app.Out) {
+    if m is .Open {
+        if out.is_frozen(d) { return }
+        // An empty field would delete a name that we have not heard of.
+        if d.own_phone() is .None { return }
+        let was = d.own_name(d.me)
+        s.link = .Some(Link { at: out.at, field: contacts.filled(was), was: move was })
+        return out.focus(out.at.win(), link_id())
+    }
+    let .Some(x) = move std.mem.replace(mut s.link, .None) else { return }
+    match move m {
+        .Open => {},
+        .Typed(k) => x.typed(k, mut out),
+        .Check => x.ask(mut out),
+        .Buy => if shop(d) is .Some(site) { out.effects.push(.Browse { url: "$site/username/${x.name()}" }) },
+        .Save => if x.saving == 0 {
+            let (name, at) = (x.name(), x.at)
+            x.saving = out.try_ask(tl.rpc.account.UpdateUsername { username: tl.Str.of(name) }) { f => .Own(.Link(.Saved(f, at, name.clone()))) }
+        },
+        .Closed => return x.end(mut out),
+    }
+    s.link = .Some(move x)
+}
+fn Link.end(x: Link, mut out: app.Out) {
+    out.cancel(x.check)
+    out.never("own.username")
+    out.focus(x.at.win(), link_row())
+}
+/// `UsernameEditor::changed`
+fn Link.typed(mut x: Link, k: ui.FieldChange, mut out: app.Out) {
+    if !manage.type_name(mut x.field, k) { return }
+    // An answer about the name before says nothing about this one.
+    out.cancel(x.check)
+    x.check = 0
+    let name = x.name()
+    x.said = manage.said_before(name)
+    x.is_sold = false
+    if x.said == .Nothing && !name.is_empty() { out.later("own.username", manage.NAME_TYPED, .Own(out.at, .Link(.Check))) } else { out.never("own.username") }
+}
+/// `UsernameEditor::check`
+fn Link.ask(mut x: Link, mut out: app.Out) {
+    let name = x.name()
+    if name.len() < manage.SHORTEST_NAME { return }
+    out.cancel(x.check)
+    x.check = out.ask(tl.rpc.account.CheckUsername { username: tl.Str.of(name) }) { f => .Own(.Link(.Checked(f, name.clone()))) }
+}
+
+fn State.got_link(mut s: State, mut d: data.Store, p: lng.Pack, then: LinkThen, a: net.Answer, mut out: app.Out) { match then {
+    .Checked(f, name) => {
+        let .Some(x) = move std.mem.replace(mut s.link, .None) else { return }
+        if x.check == f.id {
+            x.check = 0
+            match try a.read(f) {
+                .Ok(is_free) => x.said = if is_free || name == x.was { .Free } else { .Taken },
+                .Err(e) => if e.what == "USERNAME_OCCUPIED" && name == x.was { x.said = .Free } else { x.refused(e.what, d) },
+            }
+        }
+        s.link = .Some(move x)
+    },
+    .Saved(f, at, name) => {
+        let error: Option<str> = match move try a.read(f) {
+            .Ok(user) => {
+                d.add_people([move user], [])
+                .None
+            },
+            .Err(e) => .Some(e.what.clone()),
+        }
+        let .Some(x) = move std.mem.replace(mut s.link, .None) else { return }
+        if x.saving != f.id {
+            s.link = .Some(move x)
+            return
+        }
+        x.saving = 0
+        // `updateFail`
+        if error is .None || error == .Some("USERNAME_NOT_MODIFIED") || name == x.was { return x.end(mut out) }
+        let why = error ?? ""
+        x.refused(why, d)
+        if why.starts_with("FLOOD_WAIT_") { out.note(lng.flood_error.now(p)) }
+        out.focus(at.win(), link_id())
+        s.link = .Some(move x)
+    },
+} }
+fn Link.refused(mut x: Link, why: str, d: data.Store) {
+    x.said = manage.said_of(why)
+    x.is_sold = why == "USERNAME_PURCHASE_AVAILABLE" && shop(d) is .Some(_)
+}
+/// `AppConfig::FragmentLink`
+fn shop(d: data.Store) -> Option<str> {
+    for x in d.config.texts("whitelisted_domains", []) { if x.contains("fragment") { return .Some(if x.contains("://") { x.clone() } else { "https://$x" }) } }
+    .None
+}
+
+/// Where the names can be changed that were bought.
+const OTHERS: str = "Change your other usernames in Telegram on your phone."
+
+fn draw_link(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let .Some(x) = s.link else { return }
+    if x.at != at { return }
+    let p = a.pack
+    let d = a.data(at)
+    let (t, kit) = (a.look.colors(), a.look.kit())
+    ui.kit.dialog(mut v, "own-link", true, lng.username_title.now(p), kit, .Own(at, .Link(.Closed))) { mut v =>
+        let word: str = match x.said {
+            .Nothing => "",
+            .Free => lng.username_available.now(p).to_owned(),
+            .Taken => if x.is_sold { lng.UsernamePurchaseAvailable { link: "" }.now(p).trim() } else { lng.username_occupied.now(p).to_owned() },
+            .Invalid => lng.username_invalid.now(p).to_owned(),
+            .Short => lng.username_too_short.now(p).to_owned(),
+            .Symbols => lng.username_bad_symbols.now(p).to_owned(),
+        }
+        manage.draw_name(link_id(), x.field, lng.settings_username_label, word, if x.said == .Nothing || x.said == .Free || x.is_sold { t.muted } else { a.look.tint(.Danger) }, .Own(at, .Link(.Save)), .Own(at, .Link(.Closed)), a, at, mut v) { move k => .Own(at, .Link(.Typed(move k))) }
+        if x.is_sold { ui.kit.button(mut v, "buy", lng.username_purchase_available_link.now(p), ui.kit.ButtonStyle {}, kit, .Own(at, .Link(.Buy))) }
+        // `UsernamesList`
+        let all: Vec<str> = [d.username(d.me)]
+        for n in d.more_names(d.me) { all.push(n.clone()) }
+        let others = [n.clone() for n in all if !n.is_empty() && n != d.own_name(d.me)]
+        if !others.is_empty() { v.col("others", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+            for i in 0..others.len() { v.row_ix(i, ui.Box { h: .Hug }) { mut v => v.text("name", "@${others[i]}", v.style(ui.Style { color: .Some(t.text) })) } }
+            v.text_box("phone", OTHERS, .Fill, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
+        } }
+        v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "cancel", lng.cancel.now(p), ui.kit.ButtonStyle {}, kit, .Own(at, .Link(.Closed)))
+            ui.kit.button(mut v, "save", lng.settings_save.now(p), ui.kit.ButtonStyle { kind: .Primary, disabled: x.saving != 0 }, kit, .Own(at, .Link(.Save)))
+        }
+    }
+}

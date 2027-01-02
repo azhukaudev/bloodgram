@@ -1,0 +1,113 @@
+/// The question before the program ends or an account signs out while files go up or come down: `Application::preventsQuit`,
+/// `logoutWithChecks`. Nothing goes on after a restart, so the person would have to begin again. We ask about texts that the server
+/// does not have, too. The original loses them without a word.
+namespace app
+
+@derive(Copy, Eq, Show) enum Ends { Quit, SignOut }
+/// What would be lost: a file that goes up, one that comes down, or a text.
+@derive(Copy, Eq, Show) enum Loss { Up, Down, Text }
+/// `peer` and `message`: what this account shows when the person wants to see it. `is_sure`: the texts may go.
+@derive(Copy) pub struct Ending { ends: Ends, account: u64, peer: data.PeerId, message: i64, loss: Loss, is_sure: bool = false }
+@derive(Copy) pub enum EndingMsg {
+    /// The files stop, and then the program ends or the account signs out, if nothing else stands in the way.
+    Stop
+    ShowFile
+    Away
+    /// A text was on its way, and it is looked at again. `left`: so many more times.
+    Again { ends: Ends, account: u64, left: u64 }
+}
+/// A text that goes out within a second needs no question.
+const LOOK_MS: u64 = 200
+const LOOKS: u64 = 5
+
+/// Asks if there is something to lose, and then nothing ends yet. What goes up comes first, and texts come last.
+fn State.holds_end(mut s: State, ends: Ends, account: u64, left: u64 = LOOKS) -> bool {
+    let is_sure = s.ending is .Some(x) && x.is_sure
+    // A recording is nowhere else. The original lets it go with the program.
+    if s.voice.holds_any(if ends == .Quit { .None } else { .Some(account) }) { if s.voice.place() is .Some(at) {
+        s.ending = .None
+        if at.window == 0 { s.come_front() } else { s.out.effects.push(.Front { win: at.win(), activate: true }) }
+        s.voice.question(at, if ends == .Quit { .Quit } else { .SignOut { account } }, mut s.out)
+        return true
+    } }
+    let among: Vec<u64> = if ends == .Quit { [i for i in 0..s.accounts.len()] } else { [account] }
+    let all = [i for i in among if s.accounts[i].stage == .In]
+    for loss in [Loss.Up, .Down, .Text] { for i in all {
+        let found: Option<(data.PeerId, i64)> = match loss {
+            .Up => s.accounts[i].data.file_on_its_way(),
+            .Down => s.accounts[i].transfer.file_that_comes(),
+            .Text => if is_sure { .None } else { s.accounts[i].data.text_not_sent(left == 0) },
+        }
+        if found is .Some((peer, message)) {
+            s.ending = .Some(Ending { ends, account: i, peer, message, loss })
+            s.come_front()
+            s.out.focus(.Main, ending_id())
+            return true
+        }
+    } }
+    s.ending = .None
+    if is_sure || !all.any({ i => s.accounts[i].data.text_not_sent(true).is_some() }) { return false }
+    s.out.at = At {}
+    s.out.later("ending", LOOK_MS, .Ending(.Again { ends, account, left: left - 1 }))
+    true
+}
+fn State.end(mut s: State, ends: Ends, account: u64) { s.sort(if ends == .Quit { .Shell(.Quit) } else { .Settings(At { account }, .Leave) }) }
+
+fn State.on_ending(mut s: State, m: EndingMsg) {
+    if m is .Again { ends, account, left } {
+        // Another question is there by now, or the person has changed their mind.
+        if s.ending.is_some() || (ends == .SignOut && s.settings.leaving.who() != .Some(account)) { return }
+        if s.holds_end(ends, account, left) { return }
+        s.end(ends, account)
+        return
+    }
+    let .Some(x) = move std.mem.replace(mut s.ending, .None) else { return }
+    let at = At { account: x.account }
+    match m {
+        .Stop if x.loss == .Text => {
+            s.ending = .Some(Ending { is_sure: true, ..x })
+            s.end(x.ends, x.account)
+            if s.ending is .Some(y) && y.is_sure { s.ending = .None }
+        },
+        .Stop => {
+            for i in 0..s.accounts.len() { if (x.ends == .Quit || i == x.account) && s.accounts[i].stage == .In {
+                s.out.at = At { account: i }.of_account()
+                if x.loss == .Up { s.accounts[i].data.stop_files(mut s.out) } else { s.accounts[i].transfer.cancel_saves(mut s.out) }
+            } }
+            s.end(x.ends, x.account)
+        },
+        .ShowFile | .Away => {
+            if x.ends == .SignOut { s.sort(.Settings(at, .Stay)) }
+            if m is .Away || s.is_locked(at) { return }
+            let part = s.accounts[x.account].data.part_for(data.Room.whole(x.peer), x.peer, x.message)
+            s.show_there(x.account, x.peer, match x.loss {
+                // What goes up is the newest message there. It has no number yet.
+                .Up => Spot {},
+                .Down => Spot { message: x.message, part },
+                // It has none either, and stands behind all others.
+                .Text => Spot { message: data.END, part },
+            })
+        },
+        .Again { .. } => {},
+    }
+}
+
+fn ending_box() -> ui.Id { ui.Id.root().child("window").child("ending").child("center").child("middle").child("panel").child("buttons") }
+/// Enter must not lose anything, so the keyboard is on this one.
+fn ending_id() -> ui.Id { ending_box().child("cancel") }
+
+/// Over everything in the main window.
+fn State.draw_ending(s: State, mut v: ui.View<Msg>) {
+    let .Some(x) = s.ending else { return }
+    let kit = s.look.kit()
+    ui.kit.dialog(mut v, "ending", true, "", kit, .Ending(.Away)) { mut v =>
+        let text = match x.loss { .Up => lng.upload_sure_stop, .Down => lng.download_sure_stop, .Text => lng.iv_editor_discard_draft_sure }
+        v.text("text", text.now(s.pack).to_owned(), v.style(ui.Style { color: .Some(s.look.colors().text) }))
+        v.row("buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if !s.is_locked(At { account: x.account }) { ui.kit.button(mut v, "show", (if x.loss == .Text { lng.context_to_msg } else { lng.upload_show_file }).now(s.pack).to_owned(), ui.kit.ButtonStyle { kind: .Ghost }, kit, .Ending(.ShowFile)) }
+            v.space()
+            ui.kit.button(mut v, "cancel", lng.cancel.now(s.pack).to_owned(), ui.kit.ButtonStyle {}, kit, .Ending(.Away))
+            ui.kit.button(mut v, "stop", (if x.loss == .Text { lng.record_lock_discard } else { lng.selected_upload_stop }).now(s.pack).to_owned(), ui.kit.ButtonStyle { kind: .Danger }, kit, .Ending(.Stop))
+        }
+    }
+}

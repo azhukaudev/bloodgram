@@ -1,0 +1,213 @@
+/// The numbers under a post: how often it was seen and passed on, and what is said about it. `Api::ViewsManager`, and the replies of
+/// `HistoryMessageViews`. The comments of a post are messages in the group of its channel, under a copy of the post.
+namespace data
+
+/// `kSendViewsTimeout`, in milliseconds
+const COUNT_VIEWS: u64 = 1000
+const VIEW_COUNTS: str = "view counts"
+/// `kMaxRecentRepliers`
+const REPLIERS: u64 = 3
+
+struct Counts {
+    /// `_incremented`: a post counts once, until its chat is opened again.
+    counted: Map<PeerId, Set<i64>> = Map.new<PeerId, Set<i64>>()
+    /// `_toIncrement`
+    waiting: Vec<(PeerId, Vec<i64>)> = []
+    /// `_incrementRequests`: one request for each chat.
+    asking: Vec<PeerId> = []
+}
+
+/// What is said about a message. `group`: these are comments, and there they are. Without it they are answers in the same group.
+pub struct Comments { pub count: i32, pub recent: Vec<PeerId>, pub has_new: bool, pub group: Option<PeerId> }
+
+/// None: nobody can say anything there, or the group is not the one of this channel any more.
+pub fn Store.comments(d: Store, peer: PeerId, id: i64) -> Option<Comments> {
+    let m = d.message(peer, id)?
+    let x = m.more.get()?
+    let r = x.replies.get()?
+    let group: Option<PeerId> = match r.channel_id { .Some(c) if c != 0 => .Some(PeerId.channel(c)), _ => .None }
+    if group is .Some(g) { if !d.still_linked(peer, g) { return .None } }
+    .Some(Comments { count: std.num.max(r.replies, 0), recent: repliers(r), has_new: if group is .Some(g) { d.has_new_comments(g, r) } else { false }, group })
+}
+fn repliers(r: tl.MessageReplies) -> Vec<PeerId> { match r.recent_repliers { .Some(all) => [PeerId.of(p) for p in all], .None => [] } }
+/// `checkDiscussionLink`
+fn Store.still_linked(d: Store, channel: PeerId, group: PeerId) -> bool {
+    if !channel.is_channel() { return false }
+    match d.full.get(channel) { .Some(f) if f.at != 0 => f.linked == .Some(group), _ => d.about(channel).rights.is_open }
+}
+/// `areCommentsUnread`: only where somebody has looked before.
+fn Store.has_new_comments(d: Store, group: PeerId, r: tl.MessageReplies) -> bool {
+    let (till, newest) = (r.read_max_id ?? 0, r.max_id ?? 0)
+    if till < 2 || newest <= till { return false }
+    match d.chats.get(group) { .Some(c) => newest.to_i64() > c.read_till, .None => true }
+}
+
+// -- What the server says
+
+/// `setReplies`: what was read once stays read.
+fn newer_replies(was: tl.Opt<tl.MessageReplies>, now: tl.MessageReplies) -> tl.MessageReplies {
+    let new = now.clone()
+    if was.get() is .Some(w) {
+        new.max_id = match now.max_id { .Some(x) if x != 0 => .Some(x), _ => w.max_id }
+        new.read_max_id = match now.read_max_id { .Some(x) if x != 0 => .Some(std.num.max(std.num.max(x, w.read_max_id ?? 0), 1)), _ => w.read_max_id }
+    }
+    new
+}
+/// The same message came once more, and takes the place of this one. `pts` is what we know of its chat: older numbers do not count.
+fn Message.keep_counts(mut m: Message, was: Message, pts: Option<i32>) {
+    let .Some(old) = was.more.get() else { return }
+    let .Some(new) = m.more.get() else { return }
+    let more = new.to_owned()
+    // `changeViewsCount`: it only grows.
+    if old.views is .Some(w) { if more.views is .Some(n) { more.views = .Some(std.num.max(n, w)) } }
+    if new.replies.get() is .Some(r) { more.replies = if pts is .Some(p) && r.replies_pts < p { old.replies.clone() } else { tl.Opt.of(newer_replies(old.replies, r)) } }
+    m.more = tl.Opt.of(move more)
+}
+/// What the answer to a request does not know: `updateExistingMessage` changes little of a message that is here.
+fn Message.keep(mut m: Message, was: Message, pts: Option<i32> = .None) {
+    m.keep_check(was)
+    m.keep_counts(was, pts)
+}
+/// The button under a post. It shows the comments, or says why it cannot.
+pub fn Store.open_comments(peer: PeerId, id: i64, mut out: app.Out) { out.effects.push(.Say(.Links(out.at, .Thread { peer, root: id }))) }
+
+/// Changes what a loaded message has, if `f` says that it did.
+fn Store.change_counts(mut d: Store, peer: PeerId, id: i64, f: |mut More| -> bool) {
+    let .Some(i) = d.chats.find(peer) else { return }
+    let .Some(k) = d.chats.items[i].find(id) else { return }
+    let .Some(x) = d.chats.items[i].messages[k].more.get() else { return }
+    let more = x.to_owned()
+    if !f(mut more) { return }
+    d.chats.items[i].messages[k].more = tl.Opt.of(move more)
+    d.news.push(.Changed { peer, id })
+}
+fn Store.set_views(mut d: Store, peer: PeerId, id: i64, n: i32) {
+    d.change_counts(peer, id) { mut x =>
+        let grows = x.views is .Some(was) && n > was
+        if grows { x.views = .Some(n) }
+        grows
+    }
+}
+fn Store.set_forwards(mut d: Store, peer: PeerId, id: i64, n: i32) {
+    d.change_counts(peer, id) { mut x =>
+        let is_other = x.views.is_some() && x.forwards != .Some(n)
+        if is_other { x.forwards = .Some(n) }
+        is_other
+    }
+}
+
+// -- Being seen
+
+/// `scheduleIncrement`: the person sees this message. The loop says so in every turn.
+fn Store.count_view(mut d: Store, peer: PeerId, id: i64, mut out: app.Out) {
+    if d.counts.counted.get_view(peer) is .Some(all) { if all.contains(id) { return } }
+    let has_views = d.message(peer, id) is .Some(m) && m.is_regular() && m.more.get() is .Some(x) && x.views.is_some()
+    if !has_views { return }
+    let all = d.counts.counted.remove(peer) ?? Set.new<i64>()
+    let _ = all.insert(id)
+    d.counts.counted.insert(peer, move all)
+    if d.counts.waiting.find_index({ w => w.0 == peer }) is .Some(i) { return d.counts.waiting[i].1.push(id) }
+    d.counts.waiting.push((peer, [id]))
+    out.later(VIEW_COUNTS, COUNT_VIEWS, .Data(out.at, .Counts))
+}
+/// `viewsIncrement`
+fn Store.send_counts(mut d: Store, mut out: app.Out) {
+    let stay: Vec<(PeerId, Vec<i64>)> = []
+    for (peer, ids) in move std.mem.replace(mut d.counts.waiting, []) {
+        if d.counts.asking.contains(peer) {
+            stay.push((peer, move ids))
+            continue
+        }
+        ids.sort()
+        let _ = out.ask(tl.rpc.messages.GetMessagesViews { peer: d.input(peer), id: [x.to_i32() for x in ids], increment: true }) { f => .Data(.Counts(f, peer, ids.clone())) }
+        d.counts.asking.push(peer)
+    }
+    d.counts.waiting = move stay
+}
+fn Store.got_counts(mut d: Store, f: net.For<tl.messages.MessageViews>, peer: PeerId, ids: Vec<i64>, a: net.Answer, mut out: app.Out) {
+    d.counts.asking.retain({ x => x != peer })
+    if move (try a.read(f)).ok() is .Some(x) {
+        d.add_people(x.users, x.chats)
+        if x.views.len() == ids.len() { for i in 0..ids.len() {
+            let v = x.views[i]
+            if v.views is .Some(n) { d.set_views(peer, ids[i], n) }
+            if v.forwards is .Some(n) { d.set_forwards(peer, ids[i], n) }
+            if v.replies.get() is .Some(r) { d.change_counts(peer, ids[i]) { mut m =>
+                m.replies = tl.Opt.of(newer_replies(m.replies, r))
+                true
+            } }
+        } }
+    }
+    if !d.counts.waiting.is_empty() { out.later(VIEW_COUNTS, COUNT_VIEWS, .Data(out.at, .Counts)) }
+}
+
+// -- What happens in the group
+
+/// `lookupDiscussionPostOriginal`: the post that this message of a group is the copy of.
+fn Store.original_of(d: Store, peer: PeerId, m: Message) -> Option<(PeerId, i64)> {
+    if d.about(peer).kind != .Supergroup { return .None }
+    let f = m.fwd()?
+    let from = PeerId.of(f.saved_from_peer.clone()?)
+    let id = f.saved_from_msg_id?
+    if id == 0 { .None } else { .Some((from, id.to_i64())) }
+}
+/// `changeReplyToTopCounter`: this message has come, or is gone.
+fn Store.count_answer(mut d: Store, peer: PeerId, m: Message, by: i32) {
+    if !m.is_regular() || d.about(peer).kind != .Supergroup { return }
+    let root = m.answers_under()
+    if root == 0 { return }
+    let post = match d.message(peer, root) { .Some(top) => d.original_of(peer, top), .None => return }
+    d.change_replies(peer, root, by, m.from)
+    if post is .Some((channel, id)) { d.change_replies(channel, id, by, m.from) }
+}
+/// `changeRepliesCount`
+fn Store.change_replies(mut d: Store, peer: PeerId, id: i64, by: i32, who: PeerId) {
+    d.change_counts(peer, id) { mut x =>
+        let .Some(was) = x.replies.get() else { return false }
+        let r = was.to_owned()
+        r.replies = std.num.max(std.i32.saturating_add(r.replies, by), 0)
+        // Only comments show who wrote them.
+        if (r.channel_id ?? 0) != 0 {
+            let all = repliers(r)
+            if by < 0 { all.retain({ p => p != who }) } else if !all.contains(who) {
+                let _ = try all.insert(0, who)
+                if all.len() > REPLIERS { all = all.slice(0, REPLIERS) }
+            }
+            r.recent_repliers = .Some([p.tl() for p in all])
+        }
+        x.replies = tl.Opt.of(move r)
+        true
+    }
+}
+/// `setCommentsInboxReadTill`: also from another device.
+fn Store.comments_read(mut d: Store, channel: PeerId, post: i64, till: i64) {
+    d.change_counts(channel, post) { mut x =>
+        let .Some(was) = x.replies.get() else { return false }
+        let now = std.num.max(till, 1).to_i32()
+        if now <= (was.read_max_id ?? 0) { return false }
+        x.replies = tl.Opt.of(tl.MessageReplies { read_max_id: .Some(now), ..was.to_owned() })
+        true
+    }
+}
+/// `updateReadChannelDiscussionInbox`: of a thread in `group`, and of the post above it.
+fn Store.thread_read(mut d: Store, group: PeerId, root: i64, till: i64) {
+    let post: Option<(PeerId, i64)> = match d.message(group, root) { .Some(m) => d.original_of(group, m), .None => .None }
+    d.comments_read(group, root, till)
+    if post is .Some((channel, id)) { d.comments_read(channel, id, till) }
+}
+/// `messages.getDiscussionMessage` was asked for this post. The answer is the first message of the thread, if it is still there.
+pub fn Store.heard_thread(mut d: Store, channel: PeerId, post: i64, x: tl.messages.DiscussionMessage) -> Option<(PeerId, i64)> {
+    let _ = d.keep_single(x.messages, x.users, x.chats)
+    if x.max_id is .Some(newest) { d.change_counts(channel, post) { mut m =>
+        let .Some(was) = m.replies.get() else { return false }
+        if was.max_id == .Some(newest) { return false }
+        m.replies = tl.Opt.of(tl.MessageReplies { max_id: .Some(newest), ..was.to_owned() })
+        true
+    } }
+    d.comments_read(channel, post, (x.read_inbox_max_id ?? 0).to_i64())
+    // A thread in a group goes on without its first message.
+    let first = d.thread(x)
+    let (group, root) = first ?? (channel, post)
+    d.begin_thread(group, root, x)
+    first
+}

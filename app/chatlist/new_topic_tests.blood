@@ -1,0 +1,260 @@
+/// Making a topic, from the button to its first message.
+namespace chatlist
+
+const CREATED: i32 = 1400
+fn box() -> ui.Id { ui.Id.root().child("window").child("topic").child("center").child("middle").child("panel") }
+fn discard() -> ui.Id { ui.Id.root().child("window").child("discard").child("center").child("middle").child("panel").child("buttons") }
+fn color(d: app.Drive) -> i32 { match d.s.chatlist.topic { .Some(q) => q.color, .None => 0 } }
+fn here(d: app.Drive) -> data.Room { d.s.open[0].s.room() }
+fn typed_here(d: app.Drive) -> str { d.s.open[0].field.field.text.text.clone() }
+fn room(id: i64) -> data.Room { data.Room { peer: TOWN, part: .Topic(id) } }
+
+/// The topics of the group are shown, and what the server was asked for has gone.
+fn town_topics() -> app.Drive needs { ui.WindowHost, parts.text.Shaper } {
+    let d = data.forum()
+    data.tell_town(mut d, data.mutes(.NotifyChats, 0))
+    d.say(.Chatlist(at(), .Chosen(TOWN)))
+    let _ = d.turn()
+    d
+}
+/// The new topic "Sun" is open, and nobody has written there.
+fn fresh_topic() -> app.Drive needs { ui.WindowHost, parts.text.Shaper } {
+    let d = town_topics()
+    d.say(.Chatlist(at(), .NewTopic(TOWN)))
+    d.typed(.Main, "Sun")
+    d.key(.Main, 13)
+    assert here(d).is_new()
+    d
+}
+fn write_here(mut d: app.Drive, text: str) needs { parts.text.Shaper } {
+    d.say(.Compose(at(), .Field(.Text { text: text.clone() })))
+    d.say(.Compose(at(), .Send))
+}
+/// The server makes the topic, and says it as it does to everybody.
+fn create(mut d: app.Drive, id: i32 = CREATED) -> bool needs { parts.text.Shaper } {
+    d.answer { q: tl.rpc.messages.CreateForumTopic =>
+        let note = data.topic_note(id, .MessageActionTopicCreate(tl.d.MessageActionTopicCreate { title: q.title.clone(), icon_color: q.icon_color ?? 0 }), 0)
+        data.packet([data.named(q.random_id, id), .UpdateNewChannelMessage(tl.d.UpdateNewChannelMessage { message: move note, pts: 6, pts_count: 1 })])
+    }
+}
+/// Requests about a topic that the server does not know.
+fn lost_calls(d: app.Drive) -> u64 {
+    let n: u64 = 0
+    for c in d.calls() {
+        if app.call_of<tl.rpc.messages.GetReplies>(c) is .Some(q) && q.msg_id < 0 { n += 1 }
+        if app.call_of<tl.rpc.messages.Search>(c) is .Some(q) && (q.top_msg_id ?? 0) < 0 { n += 1 }
+        if app.call_of<tl.rpc.messages.GetDiscussionMessage>(c) is .Some(q) && q.msg_id < 0 { n += 1 }
+        if app.call_of<tl.rpc.messages.ReadDiscussion>(c) is .Some(q) && q.msg_id < 0 { n += 1 }
+        if app.call_of<tl.rpc.messages.GetForumTopicsByID>(c) is .Some(q) && q.topics.any({ x => x < 0 }) { n += 1 }
+        if app.call_of<tl.rpc.messages.EditForumTopic>(c) is .Some(q) && q.topic_id < 0 { n += 1 }
+        if app.call_of<tl.rpc.messages.SaveDraft>(c).is_some() || app.call_of<tl.rpc.messages.SendMessage>(c).is_some() { n += 1 }
+    }
+    n
+}
+fn answers_first(x: tl.Opt<tl.InputReplyTo>, id: i32) -> bool { x.get() is .Some(.InputReplyToMessage(r)) && r.reply_to_msg_id == id && r.top_msg_id == .Some(id) }
+
+test "a new topic has a name and a colour, and the server hears of it with the first message" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = town_topics()
+    defer d.close()
+    d.save(.Main, "topic-new-list-dark")
+    assert d.press(.Main, app.root().child("side").child("topics").child("new")) && d.s.chatlist.topic.is_some()
+    // Without a name there is none.
+    d.typed(.Main, " ")
+    d.key(.Main, 13)
+    assert d.s.chatlist.topic.is_some() && d.s.open.is_empty()
+    // Each colour once before one comes again.
+    let seen: Vec<i32> = []
+    for _ in 0..6 {
+        assert !seen.contains(color(d))
+        seen.push(color(d))
+        assert d.press(.Main, box().child("line").child("icon"))
+    }
+    assert seen.len() == 6 && seen.contains(color(d)) && color(d) != seen[5]
+    d.say(.Chatlist(at(), .Away))
+    d.say(.Chatlist(at(), .NewTopic(TOWN)))
+    d.typed(.Main, "Sun ")
+    d.save(.Main, "topic-new-box-dark")
+    let chosen = color(d)
+    d.key(.Main, 13)
+    assert d.s.chatlist.topic is .None && here(d).is_new()
+    d.wait(500)
+    d.save(.Main, "topic-new-empty-dark")
+    // Only this Mac knows it.
+    assert order(d) == [200, data.GENERAL, 100] && lost_calls(d) == 0 && d.asked<tl.rpc.messages.CreateForumTopic>() is .None
+    // Whoever begins a text and rests saves it nowhere.
+    d.say(.Compose(at(), .Field(.Text { text: "Hello" })))
+    d.wait(20000)
+    assert lost_calls(d) == 0
+    // An open group is asked for news after a while, and until it answers, nothing new counts.
+    assert d.answer { _q: tl.rpc.updates.GetChannelDifference => tl.updates.ChannelDifference.ChannelDifferenceEmpty(tl.d.updates.ChannelDifferenceEmpty { flags: 1, pts: 5 }) }
+    d.say(.Compose(at(), .Send))
+    write_here(mut d, "Again")
+    assert d.s.open[0].s.rows.len() == 2 && lost_calls(d) == 0
+    d.say(.Compose(at(), .Field(.Text { text: "Not yet" })))
+    assert d.asked<tl.rpc.messages.CreateForumTopic>() is .Some((_, q)) && q.title.shown() == "Sun" && q.icon_color == .Some(chosen) && q.icon_emoji_id is .None && !q.is_title_missing() && q.random_id != 0
+    assert create(mut d)
+    // The chat stays as it was, and is that of the real topic.
+    assert here(d) == room(CREATED.to_i64()) && typed_here(d) == "Not yet"
+    assert order(d) == [200, CREATED.to_i64(), data.GENERAL, 100]
+    assert topic(d, CREATED.to_i64()).title == "Sun" && topic(d, CREATED.to_i64()).color == chosen && d.asked<tl.rpc.messages.CreateForumTopic>() is .None
+    for (text, id) in [("Hello", 1401i32), ("Again", 1402)] {
+        assert d.answer { q: tl.rpc.messages.SendMessage =>
+            assert q.message.text == text && answers_first(q.reply_to, CREATED)
+            data.packet([data.named(q.random_id, id)])
+        }
+    }
+    let ids = [x.id for x in d.s.open[0].s.rows]
+    assert ids == [1400, 1401, 1402] && [store(d).room_of(TOWN, x) for x in ids].all({ r => r == room(CREATED.to_i64()) })
+    // There is nothing before it to ask for.
+    assert d.asked<tl.rpc.messages.GetReplies>() is .None
+    d.save(.Main, "topic-new-made-dark")
+} }
+
+test "the server refuses a topic, and the words are still there" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = fresh_topic()
+    defer d.close()
+    write_here(mut d, "Hello")
+    write_here(mut d, "Again")
+    let first = match d.asked<tl.rpc.messages.CreateForumTopic>() { .Some((_, q)) => q.random_id, .None => 0 }
+    assert first != 0 && d.refuse<tl.rpc.messages.CreateForumTopic>(400, "TOPICS_LIMIT")
+    // The first ones are back in the field, and the others stand there with a sign.
+    assert here(d).is_new() && typed_here(d) == "Hello" && d.s.open[0].s.rows.len() == 1 && store(d).message(TOWN, d.s.open[0].s.rows[0].id) is .Some(m) && m.has_failed()
+    d.say(.Compose(at(), .Send))
+    assert d.asked<tl.rpc.messages.CreateForumTopic>() is .Some((_, q)) && q.random_id != first
+    assert create(mut d) && here(d) == room(CREATED.to_i64())
+    assert d.asked<tl.rpc.messages.SendMessage>() is .Some((_, q)) && q.message.text == "Hello" && answers_first(q.reply_to, CREATED)
+} }
+
+test "an answer without the topic says nothing, and the words are still there" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = fresh_topic()
+    defer d.close()
+    write_here(mut d, "Hello")
+    let n = d.s.notes.all.len()
+    assert d.answer { _q: tl.rpc.messages.CreateForumTopic => data.packet([]) }
+    assert here(d).is_new() && typed_here(d) == "Hello" && d.s.notes.all.len() == n
+} }
+
+test "whoever leaves a new topic is asked, until something was sent" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = fresh_topic()
+    defer d.close()
+    let new = here(d)
+    d.say(.Compose(at(), .Field(.Text { text: "Hello" })))
+    d.say(.Topics(at(), .Chosen(.Topic(100))))
+    d.save(.Main, "topic-discard-dark")
+    d.light()
+    d.save(.Main, "topic-discard-light")
+    assert here(d) == new && d.s.discard.is_some()
+    // Enter that is still held must lose nothing.
+    d.key(.Main, 13)
+    assert here(d) == new && d.s.discard is .None && typed_here(d) == "Hello"
+    // The same topic once more is no reason to ask.
+    d.s.out.effects.push(.Show { at: at(), peer: TOWN, spot: app.Spot { part: new.part } })
+    d.say(.Woke)
+    assert here(d) == new && d.s.discard is .None
+    d.say(.Topics(at(), .Chosen(.Topic(100))))
+    assert d.press(.Main, discard().child("ok"))
+    assert here(d) == room(100) && d.s.discard is .None && store(d).unsent_topics().is_empty() && store(d).has_lost(new) && store(d).draft(new.field()) is .None
+    // Escape leaves the place empty.
+    d.say(.Chatlist(at(), .NewTopic(TOWN)))
+    d.typed(.Main, "Fog")
+    d.key(.Main, 13)
+    d.say(.Chat(at(), .Away))
+    assert here(d).is_new() && d.press(.Main, discard().child("ok")) && d.s.open.is_empty() && store(d).unsent_topics().is_empty()
+    assert d.asked<tl.rpc.messages.CreateForumTopic>() is .None
+    // One that is on its way comes to be, and its message goes out.
+    d.say(.Chatlist(at(), .NewTopic(TOWN)))
+    d.typed(.Main, "Hail")
+    d.key(.Main, 13)
+    write_here(mut d, "Hello")
+    d.say(.Topics(at(), .Chosen(.Topic(200))))
+    assert here(d) == room(200) && d.s.discard is .None && create(mut d)
+    assert here(d) == room(200) && order(d).contains(CREATED.to_i64()) && d.asked<tl.rpc.messages.SendMessage>() is .Some((_, q)) && answers_first(q.reply_to, CREATED)
+} }
+
+test "a new topic can be renamed, and only on this Mac" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = fresh_topic()
+    defer d.close()
+    let .Topic(root) = here(d).part else { assert false; return }
+    d.key(.Main, '\\', app.CMD)
+    assert choices(d) == [.Rename]
+    choose(mut d, .Rename)
+    let was = color(d)
+    d.typed(.Main, "Fog")
+    d.say(.Chatlist(at(), .Colored))
+    d.key(.Main, 13)
+    assert topic(d, root).title == "Fog" && topic(d, root).color != was && lost_calls(d) == 0
+    write_here(mut d, "Hello")
+    assert d.asked<tl.rpc.messages.CreateForumTopic>() is .Some((_, q)) && q.title.shown() == "Fog" && q.icon_color == .Some(topic(d, root).color)
+} }
+
+test "only who may make topics is offered it" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = town_topics()
+    defer d.close()
+    assert head_deeds(store(d), TOWN, d.s.out.date).contains(.NewTopic)
+    // As a member, and then as one of those who may not.
+    we_are(mut d, 0)
+    assert store(d).can_make_topic(TOWN)
+    let .Channel(x) = app.fake.group(50, "Town", tl.d.Channel.MEGAGROUP | tl.d.Channel.FORUM) else { assert false; return }
+    let banned = tl.Opt.of(tl.ChatBannedRights { flags: tl.ChatBannedRights.MANAGE_TOPICS, until_date: 0 })
+    d.s.accounts[0].data.add_people([], [.Channel(tl.d.Channel { default_banned_rights: move banned, ..x })])
+    d.say(.Woke)
+    assert !store(d).can_make_topic(TOWN) && !head_deeds(store(d), TOWN, d.s.out.date).contains(.NewTopic)
+    d.save(.Main, "topic-new-forbidden-dark")
+    assert !store(d).can_make_topic(person(2))
+} }
+
+test "a new topic in light, and with a long name" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = town_topics()
+    defer d.close()
+    d.light()
+    d.say(.Chatlist(at(), .NewTopic(TOWN)))
+    d.typed(.Main, "Everything about the weather in the mountains, and what to take along when it changes")
+    d.save(.Main, "topic-new-box-worst-light")
+    d.key(.Main, 13)
+    d.save(.Main, "topic-new-empty-worst-light")
+    assert here(d).is_new() && topic(d, match here(d).part { .Topic(root) => root, _ => 0 }).title.starts_with("Everything")
+} }
+
+test "a file makes the topic, too, and goes out behind it" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv, native.image.Sys } {
+    let d = fresh_topic()
+    defer d.close()
+    d.files.insert("/a.txt", [1u8])
+    d.say(.Files(at(), .Choose))
+    assert d.choose(["/a.txt"])
+    d.say(.Files(at(), .Send))
+    d.make()
+    for _ in 0..20 {
+        let _ = d.turn()
+        if !d.answer({ _q: tl.rpc.upload.SaveFilePart => true }) { break }
+    }
+    assert d.asked<tl.rpc.messages.SendMedia>() is .None && create(mut d)
+    assert d.answer { q: tl.rpc.messages.SendMedia =>
+        assert answers_first(q.reply_to, CREATED)
+        data.packet([data.named(q.random_id, 1401)])
+    }
+    assert [x.id for x in d.s.open[0].s.rows] == [1400, 1401]
+} }
+
+test "the topic can come by another way before the server says that it is ours" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = fresh_topic()
+    defer d.close()
+    write_here(mut d, "Hello")
+    // A message is forwarded there, too.
+    d.s.out.at = at()
+    assert d.s.accounts[0].data.forward(TOWN, [1200], here(d), .Named, mut d.s.out)
+    d.say(.Woke)
+    assert d.asked<tl.rpc.messages.ForwardMessages>() is .None
+    let note = data.topic_note(CREATED, .MessageActionTopicCreate(tl.d.MessageActionTopicCreate { title: tl.Str.of("Sun"), icon_color: 0x6fb9f0 }), 0)
+    data.write_there(mut d, note, 6)
+    assert here(d).is_new() && create(mut d)
+    let id = CREATED.to_i64()
+    assert here(d) == room(id) && order(d).count({ x => x == id }) == 1 && store(d).topic(TOWN, id) is .Some(t) && t.title == "Sun"
+    assert d.s.open[0].s.rows.len() == 3 && d.s.open[0].s.rows[0].id == id
+    // One after the other.
+    assert d.answer { q: tl.rpc.messages.SendMessage => data.packet([data.named(q.random_id, 1401)]) }
+    assert d.answer { q: tl.rpc.messages.ForwardMessages =>
+        assert q.top_msg_id == .Some(CREATED)
+        data.packet([data.named(q.random_id[0], 1402)])
+    }
+    assert [x.id for x in d.s.open[0].s.rows] == [1400, 1401, 1402]
+} }

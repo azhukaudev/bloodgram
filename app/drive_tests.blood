@@ -1,0 +1,453 @@
+/// Runs the program in a test, without a window, a network or a clock.
+namespace app
+
+pub struct Drive {
+    pub s: State, r: ui.app.Runner<Win, Msg>, seen: Vec<(Win, Seen)> = [], has_faces: bool = false
+    /// What is in the caches of the accounts, instead of `transfer.Cache`.
+    kept: Map<str, (Vec<u8>, bool)> = Map.new<str, (Vec<u8>, bool)>()
+    is_light: bool = false
+    /// What `transfer.send` finds on the disk, by path.
+    pub files: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    /// What is known of the songs and films among them: `add_film`.
+    pub films: Map<str, files.Inside> = Map.new<str, files.Inside>()
+    /// What was to be done with files that a person saves, by account. Nothing of it happens by itself.
+    pub saving: Vec<(u64, transfer.Errand)> = []
+    other_words: Map<str, lng.Pack> = Map.new<str, lng.Pack>()
+}
+
+pub fn Drive.open(accounts: u64 = 1) -> Drive needs { parts.text.Shaper } { Drive.of(State.new(accounts)) }
+/// Nobody is signed in, and the first page is there. With `others` it is one more account beside those.
+pub fn Drive.signed_out(others: u64 = 0) -> Drive needs { parts.text.Shaper } {
+    let s = State.new(others)
+    s.accounts.push(Account {})
+    s.active = others
+    Drive.of(move s)
+}
+fn Drive.of(move s: State) -> Drive needs { parts.text.Shaper } {
+    let accounts = s.accounts.len()
+    let d = Drive { s: move s, r: ui.app.Runner.open_headless<Win, Msg>(.Scale1x) }
+    // A turn with nothing to do comes back at once.
+    d.r.set_idle_wait_ms(0)
+    d.s.out.now = 1_000_000_000
+    d.s.out.date = 1_700_003_000
+    for i in 0..accounts { take(mut d.s, .Online { account: i, is_online: true }) }
+    take(mut d.s, .Started)
+    // The values of a start before it may say so.
+    d.is_light = d.s.look.is_light
+    // Nobody waits for these.
+    while d.answer({ _q: tl.rpc.help.GetAppConfig => fake.config([]) }) {}
+    d
+}
+/// Signed in, with `n` chats from `fake.dialogs`.
+pub fn Drive.with_chats(n: i64, accounts: u64 = 1) -> Drive needs { parts.text.Shaper } {
+    let d = Drive.open(accounts)
+    for _ in 0..accounts {
+        let _ = d.answer { _q: tl.rpc.updates.GetState => fake.state() }
+        let _ = d.answer { _q: tl.rpc.help.GetTermsOfServiceUpdate => fake.no_terms() }
+        // `reactions` says it again when a test needs some.
+        let _ = d.answer { _q: tl.rpc.messages.GetAvailableReactions => tl.messages.AvailableReactions.AvailableReactionsNotModified }
+        let _ = d.answer { _q: tl.rpc.messages.GetStickerSet => tl.messages.StickerSet.StickerSetNotModified }
+        let _ = d.answer { _q: tl.rpc.account.GetSimBindState => fake.sim(false) }
+        for _ in 0..3 { let _ = d.answer { _q: tl.rpc.account.GetNotifySettings => tl.PeerNotifySettings { mute_until: .Some(0) } } }
+        let _ = d.answer { _q: tl.rpc.messages.GetDialogs => fake.dialogs(n) }
+        let _ = d.answer { _q: tl.rpc.messages.GetPinnedDialogs => tl.messages.PeerDialogs { dialogs: [], messages: [], chats: [], users: [], state: fake.state() } }
+        let _ = d.answer { _q: tl.rpc.contacts.GetTopPeers => tl.contacts.TopPeers.TopPeersNotModified }
+        let _ = d.answer { _q: tl.rpc.messages.GetDialogFilters => tl.messages.DialogFilters { filters: [] } }
+        let _ = d.answer { _q: tl.rpc.contacts.GetContacts => fake.contacts([]) }
+    }
+    // `notify` has asked for its permission and set its number.
+    d.s.out.effects.retain({ e => match e { .AskNotices | .Badge(_) => false, _ => true } })
+    d
+}
+pub fn Drive.close(mut d: Drive) needs { ui.WindowHost } { d.r.close() }
+
+pub fn Drive.say(mut d: Drive, move m: Msg) needs { parts.text.Shaper } {
+    d.check_look()
+    on(mut d.s, move m)
+    assert !d.s.owes_itself()
+    d.is_light = d.s.look.is_light
+    d.r.invalidate_all()
+}
+pub fn Drive.take(mut d: Drive, move x: Input) needs { parts.text.Shaper } {
+    d.check_look()
+    take(mut d.s, move x)
+    assert !d.s.owes_itself()
+    d.is_light = d.s.look.is_light
+    d.r.invalidate_all()
+}
+
+/// Light colours from now on, or dark ones.
+pub fn Drive.light(mut d: Drive, is_light: bool = true) needs { parts.text.Shaper } {
+    d.s.out.keep(LOOK, Look { is_light })
+    d.say(.Woke)
+}
+/// Fails when a test wrote into `s.look`. The next message would set it back, and the picture would be dark: use `Drive.light`.
+fn Drive.check_look(d: Drive) { assert d.s.look.is_light == d.is_light }
+
+/// Lets time pass: what waits for it happens.
+pub fn Drive.wait(mut d: Drive, ms: u64) needs { parts.text.Shaper } {
+    let end = d.s.out.now + ms * 1_000_000
+    loop {
+        let next: Option<(u64, u64)> = .None
+        for t in d.s.out.timers { if t.due <= end { if match next { .Some(n) => t.due < n.0, .None => true } { next = .Some((t.due, t.id)) } } }
+        let .Some((due, id)) = next else { break }
+        d.s.out.now = std.num.max(d.s.out.now, due)
+        d.say(.Due(id))
+    }
+    d.s.out.now = end
+}
+
+/// The request that these bytes are, if it is one of this type.
+pub fn call_of<Q: tl.Object>(call: Vec<u8>) -> Option<Q> {
+    // `read` does not look at the id, so compare what it writes.
+    let r = tl.In.new(call.clone())
+    let .Some(q) = move (try Q.read(mut r)).ok() else { return .None }
+    let w = tl.Out.new()
+    q.write(mut w)
+    if std.bytes.Bytes.into_vec(move w.b) == call { .Some(move q) } else { .None }
+}
+/// The requests that wait and were not cancelled, from the oldest on.
+pub fn Drive.calls(d: Drive) -> Vec<Vec<u8>> {
+    let all: Vec<Vec<u8>> = []
+    for e in d.s.out.effects { if e is .Ask(a) && d.s.out.waiting.contains(a.ticket) { all.push(a.call.clone()) } }
+    all
+}
+/// The oldest request of this type that waits and was not cancelled, or none. It stays.
+pub fn Drive.asked<Q: tl.Object>(d: Drive) -> Option<(u64, Q)> {
+    for e in d.s.out.effects { if e is .Ask(a) && d.s.out.waiting.contains(a.ticket) { if move call_of<Q>(a.call) is .Some(q) { return .Some((a.ticket, move q)) } } }
+    .None
+}
+/// How many requests have no answer yet.
+pub fn Drive.waits(d: Drive) -> u64 { d.s.out.waiting.len() }
+
+fn Drive.done(mut d: Drive, ticket: u64) {
+    if d.s.out.effects.find_index({ e => match e { .Ask(a) => a.ticket == ticket, _ => false } }) is .Some(i) { let _ = d.s.out.effects.try_remove(i) }
+}
+
+/// Answers the oldest request of this type. False if there is none.
+pub fn Drive.answer<Q: tl.Object + tl.Rpc<R>, R: tl.Object>(mut d: Drive, f: |Q| -> R) -> bool needs { parts.text.Shaper } {
+    let .Some((ticket, q)) = move d.asked<Q>() else { return false }
+    let answer = net.Answer.of(f(q))
+    d.done(ticket)
+    d.take(.Answer { ticket, answer: move answer })
+    true
+}
+
+/// Answers it with an error.
+pub fn Drive.refuse<Q: tl.Object>(mut d: Drive, code: i32, what: str) -> bool needs { parts.text.Shaper } {
+    let .Some((ticket, _)) = move d.asked<Q>() else { return false }
+    d.done(ticket)
+    d.take(.Answer { ticket, answer: net.Answer.failed(code, what) })
+    true
+}
+
+/// A large group asks for its admins and its bots when it opens (`Store.look_admins`, `Store.look_bots`). It has none.
+pub fn Drive.no_admins(mut d: Drive) -> bool needs { parts.text.Shaper } {
+    d.answer { q: tl.rpc.channels.GetParticipants =>
+        assert q.filter is .ChannelParticipantsAdmins
+        tl.channels.ChannelParticipants.ChannelParticipants(tl.d.channels.ChannelParticipants { count: 0, chats: [], users: [], participants: [] })
+    } && d.has_bots([])
+}
+/// The bots that are in the large group.
+pub fn Drive.has_bots(mut d: Drive, ids: Vec<i64>) -> bool needs { parts.text.Shaper } {
+    d.answer { q: tl.rpc.channels.GetParticipants =>
+        assert q.filter is .ChannelParticipantsBots
+        tl.channels.ChannelParticipants.ChannelParticipants(tl.d.channels.ChannelParticipants { count: ids.len().to_i32(), chats: [], users: [], participants: [.ChannelParticipant(tl.d.ChannelParticipant { user_id: id, date: 1 }) for id in ids] })
+    }
+}
+
+/// Does the real work with passwords that waits: `Out.prove`, `Out.new_password`.
+pub fn Drive.compute(mut d: Drive) needs { native.crypto.Sys, std.sys.Random, parts.text.Shaper } {
+    d.s.compute()
+    d.r.invalidate_all()
+}
+
+/// Draws all windows, and handles what was clicked. False when the program ends.
+pub fn Drive.turn(mut d: Drive) -> bool needs { ui.WindowHost, parts.text.Shaper } {
+    if !d.has_faces { for (face, name) in parts.text.faces() { d.r.font(face, name, 0) } }
+    d.has_faces = true
+    d.check_look()
+    let goes_on = turn(mut d.r, mut d.s, mut d.seen, -1, 0, true)
+    d.is_light = d.s.look.is_light
+    d.wishes()
+    goes_on
+}
+/// Has the files that `was` put into the cache: the program starts again.
+pub fn Drive.keep_of(mut d: Drive, was: Drive) { d.kept = was.kept.clone() }
+/// Looks into the cache and puts files there, and reads the files that are sent.
+fn Drive.wishes(mut d: Drive) needs { parts.text.Shaper } {
+    let x = d.s.out.errands()
+    let (orders, all) = (std.mem.take(mut x.fetches), std.mem.take(mut x.wishes))
+    // The other threads get theirs when a test says so: `make`, `pictures`, `move_pictures`.
+    d.s.out.put_back(move x)
+    for (account, order) in move orders {
+        if order.is_saving() {
+            d.saving.push((account, move order))
+            continue
+        }
+        if order.from_memory(account, d.files.lookup(order.path()) ?? []) is .Some(x) { take(mut d.s, .Fetched(move x)) }
+    }
+    for (account, wish) in move all { match move wish {
+        .Find { task, what } => {
+            let file: Option<transfer.Found> = .None
+            if d.kept.get_view("$account $what") is .Some(x) { file = .Some(transfer.Found { bytes: x.0.clone(), is_whole: x.1 }) }
+            take(mut d.s, .Found(transfer.Reply { account, answer: .File { task, file: move file } }))
+        },
+        .Keep { what, bytes, is_whole } => { d.kept.insert("$account $what", (move bytes, is_whole)) },
+        .FindSlice { player, what, entry, sizes } => {
+            let bytes: Vec<u8> = match d.kept.get_view("$account $what $entry") { .Some(x) => x.0.clone(), .None => [] }
+            let all: Vec<u64> = [match d.kept.get_view("$account $what $i") { .Some(x) => x.0.len(), .None => 0 } for i in 1..=sizes]
+            take(mut d.s, .Found(transfer.Reply { account, answer: .Slice { player, entry, bytes: move bytes, sizes: move all } }))
+        },
+        .KeepSlice { what, entry, bytes } => { d.kept.insert("$account $what $entry", (move bytes, true)) },
+        // Tests of the storage read it.
+        x => d.s.out.effects.push(.Cache { account, wish: move x }),
+    } }
+}
+
+/// What a test has not done yet waits behind the other effects.
+fn Out.put_back(mut o: Out, move x: Errands) {
+    let Errands { wishes, fetches, makes, plain, records, moving, stills } = move x
+    for (account, wish) in move wishes { o.effects.push(.Cache { account, wish: move wish }) }
+    for (account, order) in move fetches { o.effects.push(.Fetch { account, order: move order }) }
+    for j in move makes { o.effects.push(.Files(move j)) }
+    for (at, name, text) in move plain { o.effects.push(.OpenNew { at, name: move name, text: move text }) }
+    for (id, call) in move records { o.effects.push(.Voice { id, call: move call }) }
+    for m in move moving { match move m {
+        .Begin(j) => o.effects.push(decoded(move j)),
+        .Again { account, message } => o.effects.push(.MoveAgain { account, message }),
+    } }
+    for j in move stills { o.effects.push(decoded(move j)) }
+}
+fn decoded(move j: transfer.Job) -> Effect {
+    let transfer.Job { account, what, stage, file, path, .. } = move j
+    .Decode { account, what, stage, file: move file, path: move path }
+}
+/// The files that the state wants to know, or to send.
+pub fn makes(mut out: Out) -> Vec<files.Job> {
+    let x = out.errands()
+    let r = std.mem.take(mut x.makes)
+    out.put_back(move x)
+    r
+}
+/// The pictures that windows wait for.
+pub fn files(mut s: State, mut seen: Vec<(Win, Seen)>) -> Vec<transfer.Job> {
+    let x = s.out.errands()
+    let r = std.mem.take(mut x.stills)
+    s.out.put_back(move x)
+    wanted(move r, mut seen)
+}
+/// Gives the animator of the test the files that move.
+pub fn Drive.move_pictures(mut d: Drive, mut g: Animator) {
+    let x = d.s.out.errands()
+    let r = std.mem.take(mut x.moving)
+    d.s.out.put_back(move x)
+    g.take(move r, mut d.seen)
+}
+
+/// A song or a film among `files`, from this place in the project.
+pub fn Drive.add_film(mut d: Drive, path: str, from: str) needs { std.sys.Fs, native.image.Sys, native.media.Sys } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(from)?
+    d.films.insert(path.clone(), files.in_memory(path, bytes))
+    d.files.insert(path.clone(), move bytes)
+}
+/// Makes the files ready that wait for it, from `files`. The program does it on a thread.
+pub fn Drive.make(mut d: Drive) needs { native.image.Sys, parts.text.Shaper } {
+    for j in move makes(mut d.s.out) { if move j.from_memory({ path => d.files.lookup(path) ?? [] }, { path => d.films.lookup(path) ?? .Nothing }) is .Some(x) { d.take(.Files(move x)) } }
+}
+/// The person chooses these files, which lie in `files`. False if nobody has asked for some.
+pub fn Drive.choose(mut d: Drive, paths: Vec<str>) -> bool needs { native.image.Sys, parts.text.Shaper } {
+    let .Some(i) = d.s.out.effects.find_index({ e => e is .OpenFiles { .. } }) else { return false }
+    let .Some(.OpenFiles { at, .. }) = move d.s.out.effects.try_remove(i) else { return false }
+    d.take(.Chosen { at, paths: paths.clone() })
+    d.make()
+    true
+}
+
+/// The bits of the keys that are held during a click or with another key.
+pub const CMD: u32 = 1
+pub const SHIFT: u32 = 2
+pub const OPT: u32 = 4
+pub const CTRL: u32 = 8
+
+/// The column of chats begins here, below the buttons of the window: `shell.top`.
+pub const TOP: i32 = 32
+
+/// Types into what has the keyboard.
+pub fn Drive.typed(mut d: Drive, w: Win, text: str) needs { ui.WindowHost, parts.text.Shaper } {
+    for c in text.chars() {
+        let _ = d.turn()
+        let u: u32 = c
+        let _ = d.r.with_window(w) { mut sh => let _ = sh.post_event(ui.engine.EV_TEXT, 0, 0, u.to_i32()) }
+        let _ = d.turn()
+    }
+}
+/// A click at this point of a window.
+pub fn Drive.click(mut d: Drive, w: Win, x: i32, y: i32, held: u32 = 0) needs { ui.WindowHost, parts.text.Shaper } {
+    let _ = d.turn()
+    let _ = d.r.with_window(w) { mut sh =>
+        // The bits above are the button.
+        let _ = sh.post_event(ui.engine.EV_MOVE, held & 0xffff, x * 16, y * 16)
+        let _ = sh.post_event(ui.engine.EV_DOWN, held, x * 16, y * 16)
+        let _ = sh.post_event(ui.engine.EV_UP, held, x * 16, y * 16)
+    }
+    for _ in 0..3 { let _ = d.turn() }
+}
+
+/// A click in the middle of a box. `id` is `app.root().child(..)` with the keys of `draw`. False if it is not there.
+pub fn Drive.press(mut d: Drive, w: Win, id: ui.Id) -> bool needs { ui.WindowHost, parts.text.Shaper } {
+    let .Some((x, y)) = d.middle(w, id) else { return false }
+    d.click(w, x, y)
+    true
+}
+/// Moves the pointer to the middle of a box.
+pub fn Drive.hover(mut d: Drive, w: Win, id: ui.Id) -> bool needs { ui.WindowHost, parts.text.Shaper } {
+    let .Some((x, y)) = d.middle(w, id) else { return false }
+    d.point(w, x, y)
+    true
+}
+/// Moves the pointer there.
+pub fn Drive.point(mut d: Drive, w: Win, x: i32, y: i32) needs { ui.WindowHost, parts.text.Shaper } {
+    let _ = d.turn()
+    let _ = d.r.with_window(w) { mut sh => let _ = sh.post_event(ui.engine.EV_MOVE, 0, x * 16, y * 16) }
+    for _ in 0..3 { let _ = d.turn() }
+}
+/// Where a box is in its window.
+pub fn Drive.rect(mut d: Drive, w: Win, id: ui.Id) -> Option<ui.Rect> needs { ui.WindowHost, parts.text.Shaper } {
+    for _ in 0..2 { let _ = d.turn() }
+    let .Some(i) = d.r.find_slot(w) else { return .None }
+    let at: Option<ui.Rect> = .None
+    if move d.r.take_slot(i) is .Some(slot) {
+        at = slot.session.scene.rect_of(id)
+        d.r.restore_slot(i, move slot)
+    }
+    at
+}
+fn Drive.middle(mut d: Drive, w: Win, id: ui.Id) -> Option<(i32, i32)> needs { ui.WindowHost, parts.text.Shaper } {
+    let .Some(r) = d.rect(w, id) else { return .None }
+    .Some(((r.x + r.w / 2.0).to_i32(), (r.y + r.h / 2.0).to_i32()))
+}
+
+/// Presses a key: a letter, `ui.engine.HOST_KEY_DOWN` and so on, 9 Tab, 13 Enter, 27 Esc, 32 Space or 127 Backspace.
+pub fn Drive.key(mut d: Drive, w: Win, key: i32, held: u32 = 0) needs { ui.WindowHost, parts.text.Shaper } {
+    let _ = d.turn()
+    let _ = d.r.with_window(w) { mut sh => let _ = sh.post_event(ui.engine.EV_KEY, held, key, 0) }
+    for _ in 0..3 { let _ = d.turn() }
+}
+
+/// Turns the wheel there: more than 0 is towards the end.
+pub fn Drive.wheel(mut d: Drive, w: Win, x: i32, y: i32, by: i32) needs { ui.WindowHost, parts.text.Shaper } {
+    let _ = d.turn()
+    let _ = d.r.with_window(w) { mut sh =>
+        let _ = sh.post_event(ui.engine.EV_MOVE, 0, x * 16, y * 16)
+        let _ = sh.post_event(ui.engine.EV_SCROLL, 0, 0, 0 - by * 16)
+    }
+    for _ in 0..3 { let _ = d.turn() }
+}
+
+/// Reads the pictures that came and gives them to the windows. The program does it on threads.
+pub fn Drive.pictures(mut d: Drive) -> u64 needs { ui.WindowHost, parts.text.Shaper, native.image.Sys } {
+    let jobs = files(mut d.s, mut d.seen)
+    let n = jobs.len()
+    for j in move jobs {
+        if !j.path.is_empty() { j.file = d.files.lookup(j.path) ?? [] }
+        hang(mut d.r, mut d.s, mut d.seen, j.run())
+    }
+    n
+}
+
+/// Draws a window into `NAME.png` in the folder `REDGRAM_PICTURES`, or only draws it when that is not set.
+pub fn Drive.save(mut d: Drive, w: Win, name: str) needs { ui.WindowHost, parts.text.Shaper, std.sys.Env } {
+    for _ in 0..2 { let _ = d.turn() }
+    d.shoot(w, name)
+    if std.sys.Env.var("REDGRAM_LOOKS") is .None { return }
+    for look in OTHER_LOOKS {
+        let size = d.wear(w, look)
+        d.shoot(w, "$name-$look")
+        d.take_off(w, look, size)
+    }
+}
+/// Right-to-left in the other colours, and long words in the smallest window.
+const OTHER_LOOKS: [str; 2] = ["ar", "de"]
+/// Returns the size of the main window before.
+fn Drive.wear(mut d: Drive, w: Win, look: str) -> (i32, i32) needs { ui.WindowHost, parts.text.Shaper } {
+    let p = d.s.shell.place(d.s.out)
+    d.words(look)
+    if look == "ar" { d.light(!d.is_light) } else if w == .Main { d.sizes(380, 480) }
+    for _ in 0..2 { let _ = d.turn() }
+    (p.w.to_i32(), p.h.to_i32())
+}
+fn Drive.take_off(mut d: Drive, w: Win, look: str, size: (i32, i32)) needs { ui.WindowHost, parts.text.Shaper } {
+    if look == "ar" { d.light(!d.is_light) } else if w == .Main { d.sizes(size.0, size.1) }
+    d.words(look)
+    for _ in 0..2 { let _ = d.turn() }
+}
+/// With `REDGRAM_FAULTS` it also says what `ui` finds wrong in the picture, and which boxes the wheel does not move: `Drive.faults` and
+/// `Drive.wheels`.
+fn Drive.shoot(mut d: Drive, w: Win, name: str) needs { ui.WindowHost, parts.text.Shaper, std.sys.Env } {
+    if std.sys.Env.var("REDGRAM_PICTURES") is .Some(dir) { let _ = d.r.with_window(w) { mut sh => assert sh.screenshot("$dir/$name.png") } }
+    if std.sys.Env.var("REDGRAM_FAULTS") is .Some(_) {
+        d.stand_still(w)
+        for x in d.faults(w) { let _ = dbg("FAULT $name | $x") }
+        for x in d.wheels(w) { let _ = dbg("FAULT $name | $x") }
+    }
+}
+fn Drive.sizes(mut d: Drive, w: i32, h: i32) needs { ui.WindowHost, parts.text.Shaper } {
+    let _ = d.r.with_window(.Main) { mut sh => let _ = sh.post_event(ui.engine.EV_RESIZE, 0, w * 16, h * 16) }
+    for _ in 0..3 { let _ = d.turn() }
+}
+/// Exchanges the words of the interface with longer or foreign ones, and back.
+fn Drive.words(mut d: Drive, id: str) needs { parts.text.Shaper } {
+    let other = d.other_words.remove(id) ?? strange(id, d.s.pack.locale.clone())
+    d.other_words.insert(id.clone(), std.mem.replace(mut d.s.pack, move other))
+    d.say(.Woke)
+}
+fn strange(id: str, move locale: lng.Locale) -> lng.Pack {
+    let p = lng.Pack.english()
+    p.locale = move locale
+    p.switch_to(lng.Language { id: id.clone(), plural_id: id.clone() })
+    let strings: Vec<tl.LangPackString> = []
+    for i in 0..lng.SLOTS {
+        let k = lng.Key { i: i.to_u16() }
+        let (name, text) = (k.name(), k.original())
+        // English has no words for the other plural forms.
+        if text.is_empty() && name.contains("#") { if lng.Key.of("${name.split("#")[0]}#other") is .Some(other) { text = other.original() } }
+        strings.push(.LangPackString(tl.d.LangPackString { key: tl.Str.of(name), value: tl.Str.of(bent(text, id == "ar")) }))
+    }
+    assert p.apply_difference(.Current, tl.LangPackDifference { lang_code: tl.Str.of(id), from_version: 0, version: 1, strings })
+    p
+}
+fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+/// "Settings" becomes "Settingsung", or the same sounds in Arabic letters. Tags and links stay.
+fn bent(text: str, is_arabic: bool) -> str {
+    let letters = ["ا", "ب", "ك", "د", "ي", "ف", "غ", "ه", "ي", "ج", "ك", "ل", "م", "ن", "و", "ب", "ق", "ر", "س", "ت", "و", "ف", "و", "س", "ي", "ز"]
+    let r = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '{' {
+            let end = std.num.min((text.find_from("}", at) ?? at) + 1, text.len())
+            r.push(text[at..end])
+            at = end
+            continue
+        }
+        if !is_letter(b) {
+            let end = at + 1
+            while end < text.len() && !text.is_char_boundary(end) { end += 1 }
+            r.push(text[at..end])
+            at = end
+            continue
+        }
+        let end = at
+        while end < text.len() && is_letter(text.byte(end)) { end += 1 }
+        let is_link = end < text.len() && (text.byte(end) == '/' || text.byte(end) == ':' && end + 1 < text.len() && text.byte(end + 1) == '/' || text.byte(end) == '.' && end + 1 < text.len() && is_letter(text.byte(end + 1)))
+        if is_link || !is_arabic {
+            r.push(text[at..end])
+            if !is_link && end - at >= 5 { r.push("ung") } else if !is_link && end - at >= 3 { r.push("en") }
+        } else {
+            for i in at..end { r.push(letters[((text.byte(i) | 32u8) - 'a').to_u64()]) }
+        }
+        at = end
+    }
+    r
+}

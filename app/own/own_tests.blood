@@ -1,0 +1,253 @@
+/// `REDGRAM_PICTURES=/tmp blood test app/own` keeps the pictures.
+namespace own
+
+fn at() -> app.At { app.At {} }
+fn me(first: str, last: str = "") -> tl.User { .User(tl.d.User { flags: tl.d.User.SELF, id: 1, first_name: .Some(tl.Str.of(first)), last_name: .Some(tl.Str.of(last)), phone: .Some(tl.Str.of("99966123")) }) }
+fn bio_id() -> ui.Id { page_id().child("bio").child("field") }
+/// The page is open, and the server says this about Anna.
+fn opened(about: str) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(8)
+    d.s.accounts[0].data.add_people([me("Anna", "Lee")], [])
+    d.say(.Settings(at(), .Opened))
+    d.say(.Settings(at(), .Chosen("own")))
+    assert d.answer { _q: tl.rpc.users.GetFullUser =>
+        let x = app.fake.full(1)
+        x.full_user.about = .Some(tl.Str.of(about))
+        x
+    }
+    d
+}
+fn bio(d: app.Drive) -> str { match d.s.own.bio { .Some(b) => b.field.value.clone(), .None => "nothing" } }
+/// At the end of what is there.
+fn write(mut d: app.Drive, text: str, account: u64 = 0) needs { parts.text.Shaper } {
+    let assert .Some(b) = d.s.own.bio
+    let end = ui.TextField {}
+    end.set(b.field.value)
+    d.say(.Own(app.At { account }, .Bio(ui.FieldChange { operation: .Type, selection: end.selection, text: text.clone() })))
+}
+/// What the server is asked to keep now.
+fn told(d: app.Drive) -> Option<str> {
+    let (_, q) = d.asked<tl.rpc.account.UpdateProfile>()?
+    assert q.first_name is .None && q.last_name is .None
+    match q.about { .Some(x) => .Some(x.shown()), .None => .None }
+}
+fn named(d: app.Drive) -> Option<(str, str)> {
+    let (_, q) = d.asked<tl.rpc.account.UpdateProfile>()?
+    assert q.about is .None
+    .Some((match q.first_name { .Some(x) => x.shown(), .None => "-" }, match q.last_name { .Some(x) => x.shown(), .None => "-" }))
+}
+
+test "the bio is saved a second after the last letter" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened("Sailor")
+    defer d.close()
+    d.save(.Main, "own-page-dark")
+    assert bio(d) == "Sailor"
+    assert d.press(.Main, bio_id())
+    d.key(.Main, ui.engine.HOST_KEY_END)
+    d.typed(.Main, " of")
+    assert bio(d) == "Sailor of"
+    d.wait(900)
+    assert told(d) is .None
+    d.typed(.Main, " seas ")
+    d.wait(900)
+    assert told(d) is .None
+    d.wait(200)
+    assert told(d) == .Some("Sailor of seas")
+    // The field keeps what was typed, also when the answer comes.
+    assert d.answer { _q: tl.rpc.account.UpdateProfile => me("Anna", "Lee") }
+    assert bio(d) == "Sailor of seas " && d.s.accounts[0].data.own_bio() == .Some("Sailor of seas") && d.s.own.saving.is_empty()
+    d.light()
+    d.save(.Main, "own-page-light")
+    assert d.clean(.Main) == ""
+    settings.wide(mut d, 380, 480)
+    d.save(.Main, "own-page-small")
+} }
+
+test "Enter saves the bio at once, and a newer one stops the older" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = opened("")
+    defer d.close()
+    assert d.press(.Main, bio_id())
+    d.key(.Main, 13)
+    assert told(d) is .None
+    d.typed(.Main, "One")
+    d.key(.Main, 13)
+    assert told(d) == .Some("One")
+    let n = d.waits()
+    d.typed(.Main, " two")
+    d.key(.Main, 13)
+    assert told(d) == .Some("One two") && d.waits() == n && d.s.own.saving.len() == 1
+    // The timer of the first letters has nothing left to say.
+    assert d.refuse<tl.rpc.account.UpdateProfile>(400, "ABOUT_TOO_LONG")
+    d.wait(3000)
+    assert told(d) is .None && bio(d) == "One two" && d.s.own.saving.is_empty() && d.s.notes.all.is_empty()
+} }
+
+test "what was typed goes out when the page closes" { provide { parts.text.Shaper.Fixed } {
+    for way in 0..3 {
+        let d = opened("")
+        write(mut d, "Gone fishing")
+        match way {
+            0 => d.say(.Settings(at(), .Listed)),
+            1 => d.say(.Settings(at(), .Closed)),
+            _ => d.say(.Settings(at(), .Chosen("look"))),
+        }
+        assert told(d) == .Some("Gone fishing") && d.s.own.bio is .None
+        // Back before the answer, the page has what the server had; then the answer is there too.
+        d.say(.Settings(at(), .Chosen("own")))
+        assert d.answer { _q: tl.rpc.account.UpdateProfile => me("Anna", "Lee") }
+        assert bio(d) == "Gone fishing"
+    }
+} }
+
+test "a change on another device comes into the field, but not over what is being typed" { provide { parts.text.Shaper.Fixed } {
+    let d = opened("Old")
+    d.s.accounts[0].data.saved_bio(me("Anna"), "New")
+    d.say(.Woke)
+    assert bio(d) == "New"
+    write(mut d, " and mine")
+    d.s.accounts[0].data.saved_bio(me("Anna"), "Newest")
+    d.say(.Woke)
+    assert bio(d) == "New and mine"
+    d.wait(1100)
+    assert told(d) == .Some("New and mine")
+} }
+
+test "a bio is one line, and has an end" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened("")
+    defer d.close()
+    write(mut d, "a\nb")
+    assert bio(d) == "a b"
+    let long = ""
+    for _ in 0..72 { long.push("я") }
+    write(mut d, long)
+    // The server takes 70 of them. The number says by how many it is too long.
+    d.save(.Main, "own-page-over")
+    assert folders.letters(bio(d)) == 75
+    for _ in 0..3 { write(mut d, long) }
+    assert folders.letters(bio(d)) == 219
+} }
+
+/// The box for the name is open.
+fn naming(mut d: app.Drive) needs { ui.WindowHost, parts.text.Shaper } { assert d.press(.Main, name_id()) && d.s.own.naming is .Some(_) }
+fn clear(mut d: app.Drive) needs { ui.WindowHost, parts.text.Shaper } {
+    d.key(.Main, 97, app.CMD)
+    d.key(.Main, 8)
+}
+
+test "another name" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened("Sailor")
+    defer d.close()
+    naming(mut d)
+    d.save(.Main, "own-name-dark")
+    d.key(.Main, ui.engine.HOST_KEY_END)
+    d.typed(.Main, "bel **X** ")
+    d.key(.Main, 13)
+    assert named(d) is .None
+    d.key(.Main, ui.engine.HOST_KEY_END)
+    d.typed(.Main, "-Ray")
+    d.key(.Main, 13)
+    assert named(d) == .Some(("Annabel **X**", "Lee-Ray"))
+    // A second Enter asks nothing more.
+    let n = d.waits()
+    d.key(.Main, 13)
+    assert d.waits() == n
+    assert d.answer { _q: tl.rpc.account.UpdateProfile => me("Annabel", "Lee-Ray") }
+    assert d.s.own.naming is .None && d.s.accounts[0].data.name(data.PeerId.user(1)) == "Annabel Lee-Ray" && d.s.settings.shows("own")
+    // The row has the keyboard, and opens the box again.
+    d.key(.Main, 13)
+    assert d.s.own.naming is .Some(_)
+    // Esc leaves the box, and the row has the keyboard again.
+    d.key(.Main, 27)
+    assert d.s.own.naming is .None && d.s.settings.shows("own")
+    d.key(.Main, 13)
+    assert d.s.own.naming is .Some(_)
+    d.key(.Main, 27)
+    d.key(.Main, 27)
+    assert d.s.settings.is_open && !d.s.settings.shows("own")
+} }
+
+test "no name, half a name, and what the server does not take" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened("")
+    defer d.close()
+    naming(mut d)
+    clear(mut d)
+    d.say(.Own(at(), .Entered(.First)))
+    d.turn()
+    clear(mut d)
+    d.say(.Own(at(), .Save))
+    d.light()
+    d.save(.Main, "own-name-wrong")
+    assert named(d) is .None && d.s.own.naming is .Some(x) && x.wrong == .Some(.First)
+    // The last name alone goes out as the first.
+    d.say(.Own(at(), .Entered(.First)))
+    d.turn()
+    d.typed(.Main, "Ray")
+    d.say(.Own(at(), .Save))
+    assert named(d) == .Some(("Ray", ""))
+    assert d.refuse<tl.rpc.account.UpdateProfile>(400, "LASTNAME_INVALID")
+    assert d.s.own.naming is .Some(y) && y.wrong == .Some(.Last) && y.ticket == 0
+    d.say(.Own(at(), .Save))
+    assert d.refuse<tl.rpc.account.UpdateProfile>(420, "FLOOD_WAIT_60")
+    assert d.s.own.naming is .Some(_) && d.s.notes.all.len() == 1
+    d.say(.Own(at(), .Save))
+    assert d.refuse<tl.rpc.account.UpdateProfile>(400, "NAME_NOT_MODIFIED")
+    assert d.s.own.naming is .None && d.s.accounts[0].data.name(data.PeerId.user(1)) == "Ray"
+} }
+
+test "a box that was closed stays closed when the answer comes" { provide { parts.text.Shaper.Fixed } {
+    let d = opened("")
+    d.say(.Own(at(), .Name))
+    d.say(.Own(at(), .Save))
+    d.say(.Own(at(), .Closed))
+    d.say(.Own(at(), .Name))
+    assert d.answer { _q: tl.rpc.account.UpdateProfile => me("Ann", "Lee") }
+    assert d.s.own.naming is .Some(x) && x.ticket == 0 && x.first.value == "Anna" && d.s.accounts[0].data.name(data.PeerId.user(1)) == "Ann Lee"
+    // Nor does it outlive its page.
+    d.say(.Settings(at(), .Closed))
+    assert d.s.own.naming is .None
+} }
+
+test "each account has its own bio" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(8, 2)
+    for i in 0..2 { d.s.accounts[i].data.add_people([me("Anna")], []) }
+    d.say(.Settings(at(), .Chosen("own")))
+    assert d.answer { _q: tl.rpc.users.GetFullUser => app.fake.full(1) }
+    write(mut d, "First")
+    d.say(.Account { index: 1 })
+    assert d.s.own.bio is .None && told(d) == .Some("First")
+    assert d.s.own.saving.len() == 1 && d.s.own.saving[0].account == 0
+    d.say(.Settings(app.At { account: 1 }, .Chosen("own")))
+    assert d.s.own.bio is .Some(b) && b.account == 1 && b.field.value.is_empty()
+    // What the second one saves does not stop the first.
+    assert d.answer { _q: tl.rpc.users.GetFullUser => app.fake.full(1) }
+    write(mut d, "Second", 1)
+    d.say(.Own(app.At { account: 1 }, .Rested))
+    assert told(d) == .Some("First") && d.s.own.saving.len() == 2
+    assert d.answer { _q: tl.rpc.account.UpdateProfile => me("Anna") }
+    assert told(d) == .Some("Second")
+    assert d.answer { _q: tl.rpc.account.UpdateProfile => me("Anna") }
+    assert d.s.accounts[0].data.own_bio() == .Some("First") && bio(d) == "Second" && d.s.own.saving.is_empty()
+} }
+
+test "before the server has said it, there is no field for the bio" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = app.Drive.with_chats(8)
+    defer d.close()
+    d.s.accounts[0].data.add_people([me("Anna")], [])
+    d.say(.Settings(at(), .Chosen("own")))
+    assert d.rect(.Main, bio_id()) is .None && d.rect(.Main, name_id()) is .Some(_)
+    assert d.answer { _q: tl.rpc.users.GetFullUser => app.fake.full(1) }
+    assert d.rect(.Main, bio_id()) is .Some(_)
+} }
+
+test "a refused bio: a button asks again" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(8)
+    defer d.close()
+    d.s.accounts[0].data.add_people([me("Anna")], [])
+    d.say(.Settings(at(), .Chosen("own")))
+    assert d.refuse<tl.rpc.users.GetFullUser>(400, "X")
+    assert d.rect(.Main, bio_id()) is .None && d.asked<tl.rpc.users.GetFullUser>().is_none()
+    d.save(.Main, "bio-dark")
+    assert d.press(.Main, page_id().child("wait").child("again"))
+    assert d.answer { _q: tl.rpc.users.GetFullUser => app.fake.full(1) }
+    assert d.rect(.Main, bio_id()) is .Some(_)
+} }

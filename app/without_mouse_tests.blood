@@ -1,0 +1,184 @@
+/// Without a mouse, and without eyes: what macOS is told of each box, and where Tab goes.
+namespace app
+
+/// What macOS is told of a window: for each box its kind and its name.
+fn Drive.heard(mut d: Drive, w: Win) -> Vec<(ui.Id, u8, str)> needs { ui.WindowHost, parts.text.Shaper } {
+    for _ in 0..3 { let _ = d.turn() }
+    let out: Vec<(ui.Id, u8, str)> = []
+    let .Some(i) = d.r.find_slot(w) else { return out }
+    if move d.r.take_slot(i) is .Some(slot) {
+        let (nodes, removed, bytes): (Vec<ui.engine.A11yNode>, Vec<u64>, Vec<u8>) = ([], [], [])
+        let _ = slot.session.scene.a11y.pack_full(mut nodes, mut removed, mut bytes)
+        for n in nodes { out.push((ui.Id { bits: n.id }, n.role, std.text.from_utf8_slice(bytes[n.label_at.to_u64()..(n.label_at + n.label_len).to_u64()]) ?? "?")) }
+        d.r.restore_slot(i, move slot)
+    }
+    out
+}
+fn Drive.focused(mut d: Drive, w: Win) -> (ui.Id, str) needs { ui.WindowHost, parts.text.Shaper } {
+    let .Some(i) = d.r.find_slot(w) else { return (ui.NO_KEY, "") }
+    let out = (ui.NO_KEY, "")
+    if move d.r.take_slot(i) is .Some(slot) {
+        let id = slot.session.scene.focused()
+        out = (id, slot.session.scene.a11y.speak(id))
+        d.r.restore_slot(i, move slot)
+    }
+    out
+}
+const CONTROLS: Vec<u8> = [7, 8, 9, 12]
+/// Walks once around the window with Tab. Adds to `bad` what nobody can use without a mouse or without eyes: a button, field, switch or
+/// choice without a name, and one that is in sight and that Tab does not reach. The dark behind a box and the edge of a column are
+/// stops too: `ui` makes one of everything that can be clicked.
+fn Drive.walk(mut d: Drive, page: str, mut bad: Vec<str>) needs { ui.WindowHost, parts.text.Shaper } {
+    let passed: Set<u64> = Set.new<u64>()
+    for _ in 0..200 {
+        d.key(.Main, 9)
+        let (id, _) = d.focused(.Main)
+        if id.is_none() {
+            bad.push("$page: nothing has the keyboard")
+            break
+        }
+        if !passed.insert(id.bits) { break }
+    }
+    for (id, role, name) in d.heard(.Main) { if CONTROLS.any({ x => x == role }) {
+        if name.trim().is_empty() { bad.push("$page: no name") }
+        if !passed.contains(id.bits) { bad.push("$page: $name") }
+    } }
+}
+/// Esc has closed what was open, and something behind it has the keyboard.
+fn Drive.leave(mut d: Drive, page: str, to: str, mut bad: Vec<str>) needs { ui.WindowHost, parts.text.Shaper } {
+    d.key(.Main, 27)
+    let (_, name) = d.focused(.Main)
+    if !name.starts_with(to) { bad.push("$page: Esc leads to '$name'") }
+}
+
+test "Tab reaches everything in the window, and it has a name" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = Drive.with_chats(6)
+    defer d.close()
+    let (at, eva) = (At {}, data.PeerId.user(2))
+    let bad: Vec<str> = []
+    d.s.accounts[0].data.me = data.PeerId.user(5)
+    d.walk("the list", mut bad)
+    d.say(.Chatlist(at, .Chosen(eva)))
+    while d.answer({ q: tl.rpc.messages.GetHistory => fake.page(q, 2, 6) }) {}
+    d.walk("a chat", mut bad)
+    let clicks: Vec<(str, i32, i32)> = [("a message", 340, 500), ("a chat of the list", 100, 100)]
+    for (page, x, y) in clicks {
+        d.click(.Main, x, y, 1 << 16)
+        d.walk(page, mut bad)
+        d.leave(page, "Write a message", mut bad)
+    }
+    d.say(.Panel(at, .Pressed))
+    d.walk("emoji", mut bad)
+    d.say(.Panel(at, .Shut))
+    d.say(.Search(at, .Inside(.Open { room: data.Room.whole(eva) })))
+    d.walk("the search in a chat", mut bad)
+    d.key(.Main, 27)
+    d.say(.Profile(at, .Asked(data.Room.whole(eva))))
+    d.walk("a profile", mut bad)
+    std.test.assert_eq("without a mouse: ${std.text.join(bad, " | ")}", bad.len(), 0)
+} }
+
+test "a box gives the keyboard back to what had it" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = Drive.with_chats(6)
+    defer d.close()
+    let at = At {}
+    let bad: Vec<str> = []
+    let boxes: Vec<(str, Msg)> = [
+        ("contacts", .Contacts(at, .Open)), ("a new contact", .Contacts(at, .Add {})), ("a new group", .Create(at, .Group)), ("a new channel", .Create(at, .Channel))
+        ("proxies", .Proxies(at, .Opened)), ("languages", .Language(at, .Opened)), ("the menu", .Settings(at, .Menu)), ("whom to send to", .Choose(at, .Opened(choose.share())))
+    ]
+    // Without a chat the list has the keyboard, and with one its field.
+    for to in ["Chats", "Write a message"] {
+        if to != "Chats" { d.say(.Chatlist(at, .Chosen(data.PeerId.user(2)))) }
+        for (page, m) in boxes {
+            let _ = d.turn()
+            d.say(m.clone())
+            if to == "Chats" { d.walk(page, mut bad) }
+            d.leave(page, to, mut bad)
+        }
+    }
+    std.test.assert_eq("without a mouse: ${std.text.join(bad, " | ")}", bad.len(), 0)
+} }
+
+test "the settings are used and left with the keyboard" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = Drive.with_chats(6)
+    defer d.close()
+    let at = At {}
+    let bad: Vec<str> = []
+    d.say(.Settings(at, .Opened))
+    // Its arrows go on where the list ends in the box.
+    for _ in 1..settings.listed().len() { d.key(.Main, ui.engine.HOST_KEY_DOWN) }
+    if d.focused(.Main).1 != "Log out, button" { bad.push("the last row: ${d.focused(.Main).1}") }
+    for p in settings.pages() { if p.key != "log-out" {
+        d.say(.Settings(at, .Chosen(p.key.clone())))
+        d.walk(p.key, mut bad)
+        d.key(.Main, 27)
+        // A row that was out of sight gets the keyboard when its page has come to rest.
+        for _ in 0..3 { let _ = d.turn() }
+        if d.focused(.Main).1.is_empty() { bad.push("${p.key}: Esc leads nowhere") }
+        if p.within.is_some() { d.key(.Main, 27) }
+    } }
+    assert d.s.settings.is_open
+    d.leave("settings", "Chats", mut bad)
+    std.test.assert_eq("without a mouse: ${std.text.join(bad, " | ")}", bad.len(), 0)
+} }
+
+test "signing in needs no mouse" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = Drive.signed_out()
+    defer d.close()
+    let bad: Vec<str> = []
+    d.walk("the first page", mut bad)
+    for (page, m) in [("languages", Msg.Language(At {}, .Opened)), ("proxies", Msg.Proxies(At {}, .Opened))] {
+        d.say(m.clone())
+        d.walk("$page before signing in", mut bad)
+        d.key(.Main, 27)
+        if d.focused(.Main).0.is_none() { bad.push("$page: Esc leads nowhere") }
+    }
+    d.say(.Intro(At {}, .Next))
+    d.walk("the code to scan", mut bad)
+    std.test.assert_eq("without a mouse: ${std.text.join(bad, " | ")}", bad.len(), 0)
+} }
+
+test "with the mouse a row comes into view too, without a frame, and gets the keyboard back" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = Drive.with_chats(6)
+    defer d.close()
+    let at = At {}
+    assert d.tap(settings.button_id()) && d.tap(settings.deed_id("settings").child("choose"))
+    d.say(.Settings(at, .Chosen("confirmations")))
+    for _ in 0..4 { let _ = d.turn() }
+    // Its row is the last but a few of a long page, and nobody has looked at that page yet.
+    let row = settings.inner_id("privacy", "confirmations")
+    assert d.tap(settings.back_id())
+    for _ in 0..3 { let _ = d.turn() }
+    assert framed(mut d).0 == row && !framed(mut d).1
+    let (_, y): (i32, i32) = d.middle(.Main, row) ?? (0, 0)
+    assert y > 70 && y < 554
+    // A question over it, and Esc.
+    d.say(.Settings(at, .Leaving))
+    for _ in 0..4 { let _ = d.turn() }
+    assert framed(mut d).0 != row
+    d.key(.Main, 27)
+    for _ in 0..3 { let _ = d.turn() }
+    assert d.s.settings.is_open && !framed(mut d).0.is_none()
+} }
+
+test "a turn without news takes no memory for the keyboard" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = Drive.with_chats(6)
+    defer d.close()
+    d.say(.Settings(At {}, .Opened))
+    for _ in 0..6 { let _ = d.turn() }
+    let i = d.r.find_slot(.Main) ?? 0
+    let k = d.seen.find_index({ x => x.0 == .Main }) ?? 0
+    let quiet: u64 = 0
+    if move d.r.take_slot(i) is .Some(slot) {
+        for _ in 0..100 { if !d.seen[k].1.keyboard(mut slot.session.scene) { quiet += 1 } }
+        d.r.restore_slot(i, move slot)
+    }
+    assert quiet == 100
+} }
+@budget(max_heap_allocs: 0)
+fn Seen.keyboard(mut s: Seen, mut scene: ui.Scene<Msg>) -> bool {
+    let (has_moved, again) = s.follow_keys(mut scene)
+    let has_frame = s.hide_frame(mut scene)
+    has_moved || has_frame || again is .Some(_) || s.lost_keys(scene) is .Some(_)
+}

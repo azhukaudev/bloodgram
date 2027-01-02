@@ -1,0 +1,194 @@
+/// `Core::TryConvertUrlToLocal`: turns an address of t.me into one of `tg:`, and leaves any other as it is.
+namespace parse
+
+priv const PREMIUM: str = "internal:tme_getpremium"
+
+/// The length of "http://" or "https://" in front.
+priv fn web_protocol(url: str) -> u64 { if after(url, "https://") is .Some(_) { 8 } else if after(url, "http://") is .Some(_) { 7 } else { 0 } }
+
+priv fn to_local(url: str) -> str {
+    let url = cut(url)
+    let start = web_protocol(url)
+    let rest = url[start..].clone()
+    // `^(https?://)?[^/@:]+\.ton($|/)`. The original also takes "t.me?to=a.ton".
+    let host = up_to(rest, "/")
+    if host.len() > 4 && !["@", ":", "?", "#"].to_vec().any({ x => host.contains(x) }) && std.text.ascii_lower_str(host).ends_with(".ton") {
+        return "tonsite://$rest"
+    }
+    let name = name_end(rest, "")
+    if after(rest[name..].clone(), ".t.me") is .Some(tail) {
+        if name > 1 && rest[0..name] != "www" {
+            tail = up_to(tail, "#")
+            if !tail.is_empty() && !tail.starts_with("/") && !tail.starts_with("?") { return url }
+            let found = path_to_local("${rest[0..name]}$tail") ?? ""
+            return if found.starts_with("tg://resolve?domain=") || found.starts_with(PREMIUM) { found } else { url }
+        }
+    }
+    let path = after(rest, "www.") ?? rest.clone()
+    for site in ["t.me/", "telegram.me/", "telegram.dog/"] {
+        if after(path, site) is .Some(path) { return path_to_local(path) ?? url }
+    }
+    url
+}
+
+/// `name` in `^name/slug(\?|$)`, with `more` allowed in the slug beside letters, digits and "_".
+priv fn slug_of(path: str, name: str, more: str) -> Option<str> {
+    let .Some(rest) = after(path, name) else { return .None }
+    let end = name_end(rest, more)
+    if end > 0 && (end == rest.len() || rest.byte(end) == '?') { .Some(rest[0..end].clone()) } else { .None }
+}
+/// What follows `^name/?\?`, if anything does.
+priv fn query_of(path: str, name: str) -> Option<str> {
+    let .Some(rest) = after(path, name) else { return .None }
+    let query = after(rest, "/?") ?? after(rest, "?") ?? ""
+    if query.is_empty() { .None } else { .Some(query) }
+}
+priv fn with(address: str, more: str) -> str { if more.is_empty() { address.clone() } else { "$address&$more" } }
+
+/// `path` is what follows "t.me/".
+priv fn path_to_local(path: str) -> Option<str> {
+    if path.is_empty() { return .None }
+    if after(path, "contact/") is .Some(rest) {
+        let rest = up_to(rest, "#")
+        // A "+" is a part of the token here.
+        let token = ""
+        std.enc.push_percent_decode_lossy(mut token, up_to(rest, "?"))
+        let out = "tg://contact?token="
+        std.url.encode_component(mut out, token)
+        return .Some(with(out, behind(rest, "?")))
+    }
+    if path.starts_with("+") {
+        let end = 1 + digits_end(path[1..])
+        if end > 1 && (end == path.len() || path.byte(end) == '?') {
+            return .Some(with("tg://resolve?phone=${path[1..end]}", if end < path.len() { path[end + 1..] } else { "" }))
+        }
+    }
+    for (name, more, to) in [("joinchat/", ".-", "join?invite="), ("+", ".-", "join?invite="), ("%20", ".-", "join?invite="), ("addlist/", ".-", "addlist?slug="), ("addstickers/", ".", "addstickers?set="),
+        ("addemoji/", ".", "addemoji?set="), ("addtheme/", ".", "addtheme?slug="), ("addstyle/", ".", "addstyle?slug="), ("setlanguage/", ".-", "setlanguage?lang=")] {
+        if slug_of(path, name, more) is .Some(slug) { return .Some("tg://$to$slug") }
+    }
+    if query_of(path, "share/url") is .Some(q) { return .Some("tg://msg_url?$q") }
+    if query_of(path, "confirmphone") is .Some(q) { return .Some("tg://confirmphone?$q") }
+    // The page of t.me shows itself.
+    if query_of(path, "iv") is .Some(_) { return .None }
+    for name in ["socks", "proxy", "webproxy"] { if query_of(path, name) is .Some(q) { return .Some("tg://$name?$q") } }
+    for name in ["invoice/", "$$"] { if slug_of(up_to(path, "#"), name, "-") is .Some(slug) { return .Some("tg://invoice?slug=$slug") } }
+    if after(path, "bg/") is .Some(rest) {
+        let end = name_end(rest, ".-~")
+        if end > 0 && (end == rest.len() || rest.byte(end) == '?') {
+            let kind = if end > 6 && !colors(rest[0..end]).is_empty() { "gradient" } else { "slug" }
+            return .Some(with("tg://bg?$kind=${rest[0..end]}", if end < rest.len() { rest[end + 1..] } else { "" }))
+        }
+    }
+    for (name, to) in [("m/", "message"), ("nft/", "nft"), ("auction/", "stargift_auction"), ("call/", "call")] {
+        if slug_of(path, name, ".-") is .Some(slug) { return .Some("tg://$to?slug=$slug") }
+    }
+    if after(path, "sendgrams") is .Some(rest) {
+        let rest = after(rest, "/") ?? rest
+        if rest.is_empty() || rest == "?" { return .Some("tg://sendgrams") }
+        if rest.starts_with("?") { return .Some("tg://sendgrams$rest") }
+    }
+    if after(path, "newbot/") is .Some(rest) { if new_bot(rest) is .Some(out) { return .Some(out) } }
+    if after(path, "botinvite/") is .Some(rest) {
+        let end = name_end(rest, ".")
+        let tail = rest[end..].clone()
+        if tail.starts_with("/") { tail = tail[1..].clone() }
+        if end > 0 && (tail.is_empty() || tail.starts_with("?") || tail.starts_with("#")) { return .Some("tg://botinvite?username=${rest[0..end]}") }
+    }
+    if after(path, "c/") is .Some(rest) { if private_post(rest) is .Some(out) { return .Some(out) } }
+    if after(path, "getpremium") is .Some(rest) {
+        if rest.is_empty() || rest.starts_with("/") || rest.starts_with("?") || rest.starts_with("#") {
+            let from = get(query_from(behind(up_to(rest, "#"), "?")), "ref")
+            let out = PREMIUM.clone()
+            if !from.is_empty() {
+                out.push("?ref=")
+                std.url.encode_component(mut out, from)
+            }
+            return .Some(out)
+        }
+    }
+    by_username(path)
+}
+
+/// `^newbot/manager(/username)?(/?\?params)?$`
+priv fn new_bot(rest: str) -> Option<str> {
+    let end = name_end(rest, ".")
+    if end == 0 { return .None }
+    let out = "tg://newbot?manager=${rest[0..end]}"
+    let tail = rest[end..].clone()
+    if after(tail, "/") is .Some(more) {
+        let end = name_end(more, ".")
+        if end > 0 { out.push("&username=${more[0..end]}") }
+        tail = more[end..].clone()
+        if after(tail, "/?") is .Some(q) { tail = "?$q" }
+    }
+    if tail.is_empty() { return .Some(out) }
+    if tail.len() < 2 || !tail.starts_with("?") { return .None }
+    .Some(with(out, tail[1..]))
+}
+
+/// The parts of a path after a name, and what follows its "?". An empty part at the end does not count.
+priv struct Steps { parts: Vec<str>, params: str }
+/// `rest` is empty or begins with "/" or "?". Anything else is a name this program does not know.
+priv fn steps(rest: str) -> Option<Steps> {
+    let params = behind(rest, "?")
+    let path = up_to(rest, "?")
+    if path.is_empty() || path == "/" { return .Some(Steps { parts: [], params }) }
+    if !path.starts_with("/") { return .None }
+    let names = if path.ends_with("/") { path[1..path.len() - 1].clone() } else { path[1..].clone() }
+    let parts = names.split("/")
+    for x in parts { if x.is_empty() || name_end(x, ".-") != x.len() { return .None } }
+    .Some(Steps { parts, params })
+}
+priv fn is_digits(text: str) -> bool { !text.is_empty() && digits_end(text) == text.len() }
+/// "boost" stands alone among the parameters.
+priv fn boosts(params: str) -> bool { params.split("&").any({ x => std.text.eq_ignore_ascii_case(x, "boost") }) }
+
+/// `^c/(\-?\d+)` with the numbers of a topic and a message.
+priv fn private_post(rest: str) -> Option<str> {
+    let sign: u64 = if rest.starts_with("-") { 1 } else { 0 }
+    let end = sign + digits_end(rest[sign..])
+    if end == sign { return .None }
+    let .Some(s) = steps(rest[end..].clone()) else { return .None }
+    if s.parts.len() > 2 || !s.parts.all({ x => is_digits(x) }) { return .None }
+    let channel = rest[0..end]
+    if boosts(s.params) { return .Some("tg://boost?channel=$channel") }
+    let out = "tg://privatepost?channel=$channel"
+    if s.parts.len() == 2 { out.push("&topic=${s.parts[0]}&post=${s.parts[1]}") }
+    if s.parts.len() == 1 { out.push("&post=${s.parts[0]}") }
+    .Some(with(out, s.params))
+}
+
+priv fn by_username(path: str) -> Option<str> {
+    let end = name_end(path, ".")
+    if end == 0 { return .None }
+    let name = path[0..end]
+    let .Some(s) = steps(path[end..].clone()) else { return .None }
+    let out = "tg://resolve?domain=$name"
+    let boost = boosts(s.params)
+    match s.parts.len() {
+        0 => {}
+        1 => {
+            let part = s.parts[0]
+            if !boost && name == "boost" && name_end(part, ".") == part.len() { return .Some("tg://boost?domain=$part") }
+            out.push(if is_digits(part) { "&post=$part" } else { "&appname=$part" })
+        }
+        2 => {
+            let (a, b) = (std.text.ascii_lower_str(s.parts[0]), s.parts[1].clone())
+            let live = std.text.eq_ignore_ascii_case(b, "live")
+            if !is_digits(b) && !(live && a == "s") { return .None }
+            if is_digits(a) { out.push("&topic=$a&post=$b") } else {
+                match a {
+                    "s" => out.push("&story=$b")
+                    "a" => out.push("&album=$b")
+                    "c" => out.push("&collection=$b")
+                    _ => return .None
+                }
+            }
+        }
+        _ => return .None
+    }
+    if boost { return .Some("tg://boost?domain=$name") }
+    if name == "boost" && (after(s.params, "c=") is .Some(_) || std.text.ascii_lower_str(s.params).contains("c=")) { return .Some("tg://boost?${s.params}") }
+    .Some(with(out, s.params))
+}

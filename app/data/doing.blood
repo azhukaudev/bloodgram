@@ -1,0 +1,135 @@
+/// Who is online, and who writes, records or uploads something just now.
+namespace data
+
+/// `SendProgressType`
+@derive(Copy, Eq, Show)
+pub enum Action { Typing, RecordVideo, UploadVideo, RecordVoice, UploadVoice, RecordRound, UploadRound, UploadPhoto, UploadFile, ChoosePlace, ChooseSticker, PlayGame, Speaking }
+
+/// A person can do one thing of each lane at a time: write, speak in the call, and all the others.
+fn Action.lane(a: Action) -> u32 { match a { .Typing => 0, .Speaking => 1, _ => 2 } }
+
+/// `until` is a time of `out.now`. `topic` is 0 for the chat itself.
+@derive(Copy) struct Doing { chat: PeerId, topic: i32, who: PeerId, action: Action, until: u64 }
+
+/// `kStatusShowClientsideTyping` and the others, `kStatusShowClientsidePlayGame`
+const SHOWN: u64 = 6000
+const PLAYING: u64 = 10_000
+/// `kSetOnlineAfterActivity`
+const ACTIVE: i64 = 30
+
+/// `handleSendActionUpdate`
+fn Store.did(mut d: Store, chat: PeerId, topic: i32, who: PeerId, a: tl.SendMessageAction, mut out: app.Out) {
+    let is_there = d.chats.find(chat).is_some() && d.peers.find(who).is_some() && who.raw >> 48 == 0
+    if !is_there || who == d.me || chat == d.me { return }
+    let action: Action = match a {
+        .SendMessageCancelAction => return d.stopped(chat, topic, who, mut out),
+        .SendMessageTypingAction => .Typing,
+        .SendMessageRecordVideoAction => .RecordVideo,
+        .SendMessageUploadVideoAction(_) => .UploadVideo,
+        .SendMessageRecordAudioAction => .RecordVoice,
+        .SendMessageUploadAudioAction(_) => .UploadVoice,
+        .SendMessageRecordRoundAction => .RecordRound,
+        .SendMessageUploadRoundAction(_) => .UploadRound,
+        .SendMessageUploadPhotoAction(_) => .UploadPhoto,
+        .SendMessageUploadDocumentAction(_) => .UploadFile,
+        .SendMessageGeoLocationAction | .SendMessageChooseContactAction => .ChoosePlace,
+        .SendMessageChooseStickerAction => .ChooseSticker,
+        .SendMessageGamePlayAction => .PlayGame,
+        .SpeakingInGroupCallAction => .Speaking,
+        _ => return,
+    }
+    let new = Doing { chat, topic, who, action, until: out.now + if action == .PlayGame { PLAYING } else { SHOWN } * MS }
+    let was = d.doing.find_index({ x => x.chat == chat && x.topic == topic && x.who == who && x.action.lane() == action.lane() })
+    if was is .Some(i) {
+        // A game goes on behind whatever else somebody does.
+        if action != .PlayGame || d.doing[i].action == .PlayGame || d.doing[i].until <= out.now { d.doing[i] = new }
+    } else { d.doing.push(new) }
+    d.is_there(who, out)
+    d.watch_doing(mut out)
+}
+
+/// `SendActionPainter::clear`
+fn Store.stopped(mut d: Store, chat: PeerId, topic: i32, who: PeerId, mut out: app.Out) {
+    d.doing.retain({ x => x.chat != chat || x.topic != topic || x.who != who || x.action == .Speaking })
+    d.watch_doing(mut out)
+}
+/// Drops what is over and wakes up when the next one is.
+fn Store.watch_doing(mut d: Store, mut out: app.Out) {
+    d.doing.retain({ x => x.until > out.now })
+    let next: u64 = 0
+    for x in d.doing { if next == 0 || x.until < next { next = x.until } }
+    if next == 0 { out.never("doing") } else { out.later("doing", (next - out.now + MS - 1) / MS, .Data(out.at, .Entry(.Quiet))) }
+}
+
+/// Somebody did something just now. What a difference tells may be old.
+fn Store.is_there(mut d: Store, who: PeerId, out: app.Out) { if !d.is_asking(ACCOUNT) { d.was_active(who, out.date) } }
+/// `UserData::madeAction`: who does something is there, even if the server does not say so.
+fn Store.was_active(mut d: Store, who: PeerId, when: i32) {
+    let .Some(i) = d.peers.find(who) else { return }
+    let a = d.peers.items[i].about
+    if a.kind != .Person || who.raw % 1000 == 0 || when <= 0 { return }
+    let (till, is_hidden) = match a.seen { .Till(t) => (t, false), .TillHidden(t) => (t, true), _ => (0i64, true) }
+    if till < when.to_i64() + 1 { d.peers.items[i].about.seen = lng.LastSeen.till(when.to_i64() + ACTIVE, is_hidden) }
+}
+
+/// Until when somebody is online, if they are now.
+pub fn Store.online_until(d: Store, id: PeerId, now: i32) -> Option<i64> {
+    if !d.is_online(id, now) { return .None }
+    match d.about(id).seen { .Till(t) | .TillHidden(t) => .Some(t), _ => .None }
+}
+
+/// Somebody speaks in the call of the chat.
+pub fn Store.is_speaking(d: Store, chat: PeerId) -> bool { d.doing.find_index({ x => x.chat == chat && x.action == .Speaking }).is_some() }
+
+/// `SendActionPainter::updateNeedsAnimating`: what the people in a chat do, in words, and the sign for it.
+pub fn Store.doing_text(d: Store, pack: lng.Pack, chat: PeerId, topic: i32 = 0) -> Option<(Action, str)> {
+    let writing = Vec.new<PeerId>()
+    let others = Vec.new<Doing>()
+    for x in d.doing { if x.chat == chat && x.topic == topic { match x.action {
+        .Typing => writing.push(x.who),
+        .Speaking => {},
+        _ => others.push(x),
+    } } }
+    if writing.is_empty() && others.is_empty() { return .None }
+    let is_person = d.about(chat).kind == .Person || d.about(chat).kind == .Bot
+    if writing.len() > 2 { return .Some((.Typing, lng.ManyTyping { count: lng.Count.of(writing.len().to_i64()) }.now(pack))) }
+    if writing.len() == 2 { return .Some((.Typing, lng.UsersTyping { user: d.short_name(writing[0]).to_owned(), second_user: d.short_name(writing[1]).to_owned() }.now(pack))) }
+    if writing.len() == 1 { return .Some((.Typing, if is_person { lng.typing.now(pack).to_owned() } else { lng.UserTyping { user: d.short_name(writing[0]).to_owned() }.now(pack) })) }
+    for x in others { if x.action != .PlayGame {
+        return .Some((x.action, if is_person { x.action.alone(pack) } else { x.action.named(pack, d.short_name(x.who).to_owned()) }))
+    } }
+    let n = others.len()
+    .Some((.PlayGame, if n > 2 { lng.ManyPlayingGame { count: lng.Count.of(n.to_i64()) }.now(pack) }
+        else if n == 2 { lng.UsersPlayingGame { user: d.short_name(others[0].who).to_owned(), second_user: d.short_name(others[1].who).to_owned() }.now(pack) }
+        else if is_person { lng.playing_game.now(pack).to_owned() }
+        else { lng.UserPlayingGame { user: d.short_name(others[0].who).to_owned() }.now(pack) }))
+}
+fn Action.alone(a: Action, pack: lng.Pack) -> str {
+    let key = match a {
+        .RecordVideo => lng.send_action_record_video,
+        .UploadVideo => lng.send_action_upload_video,
+        .RecordVoice => lng.send_action_record_audio,
+        .UploadVoice => lng.send_action_upload_audio,
+        .RecordRound => lng.send_action_record_round,
+        .UploadRound => lng.send_action_upload_round,
+        .UploadPhoto => lng.send_action_upload_photo,
+        .UploadFile => lng.send_action_upload_file,
+        .ChooseSticker => lng.send_action_choose_sticker,
+        _ => lng.typing,
+    }
+    key.now(pack).to_owned()
+}
+fn Action.named(a: Action, pack: lng.Pack, user: str) -> str {
+    match a {
+        .RecordVideo => lng.UserActionRecordVideo { user: user.clone() }.now(pack),
+        .UploadVideo => lng.UserActionUploadVideo { user: user.clone() }.now(pack),
+        .RecordVoice => lng.UserActionRecordAudio { user: user.clone() }.now(pack),
+        .UploadVoice => lng.UserActionUploadAudio { user: user.clone() }.now(pack),
+        .RecordRound => lng.UserActionRecordRound { user: user.clone() }.now(pack),
+        .UploadRound => lng.UserActionUploadRound { user: user.clone() }.now(pack),
+        .UploadPhoto => lng.UserActionUploadPhoto { user: user.clone() }.now(pack),
+        .UploadFile => lng.UserActionUploadFile { user: user.clone() }.now(pack),
+        .ChooseSticker => lng.UserActionChooseSticker { user: user.clone() }.now(pack),
+        _ => lng.UserTyping { user: user.clone() }.now(pack),
+    }
+}

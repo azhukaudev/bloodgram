@@ -1,0 +1,89 @@
+/// The tables of currencies and countries, which the original keeps in C++.
+namespace gen.lang
+
+/// What a table in C++ holds. `u"USD"_q` and `CallingCodeInfo{ .. }` lose what stands around them.
+priv enum Node { Text(str), Word(str), List(Vec<Node>) }
+
+/// The list after `name =`.
+priv fn table(file: str, toks: [Token], name: str) -> Vec<Node> fails { gen.Bad } {
+    let at: u64 = 0
+    loop {
+        if at + 1 >= toks.len() { fail gen.Bad { at: file.clone(), why: "no table $name" } }
+        if toks[at].t is .Name(n) { if n == name { break } }
+        at += 1
+    }
+    while !(toks[at].t is .Sign('{')) && at + 1 < toks.len() { at += 1 }
+    at += 1
+    nodes(file, toks, mut at)?
+}
+
+/// Up to the brace that closes the list, and past it.
+priv fn nodes(file: str, toks: [Token], mut at: u64) -> Vec<Node> fails { gen.Bad } {
+    let out: Vec<Node> = []
+    loop {
+        if at >= toks.len() { fail gen.Bad { at: file.clone(), why: "a table without an end" } }
+        let t = toks[at]
+        at += 1
+        match t.t {
+            .Sign('}') => return out
+            .Sign('{') => { out.push(.List(nodes(file, toks, mut at)?)) }
+            .Sign(_) => {}
+            .Text(s) => { out.push(.Text(s.clone())) }
+            .Int(s) => { out.push(.Word(s.clone())) }
+            .Name("true") => { out.push(.Word("true")) }
+            .Name("false") => { out.push(.Word("false")) }
+            .Name(_) => {}
+            .End => fail gen.Bad { at: "$file:${t.line}", why: "a table without an end" }
+        }
+    }
+}
+
+priv fn Node.text(n: Node) -> str { match n { .Text(s) | .Word(s) => s.clone(), .List(_) => "" } }
+priv fn Node.list(n: Node) -> Vec<Node> { match n { .List(v) => v.clone(), _ => [] } }
+/// The text of every node, with commas between them.
+priv fn Node.texts(n: Node) -> str { std.text.join([x.text() for x in n.list()], ",") }
+
+priv fn emit_values(src: str, mut out: Vec<gen.File>) -> str needs { std.sys.Fs } fails { gen.Bad, std.sys.IoError, std.Malformed } {
+    let path = "$src/SourceFiles/ui/text/format_values.cpp"
+    let toks = lex(path, std.sys.Fs.read_text(path)?)
+    let rules: Map<str, Vec<Node>> = Map.new()
+    for x in table(path, toks, "kRules")? { rules.insert(x.list()[0].text(), x.list()[1].list()) }
+    let names = table(path, toks, "kNames")?
+    let c = gen.Writer.single(DIR, "currencies", "namespace lng")
+    c.line("/// Currencies by their code. The first ${rules.len()} are the ones that the original knows how to write.\npriv const CURRENCIES: [Currency; ${names.len()}] = [")
+    let ruled: u64 = 0
+    for i in 0..names.len() {
+        let code = names[i].list()[0].text()
+        let fields: Vec<str> = ["code: \"$code\"", "name: \"${gen.quote(names[i].list()[1].text())}\""]
+        if rules.get_view(code) is .Some(rule) {
+            if ruled != i { fail gen.Bad { at: path.clone(), why: "$code has a rule and stands after one without" } }
+            ruled += 1
+            // The order of `CurrencyRule`. What is missing has its default there and in `Currency`.
+            let names = ["sign", "group", "point", "left", "space", "digits", "whole"]
+            for k in 0..rule.len() {
+                let text = rule[k].text()
+                if text.is_empty() { continue }
+                fields.push("${names[k]}: ${if rule[k] is .Word(_) { text } else { "\"${gen.quote(if text == "\0" { "" } else { text })}\"" }}")
+            }
+        }
+        c.line("    Currency { ${std.text.join(fields, ", ")} },")
+    }
+    if ruled != rules.len() { fail gen.Bad { at: path.clone(), why: "a currency with a rule has no name" } }
+    c.line("]\npriv const CURRENCIES_KNOWN: u64 = $ruled")
+    c.finish(mut out)
+
+    let path = "$src/SourceFiles/countries/countries_instance.cpp"
+    // One more pair of braces, for `std::array`.
+    let countries = table(path, lex(path, std.sys.Fs.read_text(path)?), "FallbackList")?[0].list()
+    let w = gen.Writer.single(DIR, "countries", "namespace lng")
+    w.line("/// The countries until the server's list is here. Several prefixes or patterns have commas between them.\npriv const COUNTRIES: [CountryRow; ${countries.len()}] = [")
+    for x in countries {
+        let f = x.list()
+        if f[3].list().len() != 1 { fail gen.Bad { at: path.clone(), why: "${f[0].text()} has not exactly one code" } }
+        let code = f[3].list()[0].list()
+        w.line("    CountryRow { name: \"${gen.quote(f[0].text())}\", iso2: \"${f[1].text()}\", other_name: \"${f[2].text()}\", code: \"${code[0].text()}\", prefixes: \"${code[1].texts()}\", patterns: \"${code[2].texts()}\" },")
+    }
+    w.line("]")
+    w.finish(mut out)
+    "${names.len()} currencies, ${countries.len()} countries"
+}

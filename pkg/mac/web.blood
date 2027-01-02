@@ -1,0 +1,205 @@
+/// Pages of the web in a window of `ui`: bots, payments, maps, what an article embeds. And one that nobody sees, for a proxy.
+///
+///     let web = mac.open_web(mac.WebSpec { script })
+///     mac.web_go(web, url)?
+///     v.surface("page", 1, .Fill, .Fill)                       // in `draw`: where it goes
+///     mac.web_place(web, r.window_handle(.Main), scene, 1)?     // after each `Runner.next`
+///
+/// What `ui` draws lies below the page. To lay a menu over it, give that a `Style.overlay` in a `v.stack` with the surface.
+namespace mac
+
+/// Answer it once, with `web_answer`, `web_files` or `web_data`. One that the page no longer waits for is skipped.
+@derive(Copy, Eq, Show)
+pub struct Question { web: u64, number: u64 }
+
+@derive(Eq, Show)
+pub enum Dialog {
+    /// Any answer ends it.
+    Alert
+    Confirm
+    /// With what stands in the line at first.
+    Prompt(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Capture { Camera, Microphone, Both }
+
+/// `count` `.None`: to the end, but less is fine, and the page then asks for the next part.
+@derive(Copy, Eq, Show)
+pub struct Part { from: u64, count: Option<u64> }
+
+@derive(Eq, Show)
+pub enum Web {
+    /// `window.external.invoke(text)` in the page itself, not in a frame. `from` is the address of the page.
+    Said { text: str, from: str }
+    /// It wants to go to `url`, also for `web_go`. Answer with `web_answer`.
+    Go { ask: Question, url: str }
+    /// It wants a window for `url`. It gets none, but you may open the address in the browser.
+    Window { url: str }
+    Started
+    Loaded
+    /// With a reason for the log.
+    Failed(str)
+    State { url: str, title: str, back: bool, forward: bool }
+    /// An address of `WebSpec.scheme`. Answer with `web_data` or `web_missing`. Without a `part` it wants all of it.
+    Data { ask: Question, url: str, part: Option<Part> }
+    /// It no longer wants the answer to a `Data`.
+    Stop(Question)
+    Dialog { ask: Question, text: str, kind: Dialog }
+    /// macOS asks the person as well, once for the whole program. A yes holds until the page closes.
+    Capture { ask: Question, what: Capture, origin: str }
+    /// It wants files. Answer with `web_files`.
+    Files { ask: Question, several: bool, folders: bool }
+    /// A person clicked in it or pressed a key.
+    Touched
+}
+
+pub struct WebSpec {
+    /// What the page keeps stays under this name, one for each account. `.None`: nothing stays.
+    store: Option<[u8; 16]> = .None
+    /// Addresses with this scheme come as `Web.Data`.
+    scheme: str = ""
+    /// Runs in the page before its own scripts.
+    script: str = ""
+    /// macOS compares addresses with a list of frauds. Turn it off for pages of our own.
+    warn: bool = true
+    inspect: bool = false
+}
+
+/// There is no such page, no such window, or the address is none.
+@derive(Copy, Show)
+pub struct NoWeb {}
+
+/// The page is empty and hidden until `web_go` and `web_place`. NoWeb: WebKit has `scheme` for itself, such as "https".
+pub fn open_web(s: WebSpec) -> u64 needs { Sys } fails { NoWeb } {
+    let store: Vec<u8> = if s.store is .Some(id) { id[..].to_vec() } else { [] }
+    let flags: u32 = (if s.inspect { 1 } else { 0 }) | (if s.warn { 0 } else { 2 })
+    let web = Sys.c_web_open(store, std.bytes.of_str(s.scheme), std.bytes.of_str(s.script), flags)
+    if web == 0 { fail NoWeb {} }
+    web
+}
+
+/// For a proxy of the type "Web": a page without window that reaches the server of `url` and nothing else. It keeps nothing,
+/// asks nothing and goes nowhere else. It gives `Said`, `Loaded` and `Failed` only, and `web_run` is the way to talk to it.
+/// `url` is `https://host/..` with the name in small ASCII letters and without a port.
+pub fn open_locked(url: str, script: str) -> u64 needs { Sys } fails { NoWeb } {
+    let host = locked_host(url)?
+    let web = Sys.c_web_locked(strings_of([url.clone(), host.clone(), lock_script(host), script.clone()]))
+    if web == 0 { fail NoWeb {} }
+    web
+}
+
+/// Questions still open get a no. No event of the page comes after those already in the inbox.
+pub fn close_web(web: u64) needs { Sys } fails { NoWeb } { found(Sys.c_web_close(web))? }
+pub fn web_go(web: u64, url: str) needs { Sys } fails { NoWeb } { found(Sys.c_web_go(web, std.bytes.of_str(url)))? }
+pub fn web_run(web: u64, script: str) needs { Sys } fails { NoWeb } { found(Sys.c_web_run(web, std.bytes.of_str(script)))? }
+/// Gives the page the keyboard.
+pub fn web_focus(web: u64) needs { Sys } fails { NoWeb } { found(Sys.c_web_focus(web))? }
+
+/// `line` is the answer to a `Dialog.Prompt`.
+pub fn web_answer(ask: Question, yes: bool, line: str = "") needs { Sys } {
+    Sys.c_web_answer(ask.web, ask.number, if yes { 1 } else { 0 }, strings_of([line.clone()]))
+}
+/// None: the person took none.
+pub fn web_files(ask: Question, paths: [str]) needs { Sys } { Sys.c_web_answer(ask.web, ask.number, 1, strings_of(paths)) }
+/// `bytes` are those from `from` on, of `total`.
+pub fn web_data(ask: Question, mime: str, bytes: [u8], from: u64, total: u64) needs { Sys } {
+    Sys.c_web_data(ask.web, ask.number, std.bytes.of_str(mime), bytes, from.to_i64(), total.to_i64())
+}
+pub fn web_missing(ask: Question) needs { Sys } { Sys.c_web_data(ask.web, ask.number, [], [], 0, -1) }
+
+/// Puts the page where `View.surface` with the slot `slot` was laid out, and hides it if there is none.
+pub fn web_place<Msg>(web: u64, host: u64, scene: ui.Scene<Msg>, slot: u32) needs { Sys } fails { NoWeb } {
+    found(match scene.surface(slot) {
+        .Some(p) => Sys.c_web_place(web, host, p.rect.x.to_f64(), p.rect.y.to_f64(), p.rect.w.to_f64(), p.rect.h.to_f64(), p.radii.tl.to_f64(), if p.visible { 1 } else { 0 })
+        .None => Sys.c_web_place(web, host, 0.0, 0.0, 0.0, 0.0, 0.0, 0)
+    })?
+}
+
+/// For an account that signed out. Close its pages first. `Event.WebForgotten` tells the end.
+pub fn forget_web(store: [u8; 16]) needs { Sys } { Sys.c_web_forget(store[..]) }
+
+priv fn found(n: i32) fails { NoWeb } { if n < 0 { fail NoWeb {} } }
+
+priv fn strings_of(all: [str]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for s in all { put(mut out, std.bytes.of_str(s)) }
+    out
+}
+
+/// `flags` as web.h names them.
+priv fn decode_web(h: Head, body: [u8]) -> Option<Web> {
+    let s = unpack(body)
+    let one = if s.len() > 0 { s[0].clone() } else { "" }
+    let two = if s.len() > 1 { s[1].clone() } else { "" }
+    let ask = Question { web: h.id, number: h.sub }
+    match h.flags {
+        1 => .Some(.Said { text: move one, from: move two })
+        2 => .Some(if h.a != 0 { .Window { url: move one } } else { .Go { ask, url: move one } })
+        3 => .Some(.Started)
+        4 => .Some(.Loaded)
+        5 => .Some(.Failed(move one))
+        6 => .Some(.State { url: move one, title: move two, back: h.a != 0, forward: h.b != 0 })
+        7 => {
+            let part: Option<Part> = if h.b == 0 { .None } else { .Some(Part { from: h.a.to_u64(), count: if h.b < 0 { .None } else { .Some(h.b.to_u64()) } }) }
+            .Some(.Data { ask, url: move one, part })
+        }
+        8 => .Some(.Stop(ask))
+        9 => .Some(.Dialog { ask, text: move one, kind: match h.a { 1 => .Alert, 2 => .Confirm, _ => .Prompt(move two) } })
+        10 => .Some(.Capture { ask, what: match h.a { 1 => .Camera, 2 => .Microphone, _ => .Both }, origin: move one })
+        11 => .Some(.Files { ask, several: h.a != 0, folders: h.b != 0 })
+        12 => .Some(.Touched)
+        _ => .None
+    }
+}
+
+// ---- the locked page ----
+
+/// The host in `https://host/..`. Strict, since it goes into a script and into rules.
+priv fn locked_host(url: str) -> str fails { NoWeb } {
+    if !url.starts_with("https://") { fail NoWeb {} }
+    let end = url.find_from("/", 8) catch { std.NotFound { .. } => fail NoWeb {} }
+    let host = url[8..end].clone()
+    if host.is_empty() { fail NoWeb {} }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-') { fail NoWeb {} }
+    }
+    host
+}
+
+/// `MakeRestrictedContent` of lib_webview/webview/webview_embed.cpp in the original, byte for byte: a policy for the page, and
+/// an end to all that stores, shows, records or connects past it.
+priv fn lock_script(host: str) -> str {
+    "(()=>{const policy=\"default-src 'none'; base-uri 'none'; child-src 'none'; connect-src https://$host wss://$host; font-src 'none'; form-action 'none'; frame-src 'none'; img-src 'none'; manifest-src 'none'; media-src 'none'; object-src 'none'; script-src 'unsafe-inline'; style-src 'none'; worker-src 'none'\"${LOCK}"
+}
+
+priv const LOCK: str = """
+;
+const applyPolicy=()=>{
+ const head=document.head;if(!head)return false;
+ const dns=document.createElement('meta');
+ dns.httpEquiv='x-dns-prefetch-control';
+ dns.content='off';
+ head.insertBefore(dns,head.firstChild);
+ const meta=document.createElement('meta');
+ meta.httpEquiv='Content-Security-Policy';
+ meta.content=policy;
+ head.insertBefore(meta,head.firstChild);
+ return true;
+};
+if(!applyPolicy()){
+ const observer=new MutationObserver(()=>{if(applyPolicy())observer.disconnect()});
+ observer.observe(document,{childList:true,subtree:true});
+}
+const lock=(object,name,value)=>{try{Object.defineProperty(object,name,{value,configurable:false,writable:false})}catch(error){}};
+for(const name of ['localStorage','sessionStorage','indexedDB','caches','Worker','SharedWorker','BroadcastChannel','Audio','AudioContext','webkitAudioContext','OfflineAudioContext','webkitOfflineAudioContext','speechSynthesis','SpeechSynthesisUtterance','RTCPeerConnection','webkitRTCPeerConnection','mozRTCPeerConnection','RTCDataChannel','RTCIceGatherer','RTCSessionDescription','RTCIceCandidate','WebTransport','WebAssembly','Notification','PresentationRequest','PaymentRequest','MediaRecorder','ImageCapture','SpeechRecognition','webkitSpeechRecognition','EyeDropper','showOpenFilePicker','showSaveFilePicker','showDirectoryPicker'])lock(globalThis,name,undefined);
+for(const name of ['serviceWorker','clipboard','geolocation','mediaDevices','usb','serial','hid','bluetooth','credentials','getUserMedia','webkitGetUserMedia','wakeLock','share','presentation','xr','getGamepads','storage','locks','sendBeacon','permissions'])lock(navigator,name,undefined);
+lock(globalThis,'open',()=>null);
+lock(globalThis,'print',()=>{});
+lock(globalThis,'alert',()=>{});
+lock(globalThis,'confirm',()=>false);
+lock(globalThis,'prompt',()=>null);
+try{Object.defineProperty(document,'cookie',{get:()=>'',set:()=>true,configurable:false})}catch(error){}
+})()
+"""

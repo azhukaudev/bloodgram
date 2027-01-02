@@ -1,0 +1,313 @@
+/// One video, GIF or sound that plays, and its threads: `Streaming::Player`. It asks nobody for the file itself. It says
+/// which parts it wishes, and somebody brings them.
+///
+/// One thread gives the bytes (`feed.blood`) as long as the player lives. Two more, one that reads (`read.blood`) and one
+/// that shows (`show.blood`), begin with every `play`, so also for every other place in the video. The old ones end
+/// meanwhile, and nobody waits for them.
+namespace media
+
+pub enum File {
+    /// It is still loading. The size is not 0 and fits into 32 bits.
+    Remote { size: u64, has_cache: bool }
+    Bytes(Vec<u8>)
+    /// A whole file on the disk.
+    Path(str)
+}
+
+@derive(Copy)
+pub struct Options {
+    pub from_ms: i64 = 0
+    pub speed: f64 = 1.0
+    /// What people choose, from 0 to 1.
+    pub volume: f64 = 1.0
+    /// For a GIF. It has no sound then.
+    pub is_loop: bool = false
+    pub is_paused: bool = false
+    /// With 1 it begins at the picture after the last one that `take_shot` gave, and with -1 at the one before, and not at `from_ms`.
+    pub step: i64 = 0
+    /// The place for the picture, in pixels of the screen, or 0 for the size of the video.
+    pub width: i32 = 0
+    pub height: i32 = 0
+}
+
+pub enum Event {
+    Told(Told)
+    /// Answer with `came` or `failed`.
+    Wish(parts.video.Wish)
+    Trouble(parts.video.Trouble)
+    /// The last one: it wishes nothing any more, not even to keep something.
+    Gone
+}
+
+/// One `play`.
+linear struct Run {
+    source: native.media.Source
+    /// The box of `Hatch`, or 0.
+    token: u64
+    said: std.sync.Channel<Said>
+    say: std.sync.Sink<Said>
+    seen: std.sync.Channel<i64>
+    told: std.sync.Channel<Told>
+    shots: std.sync.Channel<Shot>
+    threads: Vec<std.sys.Thread<()>>
+}
+
+pub linear struct Player {
+    pub id: u64
+    size: u64
+    /// Of a file in memory.
+    whole: Option<native.media.Source>
+    needs: std.sync.Channel<Need>
+    need: std.sync.Sink<Need>
+    events: std.sync.Channel<Event>
+    feeder: Vec<std.sys.Thread<()>>
+    /// The last one plays, unless `is_ending`.
+    runs: Vec<Run>
+    count: u64
+    /// The time of the last picture that somebody took.
+    shown_ms: i64
+    is_ending: bool
+    speaker: Speaker
+    bell: u64
+}
+
+linear struct Desk { order: Order, said: std.sync.Sink<Said>, seen: std.sync.Receiver<i64>, need: std.sync.Sink<Need> }
+
+linear struct Booth {
+    said: std.sync.Receiver<Said>
+    seen: std.sync.Sink<i64>
+    told: std.sync.Sink<Told>
+    shots: std.sync.Sink<Shot>
+    speaker: Speaker
+    id: u64
+    bell: u64
+    options: Options
+}
+
+/// `ComputeVolume`: ears hear steps, not amounts.
+fn gain(volume: f64) -> f32 {
+    let v = std.num.clamp(volume, 0.0, 1.0)
+    (v * v * v).to_f32()
+}
+
+/// Every player has another `id`. `bell` is `Wire.number`: it wakes the loop, which calls `take` and `take_shot` then.
+fn Player.open(id: u64, move file: File, speaker: Speaker, bell: u64) -> Player needs { std.sys.Threads, native.media.Sys, native.audio.Sys, mtp.MainThread } {
+    let (needs, events) = (std.sync.Channel.unbounded<Need>(), std.sync.Channel.unbounded<Event>())
+    let (size, has_cache, whole) = match file {
+        .Remote { size, has_cache } => (size, has_cache, Option<native.media.Source>.None),
+        .Bytes(b) => (0u64, false, Option<native.media.Source>.Some(native.media.Source.bytes(b))),
+        // The reading thread opens it. One that cannot be opened is one without a picture.
+        .Path(p) => (0u64, false, Option<native.media.Source>.Some(native.media.Source.later(p))),
+    }
+    let feeder = Vec.new_linear<std.sys.Thread<()>>()
+    needs.with_receiver { r =>
+        match std.sys.Thread.spawn(Feeder { needs: r.share(), back: events.sink(), bell, size, has_cache, speaker: speaker.share(), id }, { move f => feed(move f) }) {
+            .Ok(t) => feeder.push_linear(move t),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                let _ = arg.back.try_send(.Gone)
+                Feeder.release(move arg)
+            },
+        }
+    }
+    let need = needs.sink()
+    Player { id, size, whole, needs: move needs, need: move need, events: move events, feeder: move feeder, runs: Vec.new_linear<Run>(), count: 0, shown_ms: 0, is_ending: false, speaker: speaker.share(), bell }
+}
+
+/// Plays from another place, or for the first time.
+fn Player.play(mut p: Player, o: Options) needs { std.sys.Threads, native.media.Sys, native.audio.Sys, mtp.MainThread } {
+    if p.is_ending { return }
+    p.end_run()
+    p.count += 1
+    let from_ms = if o.step == 0 { o.from_ms } else if o.step > 0 { p.shown_ms + 1 } else { p.shown_ms }
+    let token: u64 = 0
+    // Without its thread nobody would ever bring a part.
+    if p.whole.is_none() && p.feeder.len_linear() > 0 {
+        match move std.hot.try_box_new_shared(Hatch { need: p.need.share(), run: p.count }) {
+            .Ok(x) => token = x,
+            .Err(h) => Hatch.release(move h),
+        }
+    }
+    let source = if token != 0 { native.media.Source.remote(native.media.Sys.remote(p.size.to_i64(), 1, token, want)) } else if p.whole is .Some(s) { s.share() } else { native.media.Source.bytes([]) }
+    if token != 0 { let _ = p.need.try_send(.Source(source)) }
+    let (said, seen) = (std.sync.Channel.unbounded<Said>(), std.sync.Channel.unbounded<i64>())
+    let (told, shots) = (std.sync.Channel.unbounded<Told>(), std.sync.Channel.new<Shot>(READY))
+    // Before the threads: `said` closes with its last sink, and a reading thread that is done at once would take its last word with it.
+    let say = said.sink()
+    let threads = Vec.new_linear<std.sys.Thread<()>>()
+    // The key picture may be the one that is there now.
+    let order = Order { source, from_ms: if o.step < 0 { from_ms - 1 } else { from_ms }, is_loop: o.is_loop, has_sound: !o.is_loop, is_remote: token != 0 }
+    seen.with_receiver { r =>
+        match std.sys.Thread.spawn(Desk { order, said: said.sink(), seen: r.share(), need: p.need.share() }, { move d => read_all(move d) }) {
+            .Ok(t) => threads.push_linear(move t),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                let _ = arg.said.try_send(.Broken)
+                Desk.release(move arg)
+            },
+        }
+    }
+    said.with_receiver { r =>
+        match std.sys.Thread.spawn(Booth { said: r.share(), seen: seen.sink(), told: told.sink(), shots: shots.sink(), speaker: p.speaker.share(), id: p.id, bell: p.bell, options: Options { from_ms, ..o } }, { move b => show_all(move b) }) {
+            .Ok(t) => threads.push_linear(move t),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                if arg.told.try_send(.Broken).is_ok() { mtp.MainThread.notify(p.bell) }
+                Booth.release(move arg)
+            },
+        }
+    }
+    p.runs.push_linear(Run { source, token, said: move said, say: move say, seen: move seen, told: move told, shots: move shots, threads: move threads })
+}
+
+fn read_all(move d: Desk) needs { native.media.Sys } {
+    read(d.order, d.said, d.seen, { _x => { let _ = d.need.try_send(.Header) } })
+    Desk.release(move d)
+}
+fn Desk.release(move d: Desk) {
+    let Desk { said, seen, need, .. } = move d
+    std.sync.Sink.release(move said)
+    std.sync.Receiver.release(move seen)
+    std.sync.Sink.release(move need)
+}
+
+fn show_all(move b: Booth) needs { native.media.Sys, native.audio.Sys, mtp.MainThread } {
+    let s = Showing.new(b.options.from_ms, b.options.speed, gain(b.options.volume), b.options.is_paused)
+    s.is_before = b.options.step < 0
+    s.width = b.options.width
+    s.height = b.options.height
+    // The newest picture, while the loop has enough of them.
+    let held: Option<Shot> = .None
+    let seen: i64 = -1
+    while !b.said.is_closed() {
+        let now = std.perf.now_ns()
+        let wait = s.turn(now)
+        let has_news = false
+        for x in move std.mem.take(mut s.out) {
+            if x is .Shown(shot) {
+                if held is .Some(old) { old.surface.free() }
+                held = .Some(shot)
+            } else { has_news = b.told.try_send(move x).is_ok() || has_news }
+        }
+        if held is .Some(shot) { if b.shots.try_send(shot).is_ok() {
+            held = .None
+            has_news = true
+        } else { wait = .Some(10_000_000) } }
+        if has_news { mtp.MainThread.notify(b.bell) }
+        let at = s.clock(now)
+        if at < seen || at >= seen + 100_000 {
+            seen = at
+            let _ = b.seen.try_send(at)
+        }
+        let x: Option<Said> = if wait is .Some(ns) { (move b.said.recv_timeout(ns)).ok() } else { (move try b.said.recv()).ok() }
+        while move x is .Some(y) {
+            s.hear(b.tune(move y), std.perf.now_ns())
+            x = if b.said.is_closed() { .None } else { (move b.said.try_recv()).ok() }
+        }
+    }
+    if held is .Some(old) { old.surface.free() }
+    s.free()
+    Booth.release(move b)
+}
+/// Opens the speaker for the first sound.
+fn Booth.tune(b: Booth, move x: Said) -> Said needs { native.media.Sys, native.audio.Sys } {
+    match move x {
+        .Opened { film, sound: .Some(track), size } => {
+            if b.speaker.enter(b.id) { return .Opened { film, sound: .Some(track), size } }
+            track.decoder.free()
+            .Opened { film, sound: .None, size }
+        },
+        y => move y,
+    }
+}
+fn Booth.release(move b: Booth) {
+    let Booth { said, seen, told, shots, speaker, .. } = move b
+    std.sync.Receiver.release(move said)
+    std.sync.Sink.release(move seen)
+    std.sync.Sink.release(move told)
+    std.sync.Sink.release(move shots)
+    Speaker.release(move speaker)
+}
+
+fn Player.say(p: Player, move x: Said) { if !p.is_ending && p.runs.len_linear() > 0 { let _ = p.runs[p.runs.len_linear() - 1].say.try_send(move x) } }
+fn Player.resume(p: Player) { p.say(.Play) }
+fn Player.pause(p: Player) { p.say(.Pause) }
+fn Player.set_volume(p: Player, volume: f64) { p.say(.Volume(gain(volume))) }
+fn Player.set_speed(p: Player, speed: f64) { p.say(.Speed(speed)) }
+fn Player.fit(p: Player, width: i32, height: i32) { p.say(.Fit { width, height }) }
+
+/// The answers to its wishes: `parts.video.Reader`.
+fn Player.came(p: Player, offset: u64, move bytes: Vec<u8>) { let _ = p.need.try_send(.Came { offset, bytes: move bytes }) }
+fn Player.kept(p: Player, entry: u64, move bytes: Vec<u8>, move sizes: Vec<u64>) { let _ = p.need.try_send(.Kept { entry, bytes: move bytes, sizes: move sizes }) }
+fn Player.failed(p: Player) { let _ = p.need.try_send(.Failed) }
+
+fn Player.take(p: Player) -> Option<Event> {
+    if move p.events.try_recv() is .Ok(e) { return .Some(move e) }
+    if p.is_ending || p.runs.len_linear() == 0 { return .None }
+    if move p.runs[p.runs.len_linear() - 1].told.try_recv() is .Ok(t) { .Some(.Told(move t)) } else { .None }
+}
+
+/// The newest picture. Free it when the window has it.
+fn Player.take_shot(mut p: Player) -> Option<Shot> needs { native.media.Sys } {
+    if p.is_ending || p.runs.len_linear() == 0 { return .None }
+    let last: Option<Shot> = .None
+    while p.runs[p.runs.len_linear() - 1].shots.try_recv() is .Ok(s) {
+        if last is .Some(old) { old.surface.free() }
+        last = .Some(s)
+        p.shown_ms = s.at_ms
+    }
+    last
+}
+
+/// Its threads end soon. Go on with `take`, for the cache, until `sweep` says true. Then `close` waits for nothing.
+fn Player.end(mut p: Player) needs { native.media.Sys } {
+    p.end_run()
+    p.is_ending = true
+}
+fn Player.end_run(mut p: Player) needs { native.media.Sys } {
+    let n = p.runs.len_linear()
+    if n == 0 { return }
+    p.runs[n - 1].source.stop()
+    p.runs[n - 1].said.close()
+    p.runs[n - 1].seen.close()
+}
+
+/// Clears away what has ended. True when nothing of it runs any more, and `take` has given its last word.
+fn Player.sweep(mut p: Player) -> bool needs { native.media.Sys } {
+    let kept = Vec.new_linear<Run>()
+    for r in move std.mem.replace(mut p.runs, Vec.new_linear<Run>()) {
+        if r.said.is_closed() && r.threads.view_linear().all({ t => t.is_finished() }) { Run.close(move r) } else { kept.push_linear(move r) }
+    }
+    let none = std.mem.replace(mut p.runs, move kept)
+    Vec.drain_with(move none, { move r => Run.close(move r) })
+    if !p.is_ending || p.runs.len_linear() > 0 { return false }
+    // Nobody reads any more, so the feeding thread can go, and the speaker with it.
+    p.needs.close()
+    p.feeder.view_linear().all({ t => t.is_finished() }) && p.events.len() == 0
+}
+
+fn Run.close(move r: Run) needs { native.media.Sys } {
+    let Run { source, token, said, say, seen, told, shots, threads } = move r
+    Vec.drain_with(move threads, { move t => std.sys.Thread.join(move t) })
+    std.sync.Sink.release(move say)
+    std.sync.Channel.close_drain(move said) { move x => (move x).free() }
+    std.sync.Channel.release(move seen)
+    std.sync.Channel.release(move told)
+    std.sync.Channel.close_drain(move shots) { move s => s.surface.free() }
+    source.free()
+    if token != 0 { Hatch.release(std.hot.box_into_inner<Hatch>(token)) }
+}
+
+/// Waits for its threads.
+fn Player.close(move p: Player) needs { native.media.Sys } {
+    p.end()
+    let Player { whole, needs, need, events, feeder, runs, speaker, .. } = move p
+    Vec.drain_with(move runs, { move r => Run.close(move r) })
+    needs.close()
+    Vec.drain_with(move feeder, { move t => std.sys.Thread.join(move t) })
+    std.sync.Sink.release(move need)
+    std.sync.Channel.release(move needs)
+    std.sync.Channel.release(move events)
+    Speaker.release(move speaker)
+    if whole is .Some(s) { s.free() }
+}

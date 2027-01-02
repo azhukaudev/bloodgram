@@ -1,0 +1,164 @@
+/// The recorder with a microphone that gives samples and nothing else.
+namespace voice
+
+/// What the microphone of a test does.
+struct Desk {
+    /// Each `read` takes the next piece. Behind the last one there is nothing.
+    pieces: Vec<Vec<i16>> = []
+    is_there: bool = true
+    /// It is pulled out behind the last piece.
+    breaks: bool = false
+    opened: u64 = 0
+    closed: u64 = 0
+}
+layer Pretend(move desk: std.sync.Shared<std.sync.Mutex<Desk>>): Ear {
+    fn open() -> u64 { std.sync.Shared.with_mutex(desk) { mut d =>
+        if !d.is_there { return 0 }
+        d.opened += 1
+        d.opened
+    } }
+    fn read(_id: u64) -> Option<Vec<i16>> { std.sync.Shared.with_mutex(desk) { mut d =>
+        if d.pieces.is_empty() { return if d.breaks { .None } else { .Some([]) } }
+        d.pieces.try_remove(0)
+    } }
+    fn close(_id: u64) { std.sync.Shared.with_mutex(desk) { mut d => d.closed += 1 } }
+}
+layer Silent: mtp.MainThread { fn notify(_sessions: u64) {} }
+
+fn steady(samples: u64, piece: u64) -> Vec<Vec<i16>> { [Vec.filled(piece, 1000i16) for _ in 0..samples / piece] }
+
+test "the level is said when the original says it" { provide { std.sys.SystemFs, native.media.Sys } {
+    let tone = Tone {}
+    let desk = std.sync.Shared.new_mutex(Desk { pieces: tone.pieces(160_001) })
+    defer { std.sync.Shared.release_mutex(move desk) }
+    provide { Pretend(desk.share()) } {
+        let .Some(r) = Recording.open(1) else { return std.test.fail_msg("no recording") }
+        defer r.free()
+        let said = "levels"
+        for _ in 0u64..80 { if r.listen()? is .Some(.Level { samples, level }) { said.push(" $samples:$level") } }
+        let all = std.sys.Fs.read_text("app/voice/fixtures/tape.txt")?.lines()
+        std.test.assert_eq("levels", said, all[(all.find_index({ l => l.starts_with("some ") }) ?? 0) + 1])
+    }
+} }
+
+test "a device that is pulled out, or says nothing, leaves what there is" { provide { native.media.Sys } {
+    for breaks in [true, false] {
+        let desk = std.sync.Shared.new_mutex(Desk { pieces: steady(96_000, 2400), breaks })
+        defer { std.sync.Shared.release_mutex(move desk) }
+        provide { Pretend(desk.share()) } {
+            let .Some(r) = Recording.open(1) else { return std.test.fail_msg("no recording") }
+            defer r.free()
+            let end: Option<Take> = .None
+            for _ in 0u64..40 + DEAF { if r.listen()? is .Some(.Held { take, why: .Lost }) { end = .Some(take) } }
+            assert end is .Some(Take { ms: 2000, .. })
+            assert !r.is_on()
+            std.test.assert_eq("closed", std.sync.Shared.with_mutex(desk) { mut d => d.closed }, 1)
+        }
+    }
+} }
+
+test "after 100 minutes it stands still and does not go on" { provide { native.media.Sys } {
+    let desk = std.sync.Shared.new_mutex(Desk { pieces: steady(9600, 2400) })
+    defer { std.sync.Shared.release_mutex(move desk) }
+    provide { Pretend(desk.share()) } {
+        let .Some(r) = Recording.open(1) else { return std.test.fail_msg("no recording") }
+        defer r.free()
+        r.tape.count = MOST - 4800
+        r.told = r.tape.count
+        assert r.listen()? is .None
+        assert r.listen()? is .Some(.Held { why: .Full, .. })
+        std.test.assert_eq("most", r.tape.heard(), MOST)
+    }
+} }
+
+/// What it says next, but for the level.
+fn Recorder.wait(r: Recorder, id: u64) -> Told needs { std.sys.Clock, std.test.Asserts } {
+    for _ in 0u64..4000 {
+        if move r.take() is .Some((whose, x)) { if !(x is .Level { .. }) {
+            std.test.assert_eq("whose", whose, id)
+            return x
+        } }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    std.test.fail_msg("the recorder says nothing")
+    .Failed { is_over: false }
+}
+
+/// The thread takes no state along. This one says two seconds of sound as soon as it is open, and then nothing.
+layer Short: Ear {
+    fn open() -> u64 { std.hot.box_new_shared<bool>(false) }
+    fn read(id: u64) -> Option<Vec<i16>> {
+        let has_spoken = std.hot.with_box_mut<bool, bool>(id) { mut x => std.mem.replace(mut x, true) }
+        .Some(if has_spoken { [] } else { Vec.filled(96_000, 1000i16) })
+    }
+    fn close(id: u64) { let _ = std.hot.box_into_inner<bool>(id) }
+}
+layer Dumb: Ear {
+    fn open() -> u64 { 1 }
+    fn read(_id: u64) -> Option<Vec<i16>> { .Some([]) }
+    fn close(_id: u64) {}
+}
+
+test "the thread holds, goes on and ends" { provide { std.sys.Threads.Live, std.sys.Clock.Live, native.media.Sys, Silent } {
+    provide { Short } {
+        let r = Recorder.start(0)
+        r.hear(7, .Start)
+        r.hear(7, .Pause)
+        // It belongs to another recording.
+        r.hear(6, .Drop)
+        assert r.wait(7) is .Held { take: Take { ms: 2000, .. }, why: .Asked }
+        r.hear(7, .GoOn)
+        r.hear(7, .Finish)
+        assert r.wait(7) is .Done(.Some(Take { ms: 4000, .. }))
+        // The end of the program in the middle of one.
+        r.hear(8, .Start)
+        Recorder.stop(move r)
+    }
+    provide { Dumb } {
+        let r = Recorder.start(0)
+        r.hear(1, .Start)
+        r.hear(1, .Finish)
+        assert r.wait(1) is .Done(.None)
+        Recorder.stop(move r)
+    }
+    provide { Ear.Nobody } {
+        let r = Recorder.start(0)
+        r.hear(1, .Start)
+        assert r.wait(1) is .Failed { is_over: true }
+        Recorder.stop(move r)
+    }
+} }
+
+test "going on opens the microphone again, and it is off in between" { provide { native.media.Sys } {
+    let desk = std.sync.Shared.new_mutex(Desk { pieces: steady(96_000, 48_000) })
+    defer { std.sync.Shared.release_mutex(move desk) }
+    provide { Pretend(desk.share()) } {
+        let .Some(r) = Recording.open(1) else { return std.test.fail_msg("no recording") }
+        defer r.free()
+        assert r.pause()? is .Held { take: Take { ms: 1000, .. }, why: .Asked }
+        std.test.assert_eq("off", std.sync.Shared.with_mutex(desk) { mut d => (d.opened, d.closed) }, (1u64, 1u64))
+        assert r.go_on()
+        assert r.finish()? is .Some(Take { ms: 2000, .. })
+        std.sync.Shared.with_mutex(desk) { mut d => d.is_there = false }
+        assert !r.go_on()
+        std.test.assert_eq("off again", std.sync.Shared.with_mutex(desk) { mut d => (d.opened, d.closed) }, (2u64, 2u64))
+    }
+} }
+
+test "the program ends while it records: the microphone is off before the thread is" { provide { native.media.Sys, Silent } {
+    let desk = std.sync.Shared.new_mutex(Desk { pieces: steady(96_000, 48_000) })
+    defer { std.sync.Shared.release_mutex(move desk) }
+    provide { Pretend(desk.share()) } {
+        let calls = std.sync.Channel.unbounded<(u64, Call)>()
+        let told = std.sync.Channel.unbounded<(u64, Told)>()
+        let sink = calls.sink()
+        assert sink.try_send((7, .Start)).is_ok()
+        calls.close()
+        // `Recorder.stop` waits for the thread, which does just this.
+        calls.with_receiver { r => work(Bench { calls: r.share(), back: told.sink(), bell: 0 }) }
+        std.test.assert_eq("off", std.sync.Shared.with_mutex(desk) { mut d => (d.opened, d.closed) }, (1u64, 1u64))
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.close_drain(move calls) { move _x => {} }
+        std.sync.Channel.close_drain(move told) { move _x => {} }
+    }
+} }

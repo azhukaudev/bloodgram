@@ -1,0 +1,330 @@
+/// A new group or channel: `GroupInfoBox` and `ChatCreateDone` in `boxes/add_contact_box.cpp`. First its name. Then who is in the
+/// group: `app/choose` with the goal `NewGroup`, over this box. Of a channel first who can find it (`app/manage/kind.blood`), then who is in it.
+namespace create
+
+pub struct State { form: Option<Form> = .None, sending: Vec<Sending> = []
+    /// What `transfer` shows for the form: the account and `Form.file`.
+    shown: Option<(u64, i64)> = .None
+}
+struct Form {
+    at: app.At
+    is_channel: bool = false
+    title: ui.TextField = ui.TextField {}
+    /// The description of a channel.
+    about: parts.writing.State = parts.writing.State {}
+    /// What the person has chosen in place of the usual one.
+    timer: Option<i32> = .None
+    /// The times stand in place of the name.
+    has_times: bool = false
+    is_wrong: bool = false
+    ticket: u64 = 0
+    /// The photo, a JPEG, and its number for `transfer.State.own`.
+    photo: Vec<u8> = []
+    file: i64 = 0
+}
+pub enum Msg {
+    /// `showNewGroup`
+    Group
+    /// `showNewChannel`
+    Channel
+    Title(ui.FieldChange)
+    /// From `manage/portrait.blood`.
+    Photo { file: i64, jpeg: Vec<u8> }
+    About(parts.writing.Msg)
+    Times
+    Timer(i32)
+    /// `submitName`: "Enter" in the name.
+    Entered
+    Next
+    /// These are chosen.
+    Members(Vec<data.PeerId>)
+    /// The list is closed without an answer.
+    Back
+    Closed
+    /// These get the link of the group.
+    Send { peer: data.PeerId, to: Vec<data.PeerId> }
+    /// Who else is in it.
+    Invite(data.PeerId)
+    /// These, or nobody. A new one opens then.
+    Add { peer: data.PeerId, users: Vec<data.PeerId>, is_new: bool }
+}
+/// With the time after which its messages go.
+pub enum Then {
+    Group(net.For<tl.messages.InvitedUsers>, i32)
+    Channel(net.For<tl.Updates>)
+    Added(net.For<tl.messages.InvitedUsers>, data.PeerId, Vec<data.PeerId>)
+}
+
+/// `kMaxGroupChannelTitle`
+const TITLE: u64 = 128
+/// `kMaxChannelDescription`
+const ABOUT: u64 = 255
+/// The description grows up to this.
+const ABOUT_HEIGHT: f32 = 120.0
+const WIDTH: f32 = 380.0
+const SIDE: f32 = 36.0
+const PHOTO: f32 = 48.0
+
+fn panel() -> ui.Id { ui.Id.root().child("window").child("create").child("center").child("middle").child("panel") }
+fn title_id() -> ui.Id { panel().child("head").child("name").child("field") }
+pub fn about_id() -> ui.Id { panel().child("about").child("in").child("field") }
+
+pub fn on(mut s: State, mut d: data.Store, p: lng.Pack, move msg: Msg, mut out: app.Out) {
+    if msg is .Group | .Channel {
+        if out.is_frozen(d) { return }
+        // `selfDestruct().reload()`
+        if msg is .Group { d.want_new_timer(mut out) }
+        s.form = .Some(Form { at: out.at, is_channel: msg is .Channel })
+        return out.focus(out.at.win(), title_id())
+    }
+    if msg is .Send { peer, to } { return s.send(peer, to, mut d, mut out) }
+    if msg is .Invite(peer) {
+        // `chatSizeMax`
+        return out.choose(choose.Ask { goal: .Add { peer, is_new: true }, from: .People, many: true, most: .Some(std.num.max(d.config.most_in_group, 1).to_u64()), done: lng.participant_invite.now(p).to_owned() })
+    }
+    if msg is .Add { peer, users, is_new } {
+        add(peer, users, false, d, p, mut out)
+        if is_new {
+            out.effects.push(.Show { at: out.at, peer })
+            out.effects.push(.Say(.Chatlist(out.at, .Made { peer })))
+        }
+        return
+    }
+    let .Some(x) = move std.mem.replace(mut s.form, .None) else { return }
+    if x.at != out.at {
+        s.form = .Some(move x)
+        return
+    }
+    match move msg {
+        .Group | .Channel | .Send { .. } | .Invite(_) | .Add { .. } => {},
+        .About(m) => x.on_about(m, mut d, p, mut out),
+        .Title(k) => {
+            let was = x.title.clone()
+            if x.title.apply_change(k) is .Changed { x.is_wrong = false }
+            if folders.letters(x.title.value) > TITLE && folders.letters(x.title.value) > folders.letters(was.value) { x.title = move was }
+        },
+        .Photo { file, jpeg } => {
+            x.photo = move jpeg
+            x.file = file
+            out.focus(out.at.win(), title_id())
+        },
+        .Times => x.has_times = !x.has_times,
+        .Timer(seconds) => {
+            x.timer = .Some(seconds)
+            x.has_times = false
+            out.focus(out.at.win(), title_id())
+        },
+        .Entered => if x.is_channel && !x.name().is_empty() { out.focus(out.at.win(), about_id()) } else { out.effects.push(.Say(.Create(out.at, .Next))) },
+        .Next => if x.name().is_empty() { x.deny(mut out) } else if x.is_channel { x.make(mut d, p, mut out) } else {
+            let most = std.num.max(d.config.most_in_group - 1, 1).to_u64()
+            out.choose(choose.Ask { goal: .NewGroup, from: .People, many: true, most: .Some(most), done: lng.create_group_create.now(p).to_owned() })
+        },
+        .Members(all) => if x.ticket == 0 {
+            let timer = x.after(d)
+            let users = [d.input_user(peer) for peer in all if peer != d.me]
+            x.ticket = out.ask(tl.rpc.messages.CreateChat { users, title: tl.Str.of(x.name()), ttl_period: .Some(timer) }) { f => .Create(.Group(f, timer)) }
+        },
+        .Back => {
+            x.has_times = false
+            out.focus(out.at.win(), title_id())
+        },
+        .Closed => return out.effects.push(.Say(.Chat(out.at, .Touch(.Back)))),
+    }
+    s.form = .Some(move x)
+}
+fn Form.on_about(mut x: Form, m: parts.writing.Msg, mut d: data.Store, p: lng.Pack, mut out: app.Out) {
+    let asks = Vec.new<parts.writing.Ask>()
+    x.about.on(m, mut asks)
+    for a in move asks { match move a {
+        .Copy { text } => out.effects.push(.Copy { at: out.at, what: parts.text.copied(text, d.me.raw.to_i64(), { id => d.hash_of(data.PeerId.user(id)) }) }),
+        .Paste { .. } => out.effects.push(.Take { at: out.at, is_plain: true }),
+        .Send => if x.name().is_empty() { x.deny(mut out) } else { x.make(mut d, p, mut out) },
+        .Link { .. } | .Language { .. } | .Date { .. } | .Menu { .. } | .Suggest { .. } => {},
+    } }
+}
+/// `createChannel`
+fn Form.make(mut x: Form, mut d: data.Store, p: lng.Pack, mut out: app.Out) {
+    if x.ticket != 0 { return }
+    let about = parts.text.typed(x.about.text).text
+    if folders.letters(about) > ABOUT {
+        out.focus(out.at.win(), about_id())
+        return out.note(lng.EditLimitReached { count: lng.Count.of((folders.letters(about) - ABOUT).to_i64()) }.now(p))
+    }
+    x.ticket = out.ask(tl.rpc.channels.CreateChannel { flags: tl.rpc.channels.CreateChannel.BROADCAST, title: tl.Str.of(x.name()), about: tl.Str.of(about) }) { f => .Create(.Channel(f)) }
+}
+/// `PrepareForSending`
+fn Form.name(x: Form) -> str { x.title.value.trim().clone() }
+fn Form.deny(mut x: Form, mut out: app.Out) {
+    x.is_wrong = true
+    out.focus(out.at.win(), title_id())
+}
+/// `ttlPeriod`
+fn Form.after(x: Form, d: data.Store) -> i32 { x.timer ?? (d.new_timer ?? 0) }
+
+pub fn got(mut s: State, mut d: data.Store, p: lng.Pack, then: Then, a: net.Answer, mut out: app.Out) {
+    match then {
+        .Group(f, timer) => s.got_group(f, timer, mut d, p, a, mut out),
+        .Channel(f) => s.got_channel(f, mut d, p, a, mut out),
+        .Added(f, peer, users) => got_added(f, peer, users, mut d, p, a, mut out),
+    }
+}
+fn State.got_group(mut s: State, f: net.For<tl.messages.InvitedUsers>, timer: i32, mut d: data.Store, p: lng.Pack, a: net.Answer, mut out: app.Out) {
+    let is_open = s.form is .Some(x) && x.ticket == f.id
+    if is_open { s.renew(false) }
+    let photo = match s.form { .Some(x) if is_open => x.photo.clone(), _ => [] }
+    match move try a.read(f) {
+        .Ok(r) => {
+            let made = first_chat(r.updates)
+            d.apply(r.updates, mut out)
+            let .Some(peer) = made else { return }
+            if timer != 0 { d.know_timer(peer, timer) }
+            if !is_open { return }
+            s.form = .None
+            if !photo.is_empty() { d.set_portrait(peer, move photo, mut out) }
+            out.effects.push(.Say(.Choose(out.at, .Closed)))
+            out.effects.push(.Show { at: out.at, peer })
+            if r.missing_invitees.is_empty() { out.effects.push(.Say(.Chatlist(out.at, .Made { peer }))) } else { offer_link(peer, r.missing_invitees, d, p, mut out) }
+        },
+        .Err(e) => {
+            if !is_open { return }
+            match e.what {
+                "NO_CHAT_TITLE" => {
+                    s.renew(true)
+                    // The name has the keyboard then.
+                    out.effects.push(.Say(.Choose(out.at, .Closed)))
+                },
+                "USERS_TOO_FEW" => out.note(lng.cant_invite_privacy.now(p)),
+                "PEER_FLOOD" => out.note(lng.CantInviteNotContact { more_info: "" }.now(p).trim()),
+                "USER_RESTRICTED" => out.note(lng.cant_do_this.now(p)),
+                _ => if intro.is_flood(e) { out.note(lng.flood_error.now(p)) },
+            }
+        },
+    }
+}
+fn State.got_channel(mut s: State, f: net.For<tl.Updates>, mut d: data.Store, p: lng.Pack, a: net.Answer, mut out: app.Out) {
+    let is_open = s.form is .Some(x) && x.ticket == f.id
+    if is_open { s.renew(false) }
+    let photo = match s.form { .Some(x) if is_open => x.photo.clone(), _ => [] }
+    match move try a.read(f) {
+        .Ok(u) => {
+            let peer = first_chat(u)
+            d.apply(move u, mut out)
+            if !is_open { return }
+            s.form = .None
+            let .Some(x) = peer else { return }
+            if !photo.is_empty() { d.set_portrait(x, move photo, mut out) }
+            out.effects.push(.Say(.Kind(out.at, .New(x))))
+        },
+        .Err(e) => if is_open { match e.what {
+            "NO_CHAT_TITLE" => {
+                s.renew(true)
+                out.focus(out.at.win(), title_id())
+            },
+            "USER_RESTRICTED" => out.note(lng.cant_do_this.now(p)),
+            "CHANNELS_TOO_MUCH" => out.effects.push(.Say(.Chatlist(out.at, .TooMany))),
+            _ => if intro.is_flood(e) { out.note(lng.flood_error.now(p)) },
+        } },
+    }
+}
+/// The answer is here, and the name may be wrong.
+fn State.renew(mut s: State, is_wrong: bool) { if move std.mem.replace(mut s.form, .None) is .Some(x) { s.form = .Some(Form { ticket: 0, is_wrong, ..x }) } }
+/// The answer has nothing else that is new.
+fn first_chat(u: tl.Updates) -> Option<data.PeerId> {
+    match u {
+        .Updates(x) => if x.chats.is_empty() { .None } else { made(x.chats[0]) },
+        .UpdatesCombined(x) => if x.chats.is_empty() { .None } else { made(x.chats[0]) },
+        _ => .None,
+    }
+}
+fn made(x: tl.Chat) -> Option<data.PeerId> { match x { .Chat(c) => .Some(data.PeerId.chat(c.id)), .Channel(c) => .Some(data.PeerId.channel(c.id)), _ => .None } }
+
+pub fn State.leave(mut s: State, at: app.At) {
+    if s.form is .Some(x) && x.at == at { s.form = .None }
+    s.sending.retain({ x => x.at != at })
+}
+pub fn State.forget(mut s: State, account: u64) {
+    if s.form is .Some(x) && x.at.account == account { s.form = .None }
+    s.sending.retain({ x => x.at.account != account })
+}
+
+pub fn settle(mut s: State, windows: shell.State, host: u64, out: app.Out) needs { parts.text.Shaper } {
+    let .Some(x) = move std.mem.replace(mut s.form, .None) else { return }
+    if x.is_channel { x.about.settle(host, std.num.min(WIDTH, windows.size(x.at.win(), out).w - 40.0), ABOUT_HEIGHT) }
+    s.form = .Some(move x)
+}
+/// After `Effect.Take`, for the description.
+pub fn State.pasted(mut s: State, d: data.Store, what: mac.Copied) {
+    let .Some(x) = move std.mem.replace(mut s.form, .None) else { return }
+    let t = parts.text.pasted(what, d.me.raw.to_i64(), true)
+    if !t.text.is_empty() { x.about.paste(t) }
+    s.form = .Some(move x)
+}
+/// Whether the description in this window has the keyboard.
+pub fn State.about_in(s: State, w: app.Win) -> Option<(app.At, bool)> { match s.form { .Some(x) if x.is_channel && x.at.win() == w => .Some((x.at, x.about.focus)), _ => .None } }
+pub fn State.about_ime(s: State, x: f32, y: f32) -> Option<ui.ImeCursor> { match s.form { .Some(f) => .Some(f.about.ime(x, y)), .None => .None } }
+pub fn State.has_about(s: State, at: app.At) -> bool { s.form is .Some(x) && x.at == at && x.is_channel }
+
+/// Over the whole window, and the list of the members over it.
+pub fn draw(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let .Some(x) = s.form else { return }
+    if x.at != at { return }
+    let p = a.pack
+    let (t, kit) = (a.look.colors(), a.look.kit())
+    if x.has_times { return x.draw_times(a, at, mut v) }
+    ui.kit.dialog(mut v, "create", true, (if x.is_channel { lng.create_channel_title } else { lng.create_group_title }).now(p), kit, .Create(at, .Closed)) { mut v =>
+        let look = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, focus_for: title_id(), bg: .Some(t.bg), border_w: 1.0, border: .Some(if x.is_wrong { a.look.tint(.Danger) } else { t.border }) })
+        v.row("head", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            x.draw_photo(a, at, mut v, mut seen)
+            v.stack("name", ui.Box { h: .Fixed(SIDE) }) { mut v =>
+                v.text_field("field", (if x.is_channel { lng.dlg_new_channel_name } else { lng.dlg_new_group_name }).now(p), x.title, ui.FieldSpec { w: .Fill, h: .Fixed(SIDE), style: look }) { move k => .Create(at, .Title(move k)) }
+                v.on_key(.Enter, ui.Mods {}, .Create(at, .Entered))
+                v.on_key(.Escape, ui.Mods {}, .Create(at, .Closed))
+            }
+        }
+        if x.is_channel { v.stack("about", ui.Box { w: .Fixed(x.about.size.w), h: .Fixed(x.about.size.h), style: v.style(ui.Style { bg: .Some(t.bg), radius: 6.0, border_w: 1.0, border: .Some(t.border) }) }) { mut v =>
+            seen.within(v)
+            v.scope("in", { move m: parts.writing.Msg => app.Msg.Create(at, .About(move m)) }) { mut v =>
+                parts.writing.draw(x.about, parts.writing.Colors { ink: a.look.ink(), hint: t.muted, caret: t.text }, lng.create_group_description.now(p), mut v, { spot, mut v =>
+                    transfer.in_field(a, at, spot, mut v, mut seen)
+                })
+            }
+        } } else { v.row("timer", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("name", lng.manage_messages_ttl_menu.now(p), .Fill, .Hug, v.style(ui.Style { color: .Some(t.text) }))
+            let now = x.after(a.data(at))
+            ui.kit.button(mut v, "time", if now == 0 { lng.settings_ttl_after_off.now(p).to_owned() } else { p.ttl(now.to_i64()) }, ui.kit.ButtonStyle { size: .Sm }, kit, .Create(at, .Times))
+        } }
+        v.row("buttons", ui.Box { justify: .End, gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "cancel", lng.cancel.now(p), ui.kit.ButtonStyle {}, kit, .Create(at, .Closed))
+            ui.kit.button(mut v, "next", (if x.is_channel { lng.create_group_create } else { lng.create_group_next }).now(p), ui.kit.ButtonStyle { kind: .Primary, disabled: x.ticket != 0 }, kit, .Create(at, .Next))
+        }
+    }
+}
+/// `UserpicButton` of `GroupInfoBox`
+fn Form.draw_photo(x: Form, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let pick = app.Msg.Portrait(at, .Pick(.Made { is_channel: x.is_channel }))
+    if x.file != 0 { v.stack("photo", ui.Box.fixed(PHOTO, PHOTO)) { mut v =>
+        let shown = seen.picture(v, transfer.Picture { account: at.account, what: .Own { file: x.file }, side: PHOTO.to_u32() })
+        parts.pictures.avatar(mut v, "face", PHOTO, "", 0, shown)
+        v.on_click(pick.clone())
+    } }
+    ui.kit.icon_button(mut v, "pick", (if x.is_channel { lng.profile_set_photo_for_channel } else { lng.profile_set_photo_for_group }).now(a.pack), "camera", .Md, .Secondary, a.look.kit(), pick)
+}
+/// `TTLBox`
+fn Form.draw_times(x: Form, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let p = a.pack
+    let kit = a.look.kit()
+    let now = x.after(a.data(at))
+    ui.kit.dialog(mut v, "times", true, lng.manage_messages_ttl_title.now(p), kit, .Create(at, .Back)) { mut v =>
+        v.col("all", ui.Box { h: .Hug, gap: 8.0 }) { mut v => for r in 0..schedule.TIMES.len() / schedule.IN_ROW {
+            v.row_ix(r, ui.Box { h: .Hug, gap: 8.0 }) { mut v => for i in r * schedule.IN_ROW..(r + 1) * schedule.IN_ROW {
+                let n = schedule.TIMES[i]
+                ui.kit.button(mut v, "$i", p.ttl(n.to_i64()), ui.kit.ButtonStyle { kind: if n == now { .Primary } else { .Secondary }, fill: true, size: .Sm }, kit, .Create(at, .Timer(n)))
+            } }
+        } }
+        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+            if now != 0 { ui.kit.button(mut v, "off", lng.manage_messages_ttl_disable.now(p), ui.kit.ButtonStyle { kind: .Ghost }, kit, .Create(at, .Timer(0))) }
+            v.space()
+            ui.kit.button(mut v, "cancel", lng.cancel.now(p), ui.kit.ButtonStyle {}, kit, .Create(at, .Back))
+        }
+    }
+}

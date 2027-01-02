@@ -1,0 +1,146 @@
+namespace data
+
+/// It came with a link: two channels, and more people.
+fn shared(id: i32, people: Vec<i64> = [], links: bool = false) -> tl.DialogFilter {
+    let peers = [tl.InputPeer.InputPeerChannel(tl.d.InputPeerChannel { channel_id: c, access_hash: 1 }) for c in [102i64, 103]]
+    for p in people { peers.push(input_of(p)) }
+    .DialogFilterChatlist(tl.d.DialogFilterChatlist { flags: if links { tl.d.DialogFilterChatlist.HAS_MY_INVITES } else { 0 }, id, title: titled("Shared $id"), emoticon: .Some(tl.Str.of("")), pinned_peers: [], include_peers: peers })
+}
+fn with_shared() -> app.Drive needs { parts.text.Shaper } {
+    let d = town([app.fake.group(102, "City News", tl.d.Channel.BROADCAST), app.fake.group(103, "Hikers", tl.d.Channel.MEGAGROUP)])
+    tell_folders(mut d, [.DialogFilterDefault, filter(2, 0, [], [1]), shared(5), filter(4, 0, [], [2])])
+    d
+}
+fn tell_folders(mut d: app.Drive, all: Vec<tl.DialogFilter>) needs { parts.text.Shaper } {
+    hear(mut d, .UpdateDialogFilters)
+    assert d.answer { _q: tl.rpc.messages.GetDialogFilters => known_as(all) }
+}
+fn take_out(mut d: app.Drive, id: i32, leave: Vec<PeerId> = []) needs { parts.text.Shaper } {
+    d.s.out.at = app.At {}
+    d.s.accounts[0].data.remove_folder(id, leave, d.s.pack, mut d.s.out)
+    d.say(.Woke)
+}
+fn removes(d: app.Drive) -> i32 { match d.asked<tl.rpc.messages.UpdateDialogFilter>() { .Some((_, q)) => if q.filter.get().is_none() { q.id } else { 0 }, .None => 0 } }
+
+test "a shared folder that was removed can come back to its place" { provide { parts.text.Shaper.Fixed } {
+    let d = with_shared()
+    take_out(mut d, 5)
+    assert folder_ids(d) == [0, 2, 4] && removes(d) == 0 && d.s.notes.all.any({ n => n.note.text == "Folder Shared 5 removed" })
+    // The server still has it, and names its chats in another order.
+    let turned = match shared(5) { .DialogFilterChatlist(x) => tl.DialogFilter.DialogFilterChatlist(tl.d.DialogFilterChatlist { include_peers: [x.include_peers[1].clone(), x.include_peers[0].clone()], ..x }), f => f }
+    tell_folders(mut d, [.DialogFilterDefault, filter(2, 0, [], [1]), turned.clone(), filter(4, 0, [], [2])])
+    hear(mut d, changed(5, .Some(turned)))
+    assert folder_ids(d) == [0, 2, 4]
+    back(mut d)
+    assert folder_ids(d) == [0, 2, 5, 4]
+    d.wait(6000)
+    assert removes(d) == 0
+} }
+
+test "after five seconds the server hears of it, and a refusal brings it back" { provide { parts.text.Shaper.Fixed } {
+    let d = with_shared()
+    take_out(mut d, 5)
+    d.wait(4999)
+    assert removes(d) == 0
+    d.wait(1)
+    assert removes(d) == 5 && store_owes(d)
+    assert d.refuse<tl.rpc.messages.UpdateDialogFilter>(400, "X") && folder_ids(d) == [0, 2, 5, 4]
+    take_out(mut d, 5)
+    d.wait(5000)
+    assert d.answer { _q: tl.rpc.messages.UpdateDialogFilter => true }
+    assert folder_ids(d) == [0, 2, 4] && d.s.accounts[0].data.folders.gone.is_empty() && !store_owes(d)
+} }
+fn store_owes(d: app.Drive) -> bool { d.s.accounts[0].data.owes(d.s.out) }
+
+test "another device has changed the folder that waits, so it stays" { provide { parts.text.Shaper.Fixed } {
+    let d = with_shared()
+    take_out(mut d, 5, [channel(102)])
+    assert !listed_raw(d).contains(channel(102).raw)
+    hear(mut d, changed(5, .Some(shared(5, [3]))))
+    assert folder_ids(d) == [0, 2, 4, 5]
+    d.wait(5000)
+    assert removes(d) == 0 && d.asked<tl.rpc.chatlists.LeaveChatlist>().is_none() && listed_raw(d).contains(channel(102).raw)
+    // Or has removed it, too.
+    take_out(mut d, 5)
+    hear(mut d, changed(5, .None))
+    d.wait(5000)
+    assert removes(d) == 0 && folder_ids(d) == [0, 2, 4]
+} }
+
+/// Are the two channels in the list?
+fn has(d: app.Drive) -> (bool, bool) { (listed_raw(d).contains(channel(102).raw), listed_raw(d).contains(channel(103).raw)) }
+
+test "chats go with a shared folder, and come back with it" { provide { parts.text.Shaper.Fixed } {
+    let d = with_shared()
+    take_out(mut d, 5, [channel(103)])
+    assert has(d) == (true, false)
+    back(mut d)
+    assert has(d) == (true, true)
+    take_out(mut d, 5, [channel(103)])
+    d.wait(5000)
+    assert d.asked<tl.rpc.chatlists.LeaveChatlist>() is .Some((_, q)) && q.chatlist.filter_id == 5 && q.peers.len() == 1 && q.peers[0] is .InputPeerChannel(c) && c.channel_id == 103
+    assert d.refuse<tl.rpc.chatlists.LeaveChatlist>(400, "X") && has(d) == (true, true) && folder_ids(d) == [0, 2, 5, 4]
+    take_out(mut d, 5, [channel(103)])
+    d.wait(5000)
+    assert d.answer { _q: tl.rpc.chatlists.LeaveChatlist => nothing() }
+    assert folder_ids(d) == [0, 2, 4] && !d.s.accounts[0].data.is_hidden(channel(103))
+} }
+
+test "a new folder does not get the number of the one that waits" { provide { parts.text.Shaper.Fixed } {
+    let d = with_shared()
+    tell_folders(mut d, [.DialogFilterDefault, shared(2)])
+    take_out(mut d, 2)
+    d.s.out.at = app.At {}
+    assert d.s.accounts[0].data.add_folder(Folder { id: 0, title: parts.text.plain("New"), always: [PeerId.user(3)] }, mut d.s.out)
+    d.say(.Woke)
+    // The server hears of the old one first.
+    assert removes(d) == 2 && d.answer { _q: tl.rpc.messages.UpdateDialogFilter => true }
+    assert d.asked<tl.rpc.messages.UpdateDialogFilter>() is .Some((_, q)) && q.id == 3 && !has_note(d)
+} }
+
+/// Of folder 5 and 6 a number says who else is in it.
+fn all(truth: Vec<(i32, i64)>) -> Vec<tl.DialogFilter> { [if id == 2 { filter(2, 0, [], [1]) } else { shared(id, if more == 0 { [] } else { [more] }) } for (id, more) in truth] }
+
+test "folders that wait, whatever the server and another device do" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let r = std.rand.seeded(seed)
+    let d = with_shared()
+    // What the server has.
+    let truth: Vec<(i32, i64)> = [(2, 1), (5, 0), (6, 0)]
+    tell_folders(mut d, all(truth))
+    for _ in 0..50 {
+        let id = 5 + r.below(2).to_i32()
+        let more = r.below(4).to_i64()
+        match r.below(8) {
+            0 | 1 => take_out(mut d, id, if r.below(2) == 0 { [channel(102)] } else { [] }),
+            2 => back(mut d),
+            3 => d.wait(5000),
+            4 => {
+                let gone = removes(d)
+                if gone != 0 {
+                    truth.retain({ x => x.0 != gone })
+                    assert d.answer { _q: tl.rpc.messages.UpdateDialogFilter => true }
+                } else if d.asked<tl.rpc.chatlists.LeaveChatlist>() is .Some((_, q)) {
+                    let gone = q.chatlist.filter_id
+                    truth.retain({ x => x.0 != gone })
+                    assert d.answer { _q: tl.rpc.chatlists.LeaveChatlist => nothing() }
+                }
+            },
+            5 => if removes(d) != 0 { let _ = d.refuse<tl.rpc.messages.UpdateDialogFilter>(400, "X") } else { let _ = d.refuse<tl.rpc.chatlists.LeaveChatlist>(400, "X") },
+            6 => {
+                truth.retain({ x => x.0 != id })
+                truth.push((id, more))
+                hear(mut d, changed(id, .Some(shared(id, if more == 0 { [] } else { [more] }))))
+            },
+            _ => tell_folders(mut d, all(truth)),
+        }
+        let ids = folder_ids(d)
+        for g in d.s.accounts[0].data.folders.gone { assert !ids.contains(g.folder.id) }
+        for id in ids { assert ids.filter({ x => x == id }).len() == 1 }
+    }
+    d.wait(5000)
+    while d.refuse<tl.rpc.messages.UpdateDialogFilter>(400, "X") || d.refuse<tl.rpc.chatlists.LeaveChatlist>(400, "X") {}
+    tell_folders(mut d, all(truth))
+    let want: Vec<i32> = [0]
+    for (id, _) in truth { want.push(id) }
+    assert folder_ids(d) == want && d.s.accounts[0].data.folders.gone.is_empty() && !d.s.accounts[0].data.is_hidden(channel(102))
+} }

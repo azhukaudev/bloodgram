@@ -1,0 +1,123 @@
+/// The keyboard that a bot puts below the field (`ReplyKeyboardMarkup`), and the answer that it asks for (`ReplyKeyboardForceReply`).
+/// It belongs to the newest message that brings one, so it is looked up there and stands nowhere else (`History::initLastKeyboard`).
+/// Here is only what the person did with it.
+namespace data
+
+pub struct Keyboard {
+    /// The message that brought it.
+    pub id: i64
+    pub rows: Vec<Vec<tl.KeyboardButton>> = []
+    /// What stands in the empty field.
+    pub hint: str = ""
+    /// `forceReplyPending`: the next message is to answer this one, and has not done it yet.
+    pub asks: bool = false
+    /// It goes after one press.
+    pub is_once: bool = false
+    /// It was for one answer, and that has been given: it does not come by itself any more.
+    pub is_used: bool = false
+    /// The bot does not want it to be hidden.
+    pub stays: bool = false
+    is_selective: bool = false
+}
+/// `lastKeyboardHiddenId`, and up to which message the person wants to see none.
+@derive(Copy) struct Keys { hidden: i64 = 0, done: i64 = 0 }
+
+/// `definesReplyKeyboard`. One without rows that asks for nothing takes the last one away.
+fn Message.keyboard(m: Message) -> Option<Keyboard> {
+    let .Some(x) = m.more.get() else { return .None }
+    let .Some(k) = x.reply_markup.get() else { return .None }
+    match k {
+        .ReplyKeyboardHide(k) => .Some(Keyboard { id: m.id, is_selective: k.is_selective() }),
+        .ReplyKeyboardForceReply(k) => .Some(Keyboard { id: m.id, hint: shown_rank(k.placeholder), asks: true, is_once: true, is_selective: k.is_selective() }),
+        .ReplyKeyboardMarkup(k) => {
+            let rows = [r.buttons.clone() for r in k.rows if !r.buttons.is_empty()]
+            .Some(Keyboard { id: m.id, rows: move rows, hint: shown_rank(k.placeholder), asks: k.is_force_reply(), is_once: k.is_single_use(), stays: k.is_persistent(), is_selective: k.is_selective() })
+        },
+        .ReplyInlineMarkup(k) => if k.is_force_reply() { .Some(Keyboard { id: m.id, asks: true, is_once: true }) } else { .None },
+    }
+}
+/// The message that this one answers, or 0.
+fn Message.answered(m: Message) -> i64 {
+    let .Some(x) = m.more.get() else { return 0 }
+    if x.reply_to.get() is .Some(.MessageReplyHeader(h)) { if h.reply_to_msg_id is .Some(id) { return id.to_i64() } }
+    0
+}
+
+/// `applyLoadedReplyKeyboard`, from the newest message on. In a group a bot takes away only its own.
+/// Unlike the original it sees that we have answered already, also after a new start.
+pub fn Store.keyboard_in(d: Store, room: Room) -> Option<Keyboard> {
+    let peer = room.peer
+    let is_group = d.about(peer).kind == .Group || d.about(peer).kind == .Supergroup
+    if !(d.about(peer).kind == .Bot || (is_group && d.may_have_bots(peer))) { return .None }
+    let r = d.range_in(room, END)?
+    let c = d.chats.get(peer)?
+    let done = match d.keys.lookup(peer) { .Some(x) => x.done, .None => 0 }
+    let (answered, hide): (Vec<i64>, Vec<PeerId>) = ([], [])
+    let i = c.messages.len()
+    while i > 0 {
+        i -= 1
+        let m = c.messages[i]
+        if m.id < r.from || m.id <= done { return .None }
+        if c.hides(m.id) || !m.is_in(room.part, d.me) { continue }
+        if m.is_out() {
+            answered.push(m.answered())
+            continue
+        }
+        let .Some(k) = m.keyboard() else { continue }
+        if k.is_selective && m.flags & MENTIONED == 0 { continue }
+        let is_hide = k.rows.is_empty() && !k.asks
+        if !is_group { return if is_hide { .None } else { Keyboard.without(move k, answered) } }
+        if !is_hide { return if hide.contains(m.from) || !d.may_be_in(peer, m.from) { .None } else { Keyboard.without(move k, answered) } }
+        hide.push(m.from)
+    }
+    .None
+}
+/// Of a message that the person is about to answer: then it counts, and not the newest one.
+pub fn Store.keyboard_of(d: Store, peer: PeerId, id: i64) -> Option<Keyboard> {
+    let k = d.message(peer, id)?.keyboard()?
+    if k.rows.is_empty() && !k.asks { .None } else { .Some(move k) }
+}
+/// `lastForceReplyReplied`. Without rows nothing is left of it then.
+fn Keyboard.without(move k: Keyboard, answered: Vec<i64>) -> Option<Keyboard> {
+    if !k.asks || !answered.contains(k.id) { return .Some(move k) }
+    if k.rows.is_empty() { return .None }
+    let is_used = k.is_once
+    .Some(Keyboard { asks: false, is_used, ..move k })
+}
+/// `botNotInChat`, as far as anybody has told us who is there.
+fn Store.may_be_in(d: Store, peer: PeerId, id: PeerId) -> bool {
+    let .Some(w) = d.who.get(peer) else { return true }
+    if !id.is_user() { return true }
+    if d.about(peer).kind == .Group { w.people.is_empty() || w.people.contains(id) } else { match w.bots { .Some(all) => all.contains(id), .None => true } }
+}
+/// The bot waits for an answer to this message, whatever the person sends.
+pub fn Store.asked_answer(d: Store, room: Room) -> Option<ReplyTo> { match d.keyboard_in(room) { .Some(k) if k.asks => .Some(ReplyTo { peer: room.peer, id: k.id }), _ => .None } }
+
+pub fn Store.is_keyboard_hidden(d: Store, peer: PeerId, id: i64) -> bool { match d.keys.lookup(peer) { .Some(x) => x.hidden == id, .None => false } }
+/// 0: none is hidden.
+pub fn Store.hide_keyboard(mut d: Store, peer: PeerId, id: i64) { d.keys.insert(peer, Keys { hidden: id, ..d.keys.lookup(peer) ?? Keys {} }) }
+/// `clearLastKeyboard`
+pub fn Store.end_keyboard(mut d: Store, peer: PeerId, id: i64) { d.keys.insert(peer, Keys { done: id, ..d.keys.lookup(peer) ?? Keys {} }) }
+
+/// `ApiWrap::shareContact` of ourselves, as an answer to the bot that has asked for the number. False: we do not know it.
+pub fn Store.share_own_number(mut d: Store, room: Room, reply: ReplyTo, manner: Manner, mut out: app.Out) -> bool {
+    let .Some(me) = d.peers.get(d.me) else { return false }
+    if me.phone.is_empty() || d.is_unpaid(room.peer, manner) { return false }
+    let (phone, first) = (me.phone.clone(), me.about.short.clone())
+    let last = if me.name.starts_with(first) { me.name[first.len()..me.name.len()].trim() } else { "" }
+    let room = d.real_room(room)
+    d.end_hold(room.peer, mut out)
+    d.read_first(room, mut out)
+    let shown = tl.MessageMedia.MessageMediaContact(tl.d.MessageMediaContact { phone_number: tl.Str.of(phone), first_name: tl.Str.of(first), last_name: tl.Str.of(last), vcard: tl.Str.of(""), user_id: d.me.bare() })
+    let more = More { media: tl.Opt.of(move shown), reply_to: d.header(room, .Some(reply.clone())) }
+    let id = d.stand(room.peer, parts.text.Rich {}, tl.Opt.of(move more), manner, 0, out)
+    let random = out.random()
+    d.sendings.push(Sending { random, peer: room.peer, id, part: room.part })
+    let q = tl.rpc.messages.SendMedia {
+        flags: if d.is_quiet(room.peer, manner, out) { tl.rpc.messages.SendMedia.SILENT } else { 0 }
+        peer: d.input(room.peer), reply_to: d.reply_out(d.reply_in(room, .Some(reply.clone()))), message: tl.Str.of(""), random_id: random, send_as: d.input_send_as(manner), allow_paid_stars: d.pays(room.peer, manner, 1)
+        media: .InputMediaContact(tl.d.InputMediaContact { phone_number: tl.Str.of(phone), first_name: tl.Str.of(first), last_name: tl.Str.of(last), vcard: tl.Str.of("") })
+    }
+    d.post(room, .File(move q, random), mut out)
+    true
+}

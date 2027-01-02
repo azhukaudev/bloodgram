@@ -1,0 +1,297 @@
+/// Sending files (`ApiWrap::sendFiles`). Each is made ready, stands in the chat, is uploaded and then sent. An album goes in one
+/// request, once the server has all its files.
+namespace data
+
+pub struct Attached { pub order: files.Order, pub text: parts.text.Rich = parts.text.Rich {} }
+
+/// A file on its way: `SendingAlbum::Item`, and the same for one that goes alone.
+struct Outgoing {
+    /// Of `files.Job.Make`. Later the file has a message, which `Sending` knows by `random`.
+    ticket: u64
+    random: i64
+    peer: PeerId
+    part: RoomPart
+    /// The album, or 0.
+    group: i64
+    reply: Option<ReplyTo>
+    manner: Manner
+    text: parts.text.Rich
+    /// The text stands above the picture: `invertCaption`.
+    is_above: bool = false
+    name: str
+    /// What it is, until the server has it.
+    media: tl.Opt<tl.MessageMedia> = .None
+    is_forced: bool = false
+    /// How much of it is packed, from 0 to 1, while that lasts, and then the file that was made for it: `files.Load`.
+    packing: Option<f32> = .None
+    packed: str = ""
+    /// Of `transfer.send`, until the server has the file.
+    upload: u64 = 0
+    /// What goes into the album.
+    ready: tl.Opt<tl.InputMedia> = .None
+    /// The number of the message whose file it replaces, or 0, and whether it is a plan: `replaceMediaOf`.
+    edits: i64 = 0
+    desk: Desk = .Chat
+    /// The server is asked to change that message.
+    is_asked: bool = false
+}
+
+/// Each group is an album, or one file. They come to the chat one after the other, in this order. What may be sent there is for the
+/// caller to ask: `Store.refusal_in`. False if nothing goes. `is_above`: the text stands above the pictures.
+pub fn send_files(mut d: Store, room: Room, groups: Vec<Vec<Attached>>, reply: Option<ReplyTo>, mut out: app.Out, manner: Manner = Manner {}, is_above: bool = false) -> bool {
+    if groups.all({ g => g.is_empty() }) { return false }
+    let room = d.real_room(room)
+    if d.is_unpaid(room.peer, manner) { return false }
+    d.end_hold(room.peer, mut out)
+    if manner.at == 0 { d.read_first(room, mut out) }
+    for g in groups {
+        let group = if g.len() > 1 { out.random() } else { 0 }
+        for x in g { d.line_up(room, group, Attached { order: files.Order { is_album: g.len() > 1, ..x.order.clone() }, text: x.text.clone() }, reply, manner, is_above, mut out) }
+    }
+    true
+}
+fn Store.line_up(mut d: Store, room: Room, group: i64, x: Attached, reply: Option<ReplyTo>, manner: Manner, is_above: bool, mut out: app.Out) {
+    let ticket = out.ticket()
+    out.effects.push(.Files(.Make { account: out.at.account, ticket, order: x.order.clone() }))
+    d.outgoing.push(Outgoing { ticket, random: out.random(), peer: room.peer, part: room.part, group, reply: reply.clone(), manner, text: x.text.clone(), is_above, name: if x.order.path.is_empty() { x.order.name.clone() } else { files.name_of(x.order.path) } })
+}
+
+fn Outgoing.room(x: Outgoing) -> Room { Room { peer: x.peer, part: x.part } }
+fn Store.outgoing_at(d: Store, random: i64) -> Option<u64> { d.outgoing.find_index({ x => x.random == random }) }
+
+/// `SendConfirmedFile`: after `Effect.Files`.
+pub fn Store.made(mut d: Store, ticket: u64, move made: Result<files.Made, files.Refused>, mut out: app.Out) {
+    let .Some(i) = d.outgoing.find_index({ x => x.ticket == ticket }) else { return }
+    match move made {
+        .Err(why) => {
+            let (group, peer, name) = (d.outgoing[i].group, d.outgoing[i].peer, d.outgoing[i].name.clone())
+            let _ = d.outgoing.try_remove(i)
+            d.news.push(.NotMade { peer, name, why })
+            d.send_album(group, mut out)
+        },
+        .Ok(m) => {
+            d.outgoing[i].media = tl.Opt.of(m.media.clone())
+            let x = d.outgoing[i].clone()
+            if x.edits == 0 {
+                let more = More { media: tl.Opt.of(m.media.clone()), group: x.group, reply_to: d.header(x.room(), x.reply), every: if x.group == 0 { x.manner.repeats() } else { .None }, effect: x.manner.shows() }
+                let id = d.stand(x.peer, x.text, tl.Opt.of(move more), x.manner, if x.is_above { tl.d.Message.INVERT_MEDIA.to_u32() } else { 0 }, out)
+                d.sendings.push(Sending { random: x.random, peer: x.peer, id, part: x.part })
+            } else if !d.swap_in(x) {
+                let _ = d.outgoing.try_remove(i)
+                return
+            }
+            d.outgoing[i].is_forced = m.is_forced
+            if move m.load is .Some(load) {
+                d.outgoing[i].packing = .Some(0.0)
+                return out.effects.push(.Files(.Pack { account: out.at.account, ticket, load: move load }))
+            }
+            let random = x.random
+            d.outgoing[i].upload = transfer.send(mut out, move m.parcel) { f => .Data(.Uploaded(f, random)) }
+        },
+    }
+}
+/// `updatePrepareProgress`. If nobody waits for it, it stops: this is how a pack ends that was taken back.
+pub fn Store.packing(mut d: Store, ticket: u64, part: f32, mut out: app.Out) {
+    match d.outgoing.find_index({ x => x.ticket == ticket }) { .Some(i) => d.outgoing[i].packing = .Some(part), .None => out.effects.push(.Files(.Stop { ticket })) }
+}
+/// `finishTranscode`: `path` can be uploaded, unless it did not work.
+pub fn Store.packed(mut d: Store, ticket: u64, end: files.PackEnd, path: str, size: u64, mut out: app.Out) {
+    let .Some(i) = d.outgoing.find_index({ x => x.ticket == ticket }) else {
+        if !path.is_empty() { out.effects.push(.Files(.Drop { path: path.clone() })) }
+        return
+    }
+    d.outgoing[i].packing = .None
+    let (random, peer, name) = (d.outgoing[i].random, d.outgoing[i].peer, d.outgoing[i].name.clone())
+    if end != .Done {
+        d.news.push(.NotMade { peer, name, why: files.why_unpacked(end, size) })
+        return d.give_up_file(random, "", mut out)
+    }
+    d.outgoing[i].packed = path.clone()
+    if d.seat_of(d.outgoing[i]) is .Some(id) { d.alter(peer, id) { mut m => resized(mut m, size) } }
+    d.outgoing[i].upload = transfer.send(mut out, .Disk { name, path: path.clone(), size, thumb: .None }) { f => .Data(.Uploaded(f, random)) }
+}
+/// The message says how large the pack is, now that it is known.
+fn resized(mut m: Message, size: u64) {
+    let more = match m.more.get() { .Some(x) => x.to_owned(), .None => return }
+    let .Some(.MessageMediaDocument(x)) = more.media.get() else { return }
+    let .Some(.Document(f)) = x.document.get() else { return }
+    let media = tl.MessageMedia.MessageMediaDocument(tl.d.MessageMediaDocument { document: tl.Opt.of(tl.Document.Document(tl.d.Document { size: size.to_i64(), ..f.clone() })), ..x.clone() })
+    m.more = tl.Opt.of(More { media: tl.Opt.of(move media), ..move more })
+}
+/// The server has the file, or it does not go any more.
+fn Outgoing.clear(x: Outgoing, mut out: app.Out) { if !x.packed.is_empty() { out.effects.push(.Files(.Drop { path: x.packed.clone() })) } }
+
+/// `sendUploadedPhoto`, `sendUploadedDocument`
+fn Store.uploaded(mut d: Store, f: net.For<Vec<tl.InputFile>>, random: i64, a: net.Answer, mut out: app.Out) {
+    let .Some(i) = d.outgoing_at(random) else { return }
+    d.outgoing[i].upload = 0
+    d.outgoing[i].clear(mut out)
+    d.outgoing[i].packed = ""
+    // A message that is changed looks as before then, so it has to be said.
+    let .Ok(sent) = try a.read(f) else { return d.give_up_file(random, if d.outgoing[i].edits == 0 { "" } else { "MEDIA_NEW_INVALID" }, mut out) }
+    let x = d.outgoing[i].clone()
+    let .Some(media) = x.input(sent, x.group != 0 || d.is_in_album(x)) else { return d.give_up_file(random, "MEDIA_EMPTY", mut out) }
+    if x.edits != 0 { return d.send_swap(i, media, mut out) }
+    if x.group == 0 {
+        let _ = d.outgoing.try_remove(i)
+        return d.send_media(x, media, mut out)
+    }
+    let _ = out.ask(tl.rpc.messages.UploadMedia { peer: d.input(x.peer), media: move media }) { f => .Data(.Filed(f, random)) }
+}
+/// `PrepareUploadedPhoto`, `PrepareUploadedDocument`
+fn Outgoing.input(x: Outgoing, sent: Vec<tl.InputFile>, in_album: bool) -> Option<tl.InputMedia> {
+    if sent.is_empty() { return .None }
+    match x.media.get()? {
+        .MessageMediaPhoto(m) => .Some(.InputMediaUploadedPhoto(tl.d.InputMediaUploadedPhoto { flags: if m.is_spoiler() { tl.d.InputMediaUploadedPhoto.SPOILER } else { 0 }, file: sent[0].clone(), ttl_seconds: m.ttl_seconds })),
+        .MessageMediaDocument(m) => {
+            let .Some(.Document(f)) = m.document.get() else { return .None }
+            let is_animated = f.attributes.any({ a => a is .DocumentAttributeAnimated })
+            let is_quiet = f.attributes.any({ a => a is .DocumentAttributeVideo(v) && v.is_nosound() })
+            .Some(.InputMediaUploadedDocument(tl.d.InputMediaUploadedDocument {
+                flags: (if m.is_spoiler() { tl.d.InputMediaUploadedDocument.SPOILER } else { 0 }) | (if !is_animated && (is_quiet || in_album) { tl.d.InputMediaUploadedDocument.NOSOUND_VIDEO } else { 0 }) | if x.is_forced { tl.d.InputMediaUploadedDocument.FORCE_FILE } else { 0 }
+                file: sent[0].clone(), thumb: if sent.len() > 1 { tl.Opt.of(sent[1].clone()) } else { .None }, mime_type: f.mime_type.clone(), attributes: f.attributes.clone(), ttl_seconds: m.ttl_seconds
+            }))
+        },
+        _ => .None,
+    }
+}
+
+/// `sendMediaWithRandomId`
+fn Store.send_media(mut d: Store, x: Outgoing, media: tl.InputMedia, mut out: app.Out) {
+    let entities = d.entities(x.text)
+    let (peer, random) = (x.peer, x.random)
+    let q = tl.rpc.messages.SendMedia {
+        flags: (if x.is_above { tl.rpc.messages.SendMedia.INVERT_MEDIA } else { 0 }) | if d.is_quiet(peer, x.manner, out) { tl.rpc.messages.SendMedia.SILENT } else { 0 }, peer: d.input(peer), reply_to: d.reply_out(d.reply_in(x.room(), x.reply)), media: media.clone()
+        message: tl.Str.of(x.text.text), random_id: random, entities: if entities.is_empty() { .None } else { .Some(move entities) }
+        schedule_date: x.manner.date(), schedule_repeat_period: x.manner.repeats(), effect: x.manner.shows(), send_as: d.input_send_as(x.manner), allow_paid_stars: d.pays(peer, x.manner, 1)
+    }
+    d.post(x.room(), .File(move q, random), mut out)
+}
+
+/// The answer to `messages.uploadMedia`: `sendAlbumWithUploaded`.
+fn Store.filed(mut d: Store, f: net.For<tl.MessageMedia>, random: i64, a: net.Answer, mut out: app.Out) {
+    let .Some(i) = d.outgoing_at(random) else { return }
+    match move try a.read(f) {
+        .Err(e) => d.give_up_file(random, e.what, mut out),
+        .Ok(m) => {
+            let is_hidden = match d.outgoing[i].media.get() { .Some(.MessageMediaPhoto(x)) => x.is_spoiler(), .Some(.MessageMediaDocument(x)) => x.is_spoiler(), _ => false }
+            let .Some(ready) = known_media(m, is_hidden) else { return d.give_up_file(random, "MEDIA_EMPTY", mut out) }
+            d.outgoing[i].ready = tl.Opt.of(move ready)
+            d.send_album(d.outgoing[i].group, mut out)
+        },
+    }
+}
+/// The server does not say in its answer that it is hidden.
+fn known_media(m: tl.MessageMedia, is_hidden: bool) -> Option<tl.InputMedia> {
+    match m {
+        .MessageMediaPhoto(x) => {
+            let .Some(.Photo(p)) = x.photo() else { return .None }
+            .Some(.InputMediaPhoto(tl.d.InputMediaPhoto { flags: if is_hidden { tl.d.InputMediaPhoto.SPOILER } else { 0 }, ttl_seconds: x.ttl_seconds, id: .InputPhoto(tl.d.InputPhoto { id: p.id, access_hash: p.access_hash, file_reference: p.file_reference.clone() }) }))
+        },
+        .MessageMediaDocument(x) => {
+            let .Some(.Document(f)) = x.document.get() else { return .None }
+            .Some(.InputMediaDocument(tl.d.InputMediaDocument { flags: if is_hidden { tl.d.InputMediaDocument.SPOILER } else { 0 }, ttl_seconds: x.ttl_seconds, id: .InputDocument(tl.d.InputDocument { id: f.id, access_hash: f.access_hash, file_reference: f.file_reference.clone() }) }))
+        },
+        _ => .None,
+    }
+}
+
+/// `sendAlbumIfReady`
+fn Store.send_album(mut d: Store, group: i64, mut out: app.Out) {
+    if group == 0 { return }
+    let all = [x.clone() for x in d.outgoing if x.group == group]
+    if all.is_empty() || all.any({ x => x.ready.get().is_none() }) { return }
+    d.outgoing.retain({ x => x.group != group })
+    let parts = Vec.new<tl.InputSingleMedia>()
+    for x in all { if x.ready.get() is .Some(media) {
+        let entities = d.entities(x.text)
+        parts.push(tl.InputSingleMedia { media: media.to_owned(), random_id: x.random, message: tl.Str.of(x.text.text), entities: if entities.is_empty() { .None } else { .Some(move entities) } })
+    } }
+    if all.len() == 1 { if all[0].ready.get() is .Some(media) { return d.send_media(all[0], media, mut out) } }
+    let peer = all[0].peer
+    let randoms = [x.random for x in all]
+    let q = tl.rpc.messages.SendMultiMedia {
+        flags: (if all[0].is_above { tl.rpc.messages.SendMultiMedia.INVERT_MEDIA } else { 0 }) | if d.is_quiet(peer, all[0].manner, out) { tl.rpc.messages.SendMultiMedia.SILENT } else { 0 }, peer: d.input(peer), reply_to: d.reply_out(d.reply_in(all[0].room(), all[0].reply)), multi_media: move parts
+        // An album does not repeat: the request has no place for it.
+        schedule_date: all[0].manner.date(), effect: all[0].manner.shows(), send_as: d.input_send_as(all[0].manner), allow_paid_stars: d.pays(peer, all[0].manner, all.len())
+    }
+    d.post(all[0].room(), .Album(move q, move randoms), mut out)
+}
+
+/// The answer to the last request.
+fn Store.files_sent(mut d: Store, f: net.For<tl.Updates>, peer: PeerId, randoms: Vec<i64>, a: net.Answer, mut out: app.Out) {
+    match move try a.read(f) {
+        .Ok(x) => {
+            for r in randoms { let _ = d.known_sent(r, "", mut out) }
+            d.apply(move x, mut out)
+        },
+        // One at a time: an album has only new files.
+        .Err(e) => if !randoms.any({ r => d.known_sent(r, e.what, mut out) }) {
+            d.news.push(.NotSent { peer, why: e.what.clone() })
+            d.must_wait(peer, e.what, mut out)
+            for r in randoms { d.fail(peer, r, e.what) }
+        },
+    }
+    let i = d.ensure(peer)
+    if d.chats.items[i].last_send == f.id { d.chats.items[i].last_send = 0 }
+    d.finish(peer, f.id, mut out)
+}
+
+/// `sendUploadedFail`, `sendAlbumWithCancelled`: the others of its album go without it. `why` is the word of the server, or nothing.
+fn Store.give_up_file(mut d: Store, random: i64, why: str, mut out: app.Out) {
+    let .Some(i) = d.outgoing_at(random) else { return }
+    d.file_stopped(d.outgoing[i].clone(), mut out)
+    let (peer, group) = (d.outgoing[i].peer, d.outgoing[i].group)
+    let .Some(x) = move d.outgoing.try_remove(i) else { return }
+    if !why.is_empty() { d.news.push(.NotSent { peer, why: why.clone() }) }
+    if x.edits != 0 { return d.swap_out(x, false) }
+    d.must_wait(peer, why, mut out)
+    d.fail(peer, random, why)
+    d.send_album(group, mut out)
+}
+
+/// The ticket of `transfer.send` while the file of this message goes up. What waits for the others of its album has none.
+pub fn Store.upload_of(d: Store, peer: PeerId, id: i64) -> Option<u64> {
+    let i = d.outgoing_of(peer, id)?
+    if d.outgoing[i].upload == 0 { .None } else { .Some(d.outgoing[i].upload) }
+}
+/// How much of the file of this message is packed, from 0 to 1, if it has to be packed first.
+pub fn Store.packing_of(d: Store, peer: PeerId, id: i64) -> Option<f32> {
+    d.outgoing[d.outgoing_of(peer, id)?].packing
+}
+/// `isUploading`: the server does not have the file of this message yet, and the person can still stop it.
+pub fn Store.is_uploading(d: Store, peer: PeerId, id: i64) -> bool { match d.outgoing_of(peer, id) { .Some(i) => !d.outgoing[i].is_asked, .None => false } }
+
+/// A message whose file the server does not have, or 0 for one that is still made ready. What waits for its album counts: it would be lost too.
+pub fn Store.file_on_its_way(d: Store) -> Option<(PeerId, i64)> {
+    if d.outgoing.is_empty() { return .None }
+    let x = d.outgoing[0]
+    .Some((x.peer, d.seat_of(x) ?? 0))
+}
+/// `uploadsStop`: none of them goes out, and their messages say so.
+pub fn Store.stop_files(mut d: Store, mut out: app.Out) {
+    for x in move std.mem.replace(mut d.outgoing, []) {
+        if x.upload != 0 { out.cancel(x.upload) }
+        x.clear(mut out)
+        d.file_stopped(x, mut out)
+        if x.edits != 0 { d.swap_out(x, false) } else { d.fail(x.peer, x.random, "") }
+    }
+}
+
+/// The person takes back a message that the server has not numbered: `cancelLocalItem`, `Uploader::cancel`. The others of its album go
+/// without it. What is already asked for goes out all the same, and comes back as a new message, as in the original.
+fn Store.forsake(mut d: Store, peer: PeerId, id: i64, mut out: app.Out) {
+    if d.sendings.find_index({ x => x.id == id && x.peer == peer }) is .Some(k) {
+        let random = d.sendings[k].random
+        let _ = d.sendings.try_remove(k)
+        if d.outgoing_at(random) is .Some(i) {
+            d.file_stopped(d.outgoing[i].clone(), mut out)
+            d.outgoing[i].clear(mut out)
+            let (group, upload) = (d.outgoing[i].group, d.outgoing[i].upload)
+            let _ = d.outgoing.try_remove(i)
+            out.cancel(upload)
+            d.send_album(group, mut out)
+        }
+    }
+    d.drop_message(peer, id)
+}

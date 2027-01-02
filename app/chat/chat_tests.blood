@@ -1,0 +1,389 @@
+namespace chat
+
+fn at() -> app.At { app.At {} }
+fn feed(d: app.Drive) -> view State from { d } { d.s.open[0].s }
+
+/// Chat 1 of twenty, with the messages 1 to 1000, scrolled to where the caller wants.
+fn opened() -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(20)
+    d.say(.Chatlist(at(), .Chosen(data.PeerId { raw: 2 })))
+    // The list has told us of the newest one, so the chat opens with it and loads what is before it.
+    assert feed(d).rows.len() == 1
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    assert d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 2, 1000) }
+    d
+}
+
+/// The top of the bubble of the first message whose bubble begins in the window.
+fn mark(s: State) -> (i64, f32) {
+    let y = s.top
+    for i in s.first..s.end {
+        if y + s.inset(i) >= 0.0 { return (s.rows[i].id, y + s.inset(i)) }
+        y += s.rows[i].h
+    }
+    (0, 0.0)
+}
+fn top_of(s: State, id: i64) -> f32 {
+    let y = s.top
+    for i in s.first..s.end {
+        if s.rows[i].id == id { return y + s.inset(i) }
+        y += s.rows[i].h
+    }
+    -1.0e9
+}
+
+/// The server does not give what was deleted.
+fn without(x: tl.messages.Messages, gone: Vec<i64>) -> tl.messages.Messages {
+    let all = match x { .MessagesSlice(s) => s.messages, .Messages(s) => s.messages, _ => [] }
+    .Messages(tl.d.messages.Messages { messages: [m.clone() for m in all if m is .Message(k) && !gone.contains(k.id.to_i64())], topics: [], chats: [], users: [] })
+}
+
+test "what a person reads stays where it is" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    let r = std.rand.seeded(seed)
+    let newest: i32 = 1000
+    let deleted: Vec<i64> = []
+    for _ in 0..80 {
+        d.say(.Chat(at(), .Scrolled { by: r.below(1600).to_f32() - 1000.0 }))
+        d.take(.Seen { win: .Main, active: true, things: [] })
+        if feed(d).at is .None { continue }
+        let (id, y) = mark(feed(d))
+        match r.below(4) {
+            0 => {
+                newest += 1
+                d.take(.Updates { account: 0, updates: app.fake.update(2, newest, newest - 998, "new") })
+            },
+            1 => {
+                let gone = feed(d).rows[r.below(feed(d).rows.len())].id
+                if gone != id {
+                    deleted.push(gone)
+                    d.s.accounts[0].data.delete(data.PeerId { raw: 2 }, [gone.to_i32()], true, mut d.s.out)
+                }
+                d.take(.Online { account: 0, is_online: true })
+                let _ = d.answer { _q: tl.rpc.messages.DeleteMessages => tl.messages.AffectedMessages { pts: 1, pts_count: 0 } }
+            },
+            _ => while (d.answer { q: tl.rpc.messages.GetHistory => without(app.fake.page(q, 2, newest), deleted) }) {},
+        }
+        if feed(d).at is .None { continue }
+        assert std.f32.abs(top_of(feed(d), id) - y) < 0.1
+        let s = feed(d)
+        for i in 1..s.rows.len() { assert s.rows[i - 1].id < s.rows[i].id }
+    }
+} }
+
+fn person(id: u64) -> data.PeerId { data.PeerId { raw: id } }
+
+test "a chat opens where the person stopped reading, and the button leads there and to the end" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    d.s.accounts[0].data.chats.items[1].read_till = 500
+    d.s.accounts[0].data.chats.items[1].unread = 499
+    d.say(.Chatlist(at(), .Chosen(person(2))))
+    assert d.answer { q: tl.rpc.messages.GetHistory =>
+        assert q.offset_id == 501 && q.add_offset == -25 && q.limit == 50
+        app.fake.page(q, 2, 999)
+    }
+    assert feed(d).at == .Some((501, 0.0)) && feed(d).bar == 501 && feed(d).range == .Some(data.Range { from: 476, till: 525 })
+    d.take(.Seen { win: .Main, active: true, things: [.Read { peer: person(2), id: 503 }] })
+    // Both sides are near.
+    assert d.answer { q: tl.rpc.messages.GetHistory =>
+        assert q.offset_id == 476 && q.add_offset == 0 && q.limit == 50
+        app.fake.page(q, 2, 999)
+    }
+    assert d.answer { q: tl.rpc.messages.GetHistory =>
+        assert q.offset_id == 526 && q.add_offset == -50 && q.limit == 50
+        app.fake.page(q, 2, 999)
+    }
+    assert feed(d).at == .Some((501, 0.0)) && feed(d).range == .Some(data.Range { from: 426, till: 575 }) && feed(d).rows.len() == 150
+    assert d.s.accounts[0].data.chats.items[1].unread == 496
+    // Away from the first unread message the button leads back to it, and from there to the end.
+    d.say(.Chat(at(), .Scrolled { by: -3000.0 }))
+    d.say(.Chat(at(), .Down {}))
+    assert feed(d).at == .Some((504, 0.0)) && feed(d).bar == 504 && d.asked<tl.rpc.messages.GetHistory>().is_none()
+    d.say(.Chat(at(), .Down {}))
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    assert d.answer { q: tl.rpc.messages.GetHistory =>
+        assert q.offset_id == 999 && q.add_offset == 0 && q.limit == 50
+        app.fake.page(q, 2, 999)
+    }
+    assert feed(d).at is .None && feed(d).bar == 0 && feed(d).rows.len() == 51 && !feed(d).is_far()
+} }
+
+test "the line above what is new goes when somebody writes at the end, and stays while the person reads above" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    d.say(.Chatlist(at(), .Chosen(person(1))))
+    assert d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 1, 1000) }
+    assert feed(d).bar == 999
+    d.say(.Chat(at(), .Scrolled { by: -900.0 }))
+    d.take(.Updates { account: 0, updates: app.fake.update(1, 1001, 2, "new") })
+    assert feed(d).bar == 999
+    d.say(.Chat(at(), .Paged { by: 3.0 }))
+    d.take(.Updates { account: 0, updates: app.fake.update(1, 1002, 3, "new") })
+    assert feed(d).bar == 0 && feed(d).at is .None
+} }
+
+test "a chat that is closed to us says so, and another error leaves the messages" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened()
+    defer d.close()
+    d.say(.Chat(at(), .Scrolled { by: -600.0 }))
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    assert d.refuse<tl.rpc.messages.GetHistory>(500, "TIMEOUT") && feed(d).rows.len() == 51
+    // It waits for the person to scroll before it asks again.
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    assert d.asked<tl.rpc.messages.GetHistory>() is .None
+    d.say(.Chat(at(), .Scrolled { by: -10.0 }))
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    assert d.refuse<tl.rpc.messages.GetHistory>(500, "TIMEOUT")
+    d.s.accounts[0].data.chats.items[2].read_till = 500
+    d.s.accounts[0].data.chats.items[2].unread = 499
+    d.say(.Chatlist(at(), .Chosen(person(3))))
+    d.wait(300)
+    d.save(.Main, "slow")
+    assert feed(d).is_slow
+    assert d.refuse<tl.rpc.messages.GetHistory>(400, "PEER_ID_INVALID")
+    d.save(.Main, "failed")
+    assert feed(d).is_failed && d.asked<tl.rpc.messages.GetHistory>() is .None
+    d.click(.Main, 590, 294)
+    assert !feed(d).is_failed
+    assert d.refuse<tl.rpc.messages.GetHistory>(400, "CHANNEL_PRIVATE") && feed(d).is_lost
+    d.save(.Main, "lost")
+    // A group that the list does not have.
+    d.s.accounts[0].data.add_people([], [app.fake.group(77, "Friends")])
+    d.say(.Chatlist(at(), .Chosen(data.PeerId { raw: 2 << 48 | 77 })))
+    assert d.answer { _q: tl.rpc.messages.GetHistory => tl.messages.Messages.Messages(tl.d.messages.Messages { messages: [], topics: [], chats: [], users: [] }) }
+    d.save(.Main, "none")
+} }
+
+/// Whatever comes in whatever order: the rows are the messages of one known range.
+test "the rows are what the store knows" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    d.s.accounts[0].data.chats.items[1].read_till = 500
+    d.s.accounts[0].data.chats.items[1].unread = 499
+    let r = std.rand.seeded(seed)
+    let newest: i32 = 999
+    let shown: u64 = 0
+    d.say(.Chatlist(at(), .Chosen(person(2))))
+    for _ in 0..120 {
+        match r.below(9) {
+            7 => go(mut d, person(2), 1 + r.below(1010).to_i64(), if r.below(2) == 0 && feed(d).rows.len() > 0 { feed(d).rows[r.below(feed(d).rows.len())].id } else { 0 }),
+            0 => d.say(.Chat(at(), .Down {})),
+            1 => d.say(.Chat(at(), .First)),
+            2 | 3 => d.say(.Chat(at(), .Scrolled { by: r.below(6000).to_f32() - 3000.0 })),
+            4 => {
+                newest += 1
+                d.take(.Updates { account: 0, updates: app.fake.update(2, newest, newest - 998, "new") })
+            },
+            5 => { let _ = d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 2, newest) } },
+            6 => { let _ = d.refuse<tl.rpc.messages.GetHistory>(500, "TIMEOUT") },
+            _ => {
+                let s = feed(d)
+                let id = if s.first < s.end { s.rows[s.end - 1].id } else { 0 }
+                d.take(.Seen { win: .Main, active: true, things: if id != 0 { [.Read { peer: person(2), id }] } else { [] } })
+            },
+        }
+        let s = feed(d)
+        if s.range is .Some(k) {
+            shown += 1
+            let c = d.s.accounts[0].data.chats.items[1]
+            assert c.known.contains(k)
+            let xs = d.s.accounts[0].data.between(person(2), k.from, k.till)
+            assert xs.len() == s.rows.len()
+            for i in 0..xs.len() { assert xs[i].id == s.rows[i].id }
+            // Each row that is placed is remembered, once, and none is far from the window.
+            let placed = [i for i in 0..s.rows.len() if !s.rows[i].placed.is_empty()]
+            assert placed.len() == s.near.len() && placed.all({ i => s.near.contains(s.rows[i].id) && i + KEPT >= s.first && i <= s.end + KEPT })
+            // The window is full, unless there is nothing more.
+            let h = s.top
+            for i in s.first..s.end { h += s.rows[i].h }
+            assert s.top <= 0.0 || s.first == 0
+            assert h >= s.size.h - FOOT - 0.1
+        }
+    }
+    assert shown > 0
+} }
+
+/// One of everything that a message can have so far.
+fn gallery() -> Vec<tl.Message> {
+    let out: Vec<tl.Message> = []
+    let text = ["Hi", "A word that has no spaces: Donaudampfschifffahrtselektrizitätenhauptbetriebswerkbauunterbeamtengesellschaft", "مرحبا، كيف حالك اليوم؟ هل نلتقي غدا؟", "🎉", "Line one\nLine two\n\nLine four", "", "See https://example.com and @somebody", "Fine."]
+    for i in 0..26 {
+        let id = i.to_i32() + 1
+        let from = [1i64, 1, 2, 3, 3, 9, 9, 4][i % 8]
+        let flags = if from == 9 { tl.d.Message.OUT } else { 0 } | if i == 24 { tl.d.Message.PINNED } else { 0 }
+        out.push(.Message(tl.d.Message { flags, id, from_id: .Some(app.fake.peer(from)), peer_id: .PeerChannel(tl.d.PeerChannel { channel_id: 77 }), date: 1_699_900_000 + (i / 8).to_i32() * 40_000 + id
+            message: tl.Str.of(text[i % 8]), media: if i % 8 == 5 { tl.Opt.of(app.fake.photo()) } else { .None }
+            edit_date: if i % 5 == 2 { .Some(1_700_002_000) } else { .None }, views: if i % 9 == 8 { .Some(1_234_567) } else { .None }, forwards: if i % 9 == 8 { .Some(0) } else { .None }, post_author: if i == 25 { .Some(tl.Str.of("A very long signature of an author of this post")) } else { .None } }))
+    }
+    out.reverse()
+    out
+}
+
+fn resize(mut d: app.Drive, w: i32, h: i32) needs { ui.WindowHost, parts.text.Shaper } {
+    let _ = d.r.with_window(.Main) { mut sh => let _ = sh.post_event(ui.engine.EV_RESIZE, 0, w * 16, h * 16) }
+    for _ in 0..3 { let _ = d.turn() }
+}
+
+test "a long chat keeps its place when everything gets larger, and when it gets smaller again" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = opened()
+    defer d.close()
+    resize(mut d, 900, 720)
+    // At its end it stays there.
+    d.s.out.keep(look.SCALE, 150)
+    resize(mut d, 600, 480)
+    assert feed(d).at is .None && feed(d).end == feed(d).rows.len()
+    d.s.out.keep(look.SCALE, 100)
+    resize(mut d, 900, 720)
+    d.say(.Chat(at(), .Scrolled { by: -1500.0 }))
+    let _ = d.turn()
+    let .Some(before) = feed(d).at else { assert false }
+    assert feed(d).end < feed(d).rows.len()
+    for (scale, w, h) in [(150u64, 600i32, 480i32), (200, 450, 360), (75, 1200, 960), (100, 900, 720)] {
+        d.s.out.keep(look.SCALE, scale)
+        // What `ui` does in a window that is not of a test: the frame stays, and there are fewer points in it.
+        resize(mut d, w, h)
+        let .Some(now) = feed(d).at else { assert false }
+        assert now.0 == before.0 && feed(d).size.h == h.to_f32() - HEAD - d.s.open[0].field.height
+    }
+} }
+
+test "the first message can be reached in a window of any height" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    d.say(.Chatlist(at(), .Chosen(data.PeerId { raw: 2 })))
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    assert d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 2, 6) }
+    let fits: u64 = 0
+    for k in 0..80 {
+        resize(mut d, 900, 360 + k.to_i32() * 5)
+        d.say(.Chat(at(), .Scrolled { by: -5000.0 }))
+        let _ = d.turn()
+        assert feed(d).first == 0 && feed(d).top >= 0.0
+        if feed(d).top > 0.0 { fits += 1 }
+        d.say(.Chat(at(), .Scrolled { by: 5000.0 }))
+        let _ = d.turn()
+        assert feed(d).at is .None
+    }
+    // Both kinds of window were there.
+    assert fits > 0 && fits < 80
+} }
+
+test "pictures of a group" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    let group = data.PeerId { raw: 2 << 48 | 77 }
+    let long = "Wolfeschlegelsteinhausenbergerdorffwelchevoralternwarengewissenhaft"
+    d.s.accounts[0].data.add_people([app.fake.user(1, "A"), app.fake.user(2, long), app.fake.user(3, "محمد"), app.fake.user(4, "🦊"), app.fake.user(9, "Me")], [app.fake.group(77, "Friends")])
+    d.say(.Chatlist(at(), .Chosen(group)))
+    assert d.answer { _q: tl.rpc.messages.GetHistory => tl.messages.Messages.Messages(tl.d.messages.Messages { messages: gallery(), topics: [], chats: [], users: [] }) }
+    assert feed(d).rows.len() == 26
+    let i = d.s.accounts[0].data.chats.find(group) ?? 0
+    d.s.accounts[0].data.chats.items[i].read_out = 22
+    d.save(.Main, "group")
+    d.light()
+    d.say(.Chat(at(), .Scrolled { by: -700.0 }))
+    d.save(.Main, "group-light")
+    // The smallest window has the chat alone.
+    resize(mut d, 380, 480)
+    d.save(.Main, "group-small")
+    assert feed(d).size.w == 380.0
+    resize(mut d, 1500, 760)
+    for i in feed(d).first..feed(d).end { if feed(d).placed(i) is .Some(p) { assert p.bubble.w <= 480.0 } }
+    resize(mut d, 900, 600)
+    d.s.out.keep(app.LOOK, app.Look {})
+    d.say(.Woke)
+    d.s.accounts[0].data.chats.items[i].unread = 1_234_567
+    // The day at the top goes after a second of the real clock.
+    d.s.out.now = d.r.now_ns()
+    d.say(.Chat(at(), .Scrolled { by: -500.0 }))
+    assert feed(d).is_moving
+    d.save(.Main, "group-count")
+    assert d.clean(.Main) == ""
+} }
+
+test "pictures of notes" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(1)
+    defer d.close()
+    let group = data.PeerId { raw: 2 << 48 | 77 }
+    d.s.accounts[0].data.add_people([app.fake.user(1, "Ann"), app.fake.user(2, "Wolfeschlegelsteinhausenbergerdorffwelchevoralternwarengewissenhaft"), app.fake.user(3, "محمد")], [app.fake.group(77, "Friends")])
+    d.say(.Chatlist(at(), .Chosen(group)))
+    let actions: Vec<tl.MessageAction> = [.MessageActionChatCreate(tl.d.MessageActionChatCreate { title: tl.Str.of("Friends"), users: [] })
+        .MessageActionChatAddUser(tl.d.MessageActionChatAddUser { users: [2, 3, 1, 2, 3, 2] }), .MessageActionHistoryClear, .MessageActionPinMessage, .MessageActionScreenshotTaken
+        .MessageActionTopicEdit(tl.d.MessageActionTopicEdit { icon_emoji_id: .Some(55) }), .MessageActionPhoneCall(tl.d.MessageActionPhoneCall { call_id: 1, duration: .Some(65) })]
+    let notes: Vec<tl.Message> = []
+    for i in 0..actions.len() {
+        let id = i.to_i32() + 2
+        notes.push(.MessageService(tl.d.MessageService { id, from_id: .Some(app.fake.peer(1 + (i % 3).to_i64())), peer_id: .PeerChannel(tl.d.PeerChannel { channel_id: 77 }), date: 1_699_900_000 + id, action: actions[i].clone()
+            reply_to: if i == 3 { tl.Opt.of(tl.MessageReplyHeader.MessageReplyHeader(tl.d.MessageReplyHeader { reply_to_msg_id: .Some(1) })) } else { .None } }))
+    }
+    notes.reverse()
+    notes.push(.Message(tl.d.Message { id: 1, from_id: .Some(app.fake.peer(1)), peer_id: .PeerChannel(tl.d.PeerChannel { channel_id: 77 }), date: 1_699_900_000, message: tl.Str.of("A text that is long enough to be cut") }))
+    assert d.answer { _q: tl.rpc.messages.GetHistory => tl.messages.Messages.Messages(tl.d.messages.Messages { messages: notes.clone(), topics: [], chats: [], users: [] }) }
+    assert feed(d).rows.len() == 8
+    // The one without words takes no room and is not measured again.
+    assert feed(d).rows[3].h == 1.0
+    d.save(.Main, "notes")
+    d.light()
+    resize(mut d, 380, 480)
+    d.save(.Main, "notes-small")
+} }
+
+fn in_group(id: i32) -> tl.Message { .Message(tl.d.Message { id, from_id: .Some(app.fake.peer(1)), peer_id: .PeerChannel(tl.d.PeerChannel { channel_id: 77 }), date: 1_699_900_000 + id, message: tl.Str.of("text $id") }) }
+
+test "after a long gap the server is asked what became of the messages that a window shows" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    let group = data.PeerId { raw: 2 << 48 | 77 }
+    let dialog = tl.Dialog.Dialog(tl.d.Dialog { peer: .PeerChannel(tl.d.PeerChannel { channel_id: 77 }), top_message: 900, read_inbox_max_id: 500, read_outbox_max_id: 900, unread_count: 400
+        unread_mentions_count: 0, unread_reactions_count: 0, unread_poll_votes_count: 0, notify_settings: tl.PeerNotifySettings {}, pts: .Some(40) })
+    d.s.accounts[0].data.add_dialogs([dialog.clone()], [in_group(900)], [], [app.fake.group(77, "Friends")], false, mut d.s.out)
+    d.say(.Chatlist(at(), .Chosen(group)))
+    assert d.answer { _q: tl.rpc.messages.GetHistory => tl.messages.Messages.Messages(tl.d.messages.Messages { messages: [in_group(525i32 - i.to_i32()) for i in 0..50], topics: [], chats: [], users: [] }) }
+    assert feed(d).range == .Some(data.Range { from: 476, till: 525 })
+    let long = tl.updates.ChannelDifference.ChannelDifferenceTooLong(tl.d.updates.ChannelDifferenceTooLong { flags: 1, dialog, messages: [in_group(900)], chats: [], users: [] })
+    d.s.accounts[0].data.channel_done(group, long, mut d.s.out)
+    // The newest messages at once, the others when a window shows them.
+    assert d.answer { q: tl.rpc.updates.GetChannelDifference =>
+        assert q.pts == 40 && q.filter is .ChannelMessagesFilter(f) && f.ranges[0].min_id == 900 && f.ranges[0].max_id == 900
+        tl.updates.ChannelDifference.ChannelDifferenceEmpty(tl.d.updates.ChannelDifferenceEmpty { flags: 1, pts: 90 })
+    }
+    assert d.asked<tl.rpc.updates.GetChannelDifference>() is .None
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    let gone = tl.Update.UpdateDeleteChannelMessages(tl.d.UpdateDeleteChannelMessages { channel_id: 77, messages: [500], pts: 0, pts_count: 0 })
+    assert d.answer { q: tl.rpc.updates.GetChannelDifference =>
+        assert q.pts == 40 && q.filter is .ChannelMessagesFilter(f) && f.ranges[0].min_id == 476 && f.ranges[0].max_id == 525
+        tl.updates.ChannelDifference.ChannelDifference(tl.d.updates.ChannelDifference { flags: 1, pts: 90, new_messages: [], other_updates: [gone.clone()], chats: [], users: [] })
+    }
+    assert feed(d).row(500) is .None && feed(d).rows.len() == 49
+    // A page tells it as well.
+    let page = [in_group(550i32 - i.to_i32()) for i in 0..50 if i != 40]
+    d.s.accounts[0].data.add_messages(group, page, [], [], .Newer(500))
+    assert d.s.accounts[0].data.message(group, 510) is .None && d.s.accounts[0].data.message(group, 511).is_some()
+} }
+
+fn hears(mut d: app.Drive, u: tl.Update) needs { parts.text.Shaper } { d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: u.clone(), date: 1_700_002_000 }) }) }
+test "the head says who is there" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(6)
+    defer d.close()
+    d.say(.Chatlist(at(), .Chosen(person(1))))
+    hears(mut d, .UpdateUserStatus(tl.d.UpdateUserStatus { user_id: 1, status: .UserStatusOffline(tl.d.UserStatusOffline { was_online: d.s.out.date - 300 }) }))
+    d.save(.Main, "head-away")
+    hears(mut d, .UpdateUserStatus(tl.d.UpdateUserStatus { user_id: 1, status: .UserStatusOnline(tl.d.UserStatusOnline { expires: d.s.out.date + 300 }) }))
+    d.save(.Main, "head-online")
+    hears(mut d, .UpdateUserTyping(tl.d.UpdateUserTyping { user_id: 1, action: .SendMessageTypingAction }))
+    d.light()
+    d.save(.Main, "head-typing-light")
+    let store = d.s.accounts[0].data
+    assert store.status_line(d.s.pack, person(1), d.s.out.date) is .Some(x) && x.text == "typing" && x.doing == .Some(.Typing)
+} }
+
+test "a page with other words for a message of the list is measured again" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let long = "The list had only a few words of this, and the page has all of them"
+    let d = app.Drive.with_chats(3)
+    d.say(.Chatlist(at(), .Chosen(data.PeerId.user(2))))
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    let _ = d.turn()
+    let was = feed(d).rows[0].placed[0].bubble.w
+    let id = feed(d).rows[0].id.to_i32()
+    let is_known = d.answer { _q: tl.rpc.messages.GetHistory => tl.messages.Messages.Messages(tl.d.messages.Messages { messages: [app.fake.message(2, id, long), app.fake.message(2, id - 1, long)], topics: [], chats: [], users: [] }) }
+    let _ = d.turn()
+    let rows = feed(d).rows
+    assert is_known && rows.len() == 2 && rows[1].id == id.to_i64() && rows[1].placed[0].bubble.w > was && rows[1].placed[0].bubble.w == rows[0].placed[0].bubble.w
+} }

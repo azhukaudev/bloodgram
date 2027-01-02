@@ -1,0 +1,135 @@
+/// The tab with the stickers: what stands in it, a click, the menu, and the row with the packs.
+namespace panel
+
+/// The chat with Person 2 and the tab with the stickers: packs 1 and 2, a favourite one of pack 1, two recent ones.
+fn with_shelf() -> app.Drive needs { ui.WindowHost, parts.text.Shaper } { opened(data.with_stickers()) }
+fn opened(move d: app.Drive) -> app.Drive needs { ui.WindowHost, parts.text.Shaper } {
+    d.say(.Chatlist(at(), .Chosen(person(2))))
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    assert d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 2, 1000) }
+    say(mut d, .Pressed)
+    say(mut d, .Turn(.Stickers))
+    let _ = d.turn()
+    d
+}
+fn menu_of(mut d: app.Drive, id: i64, of: Kind) needs { parts.text.Shaper } { say(mut d, .StickerMenu { id, of, x: 5.0, y: 5.0 }) }
+fn on_shelf(d: app.Drive) -> str { std.text.join(["${g.title}: ${g.n}" for g in d.s.panel.shelf], ", ") }
+fn store(d: app.Drive) -> view data.Store from { d } { d.s.accounts[0].data }
+
+test "the favourite ones, the recent ones and the packs, and a click sends one" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = with_shelf()
+    assert on_shelf(d) == "Favorite stickers: 1, Recently used: 2, Pack 1: 3, Pack 2: 3"
+    // The panel was with the stickers when it was closed, and so it opens.
+    write(mut d, "Hello")
+    say(mut d, .Stick { id: 22, of: .Pack(2) })
+    assert !is_open(d) && words(d) == "Hello"
+    let assert .Some((_, q)) = d.asked<tl.rpc.messages.SendMedia>()
+    assert q.is_update_stickersets_order() && q.media is .InputMediaDocument(m) && m.id is .InputDocument(x) && x.id == 22
+    say(mut d, .Pressed)
+    assert d.s.panel.tab == .Stickers
+    assert d.refuse<tl.rpc.messages.SendMedia>(400, "MEDIA_EMPTY")
+    // One that stands among the recent ones does not move its pack.
+    say(mut d, .Stick { id: 70, of: .Recent })
+    let assert .Some((_, q)) = d.asked<tl.rpc.messages.SendMedia>()
+    assert !q.is_update_stickersets_order()
+    d.close()
+} }
+
+test "the menu of a sticker" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = with_shelf()
+    let rows: fn(app.Drive) -> Vec<Choice> = { d => if d.s.panel.stuck is .Some(x) { choices(store(d), x, d.s.pack).0 } else { [] } }
+    menu_of(mut d, 20, .Pack(2))
+    assert rows(d) == [.Favour(true), .Pack]
+    say(mut d, .Picked(0))
+    assert d.answer { q: tl.rpc.messages.FaveSticker => { assert !q.unfave; true } }
+    assert is_open(d) && on_shelf(d).starts_with("Favorite stickers: 2")
+    menu_of(mut d, 20, .Favourite)
+    assert rows(d) == [.Favour(false), .Pack]
+    say(mut d, .Reached { is_down: true })
+    assert d.s.panel.stuck is .Some(x) && x.state.highlighted == .Some(0)
+    say(mut d, .Away)
+    assert d.s.panel.stuck is .None && is_open(d)
+    // Away from the recent ones.
+    menu_of(mut d, 70, .Recent)
+    assert rows(d) == [.Favour(true), .Pack, .Forget]
+    say(mut d, .Picked(2))
+    assert d.answer { q: tl.rpc.messages.SaveRecentSticker => { assert q.unsave; true } }
+    assert on_shelf(d).contains("Recently used: 1")
+    menu_of(mut d, 11, .Pack(1))
+    say(mut d, .Picked(1))
+    assert !is_open(d)
+    let assert .Some((_, q)) = d.asked<tl.rpc.messages.GetStickerSet>()
+    assert q.stickerset is .InputStickerSetID(x) && x.id == 1
+    // The name of a pack does the same.
+    say(mut d, .Pressed)
+    say(mut d, .Open(2))
+    assert !is_open(d) && d.asked<tl.rpc.messages.GetStickerSet>() is .Some((_, r)) && r.stickerset is .InputStickerSetID(y) && y.id == 2
+    d.close()
+} }
+
+/// The files of the stickers: a still one, a drawn one and a film.
+struct Files { all: Vec<(str, Vec<u8>)> }
+fn files() -> Files needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = "pkg/parts/pictures/fixtures"
+    Files { all: [("image/webp", std.sys.Fs.read("$at/smile.webp")?), ("application/x-tgsticker", std.sys.Fs.read("$at/cocoon.tgs")?), ("video/webm", std.sys.Fs.read("$at/alpha.webm")?)] }
+}
+fn Files.dressed(f: Files, x: tl.d.Document) -> tl.d.Document {
+    let y: view (str, Vec<u8>) = f.all[(x.id % 3).to_u64()]
+    tl.d.Document { mime_type: tl.Str.of(y.0), size: y.1.len().to_i64(), ..x.clone() }
+}
+/// Whatever is asked for comes.
+fn Files.come(f: Files, mut d: app.Drive) needs { ui.WindowHost, parts.text.Shaper } {
+    let _ = d.turn()
+    while d.answer({ q: tl.rpc.upload.GetFile =>
+        let assert .InputDocumentFileLocation(x) = q.location
+        transfer.part(f.all[(x.id % 3).to_u64()].1.clone())
+    }) { let _ = d.turn() }
+}
+/// Every sticker that is on the screen has a picture or a frame.
+fn is_shown(d: app.Drive) -> bool { !d.seen[0].1.movers.is_empty() && d.seen[0].1.movers.all({ m => d.seen[0].1.has(m) }) }
+
+test "how the stickers look" { provide { ui.WindowHost, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, native.rust.Sys, native.media.Sys, native.image.Sys, parts.text.Shaper.Live } {
+    let (g, f, was) = (app.Animator.open(), files()?, data.with_stickers())
+    let s = was.s.accounts[0].data.stickers.clone()
+    for i in 0..s.recent.len() { s.recent[i] = f.dressed(s.recent[i]) }
+    for i in 0..s.favourite.len() { s.favourite[i] = f.dressed(s.favourite[i]) }
+    for id in s.order.clone() { if s.packs.get_cloned(id) is .Some(p) { let _ = s.packs.insert(id, data.Pack { all: [f.dressed(x) for x in p.all], ..p }) } }
+    was.s.accounts[0].data.stickers = move s
+    let d = opened(move was)
+    f.come(mut d)
+    assert reactions.until(mut d, mut g, is_shown) && reactions.moves(mut d, mut g)
+    d.save(.Main, "stickers_dark")
+    // The tab beside, by a click.
+    let assert .Some(r) = d.rect(.Main, card())
+    d.click(.Main, r.x.to_i32() + 40, r.y.to_i32() + 28)
+    assert d.s.panel.tab == .Emoji
+    say(mut d, .Turn(.Stickers))
+    let y = (r.y + d.s.panel.top() + d.s.panel.y_of(Cell { kind: 2, i: 0 })).to_i32() + 20
+    d.light()
+    d.click(.Main, r.x.to_i32() + 40, y, 1u32 << 16)
+    assert d.s.panel.stuck is .Some(x) && x.id == 10
+    assert reactions.until(mut d, mut g, is_shown)
+    d.save(.Main, "stickers_menu")
+    d.key(.Main, 27)
+    assert d.s.panel.stuck is .None && is_open(d)
+    say(mut d, .Jump(3))
+    f.come(mut d)
+    assert reactions.until(mut d, mut g, is_shown)
+    d.save(.Main, "stickers_low")
+    // The name of a pack.
+    say(mut d, .Open(2))
+    f.come(mut d)
+    assert reactions.until(mut d, mut g, is_shown)
+    d.save(.Main, "stickers_pack")
+    d.say(.Packs(at(), .Closed))
+    // Nobody has any.
+    d.s.accounts[0].data.stickers.favourite.clear()
+    d.s.accounts[0].data.stickers.recent.clear()
+    d.s.accounts[0].data.stickers.order.clear()
+    say(mut d, .Pressed)
+    d.save(.Main, "stickers_none")
+    d.key(.Main, 27)
+    assert !is_open(d) && d.s.open.len() == 1
+    d.close()
+    g.close()
+} }

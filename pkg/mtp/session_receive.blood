@@ -1,0 +1,496 @@
+/// The receiving half of mtproto/session_private.cpp.
+namespace mtp
+
+const MAX_UNPACKED_MESSAGE_LENGTH: u64 = 32 * 1024 * 1024
+/// For packed messages and containers.
+const MAX_NESTING: u32 = 64
+/// What is kept of a connection that nobody listens to yet. A server says nothing before it is asked.
+const MAX_UNHEARD: u64 = 1_048_576
+const MAX_SERVER_TIME_LAG: i64 = 300
+
+const ID_GZIP_PACKED: u32 = 0x3072cfa1
+const ID_MSGS_ACK: u32 = 0x62d6b459
+const ID_BAD_MSG_NOTIFICATION: u32 = 0xa7eff811
+const ID_BAD_SERVER_SALT: u32 = 0xedab447b
+const ID_MSGS_STATE_REQ: u32 = 0xda69fb52
+const ID_MSGS_STATE_INFO: u32 = 0x04deb57d
+const ID_MSGS_ALL_INFO: u32 = 0x8cc0d131
+const ID_MSG_DETAILED_INFO: u32 = 0x276d3ec6
+const ID_MSG_NEW_DETAILED_INFO: u32 = 0x809db6df
+const ID_RPC_RESULT: u32 = 0xf35c6d01
+const ID_NEW_SESSION_CREATED: u32 = 0x9ec20908
+const ID_PONG: u32 = 0x347773c5
+const ID_DESTROY_AUTH_KEY: u32 = 0xd1435160
+const ID_DESTROY_AUTH_KEY_OK: u32 = 0xf660e1d4
+const ID_DESTROY_AUTH_KEY_NONE: u32 = 0x0a9f2259
+const ID_DESTROY_AUTH_KEY_FAIL: u32 = 0xea109b13
+
+@derive(Copy, Eq)
+enum HandleResult { Success, Ignored, RestartConnection, ResetSession, DestroyTemporaryKey, ParseError }
+
+/// What the packet around a message says.
+@derive(Copy)
+struct OuterInfo { msg_id: u64, salt: u64, server_time: i32, bad_time: bool }
+
+/// A packet after the work that needs no lock.
+pub enum Arrival {
+    /// Not for this worker, or nobody asked for it yet.
+    Nothing
+    Messages { opened: Vec<Option<Opened>> }
+    Key { step: KeyStep }
+}
+
+fn Link.keep(mut l: Link, move packet: Vec<u8>) {
+    let size = packet.len()
+    for x in l.received { size += x.len() }
+    if size <= MAX_UNHEARD { l.received.push(move packet) }
+}
+
+/// `receivedData`. Then give the answer to `arrived`, under the lock. `keys` are the ones for this data centre.
+pub fn Worker.unpack(mut w: Worker, link: u64, move packet: Vec<u8>, keys: [RsaPublicKey], u: UnixTime) -> Arrival
+    needs { std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys } {
+    if w.find_test(link) is .Some(i) {
+        // It waits there until somebody listens to this link.
+        w.tests[i].keep(move packet)
+        return .Nothing
+    }
+    if !w.is_main_link(link) { return .Nothing }
+    let .Some(taken) = std.mem.take(mut w.link) else { return .Nothing }
+    let l = taken
+    let listener = l.listener
+    if listener == .Nobody { l.keep(move packet) } else { l.received.push(move packet) }
+    let waiting = if listener == .Worker { std.mem.replace(mut l.received, Vec.new<Vec<u8>>()) } else { Vec.new<Vec<u8>>() }
+    let first: Option<Vec<u8>> = if listener == .KeyCreator { l.received.try_remove(0) } else { .None }
+    w.link = .Some(move l)
+    if listener != .Nobody { w.received_some() }
+    if first is .Some(answer) {
+        let .Some(taken_creator) = std.mem.take(mut w.creator) else { return .Nothing }
+        let c = taken_creator
+        let .Some(taken_key) = std.mem.take(mut c.creator) else { return .Nothing }
+        let k = taken_key
+        let step = k.answered(answer, keys, u)
+        c.creator = .Some(move k)
+        w.creator = .Some(move c)
+        return .Key { step: move step }
+    }
+    let .Some(key) = w.key else { return .Nothing }
+    let opened = Vec.new<Option<Opened>>()
+    for x in waiting { opened.push(open(key, x)) }
+    .Messages { opened: move opened }
+}
+
+/// `needs_http_wait`: the connection has no request on its way that the server could answer.
+pub fn Worker.arrived(mut w: Worker, move a: Arrival, needs_http_wait: bool, mut n: Net, mut d: SessionData, u: UnixTime)
+    needs { std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys } {
+    match a {
+        .Nothing => {},
+        .Key { step } => {
+            // `stopReceiving`
+            if !(step is .Send { .. }) { w.stop_listening() }
+            w.key_step(step, mut n, mut d, u)
+        },
+        .Messages { opened } => {
+            for x in opened {
+                let .Some(m) = x else { return w.restart(mut n, mut d) }
+                if !w.message(m, mut n, mut d, u) { return w.restart(mut n, mut d) }
+            }
+            if needs_http_wait { d.post(mut n, .SendAnything { dc: w.dc, can_wait: 0 }) }
+        },
+    }
+}
+
+fn Worker.stop_listening(mut w: Worker) {
+    if std.mem.take(mut w.link) is .Some(l) {
+        let link = l
+        link.listener = .Nobody
+        w.link = .Some(move link)
+    }
+}
+
+/// One packet. False if the connection has to start again.
+fn Worker.message(mut w: Worker, m: Opened, mut n: Net, mut d: SessionData, u: UnixTime) -> bool
+    needs { std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys } {
+    if m.session_id != w.session_id || !(m.msg_id & 3 is 1 | 3) { return false }
+    let server_time = (m.msg_id >> 32).to_u32().to_i32()
+    let client_time = u.now()
+    let lag = client_time.to_i64() - server_time.to_i64()
+    let bad_time = lag < -60 || lag > MAX_SERVER_TIME_LAG
+    if !bad_time && server_time > client_time { u.update(server_time) }
+
+    let was_connected = w.is_connected()
+    let salt: u64 = 0
+    if m.salt != w.salt {
+        salt = m.salt
+        if !bad_time {
+            w.salt = m.salt
+            if w.set_state(CONNECTED, mut n, mut d, .Some(CONNECTING)) { w.resend_all(mut n, mut d) }
+        }
+    }
+    let need_ack = m.seq_no & 1 != 0
+    if need_ack { w.to_ack.push(m.msg_id) }
+
+    let budget = MAX_UNPACKED_MESSAGE_LENGTH
+    let r: HandleResult = match w.received_ids.register(m.msg_id, need_ack) {
+        .Success => w.handle(m.body, m.msg_id, OuterInfo { msg_id: m.msg_id, salt, server_time, bad_time }, mut budget, 0, mut n, mut d, u),
+        .Duplicate => .Success,
+        .TooOld => .ResetSession,
+    }
+    w.received_ids.shrink()
+    if !w.to_ack.is_empty() { d.post(mut n, .SendAnything { dc: w.dc, can_wait: ACK_SEND_WAITING }) }
+    if !d.received.is_empty() { d.post(mut n, .TryToReceive { dc: w.dc }) }
+
+    if r != .Success && r != .Ignored {
+        if r == .DestroyTemporaryKey { w.destroy_temporary_key(mut n, mut d) }
+        if r == .ResetSession { w.needs_session_reset = true }
+        return false
+    }
+    w.reset_retry_timeout()
+    w.started_connecting_at = 0
+    if !was_connected && w.is_connected() { d.post(mut n, .ResumeAndSend { dc: w.dc }) }
+    true
+}
+
+priv fn ignored_if(bad_time: bool) -> HandleResult { if bad_time { .Ignored } else { .Success } }
+
+/// `handleOneReceived`. `budget` is how many bytes may still be unpacked.
+fn Worker.handle(mut w: Worker, b: [u8], msg_id: u64, outer: OuterInfo, mut budget: u64, depth: u32, mut n: Net, mut d: SessionData, u: UnixTime) -> HandleResult
+    needs { std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys } {
+    let info = outer
+    match body_id(b) {
+        ID_GZIP_PACKED => {
+            if depth >= MAX_NESTING { return .RestartConnection }
+            let .Some(r) = ungzip(b[4..b.len()], budget) else { return .RestartConnection }
+            budget -= r.len()
+            w.handle(r, msg_id, info, mut budget, depth + 1, mut n, mut d, u)
+        },
+        ID_CONTAINER => w.handle_container(b, info, mut budget, depth, mut n, mut d, u),
+        ID_MSGS_ACK => {
+            let .Some(m) = read_all<tl.MsgsAck>(b) else { return .ParseError }
+            let ids = unsigned(m.msg_ids)
+            if ids.is_empty() { return ignored_if(info.bad_time) }
+            if info.bad_time {
+                if !w.fix_time_and_salt(ids, info, mut n, d, u) { return .Ignored }
+            } else if msg_id == info.msg_id || u.now().to_i64() - info.server_time.to_i64() <= MAX_SERVER_TIME_LAG {
+                correct_time_by_fast_request(ids, info.server_time, mut n, d, u)
+            }
+            w.requests_acked(ids, false, n, mut d)
+            .Success
+        },
+        ID_BAD_MSG_NOTIFICATION => {
+            let .Some(.BadMsgNotification(m)) = read_all<tl.BadMsgNotification>(b) else { return .ParseError }
+            w.bad_message(m.bad_msg_id.to_u64(), m.error_code, info, mut n, mut d, u)
+        },
+        ID_BAD_SERVER_SALT => {
+            let .Some(.BadServerSalt(m)) = read_all<tl.BadMsgNotification>(b) else { return .ParseError }
+            let id = m.bad_msg_id.to_u64()
+            if w.was_sent(id, d) == 0 { return ignored_if(info.bad_time) }
+            w.salt = m.new_server_salt.to_u64()
+            // Not by force.
+            if !is_delayed_answer(id, info.server_time, u) { u.update(info.server_time) }
+            if w.bind_msg_id != 0 { return .RestartConnection }
+            if w.set_state(CONNECTED, mut n, mut d, .Some(CONNECTING)) { w.resend_all(mut n, mut d) }
+            w.resend(id, 0, mut n, mut d)
+            .Success
+        },
+        ID_MSGS_STATE_INFO => {
+            let .Some(m) = read_all<tl.MsgsStateInfo>(b) else { return .ParseError }
+            let id = m.req_msg_id.to_u64()
+            let .Some(i) = w.state_requests.find(id) else { return ignored_if(info.bad_time) }
+            if info.bad_time {
+                if info.salt != 0 { w.salt = info.salt }
+                if !is_delayed_answer(id, info.server_time, u) { correct_time_with_bad_local(info.server_time, mut n, u) }
+            }
+            // `msgs_state_req` or `msg_resend_req`: both are a list of ids.
+            let request = w.state_requests.values[i].body.clone()
+            w.requests_acked([id], true, n, mut d)
+            let ids: Option<Vec<i64>> = if body_id(request) == ID_MSGS_STATE_REQ {
+                read_all<tl.MsgsStateReq>(request).map({ move r => r.msg_ids })
+            } else {
+                read_all<tl.MsgResendReq>(request).map({ move r => r.msg_ids })
+            }
+            w.handle_states(unsigned(ids ?? []), tl.Str.bytes(m.info), mut n, mut d)
+            .Success
+        },
+        ID_MSGS_ALL_INFO => {
+            if info.bad_time { return .Ignored }
+            let .Some(m) = read_all<tl.MsgsAllInfo>(b) else { return .ParseError }
+            w.handle_states(unsigned(m.msg_ids), tl.Str.bytes(m.info), mut n, mut d)
+            .Success
+        },
+        ID_MSG_DETAILED_INFO => {
+            let .Some(.MsgDetailedInfo(m)) = read_all<tl.MsgDetailedInfo>(b) else { return .ParseError }
+            let id = m.msg_id.to_u64()
+            if info.bad_time && !w.fix_time_and_salt([id], info, mut n, d, u) { return .Ignored }
+            w.requests_acked([id], false, n, mut d)
+            w.answer_exists(m.answer_msg_id.to_u64())
+            .Success
+        },
+        ID_MSG_NEW_DETAILED_INFO => {
+            if info.bad_time { return .Ignored }
+            let .Some(.MsgNewDetailedInfo(m)) = read_all<tl.MsgDetailedInfo>(b) else { return .ParseError }
+            w.answer_exists(m.answer_msg_id.to_u64())
+            .Success
+        },
+        ID_RPC_RESULT => w.handle_result(b, info, mut budget, depth, mut n, mut d, u),
+        ID_NEW_SESSION_CREATED => {
+            let .Some(m) = read_all<tl.NewSession>(b) else { return .ParseError }
+            let first = m.first_msg_id.to_u64()
+            if info.bad_time && !w.fix_time_and_salt([first], info, mut n, d, u) { return .Ignored }
+            w.salt = m.server_salt.to_u64()
+            // The new session does not know what came before.
+            let again = Vec.new<u64>()
+            for i in 0..d.have_sent.len() {
+                if d.have_sent.keys[i] >= first { break }
+                if d.have_sent.values[i].request_id != 0 { again.push(d.have_sent.keys[i]) }
+            }
+            for id in again { w.resend(id, 10, mut n, mut d) }
+            // The main thread has to ask for what it missed.
+            d.received.push(Response { body: b[0..28].to_vec(), outer_msg_id: info.msg_id, request_id: 0 })
+            .Success
+        },
+        ID_PONG => {
+            let .Some(m) = read_all<tl.Pong>(b) else { return .ParseError }
+            let id = m.msg_id.to_u64()
+            if w.was_sent(id, d) == 0 { return .Ignored }
+            if m.ping_id.to_u64() == w.ping_id { w.ping_id = 0 }
+            if info.bad_time && !w.fix_time_and_salt([id], info, mut n, d, u) { return .Ignored }
+            w.requests_acked([id], true, n, mut d)
+            .Success
+        },
+        ID_DESTROY_AUTH_KEY_OK | ID_DESTROY_AUTH_KEY_NONE | ID_DESTROY_AUTH_KEY_FAIL => {
+            if n.is_keys_destroyer && !info.bad_time && b.len() == 4 && w.key_destroyed(b, info, n, mut d) { return .Success }
+            w.handle_update(b, info, mut d)
+        },
+        _ => w.handle_update(b, info, mut d),
+    }
+}
+
+priv fn unsigned(ids: [i64]) -> Vec<u64> {
+    let r = Vec.with_capacity<u64>(ids.len())
+    for id in ids { r.push(id.to_u64()) }
+    r
+}
+
+priv fn Worker.handle_update(w: Worker, b: [u8], info: OuterInfo, mut d: SessionData) -> HandleResult {
+    if info.bad_time { return .ResetSession }
+    if w.current_type == .Regular { d.received.push(Response { body: b.to_vec(), outer_msg_id: info.msg_id, request_id: 0 }) }
+    .Success
+}
+
+priv fn Worker.handle_container(mut w: Worker, b: [u8], outer: OuterInfo, mut budget: u64, depth: u32, mut n: Net, mut d: SessionData, u: UnixTime) -> HandleResult
+    needs { std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys } {
+    if b.len() <= 4 { return .ParseError }
+    if depth >= MAX_NESTING { return .RestartConnection }
+    let info = outer
+    let at: u64 = 8
+    for _ in 0..std.bytes.load_u32_le(b, 4) {
+        // A message of one int at the very end does not count, as in the original.
+        if at + 16 >= b.len() { return .ParseError }
+        let id = std.bytes.load_u64_le(b, at)
+        if !(id & 3 is 1 | 3) { return .RestartConnection }
+        let need_ack = b[at + 8] & 1 != 0
+        let size = std.bytes.load_i32_le(b, at + 12)
+        if size & 3 != 0 || size < 4 { return .RestartConnection }
+        if need_ack { w.to_ack.push(id) }
+        at += 16
+        let end = at + size.to_u64()
+        if end > b.len() { return .ParseError }
+        match w.received_ids.register(id, need_ack) {
+            .Success => {
+                let r = w.handle(b[at..end], id, info, mut budget, depth + 1, mut n, mut d, u)
+                info.bad_time = false
+                if r != .Success { return r }
+            },
+            .Duplicate => {},
+            .TooOld => return .ResetSession,
+        }
+        at = end
+    }
+    .Success
+}
+
+priv fn Worker.bad_message(mut w: Worker, id: u64, code: i32, info: OuterInfo, mut n: Net, mut d: SessionData, u: UnixTime) -> HandleResult
+    needs { std.sys.Clock, Uptime } {
+    let request = w.was_sent(id, d)
+    if !(code is 16 | 17 | 32 | 33 | 64) {
+        // Not even 48 may come here.
+        if w.bind_msg_id != 0 { return .RestartConnection }
+        if request != 0 {
+            let error = tl.RpcError { error_code: 500, error_message: tl.Str.of("PROTOCOL_ERROR") }
+            let o = tl.Out.new()
+            error.write(mut o)
+            d.received.push(Response { body: o.b.view_of().to_vec(), outer_msg_id: info.msg_id, request_id: request })
+        }
+        return ignored_if(info.bad_time)
+    }
+    if request == 0 { return ignored_if(info.bad_time) }
+    if code is 16 | 17 | 64 {
+        // A bad message id or a bad container.
+        if info.salt != 0 { w.salt = info.salt }
+        correct_time_with_bad_local(info.server_time, mut n, u)
+        w.resend(id, 0, mut n, mut d)
+        return .Success
+    }
+    // Ids and numbers do not fit together: only a new session helps.
+    if info.bad_time {
+        if info.salt != 0 { w.salt = info.salt }
+        correct_time_with_bad_local(info.server_time, mut n, u)
+    }
+    if w.bind_msg_id != 0 { .RestartConnection } else { .ResetSession }
+}
+
+/// The answer to a message is ready on the server.
+priv fn Worker.answer_exists(mut w: Worker, answer: u64) {
+    if w.received_ids.contains(answer) { w.to_ack.push(answer) } else { w.to_resend.push(answer) }
+}
+
+priv fn Worker.handle_result(mut w: Worker, b: [u8], info: OuterInfo, mut budget: u64, depth: u32, mut n: Net, mut d: SessionData, u: UnixTime) -> HandleResult
+    needs { std.sys.Clock, Uptime, native.crypto.Sys } {
+    if b.len() < 16 { return .ParseError }
+    let id = std.bytes.load_u64_le(b, 4)
+    if info.bad_time && !w.fix_time_and_salt([id], info, mut n, d, u) { return .Ignored }
+    let response = b[12..b.len()].to_vec()
+    if body_id(response) == ID_GZIP_PACKED {
+        if depth >= MAX_NESTING { return .RestartConnection }
+        let .Some(r) = ungzip(b[16..b.len()], budget) else { return .RestartConnection }
+        budget -= r.len()
+        response = r.clone()
+    }
+    if body_id(response) == ID_RPC_ERROR {
+        if is_destroyed_temporary_key_error(response) { return .DestroyTemporaryKey }
+        // The error may come from `initConnection`, so only a good answer counts.
+    } else {
+        d.notify_inited(mut n, w.options, w.generation)
+    }
+    let sent = match d.have_sent.find(id) { .Some(i) => d.have_sent.values[i].last_sent_time, .None => 0 }
+    w.requests_acked([id], true, n, mut d)
+    let bound = w.handle_bind_answer(id, response, mut n, mut d)
+    if bound != .Ignored { return bound }
+    let request = w.was_sent(id, d)
+    if request != 0 && request != NO_REQUEST { d.received.push(Response { body: move response, outer_msg_id: info.msg_id, request_id: request, sent, came: now() }) }
+    .Success
+}
+
+priv fn Worker.handle_bind_answer(mut w: Worker, id: u64, response: [u8], mut n: Net, mut d: SessionData) -> HandleResult needs { std.sys.Clock } {
+    if w.creator.is_none() || w.bind_msg_id == 0 || w.bind_msg_id != id { return .Ignored }
+    w.bind_msg_id = 0
+    let state = bind_answer(response)
+    if state == .Success {
+        let persistent: Option<AuthKey> = match std.mem.take(mut w.creator) { .Some(c) => c.persistent.clone(), .None => .None }
+        let .Some(key) = w.key else { return .Success }
+        if !d.release_key_creation_on_done(mut n, key, persistent) { return .DestroyTemporaryKey }
+    } else if state == .BadTemporaryKey || (state == .DefinitelyDestroyed && w.destroy_old_enough_persistent_key(mut n)) {
+        return .DestroyTemporaryKey
+    }
+    d.post(mut n, .ResumeAndSend { dc: w.dc })
+    .Success
+}
+
+/// The answer to `destroy_auth_key` does not name its request, so look for one.
+priv fn Worker.key_destroyed(mut w: Worker, b: [u8], info: OuterInfo, n: Net, mut d: SessionData) -> bool {
+    let id: u64 = 0
+    let request: i32 = 0
+    for i in 0..d.have_sent.len() {
+        if body_id(d.have_sent.values[i].body) == ID_DESTROY_AUTH_KEY {
+            id = d.have_sent.keys[i]
+            request = d.have_sent.values[i].request_id
+            break
+        }
+    }
+    if request == 0 {
+        for i in 0..w.resending.len() {
+            let .Some(j) = d.to_send.find(dc_key(w.resending.values[i])) else { continue }
+            if body_id(d.to_send.values[j].body) != ID_DESTROY_AUTH_KEY { continue }
+            id = w.resending.keys[i]
+            request = w.resending.values[i]
+            break
+        }
+    }
+    if request == 0 { return false }
+    w.requests_acked([id], true, n, mut d)
+    d.received.push(Response { body: b.to_vec(), outer_msg_id: info.msg_id, request_id: request })
+    w.destroy_answer_queued = true
+    true
+}
+
+/// The server's time came late and not because the clock here is wrong. Message ids count the time asleep.
+priv fn is_delayed_answer(request: u64, server_time: i32, u: UnixTime) -> bool needs { std.sys.Clock, Uptime } {
+    let lag = u.now().to_i64() - server_time.to_i64()
+    if lag <= MAX_SERVER_TIME_LAG { return false }
+    let id_time = (u.msg_id() >> 32).to_i64()
+    let wait_start = std.num.max((request >> 32).to_i64(), server_time.to_i64())
+    lag <= id_time - wait_start + MAX_SERVER_TIME_LAG
+}
+
+/// True if one of `ids` was sent from here: then the time and the salt around the answer can be trusted.
+priv fn Worker.fix_time_and_salt(mut w: Worker, ids: [u64], info: OuterInfo, mut n: Net, d: SessionData, u: UnixTime) -> bool
+    needs { std.sys.Clock, Uptime } {
+    for id in ids {
+        if w.was_sent(id, d) == 0 { continue }
+        if info.salt != 0 { w.salt = info.salt }
+        if !is_delayed_answer(id, info.server_time, u) { correct_time_with_bad_local(info.server_time, mut n, u) }
+        return true
+    }
+    false
+}
+
+/// A quick answer tells the time better than a slow one.
+priv fn correct_time_by_fast_request(ids: [u64], server_time: i32, mut n: Net, d: SessionData, u: UnixTime) needs { std.sys.Clock, Uptime } {
+    let at = now()
+    for id in ids {
+        let .Some(i) = d.have_sent.find(id) else { continue }
+        let duration = at - d.have_sent.values[i].last_sent_time
+        if duration < 0 || duration > n.fast_request { continue }
+        n.fast_request = duration
+        return u.update(server_time)
+    }
+}
+
+priv fn correct_time_with_bad_local(server_time: i32, mut n: Net, u: UnixTime) needs { std.sys.Clock, Uptime } {
+    n.fast_request = FAST_REQUEST_DURATION
+    u.update(server_time, true)
+}
+
+/// `by_response`: there is an answer, and not only the news that the server has the message.
+fn Worker.requests_acked(mut w: Worker, ids: [u64], by_response: bool, n: Net, mut d: SessionData) {
+    let more = Vec.new<u64>()
+    for id in ids {
+        if w.containers.take(id) is .Some(c) {
+            for m in c.messages { more.push(m) }
+            continue
+        }
+        if w.state_requests.take(id).is_some() { continue }
+        if d.have_sent.find(id) is .Some(i) {
+            let request = d.have_sent.values[i].request_id
+            if !by_response && n.callbacks.contains(request) {
+                d.have_sent.values[i].delivered = true
+                continue
+            }
+            let _ = d.have_sent.take_at(i)
+            let _ = w.acked.insert(id, request)
+            continue
+        }
+        let .Some(i) = w.resending.find(id) else { continue }
+        let request = w.resending.values[i]
+        if !by_response && n.callbacks.contains(request) { continue }
+        let _ = w.resending.take_at(i)
+        if d.to_send.take(dc_key(request)).is_some() { let _ = w.acked.insert(id, request) }
+    }
+    while w.acked.len() > IDS_BUFFER_SIZE { let _ = w.acked.take_at(0) }
+    if !more.is_empty() { w.requests_acked(more, false, n, mut d) }
+}
+
+fn Worker.handle_states(mut w: Worker, ids: [u64], states: [u8], mut n: Net, mut d: SessionData) needs { std.sys.Clock } {
+    if ids.is_empty() || states.len() != ids.len() { return }
+    let acked = Vec.new<u64>()
+    for i in 0..ids.len() {
+        // 4: the server has it.
+        let has = states[i] & 7 == 4
+        if d.have_sent.contains(ids[i]) {
+            if has { acked.push(ids[i]) } else { w.resend(ids[i], 10, mut n, mut d) }
+        } else if has && w.resending.contains(ids[i]) {
+            acked.push(ids[i])
+        }
+    }
+    w.requests_acked(acked, false, n, mut d)
+}

@@ -1,0 +1,570 @@
+/// Users, chats and messages of one account. Nothing else keeps them.
+namespace data
+
+/// data_peer_id.h: the kind is above bit 48.
+@derive(Copy, Eq, Hash, Show) pub struct PeerId { pub raw: u64 }
+
+pub fn PeerId.of(p: tl.Peer) -> PeerId {
+    match p {
+        .PeerUser(x) => PeerId.user(x.user_id),
+        .PeerChat(x) => PeerId.chat(x.chat_id),
+        .PeerChannel(x) => PeerId.channel(x.channel_id),
+    }
+}
+pub fn PeerId.user(id: i64) -> PeerId { PeerId { raw: id.to_u64() } }
+pub fn PeerId.chat(id: i64) -> PeerId { PeerId { raw: 1 << 48 | id.to_u64() } }
+pub fn PeerId.channel(id: i64) -> PeerId { PeerId { raw: 2 << 48 | id.to_u64() } }
+/// The id without its kind, as the server knows it.
+pub fn PeerId.bare(p: PeerId) -> i64 { (p.raw & 0xffff_ffff_ffff).to_i64() }
+fn PeerId.tl(p: PeerId) -> tl.Peer {
+    match p.raw >> 48 {
+        0 => .PeerUser(tl.d.PeerUser { user_id: p.bare() }),
+        1 => .PeerChat(tl.d.PeerChat { chat_id: p.bare() }),
+        _ => .PeerChannel(tl.d.PeerChannel { channel_id: p.bare() }),
+    }
+}
+pub fn PeerId.is_user(p: PeerId) -> bool { p.raw >> 48 == 0 }
+pub fn PeerId.is_channel(p: PeerId) -> bool { p.raw >> 48 == 2 }
+
+/// `is_min`: only what comes along with a message of somebody we do not know.
+pub struct Peer { pub id: PeerId, pub name: str, pub access_hash: i64 = 0, is_min: bool = false, pub about: About = About {}
+    /// The first of its names, and the digits of the number: `find.blood`.
+    username: str = "", phone: str = ""
+    /// `usernames` without the first.
+    more_names: Vec<str> = []
+    /// `editableUsername`: the one that its owner chooses, of a channel, a group or a person. It may be there and not lead anywhere.
+    own_name: str = ""
+    /// The chat for direct messages to a channel.
+    direct: Option<PeerId> = .None
+}
+/// The picture of a person or a chat, by the number that the server gives it, and where it lies.
+@derive(Copy, Eq, Show) pub struct Photo { pub id: i64, pub dc: i32, pub has_video: bool = false
+    /// We chose it for this contact, and only we see it.
+    pub is_personal: bool = false
+}
+
+pub struct Message { pub id: i64, pub date: i32, pub from: PeerId, pub flags: u32, pub text: parts.text.Rich, pub more: tl.Opt<More> = .None }
+
+/// All messages of the server between these are known.
+@derive(Copy, Eq, Show) pub struct Range { pub from: i64, pub till: i64 }
+
+pub struct Chat {
+    pub id: PeerId
+    /// By id.
+    pub messages: Vec<Message> = []
+    /// From old to new, with a gap between each two. The first message we hear of begins one that has no end, as in the original.
+    pub known: Vec<Range> = []
+    /// Nothing is known, and more came than we were told.
+    is_cut: bool = false
+    /// How often more came than we were told.
+    cuts: u64 = 0
+    /// `lastServerMessage`: the newest message by the word of the server. Only for a chat whose end is not loaded; 0: nobody knows.
+    top: i64 = 0
+    pub unread: i32 = 0
+    /// The server's number holds all up to this message. Some of them may come to us later, and they are not counted again.
+    counted: i64 = 0
+    /// The newest one that we have counted ourselves.
+    told: i64 = 0
+    /// The server has deleted all up to this message, see `Store.gone_till`.
+    wiped: i64 = 0
+    pub read_till: i64 = 0
+    /// The same for `Message.is_told`.
+    read_told: i64 = 0
+    /// The last id that others have read.
+    pub read_out: i64 = 0
+    /// The place among the pinned chats, from 1; 0 is not pinned.
+    pub pin: u32 = 0
+    /// Where the chat stands in the list. 0: not in it.
+    pub sort: i64 = 0
+    /// The list has told us of the chat, so `unread` is right.
+    is_known: bool = false
+    /// `State::willReadTill`: what the server has still to hear, and when.
+    will_read: i64 = 0
+    read_at: u64 = 0
+    /// What it is hearing, and whether it has answered.
+    sent_read: i64 = 0
+    is_read_done: bool = false
+    /// Requests on their way, and pages that wait for a deletion.
+    sent: Vec<Sent> = []
+    held: Vec<Kind> = []
+    /// `sendRequestId`: the last message on its way. The next one goes behind it.
+    last_send: u64 = 0
+    /// Ask for the entry once nothing changes the chat.
+    wants_entry: bool = false
+    /// The requests about messages that may have changed.
+    checking: Vec<u64> = []
+    /// Known before more happened than we were told. Nobody sees them before the server has said what became of them.
+    doubted: Vec<Doubt> = []
+    pub entry: Entry = Entry {}
+    pub place: Place = .Unknown
+    /// Deleted, and the person can still take it back: it is not in the list. `was_sort` is its old place.
+    is_hidden: bool = false
+    was_sort: i64 = 0
+    /// Cleared, and the person can still take it back: it looks empty.
+    pub is_cleared: bool = false
+    /// The same for single messages: `Chat.hides`.
+    hidden: Vec<i64> = []
+    /// When the first of its messages deletes itself, or earlier. 0: none does. See `lives.blood`.
+    ends: i64 = 0
+    /// When the server is asked for the first page that it still looks at, or 0.
+    page_at: i32 = 0
+}
+
+pub const END: i64 = 0x7fff_ffff
+
+@derive(Copy) pub struct Row { pub sort: i64, pub peer: PeerId }
+/// The others have a date there.
+pub fn Row.is_pinned(r: Row) -> bool { is_pin(r.sort) }
+fn is_pin(sort: i64) -> bool { sort >> 32 == END }
+
+/// What happened, for sections that have to do something about it. A section that only shows data does not need this.
+@derive(Eq, Show)
+pub enum News {
+    /// Messages came with the ids `from` to `till`, in front of what was known from `till + 1` on, or somewhere new.
+    Older { peer: PeerId, from: i64, till: i64 }
+    /// The same behind what was known.
+    Newer { peer: PeerId, from: i64, till: i64 }
+    /// Somebody wrote just now. There may be a gap between it and what is known.
+    New { peer: PeerId, id: i64 }
+    Changed { peer: PeerId, id: i64 }
+    Gone { peer: PeerId, id: i64 }
+    /// Somebody calls. `date`: since when.
+    Called { by: PeerId, id: i64, date: i32, is_video: bool }
+    /// A call is over, or somebody has taken it.
+    CallEnded { id: i64 }
+    /// The server gave a sent message its real id.
+    Renamed { peer: PeerId, was: i64, id: i64 }
+    /// The same for a topic that was made here.
+    TopicMade { peer: PeerId, was: i64, id: i64 }
+    Read { peer: PeerId }
+    /// All messages of the chat went at once, or they are back.
+    Cleared { peer: PeerId }
+    /// Another device has written or sent what stands in this field, see `Store.draft`.
+    Draft { field: Field }
+    /// More of a part of a chat is known now. Of the whole chat `Older` and `Newer` say that.
+    Found { room: Room, from: i64, till: i64 }
+    /// The server did not give a page. `is_lost`: the chat is not ours to read any more.
+    Refused { room: Room, is_lost: bool }
+    /// The server did not take a message. `why` is its own word.
+    NotSent { peer: PeerId, why: str }
+    /// A file cannot be sent.
+    NotMade { peer: PeerId, name: str, why: files.Refused }
+    /// Nor the new text of one.
+    NotEdited { field: Field, why: str }
+    /// Something came, went or changed among the messages of this chat that go out later.
+    Plans { peer: PeerId }
+    /// The server made this plan of a message that we sent without a time.
+    Planned { peer: PeerId, id: i64 }
+    /// The person has set the timer of this chat, and the server has taken it.
+    Timer { peer: PeerId }
+    /// The server wants the person to read this. `is_last`: and to be signed out then.
+    Announced { text: parts.text.Rich, is_last: bool }
+    /// The server has said what is behind a link that somebody writes. 0: nothing to show.
+    Linked { link: str, page: i64 }
+    /// It knows more about this page now.
+    Page { id: i64 }
+    /// The adverts of this channel came, or one of them is over.
+    Adverts { peer: PeerId }
+    /// The server does not know the pack of stickers that the person wants to add.
+    NoPack
+    /// Others had to make room for the one that was added.
+    PacksArchived
+    /// The oldest favourite sticker had to go: only `was` have room, and `most` with Premium.
+    FavouriteReplaced { was: u64, most: u64 }
+    /// The same with the saved GIFs.
+    GifReplaced { was: u64, most: u64 }
+}
+
+pub struct Store {
+    pub me: PeerId = PeerId { raw: 0 }
+    pub peers: Table<Peer> = Table<Peer> {}
+    pub chats: Table<Chat> = Table<Chat> {}
+    /// The chat list, the newest last.
+    pub order: Vec<Row> = []
+    /// The same for the archive.
+    pub archive: Vec<Row> = []
+    pub archived: Archived = Archived {}
+    pub folders: Folders = Folders {}
+    pub privacy: Privacy = Privacy {}
+    /// Of `keyboard.blood`, by chat.
+    keys: Map<PeerId, Keys> = Map.new<PeerId, Keys>()
+    /// Ids of messages outside of channels are unique in the account, and some updates name nothing else.
+    owners: Map<i32, PeerId> = Map.new<i32, PeerId>()
+    /// By supergroup: `old_group.blood`.
+    old_groups: Map<PeerId, PeerId> = Map.new<PeerId, PeerId>()
+    /// Photos on their way up, see `set_portrait`.
+    portraits: Map<PeerId, u64> = Map.new<PeerId, u64>()
+    /// Of `faces.blood`.
+    faces: Table<Faces> = Table<Faces> {}
+    news: Vec<News> = []
+    /// Chats with something read that the server has still to hear.
+    reading: Vec<PeerId> = []
+    pub list: ListState = ListState {}
+    pub config: Config = Config {}
+    pub top: Top = Top {}
+    pub contacts: Contacts = Contacts {}
+    /// See `tolls.blood`.
+    pub purse: Purse = Purse {}
+    /// See `want_new_timer`.
+    pub new_timer: Option<i32> = .None
+    pub status: Status = Status {}
+    /// The points of the account and of each channel.
+    counters: Table<Points> = Table<Points> {}
+    /// Behind links that were written here, by their number.
+    pages: Map<i64, Page> = Map.new<i64, Page>()
+    progress: Progress = Progress {}
+    /// Counters with a time to ask.
+    timed: Vec<PeerId> = []
+    /// The chats in windows, once for each window.
+    watched: Vec<PeerId> = []
+    /// `unpinningAll`: the server does not know yet.
+    unpinning_all: Vec<PeerId> = []
+    /// The difference of a channel is being applied: its points are counted already.
+    is_in_channel: bool = false
+    /// Entries of the list to ask for, and those on their way.
+    wanted: Vec<PeerId> = []
+    asked: Vec<PeerId> = []
+    /// The server holds the account until its SIM card is checked.
+    pub is_paused: bool = false
+    /// `call_ring_timeout_ms`
+    pub ring_ms: i32 = 90_000
+    pub terms: NewTerms = NewTerms {}
+    pub sessions: Sessions = Sessions {}
+    pub blocked: Blocked = Blocked {}
+    audiences: Audiences = Audiences {}
+    /// To lend.
+    nothing: Vec<Message> = []
+    nobody: About = About {}
+    defaults: NotifyDefaults = NotifyDefaults {}
+    /// Chats whose settings the server does not know yet.
+    unsaved: Vec<Room> = []
+    /// `exceptions.blood`
+    kinds: Kinds = Kinds {}
+    /// What the person can still take back.
+    undo: Option<Undo> = .None
+    undos: u64 = 0
+    /// Chats to clear as soon as their last message is known.
+    clearing: Vec<Clearing> = []
+    /// No longer pinned here, and the server does not know yet.
+    unpinning: Vec<(PeerId, i64)> = []
+    /// `_unlikelyMessageLinks`: links of messages that the server gave, where they are not what we make.
+    better_links: Map<(Room, i64), str> = Map.new<(Room, i64), str>()
+    /// The requests that the program waits for before it ends.
+    owed: Vec<u64> = []
+    doing: Vec<Doing> = []
+    /// What the others heard of us, and where we wrote last.
+    our_doings: Vec<OurDoing> = []
+    typing_in: Option<Room> = .None
+    drafts: Map<Field, Draft> = Map.new<Field, Draft>()
+    savings: Vec<Saving> = []
+    /// What messages are changed to, and the requests for it.
+    edits: Map<Field, Draft> = Map.new<Field, Draft>()
+    changes: Vec<Change> = []
+    /// Messages on their way, and how many we have numbered.
+    sendings: Vec<Sending> = []
+    /// What waits above the field of a chat to be forwarded there: `forward.blood`.
+    forwards: Map<Room, Forward> = Map.new<Room, Forward>()
+    last_local: i64 = 0
+    /// Topics that the server does not have yet, and what it called those that it has now: `new_topic.blood`.
+    making: Vec<Making> = []
+    made_topics: Map<Room, i64> = Map.new<Room, i64>()
+    /// Files before they are sent: `files.blood`.
+    outgoing: Vec<Outgoing> = []
+    telling: Vec<Telling> = []
+    /// Drafts of the server that are older than this are not news.
+    drafts_from: Map<Room, i32> = Map.new<Room, i32>()
+    /// Single messages to ask for, and those on their way.
+    fetching: Vec<Wanted> = []
+    rounds: u64 = 0
+    lost: Set<(PeerId, i64)> = Set.new<(PeerId, i64)>()
+    /// Asked for without a message or a word about it, and the newest message of the chat at that time.
+    tried: Map<(PeerId, i64), i64> = Map.new<(PeerId, i64), i64>()
+    shared: Galleries = Galleries {}
+    /// `pinned.blood`. `pinned_now`: what we have heard of a pin, and whether it is the newest.
+    hidden_pins: Vec<HiddenPin> = []
+    pinned_now: Vec<(PeerId, i64, bool)> = []
+    reacting: Reacting = Reacting {}
+    /// `nudges.blood`
+    nudges: Map<(Room, Nudge), Nudges> = Map.new<(Room, Nudge), Nudges>()
+    views: Views = Views {}
+    offered: Offered = Offered {}
+    pub stickers: Stickers = Stickers {}
+    gif_search: GifSearch = GifSearch {}
+    /// `saved_tags.blood`
+    own_tags: Map<Room, SavedTags> = Map.new<Room, SavedTags>()
+    authors: Vec<Wrote> = []
+    /// The first `Chat.ends`, for which there is a timer.
+    next_end: i64 = 0
+    /// `once.blood`
+    burns: Vec<Burn> = []
+    /// The same for pages of links, and those that are being asked for.
+    next_page: i32 = 0
+    asked_pages: Vec<i64> = []
+    full: Table<Full> = Table<Full> {}
+    /// `send_as.blood`
+    send_as: Table<SendAsList> = Table<SendAsList> {}
+    send_as_stale: Vec<PeerId> = []
+    emojis: Emojis = Emojis {}
+    checks: FactChecks = FactChecks {}
+    /// `polls.blood`
+    polls: Polls = Polls {}
+    ads: Adverts = Adverts {}
+    counts: Counts = Counts {}
+    saved: SavedChats = SavedChats {}
+    /// `topics.blood`. `asking_topics`: groups in which there is something to ask for.
+    forums: Table<Forum> = Table<Forum> {}
+    asking_topics: Vec<PeerId> = []
+    no_topics: Vec<(i64, i64)> = []
+    plans: Table<Plans> = Table<Plans> {}
+    /// New messages of this turn that want to be reported, and until when: `delivered.blood`.
+    delivering: Vec<(PeerId, i32, i32)> = []
+    delivered: Table<Delivered> = Table<Delivered> {}
+    who: Table<Who> = Table<Who> {}
+    /// Lent where nobody is known.
+    no_members: Vec<PeerId> = []
+    /// `_messagesWithPeer`: which messages showed somebody whom we know only in short. See `input.blood`.
+    shown_by: Map<PeerId, Vec<(PeerId, i32)>> = Map.new<PeerId, Vec<(PeerId, i32)>>()
+    /// How many chats have come into the list or left it.
+    pub comings: u64 = 0
+}
+/// `DialogsLoadState`
+@derive(Copy) pub struct ListState {
+    pub ticket: u64 = 0
+    pub is_whole: bool = false
+    pins: u64 = 0
+    has_pins: bool = false
+    /// The server refused to tell what is pinned. Of the archive: its next page, and nobody has asked for it again.
+    is_refused: bool = false
+    /// The server refused the last page, and nobody has asked for it again yet.
+    pub has_failed: bool = false
+    date: i32 = 0
+    id: i32 = 0
+    peer: Option<PeerId> = .None
+}
+
+/// What time did, and what a button can do without a section behind it.
+pub enum Msg {
+    /// Deletes messages, for all or only for us.
+    Delete { peer: PeerId, ids: Vec<i32>, for_all: bool }
+    /// Tells the server what was read.
+    Read
+    /// Asks for the settings of the server again.
+    Config
+    /// Asks for the chats and the folders that the server has refused.
+    Again
+    Difference
+    /// Looks for new terms of service.
+    Terms
+    Entry(EntryMsg)
+    Leave(LeaveMsg)
+    /// Takes back the archiving that this number stands for.
+    Unarchive(u64)
+    /// Asks for the single messages that are needed.
+    Wanted
+    React(ReactMsg)
+    Views(ViewMsg)
+    Sessions(SessionMsg)
+    Blocked(BlockedMsg)
+    Plans(PlanMsg)
+    /// The time of a message is over that deletes itself.
+    Ended
+    /// The server may be done with the pages of links by now.
+    Pages
+    Tags(TagMsg)
+    /// Asks again which ordinary emoji move.
+    MovingEmoji
+    FactChecks
+    /// `counts.blood`
+    Counts
+    /// The oldest adverts are over.
+    Adverts
+}
+
+pub fn Store.name(d: Store, id: PeerId) -> view str { match d.peers.get(id) { .Some(p) => p.name, .None => "…" } }
+/// A message of the chat, or a plan. Lent until the store changes, for `settle` and `draw`.
+pub fn Store.message(d: Store, peer: PeerId, id: i64) -> Option<view Message> {
+    if peer == FILMS { return d.stickers.films.get_view((id - 1).cast_unsigned()) }
+    if is_plan(id) { return d.plan(peer, id) }
+    if is_advert(id) { return match d.advert(peer, id) { .Some(x) => .Some(x.message), .None => .None } }
+    let (peer, id) = d.source(peer, id)
+    let .Some(c) = d.chats.get(peer) else { return .None }
+    match c.find(id) { .Some(i) => c.messages.get_view(i), .None => .None }
+}
+/// With `till` at `END` also those that the server does not have yet. From `PLANS` on: the plans.
+pub fn Store.between(d: Store, peer: PeerId, from: i64, till: i64) -> [Message] from { d } {
+    if is_plan(from) {
+        let all = d.plans_of(peer)
+        return all[seek_in(all, from)..if till == std.i64.MAX { all.len() } else { seek_in(all, till + 1) }]
+    }
+    let .Some(i) = d.chats.find(peer) else { return d.nothing.view_of() }
+    if d.chats.items[i].is_cleared { return d.nothing.view_of() }
+    let (a, b) = (d.chats.items[i].seek(from), if till >= END { d.chats.items[i].messages.len() } else { d.chats.items[i].seek(till + 1) })
+    d.chats.items[i].messages.view_of()[a..b]
+}
+pub fn Store.chat(d: Store, id: PeerId) -> Option<view Chat> { d.chats.get(id) }
+
+/// The first message from `id` on.
+pub fn Chat.seek(c: Chat, id: i64) -> u64 { seek_in(c.messages, id) }
+pub fn Chat.find(c: Chat, id: i64) -> Option<u64> { place_in(c.messages, id) }
+/// The same in any list by id.
+fn seek_in(xs: [Message], id: i64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, xs.len())
+    if hi > 0 && xs[hi - 1].id < id { return hi }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+fn place_in(xs: [Message], id: i64) -> Option<u64> {
+    let i = seek_in(xs, id)
+    if i < xs.len() && xs[i].id == id { .Some(i) } else { .None }
+}
+/// There is nothing before the newest range.
+pub fn Chat.at_start(c: Chat) -> bool { match c.last() { .Some(r) => r.from == 0, .None => false } }
+/// `loadedAtBottom`: no message is missing between the newest range and now.
+pub fn Chat.has_end(c: Chat) -> bool { match c.last() { .Some(r) => r.till == END, .None => !c.is_cut } }
+/// The newest range, the one a person sees.
+pub fn Chat.last(c: Chat) -> Option<Range> { if c.known.is_empty() { .None } else { .Some(c.known[c.known.len() - 1]) } }
+/// From the first to the last message in a range.
+fn Chat.loaded(c: Chat, r: Range) -> Option<Range> {
+    let (a, b) = (c.seek(r.from), c.seek(r.till + 1))
+    if a < b { .Some(Range { from: c.messages[a].id, till: c.messages[b - 1].id }) } else { .None }
+}
+/// The same in the newest range.
+fn Chat.last_loaded(c: Chat) -> Option<Range> { match c.last() { .Some(r) => c.loaded(r), .None => .None } }
+/// `setNotLoadedAtBottom`: more messages came than we were told.
+fn Chat.cut_end(mut c: Chat) {
+    c.cuts += 1
+    if !c.has_end() { return }
+    c.top = c.newest()
+    let n = c.known.len()
+    if c.last_loaded() is .Some(r) { c.known[n - 1].till = r.till } else {
+        c.is_cut = true
+        if n > 0 { let _ = c.known.try_remove(n - 1) }
+    }
+}
+/// The newest message that the server has, or 0. We may hold later ones that are deleted there.
+pub fn Chat.newest(c: Chat) -> i64 {
+    if !c.has_end() { return c.top }
+    let i = c.seek(END)
+    if i == 0 { 0 } else { c.messages[i - 1].id }
+}
+/// Its place in `messages`, for the list of chats. `.None`: there is no message.
+pub fn Chat.newest_at(c: Chat) -> Option<u64> {
+    if c.messages.is_empty() { return .None }
+    let last = c.messages.len() - 1
+    let .Some(i) = c.find(c.newest()) else { return .Some(last) }
+    // One of ours that the server does not have, unless somebody has written since.
+    .Some(if c.messages[last].is_local() && c.messages[last].date >= c.messages[i].date { last } else { i })
+}
+
+/// A range as it was at `pts`.
+@derive(Copy) struct Doubt { range: Range, pts: i32 }
+
+/// Adds what the server gave for a range. `xs` is sorted by id.
+fn Chat.add(mut c: Chat, r: Range, move xs: Vec<Message>) {
+    for x in xs {
+        c.note_end(x.ends())
+        c.note_page(x.waits())
+    }
+    if c.messages.is_empty() || (!xs.is_empty() && xs[0].id > c.messages[c.messages.len() - 1].id) { c.messages.append_move(move xs) }
+    else if !xs.is_empty() {
+        let at = c.seek(xs[0].id)
+        if at == c.seek(xs[xs.len() - 1].id + 1) {
+            // The usual case: a page that goes between two messages.
+            let tail = Vec.with_capacity<Message>(c.messages.len() - at)
+            while c.messages.len() > at { if c.messages.try_pop() is .Some(m) { tail.push(move m) } }
+            tail.reverse()
+            c.messages.append_move(move xs)
+            c.messages.append_move(move tail)
+        } else {
+            for m in move xs { c.put(move m) }
+        }
+    }
+    let from = r.from
+    let till = r.till
+    let kept = Vec.new<Range>()
+    for k in c.known { if k.till + 1 < from || k.from > till + 1 { kept.push(k) } else {
+        from = std.num.min(from, k.from)
+        till = std.num.max(till, k.till)
+    } }
+    kept.push(Range { from, till })
+    kept.sort_by { a, b => a.from.cmp(b.from) }
+    c.known = move kept
+    c.is_cut = false
+}
+
+/// One message. True if it is new.
+fn Chat.put(mut c: Chat, move m: Message) -> bool {
+    c.note_end(m.ends())
+    c.note_page(m.waits())
+    let i = c.seek(m.id)
+    if i == c.messages.len() {
+        c.messages.push(move m)
+        return true
+    }
+    if c.messages[i].id == m.id {
+        // The same: a list of the server says that it is read already.
+        if c.messages[i].is_fleeting() && m.has_vanished() { return false }
+        m.keep(c.messages[i])
+        m.goes_on(c.messages[i])
+        c.messages[i] = move m
+        return false
+    }
+    let _ = try c.messages.insert(i, move m)
+    true
+}
+
+/// The place of the chat in `chats`.
+fn Store.ensure(mut d: Store, id: PeerId) -> u64 {
+    if d.chats.find(id) is .Some(i) { return i }
+    d.chats.put(id, Chat { id })
+}
+
+fn row_at(rows: Vec<Row>, r: Row) -> u64 {
+    let (lo, hi): (u64, u64) = (0, rows.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let x = rows[mid]
+        if x.sort < r.sort || (x.sort == r.sort && x.peer.raw < r.peer.raw) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// `History::shouldBeInChatList`: a channel that somebody only looks into is not in the list, nor a group that goes on elsewhere.
+/// One that we have left stays while it has messages.
+fn Store.is_listed(d: Store, i: u64) -> bool {
+    let c = d.chats.items[i]
+    if c.is_hidden || (c.place == .Unknown && d.about(c.id).kind != .Monoforum) { return false }
+    if d.about(c.id).moved_to is .Some(to) { if d.is_in(to) { return false } }
+    c.pin != 0 || d.is_in(c.id) || (!c.id.is_channel() && c.newest_at().is_some())
+}
+
+/// Puts the chat where it belongs in the list, by its pin or by its newest message or draft. One that loses its pin while the server
+/// is asked for its newest message waits at the end.
+fn Store.sort_chat(mut d: Store, i: u64) {
+    let (peer, was) = (d.chats.items[i].id, d.chats.items[i].sort)
+    let c = d.chats.items[i]
+    let sort = if !d.is_listed(i) { 0 } else if c.pin != 0 { std.i64.MAX - c.pin.to_i64() } else if c.newest_at().is_some() { d.date_sort(i) } else if was == 0 { c.was_sort } else if !is_pin(was) { was } else if d.wanted.contains(peer) || d.asked.contains(peer) { 1 } else { 0 }
+    if was == sort { return }
+    let place = d.chats.items[i].place
+    if was != 0 { d.take_row(Row { sort: was, peer }, place) }
+    d.chats.items[i].sort = sort
+    if was == 0 || sort == 0 { d.comings += 1 }
+    if was == 0 && d.about(peer).is_forum { d.want_topics(peer) }
+    if sort != 0 { d.put_row(Row { sort, peer }, place) }
+}
+
+/// Its place by its newest message or draft, without a pin. 0: there is no message.
+fn Store.date_sort(d: Store, i: u64) -> i64 {
+    let c = d.chats.items[i]
+    match c.newest_at() { .Some(m) => std.num.max(c.messages[m].date, d.draft_date(i)).to_i64() << 32 | std.num.min(c.messages[m].id, 0xffff_ffff), .None => 0 }
+}
+
+/// What happened since the last call, for the app.
+pub fn Store.take_news(mut d: Store) -> Vec<News> {
+    let news = std.mem.replace(mut d.news, [])
+    for n in news { d.tell_shared(n) }
+    news
+}

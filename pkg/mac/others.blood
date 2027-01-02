@@ -1,0 +1,168 @@
+/// Addresses and files for other programs. The addresses are what `ui.desktop.open_url` does not take. It knows `https`, `http` and `mailto`.
+namespace mac
+
+/// Opens an address in the program that the person has for it.
+pub service Others {
+    priv fn open(url: str) -> bool
+    priv fn open_file(path: str) -> bool
+    /// As `rg_mac_programs` gives them.
+    priv fn programs(path: str) -> Vec<str>
+    priv fn open_with(path: str, program: str) -> bool
+    priv fn make_usual(path: str, program: str)
+}
+/// No program takes such a file.
+pub struct NoProgram {}
+
+pub layer Others.Live: Others needs { Sys } {
+    fn open(url: str) -> bool { Sys.c_open_other(std.bytes.of_str(url)) != 0 }
+    fn open_file(path: str) -> bool { Sys.c_open_file(std.bytes.of_str(path)) != 0 }
+    fn programs(path: str) -> Vec<str> { unpack(body(Sys.c_programs(std.bytes.of_str(path)))) }
+    fn open_with(path: str, program: str) -> bool { Sys.c_open_with(std.bytes.of_str(path), std.bytes.of_str(program)) != 0 }
+    fn make_usual(path: str, program: str) { Sys.c_make_usual(std.bytes.of_str(path), std.bytes.of_str(program)) }
+}
+
+/// What `Others.Memory` was told to open.
+pub service OthersSeen { fn opened() -> Vec<str> }
+
+/// For tests: opens nothing. `takes` false: no program takes any address or file.
+pub layer Others.Memory(takes: bool): Others, OthersSeen {
+    let urls: Shared<Mutex<Vec<str>>> = Shared.new_mutex(Vec.new<str>())
+    fn open(url: str) -> bool {
+        if takes { urls.with_mutex { mut all => all.push(url.clone()) } }
+        takes
+    }
+    fn open_file(path: str) -> bool {
+        if takes { urls.with_mutex { mut all => all.push(path.clone()) } }
+        takes
+    }
+    /// Two for a text, and none for anything else.
+    fn programs(path: str) -> Vec<str> {
+        if !path.ends_with(".txt") { return ["", "", "", ""] }
+        ["/a/Words.app", "Words", "org.words", "1", "/a/Words.app", "Words", "org.words", "1", "/a/Code.app", "Code", "org.code", "2"]
+    }
+    fn open_with(path: str, program: str) -> bool {
+        if takes { urls.with_mutex { mut all => all.push("$path with $program") } }
+        takes
+    }
+    fn make_usual(path: str, program: str) { urls.with_mutex { mut all => all.push("$path always with $program") } }
+    fn opened() -> Vec<str> { urls.with_mutex { mut all => all.clone() } }
+}
+
+/// False: refused, or no program takes it. Ask the person first, the address is a stranger's. `allowed` are the names that the
+/// server sends as `web_app_allowed_protocols`.
+pub fn open_other(url: str, allowed: [str]) -> bool needs { Others } { may_open(url, allowed) && Others.open(url) }
+
+/// Opens a file in the program that the person has for this kind. A program runs, so ask the person first if the file is a stranger's.
+/// `path` begins with a slash.
+pub fn open_file(path: str) needs { Others } fails { NoProgram } { if !path.starts_with("/") || path.contains("\u{0}") || !Others.open_file(path) { fail NoProgram {} } }
+
+/// A program on this Mac. `path` is for `open_with`.
+@derive(Eq, Show)
+pub struct Program { pub path: str, pub name: str }
+/// Those that can open a file. `usual`: the one that a double click in Finder takes.
+@derive(Eq, Show)
+pub struct Programs { pub usual: Option<Program> = .None, pub others: Vec<Program> = [] }
+
+/// As many as `OpenFileWithInterface` of the original shows.
+const MOST_PROGRAMS: u64 = 16
+
+/// Asks macOS, which takes a few milliseconds. The others come by name, and with the version where two have the same.
+pub fn programs_for(path: str) -> Programs needs { Others } { sort(Others.programs(path)) }
+
+priv fn sort(all: Vec<str>) -> Programs {
+    if all.len() < 4 { return Programs {} }
+    let (path, name, id, version) = (all[0].clone(), all[1].clone(), all[2].clone(), all[3].clone())
+    let found: Vec<(str, str, str, str)> = []
+    let i: u64 = 4
+    while i + 4 <= all.len() && found.len() < MOST_PROGRAMS {
+        let x = (all[i].clone(), all[i + 1].clone(), all[i + 2].clone(), all[i + 3].clone())
+        i += 4
+        // macOS tells of each copy, for example on a disk image that is still open.
+        let is_usual = !path.is_empty() && x.2 == id && x.3 == version
+        if !is_usual && !found.any({ y => y.1 == x.1 && y.2 == x.2 && y.3 == x.3 }) { found.push(move x) }
+    }
+    let others: Vec<Program> = []
+    for x in found {
+        let is_twice = (!path.is_empty() && name == x.1 && id == x.2) || found.any({ y => y.1 == x.1 && y.2 == x.2 && y.3 != x.3 })
+        others.push(Program { path: x.0.clone(), name: if is_twice && !x.3.is_empty() { "${x.1} (${x.3})" } else { x.1.clone() } })
+    }
+    others.sort_by { a, b => std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name)) }
+    Programs { usual: if path.is_empty() { .None } else { .Some(Program { path, name }) }, others }
+}
+
+/// Opens a file in this program, whatever the usual one is. `NoProgram`: the program is not there any more.
+pub fn open_with(path: str, program: str) needs { Others } fails { NoProgram } { if !path.starts_with("/") || path.contains("\u{0}") || !Others.open_with(path, program) { fail NoProgram {} } }
+/// This program is the usual one for all files with the same ending from now on, also in Finder. A file without one changes nothing.
+pub fn make_usual(path: str, program: str) needs { Others } { Others.make_usual(path, program) }
+
+/// What `choose_program` says.
+pub struct ChooserWords {
+    /// What the person has to do.
+    pub ask: str
+    /// Before the choice between `known`, the programs that can open the file, and `all`.
+    pub show: str
+    pub known: str
+    pub all: str
+    /// "" leaves the box out.
+    pub always: str
+    /// The chosen program can open the file, or nobody knows.
+    pub can: str
+    pub unsure: str
+}
+/// The person looks for a program among all of this Mac, in a panel that hangs on this window. `Event.Program` tells which.
+/// There is one panel at a time, also with `open_files`.
+pub fn choose_program(host: u64, path: str, move words: ChooserWords) needs { Sys } fails { NoWindow } {
+    let out = std.bytes.Bytes.new()
+    let ChooserWords { ask, show, known, all, always, can, unsure } = move words
+    for w in [ask, show, known, all, always, can, unsure] { put(mut out, std.bytes.of_str(w)) }
+    if Sys.c_choose_program(host, std.bytes.of_str(path), out.view_of()) == 0 { fail NoWindow {} }
+}
+
+priv fn may_open(url: str, allowed: [str]) -> bool {
+    for b in std.bytes.of_str(url) { if b < 32 || b == 127 { return false } }
+    let .Some(name) = scheme_of(url) else { return false }
+    match rule_of(name) {
+        .Always => true
+        .Never => false
+        .IfAllowed => {
+            for a in allowed { if std.text.eq_ignore_ascii_case(a, name) { return true } }
+            false
+        }
+    }
+}
+
+priv enum Rule { Always, Never, IfAllowed }
+
+/// `File::IsUrlSchemeAllowed` of the original always takes the first three, and those that `ui.desktop` or Bloodgram itself opens.
+/// It never takes `file` and `webdavs`; the others are ours, because they start something on this Mac.
+priv fn rule_of(name: str) -> Rule {
+    // Names of macOS itself, such as `x-apple.systempreferences`
+    if name.starts_with("x-apple") || name.starts_with("com.apple") { return .Never }
+    match name {
+        "tel" | "ftp" | "itmss" => .Always
+        // Files, and disks of other machines
+        "file" | "webdav" | "webdavs" | "smb" | "cifs" | "afp" | "nfs" | "nwnode" => .Never
+        // Another machine's screen, or a terminal
+        "vnc" | "ssh" | "sftp" | "telnet" | "x-man-page" => .Never
+        // Text that runs
+        "applescript" | "javascript" | "vbscript" | "data" | "shortcuts" | "shortcuts-production" | "workflow" => .Never
+        // Settings, printers and installers of macOS
+        "prefs" | "settings-navigation" | "mail-pref-pane" | "ipp" | "ipps" | "apconfig" | "apupdate" | "diags" | "diagnostics" | "logs" | "itms-services" => .Never
+        // Bloodgram's own. Another Telegram on this Mac would take them.
+        "tg" | "ton" | "tonsite" => .Never
+        _ => .IfAllowed
+    }
+}
+
+/// The name before the colon in small letters. `.None`: there is none, it has one letter only, or nothing follows it.
+priv fn scheme_of(url: str) -> Option<str> {
+    let end = url.find(":") catch { NotFound { .. } => return .None }
+    if end < 2 || end + 1 == url.len() { return .None }
+    let name = std.text.ascii_lower_str(url[0 .. end].clone())
+    for i in 0..end {
+        let b = name.byte(i)
+        let letter = b >= 'a' && b <= 'z'
+        if !letter && (i == 0 || !(b >= '0' && b <= '9' || b == '+' || b == '-' || b == '.')) { return .None }
+    }
+    .Some(move name)
+}

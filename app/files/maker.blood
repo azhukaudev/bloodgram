@@ -1,0 +1,172 @@
+/// The two threads for files. One makes them ready, one after the other, so that they stand in the chat in their order: `TaskQueue`.
+/// The other one packs what stands there already, for that can take minutes: `_archiveQueue`.
+namespace files
+
+/// Answered with `app.Input.Files`.
+pub enum Job {
+    Make { account: u64, ticket: u64, order: Order }
+    /// What these files are, before the person sends them `to`.
+    Look { at: app.At, to: data.Field, given: Given, has_premium: bool }
+    /// What these files are, while they are held over a window.
+    Sort { paths: Vec<str> }
+    /// The same ticket as in `Make`.
+    Pack { account: u64, ticket: u64, load: Load }
+    /// Nobody waits for that pack any more.
+    Stop { ticket: u64 }
+    /// The server has this pack, or nobody wants it.
+    Drop { path: str }
+    /// How many pixels this picture has, or with `square` that piece of it: `manage/portrait.blood`.
+    Portrait { at: app.At, path: str, square: Option<parts.pictures.Square> }
+}
+pub enum Done {
+    Made { account: u64, ticket: u64, made: Result<Made, Refused> }
+    Looked(Looked)
+    Sorted(Sorted)
+    /// So much is packed, from 0 to 1.
+    Packing { account: u64, ticket: u64, part: f32 }
+    Packed { account: u64, ticket: u64, end: PackEnd, path: str, size: u64 }
+    /// No pixels if it is no picture.
+    Measured { at: app.At, path: str, width: u32, height: u32 }
+    /// A JPEG, or nothing.
+    Cut { at: app.At, jpeg: Vec<u8> }
+}
+/// What the first thread does.
+fn Job.run(j: Job) -> Option<Done> needs { std.sys.Fs, native.image.Sys, native.media.Sys, mac.Names } {
+    .Some(match j {
+        .Make { account, ticket, order } => .Made { account, ticket, made: try order.run() },
+        .Look { at, to, given, has_premium } => .Looked(given.look(at, to, has_premium)),
+        .Sort { paths } => .Sorted(Sorted { paths: paths.clone(), sort: sort_of(paths) }),
+        .Drop { path } => {
+            drop_pack(path)
+            return .None
+        },
+        .Portrait { at, path, square } => {
+            let (size, data) = (try Order { id: 0, path: path.clone(), date: 0 }.read()).ok() ?? (0, [])
+            if data.len() != size { data.clear() }
+            portrait(at, path, square, data)
+        },
+        .Pack { .. } | .Stop { .. } => return .None,
+    })
+}
+/// Nobody can do it.
+fn Job.failed(j: Job) -> Option<Done> {
+    .Some(match j {
+        .Make { account, ticket, .. } => .Made { account, ticket, made: .Err(.Unreadable) },
+        .Look { at, to, given, .. } => .Looked(Looked { at, to, files: .Err(Unfit { name: if given.paths.is_empty() { given.name.clone() } else { name_of(given.paths[0]) }, why: .Unreadable }) }),
+        .Sort { paths } => .Sorted(Sorted { paths: paths.clone(), sort: .Nothing }),
+        .Pack { account, ticket, .. } => .Packed { account, ticket, end: .Failed, path: "", size: 0 },
+        .Portrait { at, path, square } => if square is .Some(_) { .Cut { at, jpeg: [] } } else { .Measured { at, path: path.clone(), width: 0, height: 0 } },
+        .Stop { .. } | .Drop { .. } => return .None,
+    })
+}
+
+pub linear struct Maker {
+    first: Hand
+    packer: Hand
+    done: std.sync.Channel<Done>
+    back: std.sync.Sink<Done>
+    /// The ticket that is not to be packed any more, or `ALL`.
+    stop: std.sync.Shared<std.sync.Atomic<u64>>
+    bell: u64
+}
+const ALL: u64 = std.u64.MAX
+
+/// One thread, and the way to it.
+linear struct Hand {
+    jobs: std.sync.Channel<Job>
+    /// A channel closes with its last sink.
+    sink: std.sync.Sink<Job>
+    /// Empty if the system gave none: then nothing can be sent.
+    thread: Vec<std.sys.Thread<()>>
+}
+linear struct Bench {
+    jobs: std.sync.Receiver<Job>
+    back: std.sync.Sink<Done>
+    stop: std.sync.Shared<std.sync.Atomic<u64>>
+    bell: u64
+    /// Only of the packer: where the packs lie.
+    folder: Option<str>
+}
+
+/// `bell` is `Wire.number`: it wakes the loop, which calls `take` then. `folder`: for the packs, and for nothing else.
+pub fn Maker.start(bell: u64, folder: str = "") -> Maker needs { std.sys.Threads, std.sys.Fs, native.image.Sys, native.media.Sys, mac.Names, mtp.MainThread } {
+    let done = std.sync.Channel.unbounded<Done>()
+    let back = done.sink()
+    let stop = std.sync.Shared.new_atomic<u64>(0)
+    let first = Hand.start(back, stop, bell, .None)
+    let packer = Hand.start(back, stop, bell, .Some(folder.clone()))
+    Maker { first: move first, packer: move packer, done: move done, back: move back, stop: move stop, bell }
+}
+fn Hand.start(back: std.sync.Sink<Done>, stop: std.sync.Shared<std.sync.Atomic<u64>>, bell: u64, folder: Option<str>) -> Hand needs { std.sys.Threads, std.sys.Fs, native.image.Sys, native.media.Sys, mac.Names, mtp.MainThread } {
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let thread = Vec.new_linear<std.sys.Thread<()>>()
+    jobs.with_receiver { r =>
+        match std.sys.Thread.spawn(Bench { jobs: r.share(), back: back.share(), stop: stop.share(), bell, folder: folder.clone() }, { move b => work(move b) }) {
+            .Ok(t) => thread.push_linear(move t),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                Bench.release(move arg)
+            },
+        }
+    }
+    let sink = jobs.sink()
+    Hand { jobs: move jobs, sink: move sink, thread: move thread }
+}
+
+fn work(move b: Bench) needs { std.sys.Fs, native.image.Sys, native.media.Sys, mac.Names, mtp.MainThread } {
+    if b.folder is .Some(path) { clear_packs(path) }
+    loop {
+        let .Ok(j) = try b.jobs.recv() else { break }
+        if j is .Pack { account, ticket, load } { b.pack(account, ticket, load) } else if j.run() is .Some(x) { b.tell(move x) }
+    }
+    Bench.release(move b)
+}
+fn Bench.tell(b: Bench, move x: Done) needs { mtp.MainThread } { if b.back.try_send(move x).is_ok() { mtp.MainThread.notify(b.bell) } }
+/// The loop hears of each percent.
+fn Bench.pack(b: Bench, account: u64, ticket: u64, load: Load) needs { std.sys.Fs, mtp.MainThread } {
+    let told: f32 = -1.0
+    let (end, path, size) = load.write(b.folder ?? "") { part =>
+        if part - told >= 0.01 {
+            told = part
+            b.tell(.Packing { account, ticket, part })
+        }
+        let stop = b.stop.with { s => s.load(.Acquire) }
+        stop != ticket && stop != ALL
+    }
+    b.tell(.Packed { account, ticket, end, path, size })
+}
+fn Bench.release(move b: Bench) {
+    let Bench { jobs, back, stop, .. } = move b
+    std.sync.Receiver.release(move jobs)
+    std.sync.Sink.release(move back)
+    std.sync.Shared.release_atomic(move stop)
+}
+
+pub fn Maker.give(m: Maker, move j: Job) needs { mtp.MainThread } {
+    if j is .Stop { ticket } { return m.stop.with { s => s.store(ticket, .Release) } }
+    let failed = j.failed()
+    if if j is .Pack { .. } { m.packer.give(move j) } else { m.first.give(move j) } { return }
+    if move failed is .Some(x) { if m.back.try_send(move x).is_ok() { mtp.MainThread.notify(m.bell) } }
+}
+fn Hand.give(h: Hand, move j: Job) -> bool { h.thread.len_linear() > 0 && h.sink.try_send(move j).is_ok() }
+pub fn Maker.take(m: Maker) -> Option<Done> { (move m.done.try_recv()).ok() }
+
+/// Waits only for the file that is being made now. What is being packed stops.
+pub fn Maker.stop(move m: Maker) {
+    let Maker { first, packer, done, back, stop, .. } = move m
+    stop.with { s => s.store(ALL, .Release) }
+    Hand.stop(move first)
+    Hand.stop(move packer)
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Sink.release(move back)
+    std.sync.Channel.close_drain(move done) { move _x => {} }
+}
+fn Hand.stop(move h: Hand) {
+    let Hand { jobs, sink, thread } = move h
+    jobs.close()
+    let unread = Vec.new<Job>()
+    let _ = jobs.drain(mut unread)
+    std.sync.Sink.release(move sink)
+    Vec.drain_with(move thread, { move t => std.sys.Thread.join(move t) })
+    std.sync.Channel.close_drain(move jobs) { move _j => {} }
+}

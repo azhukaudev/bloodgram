@@ -1,0 +1,118 @@
+namespace data
+
+fn mentions(d: app.Drive, id: i64) -> i32 { match d.s.accounts[0].data.chat(PeerId.user(id)) { .Some(c) => c.entry.mentions, .None => -1 } }
+fn reactions(d: app.Drive, id: i64) -> i32 { match d.s.accounts[0].data.chat(PeerId.user(id)) { .Some(c) => c.entry.reactions, .None => -1 } }
+fn is_muted(d: app.Drive, id: i64) -> bool { d.s.accounts[0].data.is_muted(PeerId.user(id), d.s.out.date) }
+fn hear(mut d: app.Drive, u: tl.Update) needs { parts.text.Shaper } { d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: u.clone(), date: 1_700_002_000 }) }) }
+fn mute(peer: tl.NotifyPeer, until: Option<i32>) -> tl.Update { .UpdateNotifySettings(tl.d.UpdateNotifySettings { peer, notify_settings: tl.PeerNotifySettings { mute_until: until } }) }
+fn one(id: i64) -> tl.NotifyPeer { .NotifyPeer(tl.d.NotifyPeer { peer: app.fake.peer(id) }) }
+
+test "a chat is muted by its own settings, then by those of its kind, and until they are known" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.open()
+    assert d.answer { _q: tl.rpc.updates.GetState => app.fake.state() }
+    assert d.answer { _q: tl.rpc.messages.GetDialogs => app.fake.dialogs(3) }
+    assert is_muted(d, 1)
+    // The first of the three is about people.
+    assert d.answer { q: tl.rpc.account.GetNotifySettings =>
+        assert q.peer is .InputNotifyUsers
+        tl.PeerNotifySettings { mute_until: .Some(0) }
+    }
+    assert !is_muted(d, 1)
+    hear(mut d, mute(one(1), .Some(std.i32.MAX)))
+    assert is_muted(d, 1) && !is_muted(d, 2)
+    hear(mut d, mute(.NotifyUsers, .Some(std.i32.MAX)))
+    assert is_muted(d, 2)
+    hear(mut d, mute(one(2), .Some(0)))
+    assert is_muted(d, 1) && !is_muted(d, 2) && is_muted(d, 3)
+    // Back to the default.
+    hear(mut d, mute(one(2), .None))
+    assert is_muted(d, 2)
+    // Somebody we have never heard of.
+    hear(mut d, mute(one(99), .Some(0)))
+    assert d.s.accounts[0].data.chat(PeerId.user(99)) is .None
+    // Refused: muted, and asked again when the start is repeated, not before.
+    assert d.refuse<tl.rpc.account.GetNotifySettings>(400, "X")
+    assert d.refuse<tl.rpc.account.GetNotifySettings>(400, "X")
+    assert d.asked<tl.rpc.account.GetNotifySettings>() is .None
+} }
+
+/// In seconds from now.
+fn timer(d: app.Drive) -> u64 { match d.s.out.timers.find_index({ t => t.name == "unmute" }) { .Some(i) => (d.s.out.timers[i].due - d.s.out.now) / 1_000_000_000, .None => 0 } }
+
+test "a chat is heard again when its time is over" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    let now = d.s.out.date
+    assert timer(d) == 0
+    hear(mut d, mute(one(1), .Some(now + 3600)))
+    hear(mut d, mute(one(2), .Some(now + 60)))
+    hear(mut d, mute(one(3), .Some(std.i32.MAX)))
+    assert timer(d) == 60 && is_muted(d, 2)
+    d.s.out.date = now + 60
+    d.wait(60_000)
+    assert !is_muted(d, 2) && is_muted(d, 1) && timer(d) == 3540
+    d.s.out.date = now + 3600
+    d.wait(3_540_000)
+    // Only the one for ever is left, and nobody waits for longer than a day.
+    assert !is_muted(d, 1) && is_muted(d, 3) && timer(d) == 86400
+} }
+
+fn naming(id: i32, pts: i32) -> tl.Update {
+    let m = tl.Message.Message(tl.d.Message { flags: 0x30, id, from_id: .Some(app.fake.peer(1)), peer_id: app.fake.peer(1), date: 1_700_002_000, message: tl.Str.of("you") })
+    .UpdateNewMessage(tl.d.UpdateNewMessage { message: m, pts, pts_count: 1 })
+}
+fn looked(ids: Vec<i32>, pts: i32) -> tl.Update { .UpdateReadMessagesContents(tl.d.UpdateReadMessagesContents { messages: ids.clone(), pts, pts_count: 1 }) }
+
+test "a mention waits until somebody has looked at it" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    hear(mut d, naming(1001, 2))
+    hear(mut d, naming(1002, 3))
+    assert mentions(d, 1) == 2
+    hear(mut d, looked([1001], 4))
+    hear(mut d, looked([1001], 5))
+    assert mentions(d, 1) == 1
+    hear(mut d, .UpdateDeleteMessages(tl.d.UpdateDeleteMessages { messages: [1002], pts: 6, pts_count: 1 }))
+    assert mentions(d, 1) == 0
+    // One that we do not have: the server knows whether it named us.
+    let i = d.s.accounts[0].data.ensure(PeerId.user(1))
+    d.s.accounts[0].data.chats.items[i].entry.mentions = 1
+    hear(mut d, looked([700, 1003], 7))
+    d.wait(5)
+    assert d.answer { q: tl.rpc.messages.GetMessages =>
+        assert q.id.len() == 2
+        tl.messages.Messages.Messages(tl.d.messages.Messages { messages: [.Message(tl.d.Message { flags: 0x10, id: 700, peer_id: app.fake.peer(1), date: 1, message: tl.Str.of("you") }), app.fake.message(2, 1003, "x")], topics: [], chats: [], users: [] })
+    }
+    assert mentions(d, 1) == 0 && mentions(d, 2) == 0
+} }
+
+fn liked(id: i32, is_new: bool, flags: u32 = 0) -> tl.Update {
+    let heart = tl.Reaction.ReactionEmoji(tl.d.ReactionEmoji { emoticon: tl.Str.of("❤") })
+    let who = tl.MessagePeerReaction { flags: if is_new { tl.MessagePeerReaction.UNREAD } else { 0 }, peer_id: app.fake.peer(1), date: 1, reaction: heart.clone() }
+    .UpdateMessageReactions(tl.d.UpdateMessageReactions { peer: app.fake.peer(1), msg_id: id, reactions: tl.MessageReactions { flags, results: [tl.ReactionCount { reaction: heart, count: 1 }], recent_reactions: .Some([who]) } })
+}
+test "a reaction waits, and one to a message that we do not have is asked for" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    hear(mut d, liked(1000, true))
+    hear(mut d, liked(1000, true))
+    assert reactions(d, 1) == 1
+    // What comes in short does not know what is new.
+    hear(mut d, liked(1000, false, tl.MessageReactions.MIN))
+    assert reactions(d, 1) == 1
+    hear(mut d, liked(1000, false))
+    assert reactions(d, 1) == 0 && d.waits() == 0
+    hear(mut d, liked(7, false))
+    assert d.waits() == 0
+    hear(mut d, liked(7, true))
+    assert d.asked<tl.rpc.messages.GetPeerDialogs>().is_some()
+} }
+
+fn mark(on: bool) -> tl.Update { .UpdateDialogUnreadMark(tl.d.UpdateDialogUnreadMark { flags: if on { 1 } else { 0 }, peer: .DialogPeer(tl.d.DialogPeer { peer: app.fake.peer(2) }) }) }
+fn second(d: app.Drive) -> Badges { d.s.accounts[0].data.badges(PeerId.user(2), 1) }
+
+test "the mark of a chat comes and goes" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    assert !second(d).is_unread
+    hear(mut d, mark(true))
+    assert second(d) == Badges { is_unread: true }
+    hear(mut d, mark(false))
+    assert second(d) == Badges {}
+} }

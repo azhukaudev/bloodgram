@@ -1,0 +1,178 @@
+/// The box for a new photo of a group, a channel or oneself. A person picks a picture on the disk and cuts a square out of it:
+/// `UserpicButton::choosePhotoLocally`, `PrepareProfilePhotoFromFile`, `PrepareProfilePhoto`.
+/// To open it: `.Portrait(at, .Pick(.Of(peer)))`. It asks nobody whether the person may change the photo.
+/// Still to come: a picture from the clipboard or the camera, a video, an emoji.
+namespace manage
+
+/// Whose photo it becomes.
+@derive(Copy, Eq)
+pub enum PortraitTo {
+    /// A group or a channel that is not made yet. The box for it gets `create.Msg.Photo`.
+    Made { is_channel: bool }
+    Of(data.PeerId)
+}
+pub enum PortraitMsg {
+    Pick(PortraitTo)
+    Cut(parts.pictures.Cutting)
+    Done
+    Closed
+    /// The server did not take it.
+    Failed
+    /// It said why.
+    Refused(str)
+}
+pub struct PortraitState {
+    asked: Option<PortraitAsk> = .None
+    cutting: Option<PortraitCut> = .None
+}
+/// A panel is open, or a thread looks at what was picked. `to` is none when nobody wants it any more.
+@derive(Copy) struct PortraitAsk { at: app.At, to: Option<PortraitTo>, has_panel: bool = true }
+/// `file` is its number for `State.own`.
+struct PortraitCut { at: app.At, to: PortraitTo, path: str, file: i64, square: parts.pictures.Square, is_busy: bool = false }
+
+/// The largest that it is shown.
+const PORTRAIT_ROOM: ui.Size = ui.Size { w: 380.0, h: 380.0 }
+
+fn portrait_panel() -> ui.Id { ui.Id.root().child("window").child("portrait").child("center").child("middle").child("panel") }
+
+/// Who waits for the panel.
+pub fn PortraitState.asker(s: PortraitState) -> Option<app.At> { match s.asked { .Some(x) if x.has_panel => .Some(x.at), _ => .None } }
+/// No panel came.
+pub fn PortraitState.unasked(mut s: PortraitState) { s.asked = .None }
+
+/// `other`: who waits for a panel already. There is one at a time.
+pub fn on_portrait(mut s: PortraitState, m: PortraitMsg, mut a: app.Account, p: lng.Pack, other: Option<app.At>, mut out: app.Out) {
+    match m {
+        .Pick(to) => {
+            if other is .Some(at) { return out.effects.push(.Front { win: at.win(), activate: false }) }
+            if out.is_frozen(a.data) { return }
+            s.asked = .Some(PortraitAsk { at: out.at, to: .Some(to) })
+            out.effects.push(.OpenFiles { at: out.at, is_seen: true })
+        },
+        .Failed => out.note(lng.attach_failed.now(p)),
+        .Refused(why) => if why.starts_with("FLOOD_WAIT_") { out.note(lng.flood_error.now(p)) } else { out.note("${lng.attach_failed.now(p)}: $why") },
+        .Cut(c) => if move std.mem.replace(mut s.cutting, .None) is .Some(x) {
+            if x.at == out.at && !x.is_busy { x.square.act(c) }
+            s.cutting = .Some(move x)
+        },
+        .Done => if move std.mem.replace(mut s.cutting, .None) is .Some(x) {
+            if x.at == out.at && !x.is_busy {
+                x.is_busy = true
+                out.effects.push(.Files(.Portrait { at: x.at, path: x.path.clone(), square: .Some(x.square) }))
+            }
+            s.cutting = .Some(move x)
+        },
+        .Closed => if move std.mem.replace(mut s.cutting, .None) is .Some(x) {
+            if x.at != out.at {
+                s.cutting = .Some(move x)
+                return
+            }
+            a.transfer.disown([x.file])
+            x.to.leave(mut out)
+        },
+    }
+}
+/// The keyboard goes back to where it was.
+fn PortraitTo.leave(to: PortraitTo, mut out: app.Out) {
+    if to is .Made { .. } { return out.effects.push(.Say(.Create(out.at, .Back))) }
+    out.effects.push(.Say(.Chat(out.at, .Touch(.Back))))
+    out.effects.push(.Say(.Profile(out.at, .Focus)))
+    out.effects.push(.Say(.Manage(out.at, .Back)))
+    out.effects.push(.Say(.Own(out.at, .Back)))
+}
+
+/// The panel has closed. Without paths the person changed their mind.
+pub fn PortraitState.chosen(mut s: PortraitState, paths: Vec<str>, mut out: app.Out) {
+    let .Some(x) = std.mem.replace(mut s.asked, .None) else { return }
+    if x.to is .None || paths.is_empty() { return }
+    s.asked = .Some(PortraitAsk { has_panel: false, ..x })
+    out.effects.push(.Files(.Portrait { at: x.at, path: paths[0].clone(), square: .None }))
+}
+/// It has so many pixels, or none if it is no picture.
+pub fn PortraitState.measured(mut s: PortraitState, mut a: app.Account, p: lng.Pack, path: str, width: u32, height: u32, mut out: app.Out) {
+    let .Some(x) = s.asked else { return }
+    if x.has_panel || x.at != out.at { return }
+    s.asked = .None
+    let .Some(to) = x.to else { return }
+    let .Some(square) = parts.pictures.Square.of(width, height) else { return out.note(lng.bad_photo.now(p)) }
+    if s.cutting is .Some(was) { a.transfer.disown([was.file]) }
+    let file = out.random()
+    a.transfer.own(file, path)
+    s.cutting = .Some(PortraitCut { at: x.at, to, path: path.clone(), file, square })
+    out.focus(out.at.win(), portrait_panel().child("body").child("buttons").child("set"))
+}
+/// The file has the head of a picture, and no pixels come out of it.
+pub fn PortraitState.spoiled(mut s: PortraitState, mut a: app.Account, account: u64, p: lng.Pack, what: transfer.What, mut out: app.Out) {
+    let .Some(x) = s.cutting else { return }
+    if x.at.account != account || !(what is .Own { file } && file == x.file) { return }
+    let (at, to) = (x.at, x.to)
+    a.transfer.disown([x.file])
+    s.cutting = .None
+    out.at = at
+    out.note(lng.bad_photo.now(p))
+    to.leave(mut out)
+}
+/// Empty if that did not work.
+pub fn PortraitState.was_cut(mut s: PortraitState, mut a: app.Account, p: lng.Pack, move jpeg: Vec<u8>, mut out: app.Out) {
+    let .Some(x) = move std.mem.replace(mut s.cutting, .None) else { return }
+    if x.at != out.at || !x.is_busy {
+        s.cutting = .Some(move x)
+        return
+    }
+    if jpeg.is_empty() {
+        x.is_busy = false
+        s.cutting = .Some(move x)
+        return out.note(lng.bad_photo.now(p))
+    }
+    a.transfer.disown([x.file])
+    match x.to {
+        .Made { .. } => {
+            let file = out.random()
+            a.transfer.own(file, "", jpeg)
+            out.effects.push(.Say(.Create(out.at, .Photo { file, jpeg: move jpeg })))
+        },
+        .Of(peer) => {
+            a.data.set_portrait(peer, move jpeg, mut out)
+            x.to.leave(mut out)
+        },
+    }
+}
+pub fn PortraitState.leave(mut s: PortraitState, at: app.At) {
+    let asked = s.asked
+    if asked is .Some(x) && x.at == at { s.asked = .Some(PortraitAsk { to: .None, ..x }) }
+    if s.cutting is .Some(x) && x.at == at { s.cutting = .None }
+}
+pub fn PortraitState.forget(mut s: PortraitState, account: u64) {
+    let asked = s.asked
+    if asked is .Some(x) && x.at.account == account { s.asked = .Some(PortraitAsk { to: .None, ..x }) }
+    if s.cutting is .Some(x) && x.at.account == account { s.cutting = .None }
+}
+
+/// Over the whole window.
+pub fn draw_portrait(s: PortraitState, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let .Some(x) = s.cutting else { return }
+    if x.at != at { return }
+    let p = a.pack
+    let kit = a.look.kit()
+    let is_channel = match x.to { .Made { is_channel } => is_channel, .Of(peer) => a.data(at).about(peer).kind == .Channel }
+    let title = if x.to == .Of(a.data(at).me) { lng.profile_set_photo_for } else if is_channel { lng.profile_set_photo_for_channel } else { lng.profile_set_photo_for_group }
+    ui.kit.dialog(mut v, "portrait", true, title.now(p), kit, .Portrait(at, .Closed)) { mut v =>
+        let window = a.shell.size(at.win(), a.out)
+        let room = ui.Size { w: std.num.min(PORTRAIT_ROOM.w, window.w - 80.0), h: std.num.min(PORTRAIT_ROOM.h, window.h - 200.0) }
+        let k = std.num.min(room.w / x.square.width, room.h / x.square.height)
+        let size = ui.Size { w: x.square.width * k, h: x.square.height * k }
+        let side = parts.pictures.side_for(x.square.width.to_u32(), x.square.height.to_u32(), size, 1.0)
+        // The arrow keys of the cutter work in this box, so it has to be around the buttons too.
+        v.col("body", ui.Box { h: .Hug, gap: 16.0, align: .Center }) { mut v =>
+            let shown = seen.picture(v, transfer.Picture { account: at.account, what: .Own { file: x.file }, side })
+            // It has its size from the start.
+            if shown is .Some(image) { parts.pictures.cutter(mut v, "cutter", x.square, image.top(), room, lng.attach_photo.now(p), { c => app.Msg.Portrait(at, .Cut(c)) }) } else {
+                v.row("wait", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), align: .Center, justify: .Center }) { mut v => ui.kit.spinner(mut v, "spinner", 20.0, a.look.colors().muted) }
+            }
+            v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+                ui.kit.button(mut v, "cancel", lng.cancel.now(p), ui.kit.ButtonStyle {}, kit, .Portrait(at, .Closed))
+                ui.kit.button(mut v, "set", lng.profile_set_photo_button.now(p), ui.kit.ButtonStyle { kind: .Primary, disabled: x.is_busy }, kit, .Portrait(at, .Done))
+            }
+        }
+    }
+}

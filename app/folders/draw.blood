@@ -1,0 +1,210 @@
+/// What the box of a folder looks like.
+namespace folders
+
+const WIDTH: f32 = 380.0
+const ROW: f32 = 40.0
+const FACE: f32 = 28.0
+const PAD: f32 = 8.0
+/// Rows that can be seen when the window has room for them.
+const ROWS: f32 = 8.0
+/// Everything in the panel but the rows, and some of the window around it.
+const REST: f32 = 230.0
+/// Of the button with the icon, as high as the field.
+const SIDE: f32 = 32.0
+const IN_ROW: u64 = 6
+/// Around a cross.
+const CROSS: f32 = 26.0
+/// How many chats a link has.
+const CHATS: f32 = 90.0
+
+/// A row for the width of the list.
+struct Shown { line: Line, words: str, host: u64, width: f32, name: parts.text.Short }
+
+fn panel() -> ui.Id { ui.Id.root().child("window").child("folder").child("center").child("middle").child("panel").child("body") }
+fn name_id() -> ui.Id { panel().child("called").child("name") }
+
+fn Edit.find(mut e: Edit) {
+    let f = e.folder
+    let all: Vec<Line> = []
+    for is_in in [true, false] {
+        // `state->chatlist`: a folder with links leaves nobody out.
+        if !is_in && f.is_shared { continue }
+        all.push(.Head { is_in })
+        for sort in 0..SORTS.len() { if f.rules & mask(is_in) & SORTS[sort].bit != 0 { all.push(.Kind { is_in, sort }) } }
+        for peer in if is_in { f.always } else { f.never } { all.push(.Chat { is_in, peer }) }
+    }
+    all.push(.Share)
+    for i in 0..e.links.len() { all.push(.Link(i)) }
+    e.lines = move all
+}
+fn Line.word(x: Line, d: data.Store, p: lng.Pack) -> str {
+    match x {
+        .Head { is_in } => (if is_in { lng.filters_include } else { lng.filters_exclude }).now(p).to_owned(),
+        .Kind { sort, .. } => SORTS[sort].name.now(p).to_owned(),
+        .Chat { peer, .. } => d.title(p, peer),
+        .Share => lng.filters_link.now(p).to_owned(),
+        // It is in `Edit.links`.
+        .Link(_) => "",
+    }
+}
+pub fn settle(mut s: State, all: Vec<app.Account>, p: lng.Pack, windows: shell.State, host: u64, out: app.Out) needs { parts.text.Shaper } {
+    let window = windows.size(.Main, out)
+    s.settle_offer(all, p, windows, host, out)
+    // Something else has closed the page.
+    if s.removal is .Some(r) && r.is_page && !all[r.at.account].data.has_folder_plan() { s.removal = .None }
+    let .Some(was) = move std.mem.replace(mut s.edit, .None) else {
+        s.link = .None
+        s.link_ask = .None
+        return
+    }
+    let e = move was
+    let d = all[e.at.account].data
+    if e.folder.id < 0 && !d.has_folder_plan() { return }
+    s.settle_link(d, p, host, window)
+    e.links = d.folder_links(e.folder.id)
+    e.find()
+    let width = std.num.min(WIDTH, window.w - 40.0)
+    e.size = ui.Size { w: width, h: std.num.clamp(window.h - REST, ROW * 3.0, ROW * ROWS) }
+    e.scroll = e.top()
+    let old = std.mem.replace(mut e.shown, [])
+    let (first, end) = e.seen()
+    for i in first..end {
+        let line = e.lines[i]
+        if line is .Head { .. } | .Share { continue }
+        let words = if line is .Link(k) { link_name(e.links[k]) } else { line.word(d, p) }
+        if old.find_index({ x => x.line == line && x.words == words && x.host == host && x.width == width }) is .Some(k) {
+            if move old.try_remove(k) is .Some(x) { e.shown.push(move x) }
+            continue
+        }
+        e.shown.push(Shown { line, name: parts.text.short(host, parts.text.plain(words.replace("\n", " ")), 13.0, width - FACE - (if line is .Link(_) { CHATS } else { CROSS }) - PAD * 4.0), words, host, width })
+    }
+    s.edit = .Some(move e)
+}
+fn Edit.top(e: Edit) -> f32 { std.num.min(e.scroll, std.num.max(e.lines.len().to_f32() * ROW - e.size.h, 0.0)) }
+fn Edit.seen(e: Edit) -> (u64, u64) {
+    let first = (e.top() / ROW).to_u64()
+    (first, std.num.min(first + (e.size.h / ROW).to_u64() + 2, e.lines.len()))
+}
+
+/// Over the whole window, so `app.draw` calls it behind the sections.
+pub fn draw(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    draw_removal(s, a, at, mut v)
+    draw_edit(s, a, at, mut v, mut seen)
+    draw_link(s, a, at, mut v, mut seen)
+    draw_link_ask(s, a, at, mut v)
+}
+fn draw_edit(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let .Some(e) = s.edit else { return }
+    if e.at != at { return }
+    let p = a.pack
+    let (t, kit) = (a.look.colors(), a.look.kit())
+    ui.kit.dialog(mut v, "folder", true, "", kit, .Folders(at, .Beside)) { mut v => v.col("body", ui.Box { gap: 14.0 }) { mut v =>
+        // The dialog has one for a press beside it and for Esc, and here they differ. The inner one counts.
+        v.key(.Escape, ui.Mods {}, .Folders(at, .Escaped))
+        v.text("title", (if e.folder.id == 0 { lng.filters_new } else { lng.filters_edit }).now(p), v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }))
+        v.row("called", ui.Box { gap: PAD, align: .Center }) { mut v =>
+            ui.kit.icon_button(mut v, "icon", lng.filters_icon_header.now(p), ICONS[icon_of(e.folder)].symbol, .Md, if e.has_icons { .Primary } else { .Secondary }, kit, .Folders(at, .Icons))
+            let look = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, focus_for: v.scope_id().child("name"), bg: .Some(t.bg), border_w: 1.0, border: .Some(if e.is_wrong { a.look.tint(.Danger) } else { t.border }) })
+            v.text_field("name", lng.filters_new_name.now(p), e.name, ui.FieldSpec { w: .Fill, h: .Fixed(SIDE), style: look }) { move x => .Folders(at, .Typed(move x)) }
+            v.on_key(.Enter, ui.Mods {}, .Folders(at, .Save))
+            v.on_key(.Escape, ui.Mods {}, .Folders(at, .Escaped))
+            let n = letters(e.name.value)
+            if n > LETTERS { v.text("over", "−${n - LETTERS}", v.style(ui.Style { color: .Some(a.look.tint(.Danger)), font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO) })) }
+        }
+        if !e.folder.title.marks.is_empty() {
+            v.row("moves", ui.Box { justify: .End }) { mut v => ui.kit.button(mut v, "still", (if e.folder.is_still { lng.filters_enable_animations } else { lng.filters_disable_animations }).now(p), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, kit, .Folders(at, .Still)) }
+        }
+        if e.has_icons { draw_icons(e, a, at, mut v) } else { draw_lines(e, a, at, mut v, mut seen) }
+        v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "cancel", lng.cancel.now(p), ui.kit.ButtonStyle {}, kit, .Folders(at, .Closed))
+            ui.kit.button(mut v, "save", (if e.folder.id == 0 { lng.filters_create_button } else { lng.settings_save }).now(p), ui.kit.ButtonStyle { kind: .Primary }, kit, .Folders(at, .Save))
+        }
+    } }
+}
+
+/// As high as the list, so that nothing moves.
+fn draw_icons(e: Edit, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let kit = a.look.kit()
+    let shown = icon_of(e.folder)
+    v.scroll("icons", ui.Box { h: .Fixed(e.size.h) }) { mut v => v.col("all", ui.Box { gap: PAD }) { mut v =>
+        for y in 0..ICONS.len() / IN_ROW { v.row_ix(y, ui.Box { justify: .SpaceBetween }) { mut v =>
+            for i in y * IN_ROW..(y + 1) * IN_ROW { ui.kit.icon_button(mut v, "i$i", ICONS[i].emoji, ICONS[i].symbol, .Lg, if i == shown { .Primary } else { .Ghost }, kit, .Folders(at, .Icon(i))) }
+        } }
+    } }
+}
+
+fn draw_lines(e: Edit, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let p = a.pack
+    let (t, kit) = (a.look.colors(), a.look.kit())
+    let top = e.top()
+    let n = e.lines.len()
+    let most = std.num.max(n.to_f32() * ROW - e.size.h, 0.0)
+    let (first, end) = e.seen()
+    v.list("rows", ui.Box { h: .Fixed(e.size.h) }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW - top, sticky: .None, count: n }) { mut v =>
+        seen.within(v)
+        for i in first..end {
+            let line = e.lines[i]
+            if line is .Link(k) {
+                draw_link_line(e, k, a, at, mut v)
+                continue
+            }
+            v.row(line.key(), ui.Box { h: .Fixed(ROW), gap: PAD, align: .Center }) { mut v =>
+                if line is .Head { is_in } {
+                    ui.kit.section_heading(mut v, "says", line.word(a.data(at), p), kit)
+                    v.space()
+                    ui.kit.button(mut v, "add", (if is_in { lng.filters_add_chats } else { lng.filters_remove_chats }).now(p), ui.kit.ButtonStyle { size: .Sm }, kit, .Folders(at, .Choose { is_in }))
+                    return
+                }
+                if line == .Share {
+                    ui.kit.section_heading(mut v, "says", (if e.links.is_empty() { lng.filters_link } else { lng.filters_link_has }).now(p), kit)
+                    v.space()
+                    return ui.kit.button(mut v, "add", (if e.links.is_empty() { lng.filters_link_create } else { lng.group_invite_add }).now(p), ui.kit.ButtonStyle { size: .Sm, disabled: e.is_sharing }, kit, .Folders(at, .Link(.Make)))
+                }
+                let .Some(k) = e.shown.find_index({ x => x.line == line }) else { return }
+                let x = e.shown[k]
+                draw_face(line, a, at, mut v, mut seen)
+                x.name.draw(mut v, "name", a.look.ink())
+                v.space()
+                ui.kit.icon_button(mut v, "out", "${lng.filters_context_remove.now(p)}: ${x.words}", "xmark", .Sm, .Ghost, kit, .Folders(at, .Removed(line)))
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move x => match x.kind {
+        .Wheel { dy, .. } => .Send(.Folders(at, .Scrolled { by: std.num.clamp(top + dy, 0.0, most) - e.scroll })),
+        _ => .Pass,
+    } }
+}
+/// A key that stays when the rows change.
+fn Line.key(x: Line) -> str {
+    match x { .Head { is_in } => if is_in { "in" } else { "out" }, .Kind { sort, .. } => "k$sort", .Chat { peer, .. } => "c${peer.raw}", .Share => "share", .Link(i) => "l$i" }
+}
+fn draw_face(x: Line, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let symbol = match x {
+        .Chat { peer, .. } => if peer == a.data(at).me { "bookmark.fill" } else { return transfer.face(a, at, peer, "face", FACE, mut v, mut seen) },
+        .Kind { sort, .. } => SORTS[sort].symbol,
+        .Head { .. } | .Share | .Link(_) => return,
+    }
+    v.row("face", ui.Box { w: .Fixed(FACE), h: .Fixed(FACE), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(parts.pictures.avatar_color(5)) }) }) { mut v =>
+        v.icon("s", symbol, ui.Size { w: FACE * 0.5, h: FACE * 0.5 }, ui.IconSpec { weight: 1, pt_size: FACE * 0.42, tint: .Color { color: ui.Color.srgb(255, 255, 255, 1.0) } })
+    }
+}
+/// `LinkRow`
+fn draw_link_line(e: Edit, k: u64, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let t = a.look.colors()
+    let .Some(i) = e.shown.find_index({ x => x.line == .Link(k) }) else { return }
+    let x = e.shown[i]
+    let url = e.links[k].url.clone()
+    let count = lng.FiltersChatsCount { count: lng.Count.of(e.links[k].chats.len().to_i64()) }.now(a.pack)
+    v.row(x.line.key(), ui.Box { h: .Fixed(ROW), gap: PAD, align: .Center, style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(t.border) }) }) { mut v =>
+        v.on_click(.Folders(at, .Link(.Open { url: url.clone() })))
+        v.row("face", ui.Box { w: .Fixed(FACE), h: .Fixed(FACE), align: .Center, justify: .Center }) { mut v => v.icon("s", "link", ui.Size { w: FACE * 0.5, h: FACE * 0.5 }, ui.IconSpec { weight: 1, pt_size: FACE * 0.42, tint: .Color { color: t.accent } }) }
+        x.name.draw(mut v, "name", a.look.ink())
+        v.space()
+        v.text("count", count, v.style(ui.Style { color: .Some(t.muted), pad: ui.Insets { left: 0.0, top: 0.0, right: PAD, bottom: 0.0 } }))
+        v.describe_label("${x.words}, $count")
+    }
+    v.on_input_masked(ui.InputMask.of(.Down)) { move m => match m.kind {
+        .Down { button, .. } => if button is .Right || (button is .Left && m.mods.ctrl) { .Send(.Folders(at, .Link(.Menu { url: url.clone(), x: m.rect.x + m.x, y: m.rect.y + m.y }))) } else { .Pass },
+        _ => .Pass,
+    } }
+}

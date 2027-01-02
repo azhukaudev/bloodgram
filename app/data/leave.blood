@@ -1,0 +1,392 @@
+/// Clearing, deleting and leaving chats, and the few seconds in which a person can take that back.
+/// Still to come: communities, and channels that are only in the news.
+namespace data
+
+/// What waits until the person can no longer take it back.
+pub enum Held {
+    Delete { chats: Vec<Leaving> }
+    Clear { chats: Vec<PeerId>, for_all: bool }
+    /// Only here, not for the others.
+    Messages { peer: PeerId, ids: Vec<i64> }
+    Unpin { peer: PeerId, ids: Vec<i64> }
+    UnpinAll { peer: PeerId }
+    /// A shared one, and the chats of it that we leave.
+    Folder { id: i32, leave: Vec<PeerId> }
+    Topic { peer: PeerId, root: i64 }
+    /// One chat of the saved messages, up to the message `till`: what comes later stays. The original takes that, too.
+    Saved { who: PeerId, till: i64 }
+    /// The bar with the pinned messages. `was`: the one that was hidden before.
+    Pins { peer: PeerId, id: i64, was: i64 }
+    /// Stickers. `place`: where it stood among the others.
+    Pack { id: i64, place: u64 }
+}
+/// `ChatToDelete`. `blocks`: the bot in it, too.
+@derive(Copy, Eq, Show) pub struct Leaving { pub peer: PeerId, pub for_all: bool = false, pub blocks: bool = false
+    /// Out of the folders that name it.
+    pub unnames: bool = false }
+struct Undo { id: u64, held: Held }
+@derive(Copy) struct Clearing { peer: PeerId, for_all: bool, tries: u32 }
+
+@derive(Copy) pub enum LeaveMsg {
+    /// Nobody took it back.
+    Over(u64)
+    Back(u64)
+}
+pub enum LeaveThen {
+    /// We are out of a group, and its messages are next.
+    Out(net.For<tl.Updates>, PeerId, bool)
+    Channel(net.For<tl.Updates>, PeerId)
+    /// A channel was deleted, or cleared.
+    Gone(net.For<tl.Updates>, PeerId)
+    Group(net.For<bool>, PeerId)
+    Cleared(net.For<tl.messages.AffectedHistory>, Wipe)
+    /// Back in a group that only members can delete.
+    In(net.For<tl.messages.InvitedUsers>, PeerId)
+}
+/// `Histories::deleteAllMessages`
+@derive(Copy) struct Wipe { peer: PeerId, till: i64, is_clear: bool, for_all: bool }
+
+/// `kUndoDuration`
+const UNDO: u64 = 5000
+/// `kDeleteHistoryRetryLimit`
+const TRIES: u32 = 8
+
+// -- What a person may do
+
+/// `PeerData::canRevokeFullHistory`
+pub fn Store.can_clear_for_all(d: Store, peer: PeerId) -> bool {
+    let a = d.about(peer)
+    match a.kind {
+        .Person | .Bot => peer != d.me && (a.kind == .Person || a.is_support) && !a.is_deleted && d.config.revokes,
+        .Group | .Supergroup => a.is_creator,
+        .Channel | .Monoforum => false,
+    }
+}
+/// `CanDeleteChatForEveryone`
+pub fn Store.can_delete_for_all(d: Store, peer: PeerId) -> bool { if d.about(peer).kind == .Channel { d.about(peer).is_creator } else { d.can_clear_for_all(peer) } }
+/// `Filler::addClearHistory`
+pub fn Store.can_clear(d: Store, peer: PeerId) -> bool {
+    let a = d.about(peer)
+    match a.kind {
+        .Monoforum => false,
+        .Channel => a.is_in() && a.can_delete,
+        .Supergroup => a.is_in() && (a.can_delete || (!a.is_public && !a.is_forum)),
+        _ => true,
+    }
+}
+/// The group that became this one.
+fn Store.moved_from(d: Store, peer: PeerId) -> Option<PeerId> {
+    d.old_groups.lookup(peer)
+}
+
+// -- Undo
+
+/// Shows it as done, with a note that offers "Undo", and does it when the time is over: `ShowUndoToast`, `DeleteChatsWithUndo`,
+/// `ClearWithUndo`. What waited before is done now.
+pub fn Store.hold(mut d: Store, move x: Held, text: str, pack: lng.Pack, mut out: app.Out) {
+    if x is .Delete { chats } {
+        let new = [c for c in chats if !d.is_hidden(c.peer)]
+        if new.is_empty() { return }
+        x = .Delete { chats: move new }
+    }
+    d.carry_out(mut out)
+    d.undos += 1
+    match x {
+        .Delete { chats } => for c in chats {
+            out.effects.push(.Close { account: out.at.account, peer: c.peer })
+            d.set_hidden(c.peer, true)
+        },
+        .Clear { chats, .. } => for p in chats { d.set_cleared(p, true) },
+        .Messages { peer, ids } => d.hide(peer, ids),
+        .Unpin { peer, ids } => for id in ids {
+            d.set_pinned(peer, id, false)
+            d.unpinning.push((peer, id))
+        },
+        .UnpinAll { peer } => d.unpinning_all.push(peer),
+        .Folder { id, leave } => {
+            d.hide_folder(id, d.undos)
+            for p in leave { d.set_hidden(p, true) }
+        },
+        .Topic { peer, root } => d.hide_topic(peer, root, true),
+        .Saved { who, .. } => d.hide_saved(who, true),
+        .Pins { peer, id, .. } => d.set_hidden_pin(peer, id, mut out),
+        .Pack { id, .. } => d.stickers.order.retain({ x => x != id }),
+    }
+    d.undo = .Some(Undo { id: d.undos, held: move x })
+    out.later("undo", UNDO, .Data(out.at, .Leave(.Over(d.undos))))
+    out.note_with(app.Note { key: "undo", text: text.clone(), ms: UNDO, button: .Some((lng.undo_action.now(pack).to_owned(), .Data(out.at, .Leave(.Back(d.undos))))), has_countdown: true })
+}
+
+fn Store.on_leave(mut d: Store, m: LeaveMsg, mut out: app.Out) {
+    let (id, is_back) = match m { .Over(id) => (id, false), .Back(id) => (id, true) }
+    if !(d.undo is .Some(u) && u.id == id) { return }
+    if is_back { d.give_back(mut out) } else { d.carry_out(mut out) }
+}
+fn Store.give_back(mut d: Store, mut out: app.Out) {
+    if move std.mem.replace(mut d.undo, .None) is .Some(u) { match u.held {
+        .Delete { chats } => for c in chats { d.set_hidden(c.peer, false) },
+        .Clear { chats, .. } => for p in chats { d.set_cleared(p, false) },
+        .Messages { peer, .. } => d.unhide(peer),
+        .Unpin { peer, ids } => for id in ids { d.repin(peer, id) },
+        .UnpinAll { peer } => d.unpinning_all.retain({ p => p != peer }),
+        .Folder { leave, .. } => {
+            d.folder_back(u.id)
+            for p in leave { d.set_hidden(p, false) }
+        },
+        .Topic { peer, root } => d.hide_topic(peer, root, false),
+        .Saved { who, .. } => d.hide_saved(who, false),
+        // Another one may be pinned by now.
+        .Pins { peer, id, was } => if d.hidden_pin(Room.whole(peer)) == id { d.set_hidden_pin(peer, was, mut out) },
+        .Pack { id, place } => d.pack_back(id, place),
+    } }
+}
+
+/// Does what waits. There may be nothing.
+fn Store.carry_out(mut d: Store, mut out: app.Out) {
+    let .Some(u) = move std.mem.replace(mut d.undo, .None) else { return }
+    match u.held {
+        .Delete { chats } => for c in chats {
+            // Somebody else may own it by now.
+            if c.for_all && c.peer.raw >> 48 != 0 && !d.about(c.peer).is_creator {
+                d.set_hidden(c.peer, false)
+                continue
+            }
+            if c.blocks { d.block(c.peer, true, mut out) }
+            if c.unnames { d.unname(c.peer, mut out) }
+            d.delete_chat(c.peer, c.for_all, mut out)
+        },
+        .Clear { chats, for_all } => for p in chats {
+            d.clear_chat(p, for_all && (chats.len() == 1 || (p.raw >> 48 == 0 && d.can_clear_for_all(p))), 0, mut out)
+            if !d.clearing.any({ c => c.peer == p }) { d.set_cleared(p, false) }
+        },
+        .Messages { peer, ids } => {
+            d.chats.items[d.ensure(peer)].hidden = []
+            d.delete(peer, [id.to_i32() for id in ids if d.message(peer, id).is_some()], false, mut out)
+        },
+        .Unpin { peer, ids } => d.send_unpin(peer, ids, mut out),
+        .UnpinAll { peer } => d.send_unpin_all(peer, mut out),
+        .Folder { id, leave } => d.send_folder_gone(u.id, id, leave, mut out),
+        .Topic { peer, root } => d.send_topic_gone(peer, root, mut out),
+        .Saved { who, till } => d.send_saved_gone(who, till, mut out),
+        .Pins { .. } => {},
+        .Pack { id, place } => d.send_pack_gone(id, place, mut out),
+    }
+}
+
+/// Somebody writes into a chat that only looks empty: it is cleared now, or the new message would go with the others.
+fn Store.end_hold(mut d: Store, peer: PeerId, mut out: app.Out) {
+    if !(d.chats.get(peer) is .Some(c) && c.is_cleared) || d.undo.is_none() { return }
+    d.carry_out(mut out)
+    out.unnote("undo")
+}
+
+fn Store.is_hidden(d: Store, peer: PeerId) -> bool { match d.chats.get(peer) { .Some(c) => c.is_hidden, .None => false } }
+/// `setPendingRemoval`
+fn Store.set_hidden(mut d: Store, peer: PeerId, is_on: bool) {
+    let i = d.ensure(peer)
+    if d.chats.items[i].is_hidden == is_on { return }
+    let sort = d.chats.items[i].sort
+    if is_on { d.chats.items[i].was_sort = if is_pin(sort) { 0 } else { sort } }
+    d.chats.items[i].is_hidden = is_on
+    d.sort_chat(i)
+    if !is_on { d.chats.items[i].was_sort = 0 }
+}
+/// `setPendingClear`, also for the group that it was before.
+fn Store.set_cleared(mut d: Store, peer: PeerId, is_on: bool) {
+    let all: Vec<PeerId> = [peer]
+    if d.moved_from(peer) is .Some(old) { all.push(old) }
+    for p in all {
+        let i = d.ensure(p)
+        if d.chats.items[i].is_cleared == is_on { continue }
+        d.chats.items[i].is_cleared = is_on
+        d.news.push(.Cleared { peer: p })
+    }
+}
+
+/// The program ends: `ApiWrap::isQuitPrevent`. The original forgets what could still be taken back; we do it.
+pub fn Store.part(mut d: Store, mut out: app.Out) {
+    d.carry_out(mut out)
+    d.save_folder_plan(mut out)
+    d.send_notify(mut out)
+    d.send_drafts(mut out)
+    d.tell_topics(mut out)
+    d.end_views(mut out)
+}
+/// The server has not heard all that the person did.
+pub fn Store.owes(d: Store, out: app.Out) -> bool { d.undo.is_some() || !d.unsaved.is_empty() || !d.kinds.unsaved.is_empty() || !d.clearing.is_empty() || !d.savings.is_empty() || !d.sendings.is_empty() || !d.outgoing.is_empty() || d.owed.any({ t => out.waits_for(t) }) }
+fn Store.owe(mut d: Store, ticket: u64, out: app.Out) {
+    d.owed.retain({ t => out.waits_for(t) })
+    d.owed.push(ticket)
+}
+
+// -- What the server hears
+
+/// `ApiWrap::deleteConversation`
+fn Store.delete_chat(mut d: Store, peer: PeerId, for_all: bool, mut out: app.Out) {
+    if peer.raw >> 48 != 1 || (for_all && d.about(peer).is_creator) { return d.delete_history(peer, for_all, mut out) }
+    let ticket = out.ask(tl.rpc.messages.DeleteChatUser { chat_id: peer.bare(), user_id: .InputUserSelf }) { f => .Data(.Leave(.Out(f, peer, for_all))) }
+    d.owe(ticket, out)
+}
+/// `ApiWrap::deleteHistory`
+fn Store.delete_history(mut d: Store, peer: PeerId, for_all: bool, mut out: app.Out) {
+    let till = d.chats.items[d.ensure(peer)].newest()
+    if peer.is_channel() && !for_all {
+        d.poll(peer, .None, mut out)
+        if d.about(peer).is_in() {
+            let ticket = out.ask(tl.rpc.channels.LeaveChannel { channel: d.input_channel(peer) }) { f => .Data(.Leave(.Channel(f, peer))) }
+            d.owe(ticket, out)
+        }
+    } else {
+        if d.moved_from(peer) is .Some(old) { d.delete_history(old, for_all, mut out) }
+        d.wipe(Wipe { peer, till, is_clear: false, for_all }, mut out)
+    }
+    d.forget(peer, mut out)
+}
+/// The same for the messages alone. The server has to be told up to which one.
+fn Store.clear_chat(mut d: Store, peer: PeerId, for_all: bool, tries: u32, mut out: app.Out) {
+    let i = d.ensure(peer)
+    let till = d.chats.items[i].newest()
+    if till == 0 {
+        if (d.chats.items[i].is_known && d.chats.items[i].has_end()) || tries >= TRIES { return }
+        d.clearing.push(Clearing { peer, for_all, tries: tries + 1 })
+        return d.refresh(peer)
+    }
+    if d.moved_from(peer) is .Some(old) { d.clear_chat(old, for_all, 0, mut out) }
+    d.wipe(Wipe { peer, till, is_clear: true, for_all }, mut out)
+    d.empty(peer)
+}
+/// The entries of some chats have come.
+fn Store.clear_more(mut d: Store, mut out: app.Out) {
+    for c in std.mem.replace(mut d.clearing, []) {
+        if d.asked.contains(c.peer) || d.wanted.contains(c.peer) {
+            d.clearing.push(c)
+            continue
+        }
+        d.clear_chat(c.peer, c.for_all, c.tries, mut out)
+        if !d.clearing.any({ x => x.peer == c.peer }) { d.set_cleared(c.peer, false) }
+    }
+}
+
+fn Store.wipe(mut d: Store, w: Wipe, mut out: app.Out) {
+    let peer = w.peer
+    let is_owner = !w.is_clear && w.for_all && d.about(peer).is_creator
+    let ticket = if peer.is_channel() && is_owner {
+        out.ask(tl.rpc.channels.DeleteChannel { channel: d.input_channel(peer) }) { f => .Data(.Leave(.Gone(f, peer))) }
+    } else if peer.is_channel() {
+        out.ask(tl.rpc.channels.DeleteHistory { flags: if w.for_all { tl.rpc.channels.DeleteHistory.FOR_EVERYONE } else { 0 }, channel: d.input_channel(peer), max_id: w.till.to_i32() }) { f => .Data(.Leave(.Gone(f, peer))) }
+    } else if peer.raw >> 48 == 1 && is_owner {
+        out.ask(tl.rpc.messages.DeleteChat { chat_id: peer.bare() }) { f => .Data(.Leave(.Group(f, peer))) }
+    } else {
+        let flags = (if w.is_clear { tl.rpc.messages.DeleteHistory.JUST_CLEAR } else { 0 }) | if w.for_all { tl.rpc.messages.DeleteHistory.REVOKE } else { 0 }
+        out.ask(tl.rpc.messages.DeleteHistory { flags, peer: d.input(peer), max_id: w.till.to_i32() }) { f => .Data(.Leave(.Cleared(f, w))) }
+    }
+    d.sent(d.ensure(peer), ticket, .Delete, mut out)
+}
+
+fn Store.left(mut d: Store, t: LeaveThen, a: net.Answer, mut out: app.Out) {
+    match t {
+        .Out(f, peer, for_all) => {
+            if move (try a.read(f)).ok() is .Some(u) { d.apply(move u, mut out) }
+            d.delete_history(peer, for_all, mut out)
+        },
+        // When the server refuses, we may still be in it.
+        .Channel(f, peer) => if move (try a.read(f)).ok() is .Some(u) { d.apply(move u, mut out) } else { d.refresh(peer) },
+        .Gone(f, peer) => {
+            // The original drops the updates of a cleared channel. They are what other devices get, so nothing is lost there either.
+            if move (try a.read(f)).ok() is .Some(u) { d.apply(move u, mut out) }
+            d.finish(peer, f.id, mut out)
+        },
+        .Group(f, peer) => {
+            if a.is_error("PEER_ID_INVALID") {
+                let ticket = out.ask(tl.rpc.messages.AddChatUser { chat_id: peer.bare(), user_id: .InputUserSelf, fwd_limit: 0 }) { f => .Data(.Leave(.In(f, peer))) }
+                d.owe(ticket, out)
+            }
+            d.finish(peer, f.id, mut out)
+        },
+        .In(f, peer) => if move (try a.read(f)).ok() is .Some(x) {
+            d.apply(x.updates.clone(), mut out)
+            d.wipe(Wipe { peer, till: 0, is_clear: false, for_all: true }, mut out)
+        },
+        .Cleared(f, w) => {
+            if move (try a.read(f)).ok() is .Some(x) {
+                d.arrived(ACCOUNT, x.pts, x.pts_count, .Count, mut out)
+                // The server does it in parts.
+                if x.offset > 0 { d.wipe(w, mut out) } else { d.gone_till(w) }
+            }
+            d.finish(w.peer, f.id, mut out)
+        },
+    }
+}
+
+// -- What stays here
+
+/// A message that was on its way while its chat was cleared has its number later. If the server had it by then, it went with the
+/// others, and nobody tells us. The original keeps it until the next start.
+fn Store.gone_till(mut d: Store, w: Wipe) {
+    let i = d.ensure(w.peer)
+    // The last one stays without its words.
+    d.chats.items[i].wiped = std.num.max(d.chats.items[i].wiped, if w.is_clear { w.till - 1 } else { w.till })
+    for id in [m.id for m in d.chats.items[i].messages if m.id <= d.chats.items[i].wiped] { d.drop_message(w.peer, id) }
+}
+fn Store.drop_all(mut d: Store, i: u64) {
+    let peer = d.chats.items[i].id
+    let all = std.mem.replace(mut d.chats.items[i].messages, [])
+    // What is on its way stays, and what the server refused goes, too.
+    for m in all { if m.is_local() { if !m.has_failed() && !m.is_told() { d.chats.items[i].messages.push(m.clone()) } } else if !peer.is_channel() { let _ = d.owners.remove(m.id.to_i32()) } }
+    d.chats.items[i].is_cut = false
+    d.chats.items[i].top = 0
+    d.chats.items[i].doubted = []
+    d.forget_nudges(peer)
+    d.chats.items[i].entry.mentions = 0
+    d.chats.items[i].entry.reactions = 0
+    d.chats.items[i].entry.votes = 0
+}
+/// `HistoryItem::applyEditionToHistoryCleared`
+fn Message.emptied(m: Message) -> Message { Message { id: m.id, date: m.date, from: m.from, flags: m.flags & OUT, text: parts.text.plain(""), more: tl.Opt.of(More { action: .Some(.MessageActionHistoryClear) }) } }
+/// `History::clear` with `ClearHistory`: the last message stays without its words, so the chat keeps its place.
+fn Store.empty(mut d: Store, peer: PeerId) {
+    let i = d.ensure(peer)
+    d.set_unread(i, 0)
+    let last: Option<Message> = .None
+    if d.chats.items[i].find(d.chats.items[i].newest()) is .Some(k) {
+        let m = d.chats.items[i].messages[k]
+        last = .Some(m.emptied())
+    }
+    d.drop_all(i)
+    d.chats.items[i].known = [Range { from: 0, till: END }]
+    if move last is .Some(m) {
+        if !peer.is_channel() { let _ = d.owners.insert(m.id.to_i32(), peer) }
+        let _ = d.chats.items[i].put(move m)
+    }
+    d.sort_chat(i)
+    d.news.push(.Cleared { peer })
+}
+/// `History::clearUpTill`: in this channel we may see only what is behind `id`. The message `id` itself stays without its words.
+fn Store.clear_till(mut d: Store, peer: PeerId, id: i64) {
+    let .Some(i) = d.chats.find(peer) else { return }
+    let old = [m.id for m in d.chats.items[i].messages.view_of()[0..d.chats.items[i].seek(id)]]
+    for x in old { d.drop_message(peer, x) }
+    let .Some(k) = d.chats.items[i].find(id) else { return }
+    let was = std.mem.replace(mut d.chats.items[i].messages[k], d.chats.items[i].messages[k].emptied())
+    d.nudge_went(peer, was)
+    d.news.push(.Changed { peer, id })
+}
+/// `Session::deleteConversationLocally`
+fn Store.forget(mut d: Store, peer: PeerId, mut out: app.Out) {
+    let i = d.ensure(peer)
+    out.effects.push(.Close { account: out.at.account, peer })
+    if d.about(peer).kind == .Supergroup { if d.peers.find(peer) is .Some(k) { d.peers.items[k].about.is_left = true } }
+    d.set_unread(i, 0)
+    d.drop_all(i)
+    d.chats.items[i].known = []
+    d.chats.items[i].is_known = false
+    d.set_place(i, .List)
+    d.chats.items[i].pin = 0
+    d.chats.items[i].entry.is_marked = false
+    // Out of the list first, and then no longer hidden: without a message it does not come back.
+    d.chats.items[i].is_hidden = true
+    d.sort_chat(i)
+    d.chats.items[i].was_sort = 0
+    d.chats.items[i].is_hidden = false
+    d.news.push(.Cleared { peer })
+}

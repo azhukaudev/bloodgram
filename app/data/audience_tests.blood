@@ -1,0 +1,157 @@
+namespace data
+
+fn allow(move users: Vec<i64>) -> tl.PrivacyRule { .PrivacyValueAllowUsers(tl.d.PrivacyValueAllowUsers { users: move users }) }
+fn forbid(move users: Vec<i64>) -> tl.PrivacyRule { .PrivacyValueDisallowUsers(tl.d.PrivacyValueDisallowUsers { users: move users }) }
+fn allow_in(move chats: Vec<i64>) -> tl.PrivacyRule { .PrivacyValueAllowChatParticipants(tl.d.PrivacyValueAllowChatParticipants { chats: move chats }) }
+fn forbid_in(move chats: Vec<i64>) -> tl.PrivacyRule { .PrivacyValueDisallowChatParticipants(tl.d.PrivacyValueDisallowChatParticipants { chats: move chats }) }
+/// Another device has changed a rule.
+fn rule_changed(mut d: app.Drive, key: tl.PrivacyKey, move rules: Vec<tl.PrivacyRule>) needs { parts.text.Shaper } {
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { date: 1, update: .UpdatePrivacy(tl.d.UpdatePrivacy { key, rules: move rules }) }) })
+}
+fn whom_of(d: app.Drive, t: Topic) -> Option<Whom> { match d.s.accounts[0].data.audience(t) { .Some(a) => .Some(a.whom), .None => .None } }
+
+fn for_one(user_id: i64, was_online: i32) -> tl.ContactStatus { tl.ContactStatus { user_id, status: .UserStatusOffline(tl.d.UserStatusOffline { was_online }) } }
+fn last_seen(d: app.Drive) -> Vec<lng.LastSeen> {
+    let r: Vec<lng.LastSeen> = []
+    for i in 1..8 { r.push(d.s.accounts[0].data.about(PeerId.user(i.to_i64())).seen) }
+    r
+}
+
+test "what the server says about whom" {
+    let a = Audience.of([allow([1, 2, 1]), .PrivacyValueAllowBots, forbid([2, 3]), forbid_in([7]), .PrivacyValueAllowContacts, allow_in([7, 8]), allow([3, 4]), .PrivacyValueDisallowAll])
+    assert a.whom == .Contacts
+    // Where somebody was named first, there they stay.
+    assert a.always.people == [PeerId.user(1), PeerId.user(2), PeerId.user(4)] && a.never.people == [PeerId.user(3)]
+    assert a.always.groups == [8] && a.never.groups == [7]
+    assert a.always.apps && !a.never.apps && !a.always.premium
+    // Not a word about everybody means nobody.
+    assert Audience.of([]).whom == .Nobody && Audience.of([.PrivacyValueDisallowContacts, .PrivacyValueAllowPremium]) == Audience { always: Except { premium: true } }
+    assert Audience.of([.PrivacyValueAllowCloseFriends]).whom == .CloseFriends && Audience.of([.PrivacyValueDisallowBots, .PrivacyValueAllowAll]) == Audience { whom: .Everyone, never: Except { apps: true } }
+}
+
+test "a rule that another device has changed" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    rule_changed(mut d, .PrivacyKeyAbout, [.PrivacyValueAllowContacts, forbid([2])])
+    assert whom_of(d, .Bio) == .Some(.Contacts) && whom_of(d, .Phone).is_none()
+    assert d.asked<tl.rpc.account.GetPrivacy>().is_none() && d.asked<tl.rpc.contacts.GetStatuses>().is_none()
+    // Of a group that we have not met we have only a number, so we ask, and once.
+    for _ in 0..2 { rule_changed(mut d, .PrivacyKeyAbout, [forbid_in([77]), .PrivacyValueAllowAll]) }
+    assert whom_of(d, .Bio) == .Some(.Contacts)
+    let left = d.waits()
+    assert d.answer { q: tl.rpc.account.GetPrivacy =>
+        assert q.key is .InputPrivacyKeyAbout
+        tl.account.PrivacyRules { rules: [forbid_in([77]), .PrivacyValueAllowAll], chats: [app.fake.group(77, "Team")], users: [] }
+    }
+    assert d.waits() == left - 1 && whom_of(d, .Bio) == .Some(.Everyone)
+    assert d.s.accounts[0].data.group(77) == .Some(PeerId.channel(77)) && d.s.accounts[0].data.group(78).is_none()
+    // Now we have.
+    rule_changed(mut d, .PrivacyKeyAbout, [allow_in([77])])
+    assert whom_of(d, .Bio) == .Some(.Nobody) && d.asked<tl.rpc.account.GetPrivacy>().is_none()
+    // Without an answer it can be asked for again.
+    d.s.accounts[0].data.load_audience(.Phone, mut d.s.out)
+    assert d.refuse<tl.rpc.account.GetPrivacy>(500, "OH_NO") && whom_of(d, .Phone).is_none()
+    d.s.accounts[0].data.load_audience(.Phone, mut d.s.out)
+    assert d.asked<tl.rpc.account.GetPrivacy>().is_some()
+} }
+
+test "whoever changes their last seen loses the exact one of others" { provide { parts.text.Shaper.Fixed } {
+    let now: i32 = 1_700_000_000
+    let hours: [i32; 6] = [0, 72, 73, 169, 721, 1]
+    let d = app.Drive.with_chats(7)
+    d.s.out.date = now
+    for i in 0..6 {
+        d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { date: 1, update: .UpdateUserStatus(tl.d.UpdateUserStatus { user_id: i.to_i64() + 1, status: .UserStatusOffline(tl.d.UserStatusOffline { was_online: now - hours[i] * 3600 }) }) }) })
+    }
+    d.s.out.date = now
+    d.s.accounts[0].data.me = PeerId.user(6)
+    let before = last_seen(d)
+    // Those with Premium keep it.
+    let i = d.s.accounts[0].data.peers.find(PeerId.user(6)) ?? 0
+    d.s.accounts[0].data.peers.items[i].about.is_premium = true
+    rule_changed(mut d, .PrivacyKeyStatusTimestamp, [.PrivacyValueDisallowAll])
+    assert last_seen(d) == before
+    let first = match d.asked<tl.rpc.contacts.GetStatuses>() { .Some((ticket, _)) => ticket, .None => 0 }
+    assert first != 0
+
+    d.s.accounts[0].data.peers.items[i].about.is_premium = false
+    d.s.out.date = now
+    rule_changed(mut d, .PrivacyKeyStatusTimestamp, [.PrivacyValueAllowContacts])
+    let after = last_seen(d)
+    let blurred: Vec<lng.LastSeen> = [.Recently, .Recently, .WithinWeek, .WithinMonth, .LongAgo, before[5], before[6]]
+    assert after == blurred
+    // One question is enough: the first is taken back.
+    assert d.asked<tl.rpc.contacts.GetStatuses>() is .Some((second, _)) && second != first
+    let n = d.s.accounts[0].data.peers.items.len()
+    let all: Vec<tl.ContactStatus> = [for_one(1, now - 5), for_one(4000, now - 5)]
+    assert d.answer { _q: tl.rpc.contacts.GetStatuses => all.clone() }
+    assert d.s.accounts[0].data.about(PeerId.user(1)).seen == lng.LastSeen.till(now.to_i64() - 5)
+    assert d.s.accounts[0].data.peers.items.len() == n && d.asked<tl.rpc.contacts.GetStatuses>().is_none()
+} }
+
+fn answer_rules(mut d: app.Drive, move rules: Vec<tl.PrivacyRule>) -> bool needs { parts.text.Shaper } {
+    d.answer { _q: tl.rpc.account.SetPrivacy => tl.account.PrivacyRules { rules: rules.clone(), chats: [], users: [] } }
+}
+
+test "a rule goes to the server as the original sends it" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(4)
+    let a = Audience {
+        whom: .Contacts
+        always: Except { people: [PeerId.user(1), PeerId.user(2)], groups: [77], premium: true, apps: true }
+        never: Except { people: [PeerId.user(3)], groups: [78, 79], premium: true, apps: true }
+    }
+    d.s.accounts[0].data.set_audience(.Invites, a, mut d.s.out)
+    // It shows at once.
+    assert whom_of(d, .Invites) == .Some(.Contacts) && d.s.accounts[0].data.owes(d.s.out)
+    let .Some((_, q)) = d.asked<tl.rpc.account.SetPrivacy>() else { return assert false }
+    assert q.key is .InputPrivacyKeyChatInvite && q.rules.len() == 8
+    assert q.rules[0] is .InputPrivacyValueAllowUsers(x) && x.users.len() == 2 && x.users[1] is .InputUser(u) && u.user_id == 2 && u.access_hash == 14
+    // A group that we have not met keeps its number.
+    assert q.rules[1] is .InputPrivacyValueAllowChatParticipants(x) && x.chats == [77]
+    assert q.rules[2] is .InputPrivacyValueAllowPremium && q.rules[3] is .InputPrivacyValueAllowBots
+    assert q.rules[4] is .InputPrivacyValueDisallowUsers(x) && x.users.len() == 1
+    assert q.rules[5] is .InputPrivacyValueDisallowChatParticipants(x) && x.chats == [78, 79]
+    assert q.rules[6] is .InputPrivacyValueDisallowBots && q.rules[7] is .InputPrivacyValueAllowContacts
+    // What cannot matter is left out.
+    let data = d.s.accounts[0].data
+    let apps = Except { premium: true, apps: true }
+    let everyone = data.rules_for(Audience { whom: .Everyone, always: apps.clone(), never: apps.clone() })
+    assert everyone.len() == 2 && everyone[0] is .InputPrivacyValueDisallowBots && everyone[1] is .InputPrivacyValueAllowAll
+    let nobody = data.rules_for(Audience { whom: .Nobody, always: apps.clone(), never: apps.clone() })
+    assert nobody.len() == 3 && nobody[2] is .InputPrivacyValueDisallowAll
+    let friends = data.rules_for(Audience { whom: .CloseFriends })
+    assert friends.len() == 1 && friends[0] is .InputPrivacyValueAllowCloseFriends
+} }
+
+test "a rule that the server does not take is as before" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    rule_changed(mut d, .PrivacyKeyAbout, [.PrivacyValueAllowAll])
+    d.s.accounts[0].data.set_audience(.Bio, Audience { whom: .Nobody }, mut d.s.out)
+    let first = match d.asked<tl.rpc.account.SetPrivacy>() { .Some((ticket, _)) => ticket, .None => 0 }
+    // The second choice takes the first one back.
+    d.s.accounts[0].data.set_audience(.Bio, Audience { whom: .Contacts }, mut d.s.out)
+    assert d.asked<tl.rpc.account.SetPrivacy>() is .Some((second, _)) && second != first && !d.s.out.waits_for(first)
+    assert d.refuse<tl.rpc.account.SetPrivacy>(400, "OH_NO") && whom_of(d, .Bio) == .Some(.Everyone)
+    // It asks, for the first one may have come through.
+    assert d.answer { _q: tl.rpc.account.GetPrivacy => tl.account.PrivacyRules { rules: [.PrivacyValueDisallowAll], chats: [], users: [] } }
+    assert whom_of(d, .Bio) == .Some(.Nobody)
+
+    // What another device says meanwhile does not show, and counts if ours fails.
+    d.s.accounts[0].data.set_audience(.Bio, Audience { whom: .Contacts }, mut d.s.out)
+    rule_changed(mut d, .PrivacyKeyAbout, [.PrivacyValueAllowCloseFriends])
+    assert whom_of(d, .Bio) == .Some(.Contacts)
+    assert d.refuse<tl.rpc.account.SetPrivacy>(400, "PREMIUM_ACCOUNT_REQUIRED") && whom_of(d, .Bio) == .Some(.CloseFriends)
+    assert d.refuse<tl.rpc.account.GetPrivacy>(500, "OH_NO") && whom_of(d, .Bio) == .Some(.CloseFriends)
+
+    // What the server answers counts, not what was asked for.
+    d.s.accounts[0].data.set_audience(.Bio, Audience { whom: .Contacts }, mut d.s.out)
+    assert answer_rules(mut d, [.PrivacyValueAllowAll]) && whom_of(d, .Bio) == .Some(.Everyone)
+    assert !d.s.accounts[0].data.owes(d.s.out) && d.asked<tl.rpc.contacts.GetStatuses>().is_none()
+    // Other people's last seen follow the own one.
+    d.s.accounts[0].data.set_audience(.LastSeen, Audience { whom: .Contacts }, mut d.s.out)
+    assert answer_rules(mut d, [.PrivacyValueAllowContacts]) && d.asked<tl.rpc.contacts.GetStatuses>().is_some()
+
+    // Somebody whom the server could not find by what we know.
+    d.s.accounts[0].data.set_audience(.Bio, Audience { whom: .Nobody, always: Except { people: [PeerId.user(4000)] } }, mut d.s.out)
+    assert d.asked<tl.rpc.account.SetPrivacy>().is_none() && whom_of(d, .Bio) == .Some(.Everyone)
+    assert d.asked<tl.rpc.account.GetPrivacy>().is_some()
+} }

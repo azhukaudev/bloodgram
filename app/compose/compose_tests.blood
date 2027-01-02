@@ -1,0 +1,479 @@
+namespace compose
+
+fn at() -> app.At { app.At {} }
+fn person(id: u64) -> data.PeerId { data.PeerId { raw: id } }
+fn here(d: app.Drive) -> view State from { d } { d.s.open[0].field }
+fn feed(d: app.Drive) -> view chat.State from { d } { d.s.open[0].s }
+fn text(d: app.Drive) -> str { d.s.open[0].field.field.text.text.clone() }
+fn draft(d: app.Drive, id: u64) -> str { match d.s.accounts[0].data.draft(data.Room.whole(person(id)).field()) { .Some(x) => x.text.text.clone(), .None => "-" } }
+fn write(mut d: app.Drive, t: str) needs { parts.text.Shaper } { d.say(.Compose(at(), .Field(.Text { text: t.clone() }))) }
+fn enter(mut d: app.Drive) needs { parts.text.Shaper } { d.say(.Compose(at(), .Field(.Key { key: .Enter, mods: ui.Mods {} }))) }
+/// Chat 2 of five, with its messages 1 to 1000.
+fn opened() -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(5)
+    d.say(.Chatlist(at(), .Chosen(person(2))))
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    assert d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 2, 1000) }
+    d
+}
+fn short(id: i32, pts: i32) -> tl.Updates { .UpdateShortSentMessage(tl.d.UpdateShortSentMessage { id, pts, pts_count: 1, date: 5 }) }
+
+test "Enter sends the text, and the chat shows it at its end" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    let low = here(d).height
+    d.say(.Chat(at(), .Scrolled { by: -900.0 }))
+    assert feed(d).at is .Some(_)
+    write(mut d, "Hello **Ann**")
+    assert draft(d, 2) == "Hello **Ann**"
+    enter(mut d)
+    assert text(d) == "" && draft(d, 2) == "-" && here(d).height == low
+    let n = feed(d).rows.len()
+    assert feed(d).at is .None && feed(d).rows[n - 1].id > data.END
+    assert d.answer { q: tl.rpc.messages.SendMessage =>
+        assert q.message.shown() == "Hello Ann" && (q.entities ?? []).len() == 1
+        short(1500, 2)
+    }
+    // The same row has the number of the server now.
+    assert feed(d).rows.len() == n && feed(d).rows[n - 1].id == 1500 && feed(d).at is .None
+    // An answer comes behind it.
+    d.take(.Updates { account: 0, updates: app.fake.update(2, 1501, 3, "Hi") })
+    assert feed(d).rows.len() == n + 1 && feed(d).rows[n].id == 1501
+    // Nothing in the field: down to the end.
+    d.say(.Chat(at(), .Scrolled { by: -900.0 }))
+    enter(mut d)
+    assert feed(d).at is .None && d.asked<tl.rpc.messages.SendMessage>() is .None
+} }
+
+test "a person who goes away finds the text on another device" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    d.s.tell_status(.Some(.Main))
+    write(mut d, "Dear")
+    d.s.tell_status(.Some(.Main))
+    d.wait(1000)
+    assert d.asked<tl.rpc.messages.SaveDraft>() is .None
+    d.s.tell_status(.None)
+    d.wait(1000)
+    assert d.answer { q: tl.rpc.messages.SaveDraft =>
+        assert q.message.shown() == "Dear"
+        true
+    }
+    // It is still here, and does not go out again.
+    d.s.tell_status(.Some(.Main))
+    d.s.tell_status(.None)
+    d.wait(1000)
+    assert text(d) == "Dear" && d.asked<tl.rpc.messages.SaveDraft>() is .None
+} }
+
+test "from an old part of the chat a message leads to its end" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    d.s.out.effects.push(.Show { at: at(), peer: person(2), spot: app.Spot { message: 300 } })
+    d.say(.Woke)
+    assert d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 2, 1000) }
+    assert feed(d).rows[feed(d).rows.len() - 1].id < 1000
+    write(mut d, "a")
+    enter(mut d)
+    let xs = feed(d).rows
+    assert xs[xs.len() - 1].id > data.END && xs[xs.len() - 2].id == 999 && feed(d).at is .None
+} }
+
+test "somebody writes while a message is on its way" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    let r = std.rand.seeded(seed)
+    let (id, pts, sent): (i32, i32, u64) = (1000, 1, 0)
+    for _ in 0..60 {
+        match r.below(4) {
+            0 => {
+                write(mut d, "m$sent")
+                enter(mut d)
+                sent += 1
+            },
+            1 => {
+                id += 1
+                pts += 1
+                d.take(.Updates { account: 0, updates: app.fake.update(2, id, pts, "in") })
+            },
+            2 => if d.asked<tl.rpc.messages.SendMessage>() is .Some(_) {
+                id += 1
+                pts += 1
+                let _ = d.answer { _q: tl.rpc.messages.SendMessage => short(id, pts) }
+            },
+            _ => d.say(.Chat(at(), .Scrolled { by: r.below(1600).to_f32() - 800.0 })),
+        }
+        // The rows are what the store has, in its order.
+        let all = d.s.accounts[0].data.between(person(2), match feed(d).range { .Some(x) => x.from, .None => 0 }, data.END)
+        assert all.len() == feed(d).rows.len()
+        for i in 0..all.len() { assert all[i].id == feed(d).rows[i].id }
+    }
+    while (d.answer { _q: tl.rpc.messages.SendMessage => id += 1; pts += 1; short(id, pts) }) {}
+    let mine = [m.text.text.clone() for m in d.s.accounts[0].data.between(person(2), 1001, data.END) if m.is_out()]
+    assert mine.len() == sent && feed(d).rows[feed(d).rows.len() - 1].id < data.END
+    for i in 0..mine.len() { assert mine[i] == "m$i" }
+} }
+
+test "a text that is not sent stays with its chat" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    write(mut d, "Dear Ann")
+    d.say(.Compose(at(), .Field(.Key { key: .Left, mods: ui.Mods { opt: true } })))
+    d.say(.Chatlist(at(), .Chosen(person(3))))
+    assert text(d) == ""
+    // Leaving the chat tells the server.
+    d.wait(1000)
+    assert d.answer { q: tl.rpc.messages.SaveDraft => assert q.message.shown() == "Dear Ann"; true }
+    d.say(.Chatlist(at(), .Chosen(person(2))))
+    assert text(d) == "Dear Ann" && here(d).field.to == 5
+    // Another device goes on with it.
+    let more = tl.DraftMessage.DraftMessage(tl.d.DraftMessage { message: tl.Str.of("Dear Ann, hi"), date: 1_700_009_000 })
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateDraftMessage(tl.d.UpdateDraftMessage { peer: app.fake.peer(2), draft: more }), date: 0 }) })
+    assert text(d) == "Dear Ann, hi"
+} }
+
+test "a refused text is in the field again" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    let n = feed(d).rows.len()
+    write(mut d, "Hello")
+    enter(mut d)
+    assert feed(d).rows.len() == n + 1
+    assert d.refuse<tl.rpc.messages.SendMessage>(420, "SLOWMODE_WAIT_30")
+    assert text(d) == "Hello" && feed(d).rows.len() == n
+    // The button counts down, so nothing is said. Other reasons are told.
+    assert d.s.notes.all.is_empty()
+    enter(mut d)
+    assert d.refuse<tl.rpc.messages.SendMessage>(400, "SCHEDULE_TOO_MUCH") && text(d) == "Hello" && d.s.notes.all.len() == 1
+} }
+
+test "a link fills the field and sends nothing" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    write(mut d, "old")
+    d.s.out.effects.push(.Show { at: at(), peer: person(2), spot: app.Spot { text: "from a link" } })
+    d.say(.Woke)
+    assert text(d) == "from a link" && draft(d, 2) == "from a link" && d.asked<tl.rpc.messages.SendMessage>() is .None
+} }
+
+test "a shared text is selected behind its address" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    came(mut d, 1001, "Helo", true)
+    d.say(.Compose(at(), .Edit { id: 1001 }))
+    d.s.out.effects.push(.Show { at: at(), peer: person(2), spot: app.Spot { text: "https://a.org\nLook", select: .Some(14) } })
+    d.say(.Woke)
+    assert here(d).edit == 0 && text(d) == "https://a.org\nLook" && here(d).field.from == 14 && here(d).field.to == 18
+} }
+
+test "what is pasted keeps its styles, or not" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    let t = parts.text.plain("bold")
+    t.mark(0, 4, .Bold)
+    let what = parts.text.copied(t, 1, { _id => .None })
+    d.say(.Compose(at(), .Field(.Key { key: .Char { ch: 'v' }, mods: ui.Mods { cmd: true } })))
+    assert d.s.out.effects.find_index({ e => match e { .Take { is_plain, .. } => !is_plain, _ => false } }).is_some()
+    d.take(.Taken { at: at(), what: what.clone(), is_plain: false })
+    assert here(d).field.text == t && draft(d, 2) == "bold"
+    d.take(.Taken { at: at(), what, is_plain: true })
+    assert text(d) == "boldbold" && here(d).field.text.marks.len() == 1
+} }
+
+test "typing, with the keyboard and the pointer" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened()
+    defer d.close()
+    // The field has the keyboard when a chat opens.
+    d.typed(.Main, "Hello")
+    assert here(d).field.focus && text(d) == "Hello"
+    // A click on the messages does not take it away, and whatever is typed goes into the field.
+    d.click(.Main, 600, 200)
+    d.typed(.Main, ", Ann")
+    // Beside the name, which opens a page.
+    d.click(.Main, 286, 20)
+    d.typed(.Main, "!")
+    assert text(d) == "Hello, Ann!"
+    d.save(.Main, "typing")
+    assert d.press(.Main, app.root().child("chat").child("write").child("ways").child("send").child("action"))
+    assert text(d) == "" && d.asked<tl.rpc.messages.SendMessage>() is .Some(_)
+    d.save(.Main, "sending")
+    d.typed(.Main, "x")
+    d.key(.Main, 13)
+    d.typed(.Main, "Another one")
+    assert d.answer { _q: tl.rpc.messages.SendMessage => short(1500, 2) }
+    assert d.refuse<tl.rpc.messages.SendMessage>(400, "PEER_FLOOD")
+    d.save(.Main, "refused")
+} }
+
+test "the keys that lead to other chats pass the field" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = opened()
+    defer d.close()
+    let go: [(i32, u32, u64); 4] = [(ui.engine.HOST_KEY_DOWN, app.OPT, 3), (ui.engine.HOST_KEY_UP, app.OPT, 2), (ui.engine.HOST_KEY_END, app.CMD | app.OPT, 5), (ui.engine.HOST_KEY_HOME, app.CMD | app.OPT, 1)]
+    for i in 0..go.len() {
+        d.typed(.Main, "a")
+        assert text(d).ends_with("a")
+        // The caret, although it is the same box for the window.
+        std.test.assert_eq("caret $i", here(d).field.focus, true)
+        d.key(.Main, go[i].0, go[i].1)
+        std.test.assert_eq("key $i", here(d).peer.raw, go[i].2)
+    }
+    // Each chat has kept its text.
+    assert draft(d, 2) == "aa" && draft(d, 3) == "a"
+} }
+
+test "how the field looks" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened()
+    defer d.close()
+    let t = parts.text.plain("Bold and a link, then code\nA second line, with a word that has no end: ${"abcdefghij".repeat(12)}\nمرحبا\nlet x = 1\n\nA quote\n\nend")
+    t.mark(0, 4, .Bold)
+    t.mark(11, 15, .Link, "https://example.org")
+    t.mark(22, 26, .Code)
+    d.take(.Taken { at: at(), what: parts.text.copied(t, 1, { _id => .None }), is_plain: false })
+    d.light()
+    d.save(.Main, "long-light")
+    // The text came before there was a window to measure it with.
+    assert here(d).field.size.h > 150.0
+    d.light(false)
+    // Nobody but admins writes here.
+    let off = tl.ChatBannedRights { flags: tl.ChatBannedRights.SEND_PLAIN, until_date: 1_800_000_000 }
+    let x = tl.d.Channel { flags: tl.d.Channel.MEGAGROUP, id: 77, title: tl.Str.of("Friends"), photo: .ChatPhotoEmpty, date: 0, banned_rights: tl.Opt.of(off) }
+    d.s.accounts[0].data.add_people([], [.Channel(x.clone())])
+    d.say(.Chatlist(at(), .Chosen(data.PeerId.channel(77))))
+    assert here(d).height == BUTTON + EDGE.top + EDGE.bottom
+    write(mut d, "a")
+    d.say(.Compose(at(), .Typed { text: "a" }))
+    d.save(.Main, "not-allowed")
+    // A channel that is only read has a button.
+    d.s.accounts[0].data.add_people([], [.Channel(tl.d.Channel { flags: tl.d.Channel.BROADCAST, id: 78, title: tl.Str.of("News"), photo: .ChatPhotoEmpty, date: 0 })])
+    d.say(.Chatlist(at(), .Chosen(data.PeerId.channel(78))))
+    assert here(d).foot(d.s.accounts[0].data) == .Some(.Mute)
+} }
+
+fn reply(d: app.Drive) -> i64 { match d.s.accounts[0].data.draft(data.Room.whole(person(2)).field()) { .Some(x) => match x.reply { .Some(r) => r.id, .None => 0 }, .None => 0 } }
+fn nothing() { assert false }
+fn bar(d: app.Drive) -> str { match here(d).bar { .Some(b) => "${b.key.title}: ${b.key.text.text}", .None => "" } }
+/// Another message in chat 2. `mine`: we have written it.
+fn came(mut d: app.Drive, id: i32, text: str, mine: bool, age: i32 = 0) needs { parts.text.Shaper } {
+    let m = tl.d.Message { flags: if mine { tl.d.Message.OUT } else { 0 }, id, from_id: if mine { .None } else { .Some(app.fake.peer(2)) }, peer_id: app.fake.peer(2), date: d.s.out.date - age, message: tl.Str.of(text) }
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateNewMessage(tl.d.UpdateNewMessage { message: .Message(m), pts: id - 999, pts_count: 1 }), date: 0 }) })
+}
+/// What the server says after a change.
+fn changed(id: i32, text: str, pts: i32, date: i32) -> tl.Updates {
+    let m = tl.d.Message { flags: tl.d.Message.OUT, id, peer_id: app.fake.peer(2), date, message: tl.Str.of(text), edit_date: .Some(date) }
+    .UpdateShort(tl.d.UpdateShort { update: .UpdateEditMessage(tl.d.UpdateEditMessage { message: .Message(m), pts, pts_count: 1 }), date: 0 })
+}
+fn said(d: app.Drive, id: i64) -> str { match d.s.accounts[0].data.message(person(2), id) { .Some(m) => m.text.text.clone(), .None => "-" } }
+
+test "an answer goes out with the message it is for" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    let low = here(d).height
+    came(mut d, 1001, "Lunch at one?", false)
+    write(mut d, "Yes")
+    d.say(.Compose(at(), .Reply { to: data.ReplyTo { peer: person(2), id: 1001, quote: parts.text.plain("one"), offset: 9 } }))
+    assert text(d) == "Yes" && here(d).height == low + BAR && bar(d) == "Reply to quote from Person 2: one"
+    // It is a part of the draft.
+    d.say(.Chatlist(at(), .Chosen(person(3))))
+    assert bar(d) == ""
+    d.wait(1000)
+    assert d.answer { q: tl.rpc.messages.SaveDraft =>
+        assert q.reply_to.get() is .Some(r) && r is .InputReplyToMessage(m) && m.reply_to_msg_id == 1001
+        true
+    }
+    d.say(.Chatlist(at(), .Chosen(person(2))))
+    assert reply(d) == 1001
+    enter(mut d)
+    assert reply(d) == 0 && bar(d) == "" && here(d).height == low
+    let .Some((_, q)) = d.asked<tl.rpc.messages.SendMessage>() else { return nothing() }
+    let .Some(.InputReplyToMessage(m)) = q.reply_to.get() else { return nothing() }
+    assert m.reply_to_msg_id == 1001 && !m.reply_to_peer_id.is_some() && m.quote_text is .Some(t) && t.shown() == "one" && m.quote_offset == .Some(9)
+    // Refused, it stands there again with everything.
+    assert d.refuse<tl.rpc.messages.SendMessage>(420, "SLOWMODE_WAIT_30")
+    assert text(d) == "Yes" && reply(d) == 1001
+    d.say(.Compose(at(), .Cancel))
+    assert reply(d) == 0 && text(d) == "Yes"
+} }
+
+test "nobody answers what is gone or not there yet" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    came(mut d, 1001, "Hi", false)
+    d.say(.Compose(at(), .Reply { to: data.ReplyTo { peer: person(2), id: 1001 } }))
+    assert reply(d) == 1001
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateDeleteMessages(tl.d.UpdateDeleteMessages { messages: [1001], pts: 3, pts_count: 1 }), date: 0 }) })
+    assert reply(d) == 0 && bar(d) == ""
+    write(mut d, "on its way")
+    enter(mut d)
+    let xs = feed(d).rows
+    d.say(.Compose(at(), .Reply { to: data.ReplyTo { peer: person(2), id: xs[xs.len() - 1].id } }))
+    assert reply(d) == 0
+    // From another device: a message that is not here is asked for.
+    let draft = tl.DraftMessage.DraftMessage(tl.d.DraftMessage { message: tl.Str.of("to that"), date: 1_700_009_000, reply_to: tl.Opt.of(tl.InputReplyTo.InputReplyToMessage(tl.d.InputReplyToMessage { reply_to_msg_id: 7 })) })
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateDraftMessage(tl.d.UpdateDraftMessage { peer: app.fake.peer(2), draft }), date: 0 }) })
+    assert reply(d) == 7 && bar(d) == ": Loading..."
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    d.wait(10)
+    assert d.answer { _q: tl.rpc.messages.GetMessages => tl.messages.Messages.Messages(tl.d.messages.Messages { messages: [app.fake.message(2, 7, "Old words")], topics: [], chats: [], users: [] }) }
+    assert bar(d) == "Person 2: Old words"
+} }
+
+test "a message is changed" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    came(mut d, 1001, "Helo", true)
+    came(mut d, 1002, "Hi", false)
+    d.say(.Compose(at(), .Edit { id: 1002 }))
+    assert here(d).edit == 0
+    write(mut d, "draft")
+    d.say(.Compose(at(), .Edit { id: 1001 }))
+    assert here(d).edit == 1001 && text(d) == "Helo" && bar(d) == "Edit message: Helo"
+    write(mut d, " **you**")
+    // The draft of the chat is safe, and the change too when another chat was there.
+    assert draft(d, 2) == "draft"
+    d.say(.Chatlist(at(), .Chosen(person(3))))
+    d.say(.Chatlist(at(), .Chosen(person(2))))
+    assert here(d).edit == 1001 && text(d) == "Helo **you**"
+    enter(mut d)
+    enter(mut d)
+    let date = d.s.out.date
+    assert d.answer { q: tl.rpc.messages.EditMessage =>
+        assert q.id == 1001 && q.message is .Some(t) && t.shown() == "Helo you" && q.entities is .Some(e) && e.len() == 1 && !q.is_no_webpage() && !q.media.is_some()
+        changed(1001, "Helo you", 4, date)
+    }
+    assert d.asked<tl.rpc.messages.EditMessage>() is .None
+    assert here(d).edit == 0 && text(d) == "draft" && said(d, 1001) == "Helo you"
+} }
+
+test "why a change does not go out" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    came(mut d, 1001, "One", true)
+    d.say(.Compose(at(), .Edit { id: 1001 }))
+    // Nothing was changed: that is no fault.
+    enter(mut d)
+    assert d.refuse<tl.rpc.messages.EditMessage>(400, "MESSAGE_NOT_MODIFIED")
+    assert here(d).edit == 0 && d.s.notes.all.is_empty()
+    d.say(.Compose(at(), .Edit { id: 1001 }))
+    write(mut d, "!")
+    enter(mut d)
+    assert d.refuse<tl.rpc.messages.EditMessage>(400, "MESSAGE_EDIT_TIME_EXPIRED")
+    assert here(d).edit == 1001 && text(d) == "One!" && d.s.notes.all.len() == 1
+    // Whoever goes on writing stays in it.
+    enter(mut d)
+    write(mut d, "!")
+    let date = d.s.out.date
+    assert d.answer { _q: tl.rpc.messages.EditMessage => changed(1001, "One!", 3, date) }
+    assert here(d).edit == 1001 && text(d) == "One!!" && said(d, 1001) == "One!"
+    // By how much it is too long. A letter of four bytes is one.
+    write(mut d, "😀".repeat(4100))
+    enter(mut d)
+    assert d.asked<tl.rpc.messages.EditMessage>() is .None
+    let notes = d.s.notes.all
+    assert notes[notes.len() - 1].note.text.contains("9")
+    // Escape asks first.
+    d.say(.Compose(at(), .Leave))
+    assert here(d).asks && here(d).edit == 1001
+    d.say(.Compose(at(), .Stay))
+    assert !here(d).asks && here(d).edit == 1001
+    d.say(.Compose(at(), .Leave))
+    d.say(.Compose(at(), .Cancel))
+    assert !here(d).asks && here(d).edit == 0 && text(d) == ""
+} }
+
+test "a change waits for its message, and is not lost" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    came(mut d, 1001, "One", true)
+    d.say(.Compose(at(), .Edit { id: 1001 }))
+    write(mut d, " and two")
+    // After a restart the words are here before the message is.
+    let c = d.s.accounts[0].data.chats.find(person(2)) ?? 0
+    let m = d.s.accounts[0].data.chats.items[c].messages.pop() ?? return
+    enter(mut d)
+    assert d.asked<tl.rpc.messages.EditMessage>() is .None && here(d).edit == 1001 && text(d) == "One and two"
+    d.say(.Compose(at(), .Leave))
+    assert here(d).asks
+    d.say(.Compose(at(), .Stay))
+    d.s.accounts[0].data.chats.items[c].messages.push(move m)
+    enter(mut d)
+    assert d.asked<tl.rpc.messages.EditMessage>() is .Some(_)
+    // The phone deletes it meanwhile.
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateDeleteMessages(tl.d.UpdateDeleteMessages { messages: [1001], pts: 3, pts_count: 1 }), date: 0 }) })
+    assert here(d).edit == 0 && text(d) == ""
+    d.say(.Compose(at(), .Field(.Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } })))
+    assert text(d) == "One and two" && draft(d, 2) == "One and two"
+} }
+
+test "what the phone writes can be taken back here" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    write(mut d, "Mine")
+    let x = tl.d.DraftMessage { message: tl.Str.of("From the phone"), date: d.s.out.date + 100 }
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateDraftMessage(tl.d.UpdateDraftMessage { peer: app.fake.peer(2), draft: .DraftMessage(x) }), date: 0 }) })
+    assert text(d) == "From the phone"
+    d.say(.Compose(at(), .Field(.Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } })))
+    assert text(d) == "Mine" && draft(d, 2) == "Mine"
+} }
+
+test "the minutes that are left" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    came(mut d, 1001, "Old", true, 172_800 - 301)
+    d.say(.Compose(at(), .Edit { id: 1001 }))
+    assert match here(d).bar { .Some(b) => b.key.left == "", .None => false }
+    d.s.out.date += 236
+    d.wait(1000)
+    assert match here(d).bar { .Some(b) => b.key.left == "1:05", .None => false }
+    d.s.out.date += 100
+    d.wait(1000)
+    assert match here(d).bar { .Some(b) => b.key.left == "0:00", .None => false }
+    d.say(.Compose(at(), .Cancel))
+    d.say(.Compose(at(), .Edit { id: 1001 }))
+    d.say(.Compose(at(), .EditLast))
+    assert here(d).edit == 0
+} }
+
+test "with keys to the message before, and to the last one of ours" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened()
+    defer d.close()
+    came(mut d, 1001, "Shall we meet in the park, or is it too cold for that today?", false)
+    came(mut d, 1002, "At noon", true)
+    came(mut d, 1003, "Good", false)
+    let (up, down) = (ui.engine.HOST_KEY_UP, ui.engine.HOST_KEY_DOWN)
+    d.key(.Main, up, app.CMD)
+    assert reply(d) == 1003
+    d.key(.Main, up, app.CMD)
+    d.key(.Main, up, app.CMD)
+    assert reply(d) == 1001
+    d.typed(.Main, "In the park")
+    d.save(.Main, "answer")
+    // With words in the field these are keys of the field.
+    d.key(.Main, up, app.CMD)
+    d.typed(.Main, "> ")
+    assert reply(d) == 1001 && text(d) == "> In the park"
+    d.key(.Main, ui.engine.HOST_KEY_END, app.SHIFT)
+    d.key(.Main, 8)
+    d.key(.Main, 8)
+    d.key(.Main, 8)
+    assert text(d) == ""
+    d.key(.Main, down, app.CMD)
+    assert reply(d) == 1002
+    d.key(.Main, 27)
+    assert reply(d) == 0 && here(d).field.focus
+    d.key(.Main, up)
+    assert here(d).edit == 1002 && text(d) == "At noon"
+    d.typed(.Main, ", then")
+    d.light()
+    d.save(.Main, "edit-light")
+    d.light(false)
+    d.key(.Main, 27)
+    assert here(d).asks
+    d.save(.Main, "edit-sure")
+    d.key(.Main, 27)
+    assert !here(d).asks && here(d).edit == 1002
+    d.typed(.Main, "!")
+    assert text(d) == "At noon, then!"
+    d.key(.Main, 27)
+    d.key(.Main, 13)
+    assert here(d).edit == 0 && text(d) == ""
+    d.typed(.Main, "x")
+    assert text(d) == "x"
+} }
+
+test "a line that is too long for its window" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened()
+    defer d.close()
+    let name = "Maximiliane-Theodora von und zu Hohenlohe-Waldenburg-Schillingsfürst der Ältere, zurzeit auf Reisen 🧳"
+    d.s.accounts[0].data.add_people([app.fake.user(2, name)], [])
+    came(mut d, 1001, "مرحبا يا صديقي\n\n${"abcdefghij".repeat(30)} and more", false)
+    d.say(.Compose(at(), .Reply { to: data.ReplyTo { peer: person(2), id: 1001, quote: parts.text.plain("A quote that has\ntwo lines, and goes on for much longer than the window is wide, however wide it may be") } }))
+    d.save(.Main, "answer-worst")
+    d.say(.Compose(at(), .Reply { to: data.ReplyTo { peer: person(2), id: 1001 } }))
+    d.light()
+    d.save(.Main, "answer-worst-light")
+    d.light(false)
+} }

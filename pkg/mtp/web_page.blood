@@ -1,0 +1,209 @@
+/// mtproto/web_proxy/web_proxy_webview.cpp: the hidden page of a proxy of type "Web". Its script brings the frames to the
+/// server with HTTPS. We talk to it with `Run`, one frame at a time, and it answers with `said`:
+/// `h` it lives, `f` its script failed, `a7` it took the frame 7, `b` and base64 for a frame, `c` and JSON for the rest.
+namespace mtp
+
+const HANDSHAKE_TIMEOUT: i64 = 10000
+const HANDSHAKE_TOTAL_TIMEOUT: i64 = 45000
+const HEALTH_TIMEOUT: i64 = 10000
+const PROBE_INTERVAL: i64 = 3000
+const PAGE_WRITE_TIMEOUT: i64 = 10000
+const PAGE_CLOSE_GRACE: i64 = 200
+const MAX_PAGE_MESSAGE: u64 = 2_097_152
+
+/// Runs in the page before its own scripts, as the original has it: the site relies on `TelegramWebProxy`.
+const BRIDGE_SCRIPT: str = """
+(()=>{
+if(window!==window.top||Object.prototype.hasOwnProperty.call(window,'TelegramWebProxy'))return;
+let receiver=null;
+const send=value=>window.external.invoke(value);
+const encode=value=>{
+ const bytes=new Uint8Array(value),parts=[];
+ for(let i=0;i<bytes.length;i+=32768)parts.push(String.fromCharCode(...bytes.subarray(i,i+32768)));
+ return btoa(parts.join(''));
+};
+const decode=value=>{
+ const binary=atob(value),bytes=new Uint8Array(binary.length);
+ for(let i=0;i<binary.length;i++)bytes[i]=binary.charCodeAt(i);
+ return bytes.buffer;
+};
+const bridge={
+ postMessage(value){
+  if(value instanceof ArrayBuffer)send('b'+encode(value));
+  else if(typeof value==='string')send('c'+value);
+  else send('f');
+ },
+ receive(sequence,value){
+  try{
+   if(typeof receiver!=='function')throw new Error();
+   receiver({data:decode(value)});
+   send('a'+sequence);
+  }catch(error){send('f')}
+ },
+ receiveControl(sequence,value){
+  try{
+   if(typeof receiver!=='function')throw new Error();
+   receiver({data:value});
+   send('a'+sequence);
+  }catch(error){send('f')}
+ },
+ get onmessage(){return receiver},
+ set onmessage(value){receiver=typeof value==='function'?value:null}
+};
+Object.defineProperty(window,'TelegramWebProxy',{
+ value:Object.freeze(bridge),configurable:false,writable:false
+});
+send('h');
+})()
+"""
+
+@derive(Copy, Eq)
+enum PageTimer { Handshake, Health, Probe, Write }
+
+struct PageWrite { frame: Vec<u8>, tells: bool }
+
+struct WebPage {
+    /// 0 if there is none.
+    number: u64
+    proxy: ProxyData
+    nonce: str
+    query: str
+    pending: std.VecDeque<PageWrite>
+    /// The size of the frame that the page has not taken yet, or 0.
+    in_flight: u64 = 0
+    in_flight_tells: bool = false
+    sequence: u64 = 0
+    started: i64 = 0
+    is_initialized: bool = false
+    is_adopted: bool = false
+    is_failed: bool = false
+}
+
+fn WebPage.none() -> WebPage { WebPage { number: 0, proxy: ProxyData {}, nonce: "", query: "", pending: std.VecDeque.new<PageWrite>() } }
+
+fn WebProxy.open_page(mut w: WebProxy, proxy: ProxyData, number: u64) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } requires proxy.kind == .Web {
+    let nonce = std.enc.base64_str(random_bytes(32), .UrlNoPad)
+    let url = "${proxy.bridge_url()}#android=$nonce"
+    w.page = WebPage { number, proxy: proxy.clone(), nonce, query: "bridge=${proxy.bridge_capability()}", pending: std.VecDeque.new<PageWrite>(), started: now() }
+    w.alarms.set(.Page(.Handshake), HANDSHAKE_TIMEOUT)
+    w.alarms.set(.Page(.Health), HEALTH_TIMEOUT)
+    w.alarms.set(.Page(.Probe), PROBE_INTERVAL)
+    w.ops.push(.Open { page: number, url, script: BRIDGE_SCRIPT.clone() })
+}
+
+/// `RetireWebview`: the page gets a moment to say goodbye to its server.
+fn WebProxy.retire_page(mut w: WebProxy) needs { std.sys.Clock } {
+    let old = std.mem.replace(mut w.page, WebPage.none())
+    if old.number == 0 { return }
+    w.alarms.stop_page()
+    if old.is_adopted && !old.is_failed {
+        w.ops.push(.Run { page: old.number, script: "window.TelegramWebProxy?.receiveControl(0,'{\"t\":\"close\"}')" })
+    }
+    w.alarms.set(.Gone { page: old.number }, PAGE_CLOSE_GRACE)
+}
+
+fn WebProxy.page_timer(mut w: WebProxy, t: PageTimer) needs { std.sys.Clock } {
+    if t != .Probe { return w.fail_page() }
+    w.alarms.set(.Page(.Probe), PROBE_INTERVAL)
+    w.ops.push(.Run { page: w.page.number, script: "window.external?.invoke('h')" })
+}
+
+fn WebProxy.fail_page(mut w: WebProxy) {
+    if w.page.is_failed || w.page.number == 0 { return }
+    w.page.is_failed = true
+    w.alarms.stop_page()
+    w.calls.push_back(.PageFailed { page: w.page.number })
+}
+
+fn WebProxy.page_said(mut w: WebProxy, text: str, from: str) needs { std.sys.Clock } {
+    if w.page.is_failed { return }
+    if !w.page.is_from(from) || text.is_empty() || text.len() > MAX_PAGE_MESSAGE { return w.fail_page() }
+    w.alarms.set(.Page(.Health), HEALTH_TIMEOUT)
+    let d = std.bytes.of_str(text)
+    let rest = d[1..d.len()]
+    match d[0] {
+        'h' => if !rest.is_empty() { w.fail_page() },
+        'a' => {
+            let sequence = (try std.num.parse_u64(ascii_text(rest))).ok()
+            if w.page.in_flight == 0 || sequence != .Some(w.page.sequence) { return w.fail_page() }
+            w.alarms.stop(.Write)
+            let written = std.mem.replace(mut w.page.in_flight, 0)
+            if w.page.in_flight_tells { w.calls.push_back(.Written { page: w.page.number, bytes: written }) }
+            w.write_page()
+        },
+        'b' => {
+            let frame = (try std.enc.base64_decode_vec(rest, .Standard)).ok() ?? []
+            if frame.is_empty() { return w.fail_page() }
+            w.page_frame(move frame)
+        },
+        'c' => w.page_control(rest),
+        _ => w.fail_page(),
+    }
+}
+
+/// Text of a member, or nothing if it is none.
+fn text_at(v: std.json.Value, key: str) -> str {
+    let .Some(x) = (try v.get(key)).ok() else { return "" }
+    x.as_str() ?? ""
+}
+
+fn WebProxy.page_control(mut w: WebProxy, d: [u8]) needs { std.sys.Clock } {
+    let .Some(doc) = (try std.json.Doc.parse_bytes(d)).ok() else { return w.fail_page() }
+    let v = doc.to_value()
+    if !(v is .Object { .. }) { return w.fail_page() }
+    let state = text_at(v, "state")
+    match text_at(v, "t") {
+        "tproxy-android-init" => {
+            if w.page.is_initialized { return }
+            let version: Option<f64> = match (try v.get("v")).ok() { .Some(x) => x.as_f64(), .None => .None }
+            if version != .Some(1.0) || text_at(v, "nonce") != w.page.nonce { return w.fail_page() }
+            w.page.is_initialized = true
+            w.send_to_page(PageWrite { frame: to_frame(FRAME_HELLO, 0, [1]), tells: false })
+        },
+        "close" => w.fail_page(),
+        "status" => if state == "failed" { w.fail_page() } else if !w.page.is_adopted && (state == "connecting" || state == "reconnecting") { w.extend_handshake() },
+        _ => {},
+    }
+}
+
+fn WebProxy.extend_handshake(mut w: WebProxy) needs { std.sys.Clock } {
+    let left = HANDSHAKE_TOTAL_TIMEOUT - (now() - w.page.started)
+    if left <= 0 { return w.fail_page() }
+    w.alarms.set(.Page(.Handshake), std.num.min(HANDSHAKE_TIMEOUT, left))
+}
+
+fn WebProxy.page_frame(mut w: WebProxy, move d: Vec<u8>) {
+    if !w.page.is_initialized { return w.fail_page() }
+    if w.page.is_adopted { return w.payload(move d) }
+    // An empty `Welcome` and nothing else.
+    if d != to_frame(FRAME_WELCOME, 0, []) { return w.fail_page() }
+    w.page.is_adopted = true
+    w.alarms.stop(.Handshake)
+    w.page_ready()
+}
+
+/// `validSource`: the page that we opened, with or without what we put behind its path.
+fn WebPage.is_from(p: WebPage, from: str) -> bool {
+    let .Some(u) = (try std.url.parse(from)).ok() else { return false }
+    if u.scheme != "https" || u.host != ascii_text(p.proxy.host) || u.port.is_some() || !u.userinfo.is_empty() || p.proxy.kind != .Web || u.path != p.proxy.bridge_path() { return false }
+    let (query, fragment) = (u.query ?? "", u.fragment ?? "")
+    if query.is_empty() { return fragment.is_empty() }
+    query == p.query && (fragment.is_empty() || fragment == "android=${p.nonce}")
+}
+
+/// The carrier sees to it that never too much waits here.
+fn WebProxy.send_to_page(mut w: WebProxy, move x: PageWrite) needs { std.sys.Clock } {
+    if w.page.is_failed { return }
+    w.page.pending.push_back(move x)
+    w.write_page()
+}
+
+fn WebProxy.write_page(mut w: WebProxy) needs { std.sys.Clock } {
+    if w.page.is_failed || w.page.in_flight != 0 { return }
+    let .Some(x) = w.page.pending.pop_front() else { return }
+    w.page.in_flight = x.frame.len()
+    w.page.in_flight_tells = x.tells
+    w.page.sequence += 1
+    w.alarms.set(.Page(.Write), PAGE_WRITE_TIMEOUT)
+    w.ops.push(.Run { page: w.page.number, script: "window.TelegramWebProxy?.receive(${w.page.sequence},'${std.enc.base64_str(x.frame, .Standard)}')" })
+}

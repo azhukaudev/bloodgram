@@ -1,0 +1,158 @@
+# gift-market
+
+Resale, auctions, crafting, blockchain sales and offers of gifts.
+
+- Milestone M5, 127 abilities, about 30,000 lines in the original
+- Needs [gifts](gifts.md), [wallet](wallet.md)
+- Most of it in the original: `boxes/star_gift_craft_box.cpp`, `boxes/star_gift_onchain_buy_box.cpp`, `boxes/star_gift_auction_box.cpp`, `boxes/star_gift_craft_animation.cpp`, `boxes/star_gift_resale_box.cpp`
+
+## Browsing the market
+
+- [ ] Browse gifts for resale, of one kind or from several collections (M5, `boxes/star_gift_resale_box.cpp:1815`)
+- [ ] Open the resale listings of a sold out gift (M5, `boxes/star_gift_box.cpp:4771`)
+- [ ] See gifts of the same kind for sale on Telegram (M5, `settings/settings_credits_graphics.cpp:2877`)
+- [ ] See gifts of the same kind for sale on Fragment (M5, `settings/settings_credits_graphics.cpp:2894`)
+- [ ] See the balance of Stars and of Grams at the top of the market, and open each (M5, `settings/sections/settings_gift_market.cpp:515`)
+- [ ] Search the market; see that nothing was found (M5, `settings/sections/settings_gift_market.cpp:204`)
+- [ ] Pick a recent search or a recently seen collection of the market (M5, `settings/sections/settings_gift_market.cpp:305`)
+- [ ] Remove an entry from the recent ones of the gift market (M5, `boxes/gift_market_recent.cpp:506`)
+- [ ] Filter the gift market by collection, up to a limit (M5, `boxes/star_gift_resale_box.cpp:166`)
+- [ ] Filter the market by one or several models, backdrops or symbols (M5, `boxes/star_gift_resale_box.cpp:919`)
+- [ ] Search in the list of models, backdrops or symbols of a filter (M5, `boxes/gift_market_filter_box.cpp:640`)
+- [ ] Reset a filter of the market, or select all its values or all crafted models (M5, `boxes/gift_market_filter_box.cpp:525`)
+- [ ] Clear the search and all filters of the market (M5, `settings/sections/settings_gift_market.cpp:210`)
+- [ ] Sort the market by price, up or down, by date or by number (M5, `boxes/star_gift_resale_box.cpp:853`)
+- [ ] Show only gifts sold for Stars (M5, `boxes/star_gift_resale_box.cpp:876`)
+- [ ] Show only gifts sold for Grams (M5, `boxes/star_gift_resale_box.cpp:869`)
+- [ ] Show only gifts that come from Fragment (M5, `boxes/star_gift_resale_box.cpp:883`)
+- [ ] See how many gifts of a kind are on resale (M5, `boxes/star_gift_resale_box.cpp:1269`)
+- [ ] See matching gifts that are not for sale, those that take offers apart, and open one (M5, `boxes/star_gift_resale_box.cpp:1430`)
+- [ ] Open a gift on resale with its details and its price in Stars or Grams (M5, `boxes/star_gift_resale_box.cpp:1650`)
+- [ ] Find gifts with the same model, symbol or backdrop from the details of a gift (M5, `boxes/star_gift_resale_box.cpp:1636`)
+- [ ] Browse and buy collectibles by kind while choosing a style for a name or profile (M5, `boxes/peers/edit_peer_color_box.cpp:1141`)
+
+## Buying
+
+- [ ] Buy a gift on resale for oneself, after a confirmation (M5, `boxes/transfer_gift_box.cpp:1399`)
+- [ ] Buy a gift on resale for another person (M5, `boxes/transfer_gift_box.cpp:1405`)
+- [ ] Write a message to go with a gift bought on resale (M5, `boxes/transfer_gift_box.cpp:2066`)
+- [ ] Hide the own name on a gift bought on resale (M5, `boxes/transfer_gift_box.cpp:2086`)
+- [ ] Choose to pay for a resold gift in Stars or Grams; some sellers take only Grams (M5, `boxes/transfer_gift_box.cpp:1314`)
+- [ ] Accept or refuse a price that changed while buying a resold gift (M5, `boxes/transfer_gift_box.cpp:1431`)
+- [ ] See that a gift bought on resale has arrived; open the recipient's chat if it was for another (M5, `boxes/star_gift_resale_box.cpp:1884`)
+- [ ] Buy a gift listed on the blockchain with Grams from the wallet (M5, `boxes/star_gift_onchain_buy_box.cpp:2015`)
+- [ ] Buy a gift on the blockchain for another person (M5, `boxes/star_gift_onchain_buy_box.cpp:1918`)
+- [ ] See price, gas and total before buying a gift on the blockchain (M5, `boxes/star_gift_onchain_buy_box.cpp:1764`)
+- [ ] Add funds to the wallet when they do not cover a gift (M5, `boxes/star_gift_onchain_buy_box.cpp:1993`)
+- [ ] Agree to use Gram earnings for the purchase of a gift (M5, `boxes/star_gift_onchain_buy_box.cpp:1014`)
+- [ ] Accept a price that changed while buying on the blockchain, or see that the gift is gone (M5, `boxes/star_gift_onchain_buy_box.cpp:1332`)
+- [ ] See that a purchase on the blockchain waits for confirmation, also after closing the window (M5, `boxes/star_gift_onchain_buy_box.cpp:416`)
+
+## Selling
+
+- [ ] Put a collectible up for sale, or change its price, from its menu or cover (M5, `settings/settings_credits_graphics.cpp:1383`)
+- [ ] Set the sale price in Stars or in Grams, or accept only Grams (M5, `boxes/star_gift_box.cpp:3118`)
+- [ ] See the lowest and highest price, and what is left after the fee (M5, `boxes/star_gift_box.cpp:3198`)
+- [ ] Take a gift off sale, after a confirmation (M5, `settings/settings_credits_graphics.cpp:1394`)
+- [ ] See in how long a gift can be resold (M5, `boxes/transfer_gift_box.cpp:2197`)
+- [ ] See that a gift must be unlocked on Fragment, and open Fragment (M5, `boxes/transfer_gift_box.cpp:2235`)
+- [ ] Sell a gift held on the blockchain for Grams, or change its price (M5, `settings/settings_credits_graphics.cpp:1293`)
+- [ ] See what you receive, the fee and the listing cost before selling on the blockchain (M5, `boxes/star_gift_onchain_sale_box.cpp:422`)
+- [ ] See that a blockchain gift has to be taken off sale before a new sale (M5, `boxes/star_gift_onchain_sale_box.cpp:375`)
+- [ ] Take a blockchain gift off sale, after a confirmation (M5, `settings/settings_credits_graphics.cpp:1304`)
+
+## Offers
+
+- [ ] Offer an owner to buy their collectible for Stars or Grams (M5, `settings/settings_credits_graphics.cpp:1399`)
+- [ ] Confirm an offer with its fee and duration (M5, `boxes/star_gift_box.cpp:3388`)
+- [ ] Choose how long an offer for a gift lasts, also for one on the blockchain (M5, `history/view/controls/history_view_suggest_options.cpp:584`)
+- [ ] Offer Grams for a gift held on the blockchain (M5, `settings/settings_credits_graphics.cpp:1314`)
+- [ ] See the lowest and highest offer allowed for a blockchain gift (M5, `boxes/star_gift_onchain_offer_buy_box.cpp:177`)
+- [ ] See what the owner gets, all fees and the end date before an offer on the blockchain (M5, `boxes/star_gift_onchain_offer_confirm_box.cpp:154`)
+- [ ] Confirm an offer on the blockchain, and see until when the Grams are held (M5, `boxes/star_gift_onchain_offer_confirm_box.cpp:434`)
+- [ ] See an offer to buy a gift in the chat, with its price (M5, `history/history_item.cpp:7909`)
+- [ ] See how much time is left of an offer for a gift (M5, `history/view/media/history_view_theme_document.cpp:774`)
+- [ ] Accept an offer from its message, after a confirmation with what you receive (M5, `history/history_item_components.cpp:1454`)
+- [ ] See how an offer compares with the average price of the gift (M5, `boxes/transfer_gift_box.cpp:1844`)
+- [ ] Reject an offer from its message, after a confirmation (M5, `history/history_item_components.cpp:1449`)
+- [ ] See that an offer was accepted, was declined or ran out (M5, `history/view/media/history_view_theme_document.cpp:742`)
+- [ ] Open the gift named in a message about an offer or a theme (M5, `history/view/media/history_view_theme_document.cpp:855`)
+- [ ] See the amount, state and time left of an offer on the blockchain (M5, `history/history_gift_onchain_offer.cpp:61`)
+- [ ] Review an offer for a gift on the blockchain (M5, `history/view/media/history_view_theme_document.cpp:843`)
+- [ ] Take back the own offer on the blockchain before it ends (M5, `history/view/media/history_view_theme_document.cpp:845`)
+- [ ] See the fine for withdrawing an offer early (M5, `boxes/star_gift_onchain_withdraw_box.cpp:60`)
+- [ ] See that the money of an offer was given back (M5, `history/history_gift_onchain_offer.cpp:93`)
+
+## Auctions
+
+- [ ] Open the auction of a gift from the list of gifts (M5, `boxes/star_gift_box.cpp:4788`)
+- [ ] Open the auction of a gift from its link (M5, `data/components/gift_auctions.cpp:37`)
+- [ ] See gifts, start or time left of an auction in its link preview (M5, `history/view/media/history_view_unique_gift.cpp:749`)
+- [ ] Join an auction from its link preview (M5, `history/view/media/history_view_web_page.cpp:227`)
+- [ ] See that an auction is finished in its link preview, and open the results (M5, `history/view/media/history_view_unique_gift.cpp:865`)
+- [ ] Read how an auction works, from its menu and once before the first one (M5, `boxes/star_gift_auction_box.cpp:305`)
+- [ ] Copy the link of a gift auction (M5, `boxes/star_gift_auction_box.cpp:309`)
+- [ ] Share the link of a gift auction with chats (M5, `boxes/star_gift_auction_box.cpp:318`)
+- [ ] See start, end, rounds, supply and average price of an auction (M5, `boxes/star_gift_auction_box.cpp:992`)
+- [ ] See when late bids extend a round of an auction (M5, `boxes/star_gift_auction_box.cpp:1044`)
+- [ ] See live the time to the next round and the gifts left in an auction (M5, `boxes/star_gift_auction_box.cpp:430`)
+- [ ] Open the variants of a gift from its auction page (M5, `boxes/star_gift_auction_box.cpp:1457`)
+- [ ] Place an early bid before an auction starts (M5, `boxes/star_gift_auction_box.cpp:1674`)
+- [ ] Join a running auction from its page (M5, `boxes/star_gift_auction_box.cpp:1466`)
+- [ ] Place a bid in Stars in an auction, and raise it later (M5, `boxes/star_gift_auction_box.cpp:354`)
+- [ ] Choose the bid with a slider, or the lowest allowed one by a click, with the balance in view (M5, `boxes/star_gift_auction_box.cpp:784`)
+- [ ] Type an exact bid amount in an auction (M5, `boxes/star_gift_auction_box.cpp:605`)
+- [ ] See the own place and whether the bid is winning or outbid (M5, `boxes/star_gift_auction_box.cpp:548`)
+- [ ] See the top three bidders of an auction (M5, `boxes/star_gift_auction_box.cpp:583`)
+- [ ] See that a bid was placed and that a lost bid goes to the next round (M5, `boxes/star_gift_auction_box.cpp:892`)
+- [ ] Change the recipient of a bid, after a confirmation (M5, `boxes/star_gift_auction_box.cpp:1557`)
+- [ ] See above the chats if own bids win or are outbid; open the auctions, or the only one (M5, `dialogs/suggestions/suggestion_gift_auctions.cpp:57`)
+- [ ] See all running auctions with own bids in one list (M5, `boxes/star_gift_auction_box.cpp:2057`)
+- [ ] Raise a bid from the list of running auctions (M5, `boxes/star_gift_auction_box.cpp:2009`)
+- [ ] Open the list of gifts won in an auction, with recipient, date, bid and round (M5, `boxes/star_gift_auction_box.cpp:1130`)
+- [ ] Land in the recipient's chat when a gift is won in an open auction (M5, `boxes/star_gift_auction_box.cpp:720`)
+- [ ] See in the chat that a gift was won in an auction (M5, `history/history_item.cpp:7521`)
+
+## Crafting
+
+- [ ] Open crafting from the menu of a collectible (M5, `settings/settings_credits_graphics.cpp:1328`)
+- [ ] Read how crafting works before the first craft (M5, `boxes/star_gift_craft_box.cpp:2286`)
+- [ ] Craft a new collectible from up to four own gifts, which are lost if it fails (M5, `boxes/star_gift_craft_box.cpp:2174`)
+- [ ] Add a gift to a craft from own gifts (M5, `boxes/star_gift_craft_box.cpp:1028`)
+- [ ] Buy a suitable gift from the market inside a craft (M5, `boxes/star_gift_craft_box.cpp:1065`)
+- [ ] Replace a gift in a craft, or remove it (M5, `boxes/star_gift_craft_box.cpp:468`)
+- [ ] Use gifts kept in the wallet for a craft (M5, `boxes/star_gift_craft_box.cpp:877`)
+- [ ] Unlock the wallet key when a craft uses gifts from the wallet (M5, `boxes/star_gift_craft_box.cpp:2157`)
+- [ ] See that a purchase for a craft is still being confirmed (M5, `boxes/star_gift_craft_box.cpp:2135`)
+- [ ] See when a gift becomes ready for crafting (M5, `boxes/star_gift_craft_box.cpp:2413`)
+- [ ] See that a gift exported to the blockchain cannot be the main gift of a craft (M5, `boxes/star_gift_craft_box.cpp:2432`)
+- [ ] See the chance of success of a craft, and the chance for each backdrop and symbol (M5, `boxes/star_gift_craft_box.cpp:2195`)
+- [ ] See all models that crafting can give (M5, `boxes/star_gift_craft_box.cpp:1690`)
+- [ ] See that crafting succeeded and use the new gift, or that it failed and which gifts were lost (M5, `boxes/star_gift_craft_animation.cpp:1838`)
+- [ ] Start another craft after one ended (M5, `boxes/star_gift_craft_animation.cpp:1556`)
+- [ ] Get a crafted gift moved back to the wallet, for a network fee (M5, `boxes/star_gift_craft_box.cpp:1957`)
+- [ ] See that a collectible was made by crafting, in the chat and in its details (M5, `boxes/star_gift_cover_box.cpp:1474`)
+
+## Moving to the blockchain and back
+
+- [ ] See a gift on the blockchain (M5, `settings/settings_credits_graphics.cpp:2230`)
+- [ ] Copy the blockchain address of the owner of a gift (M5, `boxes/gift_premium_box.cpp:212`)
+- [ ] Move a collectible to the own wallet, with the two-step password (M5, `boxes/transfer_gift_box.cpp:628`)
+- [ ] Keep a gift on the profile when moving it to the wallet (M5, `boxes/transfer_gift_box.cpp:709`)
+- [ ] Send a gift out to the blockchain through Fragment, after a confirmation (M5, `boxes/transfer_gift_box.cpp:839`)
+- [ ] Enter the two-step password to move a gift out, or learn that one has to be set first (M5, `boxes/transfer_gift_box.cpp:286`)
+- [ ] See when a gift can be moved to the blockchain (M5, `boxes/transfer_gift_box.cpp:842`)
+- [ ] Choose the own profile as the target when transferring a gift from the wallet (M5, `wallet/wallet_move_to_gifts.cpp:200`)
+- [ ] Confirm moving a gift from the wallet to the profile, with the network fee (M5, `wallet/wallet_move_to_gifts.cpp:852`)
+- [ ] See that a gift on sale must be taken off sale before it moves to the profile (M5, `wallet/wallet_move_to_gifts.cpp:902`)
+- [ ] Open the own gifts from the toast after a gift was moved (M5, `wallet/wallet_move_to_gifts.cpp:998`)
+
+## Offers on the blockchain
+
+- [ ] Accept an offer for a gift on the TON blockchain after seeing the network fee (M5, `boxes/gift_onchain_offer_box.cpp:818`)
+- [ ] See how much is left of an offer after the fees (M5, `boxes/gift_onchain_offer_box.cpp:591`)
+- [ ] Decline an offer for a gift on the TON blockchain (M5, `boxes/gift_onchain_offer_box.cpp:296`)
+- [ ] See that a gift must be taken off sale before an offer can be accepted (M5, `boxes/gift_onchain_offer_box.cpp:476`)
+- [ ] Add funds when they do not cover the network fee of an offer (M5, `boxes/gift_onchain_offer_box.cpp:747`)
+- [ ] Open the wallet from the balance in the offer box (M5, `boxes/star_gift_onchain_offer_buy_box.cpp:563`)
+- [ ] Be told that Grams are missing to pay for a gift, and add them (M5, `boxes/star_gift_box.cpp:4509`)

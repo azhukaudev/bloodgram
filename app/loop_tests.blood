@@ -1,0 +1,124 @@
+/// Who gets what the state wants.
+namespace app
+
+fn decode(what: transfer.What, file: Vec<u8>, path: str = "") -> Effect { .Decode { account: 0, what, stage: .Whole, file: file.clone(), path: path.clone() } }
+fn sticker(id: i64) -> transfer.What { .Sticker { peer: ANN, message: 1, id } }
+
+test "each thread gets what is for it, in its order, and the rest stays" {
+    let (moves, rests): (Vec<u8>, Vec<u8>) = ([0x1f, 0x8b, 8, 0, 0], [0x52, 0x49, 0x46, 0x46, 0])
+    let o = Out {}
+    o.effects.push(.Bounce)
+    for n in 1i64..3 {
+        o.effects.push(decode(sticker(n), moves))
+        o.effects.push(decode(sticker(n + 10), rests))
+        // A photo never moves, whatever its file says.
+        o.effects.push(decode(.Own { file: n }, moves, "/a/$n.jpg"))
+        o.effects.push(.OpenNew { at: At {}, name: "$n.ics", text: "x" })
+        o.effects.push(.MoveAgain { account: 0, message: (ANN, n) })
+    }
+    o.effects.push(.CheckConnections)
+    let x = o.errands()
+    assert o.effects.len() == 2 && o.effects[0] is .Bounce && o.effects[1] is .CheckConnections
+    std.test.assert_eq("files of our own", std.text.join([y.1.clone() for y in x.plain], " "), "1.ics 2.ics")
+    std.test.assert_eq("still", std.text.join(["${y.what} ${y.path}" for y in x.stills], ", "), "${sticker(11)} , ${transfer.What.Own { file: 1 }} /a/1.jpg, ${sticker(12)} , ${transfer.What.Own { file: 2 }} /a/2.jpg")
+    let moving = [match y { .Begin(j) => std.text.show(j.what), .Again { message, .. } => "again ${message.1}" } for y in x.moving]
+    std.test.assert_eq("moving", std.text.join(moving, ", "), "${sticker(1)}, again 1, ${sticker(2)}, again 2")
+}
+
+@budget(max_heap_allocs: 0)
+fn sorted(mut o: Out) -> bool { o.errands().stills.is_empty() }
+test "with nothing to hand out it takes no memory" {
+    let o = Out {}
+    assert sorted(mut o)
+    o.effects.push(.Bounce)
+    assert sorted(mut o) && o.effects.len() == 1
+}
+
+test "a picture from the disk is in the box, in a test without threads too" { provide { ui.WindowHost, parts.text.Shaper.Live, native.image.Sys } {
+    let d = Drive.with_chats(3)
+    defer d.close()
+    let _ = d.files.insert("/a.jpg", files.jpeg(300, 200)?)
+    d.say(.Chatlist(HERE, .Chosen(ANN)))
+    d.say(.Files(HERE, .Choose))
+    assert d.choose(["/a.jpg"])
+    let _ = d.turn()
+    let _ = d.pictures()
+    assert in_box(d.s).len() == 1 && has_pixels(d.seen, .Main, .Own { file: in_box(d.s)[0] })
+} }
+
+/// The loop sleeps until something happens, here for two seconds at most.
+fn Life.sleeps(mut l: Life) -> i64 needs { Machine, ui.desktop.Host } {
+    l.s.out.later("test", 2000, .Woke)
+    let from = mtp.now()
+    provide { mac.Others.Memory(false) } { let _ = l.round() }
+    mtp.now() - from
+}
+test "the loop does not sleep while something is left to do" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bloodgram")?
+        let folder = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.begun(folder, h)?
+        let end = mtp.now() + 20000
+        while l.sleeps() < 500 { assert mtp.now() < end }
+        // What is for the Mac is taken behind the sleep. Something else may wake the loop once, but not in each of these turns.
+        for _ in 0..6 {
+            l.s.out.effects.push(.Bounce)
+            assert l.sleeps() < 500 && !l.s.is_owed(l.r)
+        }
+        // These two may wait as long as it takes.
+        l.s.out.effects.push(.Focus { win: .Chat(1), id: compose.field_id() })
+        l.s.out.effects.push(.Front { win: .Chat(1), activate: false })
+        assert !l.s.is_owed(l.r)
+        // A turn does not help what the state takes itself: the next message does.
+        l.s.out.effects.push(.ShowFile { account: 0, peer: ANN, message: 1 })
+        assert !l.s.is_owed(l.r) && l.s.owes_itself()
+        on(mut l.s, .Woke)
+        assert !l.s.owes_itself()
+        Life.quit(move l)
+    }
+}
+
+test "the connection for files is closed when nobody needs it" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bloodgram")?
+        let folder = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        std.sys.Fs.write("$folder/a", Vec.filled(3000, 1u8))?
+        let l = Life.begun(folder, h)?
+        let open: Vec<u64> = []
+        for i in 0..3 {
+            // `kKillSessionTimeout`, as if it had passed.
+            if i == 2 {
+                assert l.s.out.timers.any({ t => t.name == "transfer.stop" })
+                for k in 0..l.s.out.timers.len() { if l.s.out.timers[k].name == "transfer.stop" { l.s.out.timers[k].due = l.s.out.now } }
+                l.until("end of the connection", { s => s.accounts[0].transfer.up.amounts.is_empty() && !s.out.effects.any({ e => e is .Idle { .. } }) })
+            }
+            let _ = transfer.give(mut l.s, 0, .Disk { name: "a", path: "$folder/a", size: 3000, thumb: .None })
+            l.until("answer", { s => s.accounts[0].transfer.up.queue.is_empty() })
+            open.push(ways(h).direct)
+        }
+        assert open[0] == open[1] && open[2] == open[1] + 1
+        Life.quit(move l)
+    }
+}
+
+test "the server says that its settings are new, and they are asked for" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bloodgram")?
+        let folder = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.begun(folder, h)?
+        let was = l.s.accounts[0].data.status.cloud_timeout
+        l.s.accounts[0].data.status.cloud_timeout = was + 1
+        take(mut l.s, .Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateConfig, date: 1 }) })
+        l.until("settings", { s => s.accounts[0].data.status.cloud_timeout == was })
+        Life.quit(move l)
+    }
+}

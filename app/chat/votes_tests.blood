@@ -1,0 +1,188 @@
+/// Votes: what a poll shows, what a click sends, and why one cannot vote.
+namespace chat
+
+const VOTED: str = "Results will appear after the poll ends."
+fn answer_no(i: u64) -> Vec<u8> { [48u8 + i.to_u8()] }
+fn results(votes: Vec<i32>, chosen: Vec<u64> = [], right: Vec<u64> = [], solution: str = "", flags: u32 = 0) -> tl.PollResults {
+    let total: i32 = 0
+    for n in votes { total += n }
+    let all = [tl.PollAnswerVoters { flags: (if chosen.contains(i) { tl.PollAnswerVoters.CHOSEN } else { 0u32 }) | (if right.contains(i) { tl.PollAnswerVoters.CORRECT } else { 0u32 }), option: answer_no(i), voters: .Some(votes[i]), recent_voters: .Some([]) } for i in 0..votes.len()]
+    tl.PollResults { flags, results: if votes.is_empty() { .None } else { .Some(all) }, total_voters: .Some(total), solution: if solution.is_empty() { .None } else { .Some(tl.Str.of(solution)) }, solution_entities: if solution.is_empty() { .None } else { .Some([]) } }
+}
+fn poll_of(id: i64, options: Vec<str>, flags: u32 = 0, closes: i32 = 0, countries: Vec<str> = []) -> tl.Poll {
+    tl.Poll { flags, id, question: words_of("What do you drink?"), answers: [.PollAnswer(tl.d.PollAnswer { text: words_of(options[i]), option: answer_no(i) }) for i in 0..options.len()], close_date: if closes == 0 { .None } else { .Some(closes) }
+        countries_iso2: if countries.is_empty() { .None } else { .Some([tl.Str.of(c) for c in countries]) }, hash: 7 }
+}
+fn survey(id: i64, options: Vec<str>, flags: u32 = 0) -> tl.MessageMedia { asked_with(poll_of(id, options, flags), results([])) }
+fn asked_with(p: tl.Poll, r: tl.PollResults) -> tl.MessageMedia { .MessageMediaPoll(tl.d.MessageMediaPoll { poll: p.clone(), results: r.clone() }) }
+fn polled(d: app.Drive, id: i64 = 1) -> str { placed_of(d, id).polled() }
+fn counts(mut d: app.Drive, poll: i64, r: tl.PollResults) -> tl.Updates { .Updates(tl.d.Updates { updates: [.UpdateMessagePoll(tl.d.UpdateMessagePoll { poll_id: poll, results: r.clone() })], users: [], chats: [], date: 0, seq: 0 }) }
+fn ask_poll(p: tl.Poll, r: tl.PollResults) -> app.Drive needs { parts.text.Shaper } { talk([with_media(said(1, ""), asked_with(p, r))]) }
+/// The choices of the last vote, or none if nobody voted.
+fn sent_vote(d: app.Drive) -> Option<Vec<Vec<u8>>> { match move d.asked<tl.rpc.messages.SendVote>() { .Some((_, q)) => .Some(q.options.clone()), .None => .None } }
+const DRINKS: [str; 3] = ["Tea", "Coffee", "Water"]
+fn drinks() -> Vec<str> { [x.clone() for x in DRINKS] }
+
+test "one answer goes at once, and can be taken back" { provide { parts.text.Shaper.Fixed } {
+    let d = ask_poll(poll_of(5, drinks()), results([3, 0, 1]))
+    std.test.assert_eq("open", polled(d), "What do you drink? / Anonymous Poll / ( )Tea / ( )Coffee / ( )Water / 4 votes")
+    tap(mut d, part_of(d, 1, .Choice(1)))
+    d.say(.Woke)
+    assert sent_vote(d) is .Some(all) && all == [answer_no(1)]
+    std.test.assert_eq("on its way", polled(d), "What do you drink? / Anonymous Poll / ( )Tea / (~)Coffee / ( )Water / 4 votes")
+    // A second click waits for the first.
+    tap(mut d, part_of(d, 1, .Choice(0)))
+    d.say(.Woke)
+    let voted = counts(mut d, 5, results([3, 1, 1], [1]))
+    assert d.answer { q: tl.rpc.messages.SendVote =>
+        assert q.msg_id == 1
+        voted.clone()
+    }
+    assert sent_vote(d).is_none()
+    std.test.assert_eq("counted", polled(d), "What do you drink? / Anonymous Poll / Tea 60% / (o)Coffee 20% / Water 20% / 5 votes")
+    // It is over for this person, so a click does nothing.
+    tap(mut d, part_of(d, 1, .Choice(0)))
+    d.say(.Woke)
+    assert sent_vote(d).is_none()
+    open_menu(mut d, part_of(d, 1, .Choice(0)))
+    pick_row(mut d, "Retract vote")
+    d.say(.Woke)
+    assert sent_vote(d) is .Some(none) && none.is_empty()
+    std.test.assert_eq("taken back", polled(d), "What do you drink? / Anonymous Poll / ( )Tea / ( )Coffee / ( )Water / 5 votes")
+    let back = counts(mut d, 5, results([3, 0, 1]))
+    assert d.answer { _q: tl.rpc.messages.SendVote => back.clone() }
+    open_menu(mut d, part_of(d, 1, .Choice(0)))
+    assert !menu_says(d).contains("Retract vote")
+} }
+
+test "a vote that the server did not take is not one" { provide { parts.text.Shaper.Fixed } {
+    let d = ask_poll(poll_of(5, drinks()), results([3, 1, 1], [1]))
+    open_menu(mut d, part_of(d, 1, .Choice(0)))
+    pick_row(mut d, "Retract vote")
+    d.say(.Woke)
+    assert polled(d).contains("( )Coffee")
+    assert d.refuse<tl.rpc.messages.SendVote>(400, "REVOTE_NOT_ALLOWED")
+    assert polled(d).contains("(o)Coffee 20%")
+    let e = ask_poll(poll_of(5, drinks()), results([3, 0, 1]))
+    tap(mut e, part_of(e, 1, .Choice(1)))
+    e.say(.Woke)
+    assert e.refuse<tl.rpc.messages.SendVote>(400, "SUBSCRIBERS_TOO_RECENT")
+    e.say(.Woke)
+    let why = "Only subscribers who joined more than 24 hours ago can vote."
+    assert says(e, why)
+    // The results are all that is left, and a click says why.
+    std.test.assert_eq("barred", polled(e), "What do you drink? / Anonymous Poll / Tea 75% / Coffee 0% / Water 25% / 4 votes")
+    tap(mut e, part_of(e, 1, .Choice(1)))
+    e.say(.Woke)
+    assert sent_vote(e).is_none()
+} }
+
+test "several answers wait for the button" { provide { parts.text.Shaper.Fixed } {
+    let d = ask_poll(poll_of(5, drinks(), tl.Poll.MULTIPLE_CHOICE | tl.Poll.PUBLIC_VOTERS), results([0, 0, 0]))
+    std.test.assert_eq("open", polled(d), "What do you drink? / Poll / ( )Tea / ( )Coffee / ( )Water / Vote")
+    // Nothing is marked.
+    tap(mut d, part_of(d, 1, .Ballot))
+    for k in [0u32, 1, 2, 1] { tap(mut d, part_of(d, 1, .Choice(k))) }
+    d.say(.Woke)
+    assert sent_vote(d).is_none()
+    std.test.assert_eq("marked", polled(d), "What do you drink? / Poll / [x]Tea / ( )Coffee / [x]Water / Vote")
+    tap(mut d, part_of(d, 1, .Ballot))
+    d.say(.Woke)
+    assert sent_vote(d) is .Some(all) && all == [answer_no(0), answer_no(2)]
+    let voted = counts(mut d, 5, results([1, 0, 1], [0, 2]))
+    assert d.answer { _q: tl.rpc.messages.SendVote => voted.clone() }
+    assert polled(d).contains("(o)Tea") && polled(d).contains("(o)Water") && feed(d).opened.all({ o => o.how.marked.is_empty() })
+} }
+
+test "a quiz says what was right, and why" { provide { parts.text.Shaper.Fixed } {
+    let d = ask_poll(poll_of(5, drinks(), tl.Poll.QUIZ), results([3, 1, 0]))
+    std.test.assert_eq("open", polled(d), "What do you drink? / Anonymous Quiz / ( )Tea / ( )Coffee / ( )Water / 4 answers")
+    tap(mut d, part_of(d, 1, .Choice(1)))
+    d.say(.Woke)
+    let r = results([3, 2, 0], [1], [0], "See https://example.org/tea")
+    let r = tl.PollResults { solution_entities: .Some([.MessageEntityUrl(tl.d.MessageEntityUrl { offset: 4, length: 23 })]), ..r }
+    let voted = counts(mut d, 5, r)
+    assert d.answer { _q: tl.rpc.messages.SendVote => voted.clone() }
+    std.test.assert_eq("wrong", polled(d), "What do you drink? / Anonymous Quiz / (+)Tea 60% / (-)Coffee 40% / Water 0% / Explanation: See https://example.org/tea / 5 answers")
+    d.s.out.effects.clear()
+    tap(mut d, part_of(d, 1, .WhyMark(0)))
+    assert browsed(d) == "https://example.org/tea"
+    // Nobody takes back an answer to a quiz.
+    open_menu(mut d, part_of(d, 1, .Choice(0)))
+    assert !menu_says(d).contains("Retract vote")
+} }
+
+test "results that wait for the end" { provide { parts.text.Shaper.Fixed } {
+    let d = ask_poll(poll_of(5, drinks(), tl.Poll.HIDE_RESULTS_UNTIL_CLOSE, app.Drive.with_chats(1).s.out.date + 90), results([]))
+    std.test.assert_eq("open", polled(d), "What do you drink? / Anonymous Poll · results in 01:30 / ( )Tea / ( )Coffee / ( )Water / No votes")
+    tap(mut d, part_of(d, 1, .Choice(1)))
+    d.say(.Woke)
+    let voted = counts(mut d, 5, tl.PollResults { total_voters: .Some(1), results: .Some([tl.PollAnswerVoters { flags: tl.PollAnswerVoters.CHOSEN, option: answer_no(1) }]) })
+    assert d.answer { _q: tl.rpc.messages.SendVote => voted.clone() }
+    std.test.assert_eq("counted: ${polled(d)}", says(d, VOTED), true)
+    assert polled(d).contains("(o)Coffee") && !polled(d).contains("%")
+} }
+
+test "the author looks at the votes without one of their own" { provide { parts.text.Shaper.Fixed } {
+    let d = talk([with_media(said(1, ""), asked_with(poll_of(5, drinks(), tl.Poll.CREATOR), results([3, 0, 1])), tl.d.Message.OUT)])
+    std.test.assert_eq("closed", polled(d), "What do you drink? / Anonymous Poll / ( )Tea / ( )Coffee / ( )Water / 4 votes →")
+    tap(mut d, part_of(d, 1, .Ballot))
+    std.test.assert_eq("shown", polled(d), "What do you drink? / Anonymous Poll / Tea 75% / Coffee 0% / Water 25% / ← Vote")
+    tap(mut d, part_of(d, 1, .Ballot))
+    tap(mut d, part_of(d, 1, .Choice(2)))
+    d.say(.Woke)
+    assert sent_vote(d) is .Some(all) && all == [answer_no(2)]
+} }
+
+test "who may not vote sees the results, and learns why" { provide { parts.text.Shaper.Fixed } {
+    let post = with_media(said(1, ""), asked_with(poll_of(5, drinks(), tl.Poll.SUBSCRIBERS_ONLY), results([3, 0, 1])))
+    let d = talk([post], tl.d.Channel.BROADCAST | tl.d.Channel.LEFT)
+    assert polled(d).contains("Tea 75%")
+    tap(mut d, part_of(d, 1, .Choice(1)))
+    d.say(.Woke)
+    assert says(d, "Only subscribers of Friends can vote.") && sent_vote(d).is_none()
+} }
+
+test "the parts of a poll have places of their own" { provide { parts.text.Shaper.Fixed } {
+    let long = "An answer that is much longer than a line in a narrow window, so that it goes on in the one below, and in one more"
+    let end = app.Drive.with_chats(1).s.out.date + 200_000
+    let all = [
+        asked_with(poll_of(5, [long.clone(), "Tea"], 0, end), results([12_345, 1], [0])), asked_with(poll_of(5, drinks(), tl.Poll.CLOSED), results([1, 1, 1]))
+        asked_with(poll_of(5, drinks(), tl.Poll.QUIZ), results([1, 1, 1], [0], [1], long)), asked_with(poll_of(5, drinks(), tl.Poll.MULTIPLE_CHOICE), results([]))
+    ]
+    let i: i32 = 0
+    for media in all { i += 1; for text in ["", long.clone()] { for is_liked in [false, true] { for width in [330.0f32, 900.0] {
+        let m = with_media(said(1, text), media)
+        let d = talk([if is_liked { liked(m) } else { m }])
+        let p = lies(d, 1, width)
+        std.test.assert_eq("$i '$text' $is_liked $width", p.stacked(), "")
+        let (box, last) = (p.where_is(.Choice(0)), p.where_is(.Choice(1)))
+        assert box.h > 0.0 && box.y + box.h <= last.y + 0.01 && last.y + last.h <= p.bubble.y + p.bubble.h
+        assert text.is_empty() || p.text_y < box.y
+    } } } }
+} }
+
+test "how a poll looks" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let end = app.Drive.with_chats(1).s.out.date + 90
+    let quiz = with_media(said(3, ""), asked_with(poll_of(7, ["Thirty", "About five hundred, most of them in the north", "None"], tl.Poll.QUIZ), results([3, 12, 1], [0], [1], "They were counted in the spring of last year, and there is a list of all of them.")))
+    let d = talk([with_media(said(1, ""), asked_with(poll_of(5, drinks(), tl.Poll.PUBLIC_VOTERS, end), tl.PollResults { recent_voters: .Some([app.fake.peer(1), app.fake.peer(2)]), ..results([3, 5, 0]) })), with_media(said(2, ""), asked_with(poll_of(6, drinks(), tl.Poll.MULTIPLE_CHOICE), results([0, 0, 0])), tl.d.Message.OUT), quiz.clone()])
+    defer d.close()
+    let _ = d.turn()
+    resize(mut d, 900, 860)
+    tap(mut d, part_of(d, 2, .Choice(1)))
+    d.save(.Main, "polls")
+    d.light()
+    d.save(.Main, "polls-light")
+    let voted = counts(mut d, 5, results([3, 6, 0], [1]))
+    d.take(.Updates { account: 0, updates: voted })
+    assert placed_of(d, 1).polled().contains("(o)")
+    d.save(.Main, "polls-voted-light")
+    d.light(false)
+    resize(mut d, 380, 860)
+    d.save(.Main, "polls-small")
+    let last = talk([quiz])
+    defer last.close()
+    let _ = last.turn()
+    resize(mut last, 900, 600)
+    last.save(.Main, "polls-quiz")
+} }

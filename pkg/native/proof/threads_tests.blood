@@ -1,0 +1,173 @@
+/// Several threads in the doors at once, as while a film plays, another loads and a person closes the window. `tools/sanitize` looks for
+/// two threads at one value; without it these tests only say that nothing stops or hangs.
+namespace native.proof
+
+const FILMS: [str; 4] = ["media/alpha.webm", "media/song.mp3", "media/turned.mp4", "media/voice.ogg"]
+
+fn film(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("pkg/native/proof/fixtures/$name")? }
+
+/// A file of its own.
+struct Alone { name: str, file: Vec<u8> }
+
+fn Alone.run(a: Alone) needs { Digest, native.media.Sys, native.image.Sys, native.rust.Sys, native.crypto.Sys } {
+    let out = ""
+    if a.name.starts_with("media") {
+        probe(a.name, a.file, mut out)
+        video(a.name, a.file, mut out)
+        sound("", a.file, mut out)
+        write_copy(a.name, a.file, mut out)
+        shown(a.file)
+    } else if a.name.starts_with("image") {
+        looked_at(a.file, mut std.rand.seeded(1))
+    } else {
+        drawn(a.file)
+        let _ = native.crypto.sha256(a.file)
+        let key = Vec.filled(64, 0u8)
+        let _ = try native.crypto.pbkdf2_sha512(a.file[0..20], a.file[0..8], 100, mut key)
+    }
+}
+
+test "each thread has a file of its own" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, Digest, native.media.Sys, native.image.Sys, native.rust.Sys, native.crypto.Sys } {
+        native.media.start_log(true)
+        defer native.media.start_log(false)
+        let all: Vec<Alone> = []
+        for name in ["media/alpha.webm", "media/song.mp3", "media/turned.mp4", "media/voice.ogg", "image/turned.jpg", "image/alpha.webp", "image/alpha.avif", "rust/skin.json"] {
+            all.push(Alone { name: name.clone(), file: film(name)? })
+        }
+        std.tasks.for_n_unordered(all.len() + 1, 16) { i =>
+            if i < all.len() { all[i].run() } else { for _ in 0..50 { let _ = native.media.logged() } }
+        }
+    }
+}
+
+/// One of these, and every thread has the same.
+@derive(Copy)
+struct Together { source: native.media.Source, input: native.media.Input, decoder: native.media.Decoder, scaler: native.media.Scaler, index: i32 }
+
+fn Together.read(t: Together) needs { native.media.Sys } {
+    for round in 0i32..3 {
+        while next_of(t.input, t.index) is .Some(packet) {
+            let _ = try t.decoder.send(packet)
+            packet.free()
+            while (try t.decoder.receive()) is .Ok(frame) {
+                if (try t.scaler.run(frame, 40 + round, 30, native.media.BGRA)) is .Ok(small) { small.free() }
+                frame.free()
+            }
+        }
+        let _ = try t.input.seek(t.index, 0, native.media.SEEK_BACKWARD)
+        t.decoder.flush()
+    }
+}
+
+fn Together.ask(t: Together, early: bool) needs { native.media.Sys } {
+    for _ in 0..20 {
+        let _ = t.input.stream(t.index)
+        let _ = t.input.tag("title")
+        let _ = t.input.picture(t.index)
+    }
+    if early {
+        t.source.stop()
+        t.input.free()
+        t.decoder.free()
+        t.scaler.free()
+    }
+}
+
+test "one film is read, asked, stopped and freed by several threads" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, native.media.Sys } {
+        native.media.start_log(false)
+        for name in FILMS {
+            for early in [false, true] {
+                let source = native.media.Source.bytes(film(name)?)
+                let input = native.media.Input.open(source, PLAIN)?
+                let _ = probed(mut input)
+                // A song has a cover, and nothing here opens that one.
+                let index = input.best(native.media.AUDIO) ?? input.best(native.media.VIDEO) ?? 0
+                let decoder = native.media.Decoder.new(input, index, native.media.DecoderOptions { hw: true, threads: .Some(0), max_area: 0 })?
+                let t = Together { source, input, decoder, scaler: native.media.Scaler.new(), index }
+                std.tasks.for_n_unordered(4, 4) { i =>
+                    if i > 0 { t.read() } else { t.ask(early) }
+                }
+                if !early {
+                    input.free()
+                    decoder.free()
+                    t.scaler.free()
+                }
+                source.free()
+            }
+        }
+    }
+}
+
+@derive(Copy)
+struct Writing { output: native.media.Output, encoder: native.media.Encoder, scaler: native.media.Scaler }
+
+fn Writing.run(w: Writing) needs { native.media.Sys } fails { native.media.MediaError } {
+    for i in 0u32..12 {
+        let out = ""
+        let .Ok(frame) = try scaled(w.scaler, picture(64, 64, i, false)?, native.media.YUV420P, i.to_i64()) else { return }
+        encode(w.output, w.encoder, .Some(frame), mut out)
+    }
+}
+
+test "a film is written by one thread, and taken by another" {
+    provide { std.tasks.PoolTasks, native.media.Sys } {
+        native.media.start_log(false)
+        for early in [false, true] {
+            let output = native.media.Output.memory("mp4")?
+            let v = native.media.EncoderOptions.none()
+            v.width = 64
+            v.height = 64
+            v.pixel_format = native.media.YUV420P
+            v.time_base = native.media.Ratio { num: 1, den: 30 }
+            v.frame_rate = native.media.Ratio { num: 30, den: 1 }
+            v.bit_rate = 200000
+            let encoder = native.media.Encoder.new(output, "libopenh264", "", v)?
+            output.header("")?
+            let w = Writing { output, encoder, scaler: native.media.Scaler.new() }
+            std.tasks.for_n_unordered(3, 3) { i =>
+                if i > 0 { let _ = try w.run() } else {
+                    for _ in 0..30 { let _ = w.output.bytes() }
+                    if early {
+                        w.encoder.free()
+                        w.output.free()
+                    }
+                }
+            }
+            if !early {
+                let _ = try output.trailer()
+                encoder.free()
+                output.free()
+            }
+            w.scaler.free()
+        }
+    }
+}
+
+fn play_on(source: native.audio.Source) needs { native.audio.Sys } {
+    for i in 0i64..60 {
+        let buffer = if source.processed() > 0 { source.unqueue() } else { native.audio.Buffer.new() }
+        fill(buffer, native.audio.STEREO16, i * 800, 800, 48000)
+        source.queue(buffer)
+        source.gain(0.5)
+        if source.state() != .Playing { source.play() }
+        let _ = source.offset(48000)
+    }
+}
+
+test "one thread fills what another hears" {
+    provide { std.tasks.PoolTasks, native.audio.Sys } {
+        let _ = native.audio.open_loopback(48000, 2)?
+        defer native.audio.close()
+        let source = native.audio.Source.streaming()
+        std.tasks.for_n_unordered(2, 2) { i =>
+            if i > 0 { play_on(source) } else {
+                let part = Vec.filled(2048, 0i16)
+                for _ in 0..60 { let _ = native.audio.render(mut part) && native.audio.connected() }
+            }
+        }
+        source.stop()
+        source.free()
+    }
+}

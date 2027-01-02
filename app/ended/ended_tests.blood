@@ -1,0 +1,117 @@
+namespace ended
+
+const ABOUT: str = "Bloodgram 0.0.1, macOS 27.3, started 2026-12-31T18:00:00Z"
+/// As Blood 0.0.30 writes it. macOS had moved the program by 0x4a0000.
+const TRAP: str = """
+blood trap: bounds_check in chat:chat.shown<view str> at app/chat/chat.blood:12: index 7 out of bounds for "Ann Smith: see you at 8 in the park"
+hint: slice at a character boundary (`s.get_view`)
+backtrace:
+  #0 0x1004b87f0
+  #1 0x1004a4c88
+  #2 main (0x1004a5290)
+  #3 0x18b520f8c
+"""
+
+test "the reason is kept, and none of the words" {
+    let out = reason("$ABOUT\nslide 4849664\n$TRAP", "$ABOUT\nslide 4849664\n$TRAP", "WHEN", "NOW")
+    assert out == "WHEN $ABOUT\nbounds_check in chat:chat.shown at app/chat/chat.blood:12\n  0x1000187f0\n  0x100004c88\n  0x100005290\n  macOS"
+    // Without the first lines the numbers say nothing.
+    assert reason("", TRAP, "WHEN", "NOW") == "WHEN \nbounds_check in chat:chat.shown at app/chat/chat.blood:12"
+}
+
+test "words that nobody knows are not kept" {
+    let none = "NOW $ABOUT\nended without a word. If macOS knows more, it is in ~/Library/Logs/DiagnosticReports"
+    for said in ["", "Ann Smith", "2026-12-31 Bloodgram[77:88] CoreText: Ann Smith", "see blood trap: Ann in Smith at park.blood:8", "libc++abi: terminating due to uncaught exception: Ann Smith"] {
+        assert reason(ABOUT, "$ABOUT\n$said\n", "WHEN", "NOW") == none
+    }
+    for (line, what) in [
+        ("blood failure: app.Broken", "nobody caught app.Broken"), ("blood failure: app.Broken { name: \"Ann\" }", "nobody caught app.Broken")
+        ("blood trap: assertion_failed in app:app.f at app/a.blood:8", "assertion_failed in app:app.f at app/a.blood:8")
+        ("blood trap: x in app.f at app/a.blood:8: Ann in Smith at b.blood:9", "x in app.f at app/a.blood:8")
+        ("blood trap: x", "x in ? at ?"), ("blood trap: ", "? in ? at ?"), ("blood trap: x in \"Ann\" at the park", "x in ? at ?"), ("blood trap: x in f at Ann.blood:", "x in f at ?")
+    ] { assert fault(line) == .Some(what.clone()) }
+}
+
+/// Whatever comes, only names of code stand in the reason, never the text of somebody.
+test "no text gets through" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let pieces = ["blood trap: ", "blood failure: ", " in ", " at ", "app/a.blood:12", ": ", "\n", "backtrace:", "  #0 main (0x1004a5290)", "0x", "slide 5", "\u{0439}", "\"", " ", "SECRET WORD"]
+    let said = ""
+    for _ in 0..r.below(40) { said.push(pieces[r.below(pieces.len())]) }
+    let out = reason(ABOUT, plain(std.bytes.of_str(said)), "WHEN", "NOW")
+    assert !out.contains("SECRET WORD") && !out.contains("\"")
+}
+
+test "the last ten are kept, each once" {
+    let all = ""
+    for i in 1..=12 { all = with_one_more(all, "WHEN $i\n  0x1") }
+    assert all.starts_with("$TITLE\n\nWHEN 3\n  0x1\n\nWHEN 4") && all.ends_with("\n\nWHEN 12\n  0x1\n")
+}
+
+test "what is said goes into a file for the owner, and the next start reads it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, Ends } {
+        let t = std.r#test.TempDir.with_prefix("ended")?
+        let folder = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        // Not the real place: that one belongs to the test.
+        let spare = std.sys.Fs.open("$folder/spare", .Truncate)?
+        defer std.sys.Fs.close_quiet(move spare)
+        let logs = "$folder/Logs/Bloodgram"
+        look_back(folder, logs, "NOW")?
+        assert !std.sys.Fs.exists(logs)?
+
+        listen(folder, ABOUT, spare.borrow().raw_fd())?
+        assert std.sys.Fs.stat(last_words(folder))?.mode & 511 == 384
+        // So much that only the end is read.
+        for _ in 0..3000 { std.sys.Fs.write_all(spare, std.bytes.of_str("some other library says this\n"))? }
+        std.sys.Fs.write_all(spare, std.bytes.of_str(TRAP))?
+        look_back(folder, logs, "NOW")?
+        let first = std.sys.Fs.read_text("$logs/ended.txt")?
+        assert first.starts_with("$TITLE\n\n20") && first.contains("Z $ABOUT\nbounds_check in chat:chat.shown at app/chat/chat.blood:12\n") && !first.contains("Ann") && !first.contains("library")
+
+        // It begins anew. A run without a word is kept after the other one, and one that the person ended is not.
+        listen(folder, ABOUT, spare.borrow().raw_fd())?
+        assert std.sys.Fs.stat(last_words(folder))?.len < 200
+        look_back(folder, logs, "NOW")?
+        assert std.sys.Fs.read_text("$logs/ended.txt")? == "$first\nNOW $ABOUT\nended without a word. If macOS knows more, it is in ~/Library/Logs/DiagnosticReports\n"
+        finish(folder)
+        look_back(folder, logs, "LATER")?
+        assert !std.sys.Fs.read_text("$logs/ended.txt")?.contains("LATER")
+    }
+}
+
+// What it says is in that file for as long as the program runs.
+test "a broken film does not fill the file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, native.media.Sys, Ends } {
+        let t = std.r#test.TempDir.with_prefix("ended")?
+        let path = "${t.path()}/errors"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let own = std.sys.Fs.open("/dev/fd/2", .WriteOnly)?
+        defer std.sys.Fs.close_quiet(move own)
+        let to = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move to)
+        native.media.start_log(true)
+        let _ = Ends.dup2(to.borrow().raw_fd(), ERRORS)
+        let ran: Option<()> = try play_broken()
+        let _ = Ends.dup2(own.borrow().raw_fd(), ERRORS)
+        let said = native.media.logged()
+        native.media.start_log(false)
+        assert ran.is_some() && !said.is_empty() && std.sys.Fs.stat(path)?.len == 0
+    }
+}
+fn play_broken() needs { std.sys.Fs, native.media.Sys } fails { std.sys.IoError, native.media.MediaError } {
+    let bytes = std.sys.Fs.read("pkg/native/media/fixtures/corners.mp4")?
+    // Between its head and its table.
+    for i in 100..850 { if i % 7 == 0 { bytes[i] = bytes[i] ^ 0x5a } }
+    let source = native.media.Source.bytes(bytes)
+    defer source.free()
+    let input = native.media.Input.open(source, native.media.OPEN)?
+    defer input.free()
+    let decoder = native.media.Decoder.new(input, 0, native.media.DecoderOptions { hw: false, threads: .None, max_area: 0 })?
+    defer decoder.free()
+    loop {
+        let packet = input.read() catch { native.media.MediaError { .. } => return }
+        defer packet.free()
+        if packet.info.stream == 0 && (try decoder.send(packet)).is_ok() { if (try decoder.receive()) is .Ok(frame) { frame.free() } }
+    }
+}

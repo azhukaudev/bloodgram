@@ -1,0 +1,405 @@
+/// Files that a person saves: `DocumentData::save`, `FileLoader` with a file, and the list of `DownloadManager`. They go into the
+/// folder of `Folder`, and `fetch.blood` does what has to be done there. Nothing goes on after a restart.
+namespace transfer
+
+/// Where files are saved. Only `main` says it: without a path, as in a test, nothing is saved, looked for or removed.
+pub struct Folder { pub path: str = "", pub locale: lng.Locale = lng.Locale {} }
+/// `downloadPath`: the folder that the person wants instead. "" is that of `Folder`.
+pub const OWN_FOLDER: disk.Kept<str> = disk.Kept { name: "download_folder", of: .Program, first: "" }
+/// `askDownloadPath`
+pub const ASKS_PLACE: disk.Kept<bool> = disk.Kept { name: "download_asks", of: .Program, first: false }
+
+/// What became of a file on this computer.
+pub enum Saved {
+    None
+    /// Bytes.
+    Loading { ready: u64, total: u64 }
+    There { path: str }
+}
+
+/// A file in the folder, for a later run of the program. `date` is when it was saved, `hash` what the server wants for the chat.
+@derive(std.Json) struct Download { document: i64, date: i32, path: str, size: u64, peer: u64, message: i64, hash: i64
+    /// Of a file that is not whole yet, its number on the disk. If the program ends now, the next run removes it.
+    node: u64 = 0
+}
+/// The newest last.
+const DOWNLOADS: disk.Kept<Vec<Download>> = disk.Kept { name: "downloads", of: .Account, first: [] }
+/// The values of an account are no place for lists without an end.
+const MOST_DOWNLOADS: u64 = 1000
+
+/// A file on its way. `file` is its number for `Errand`, and `task` is 0 before and after the server is asked.
+@derive(Copy) struct Save { document: i64, file: u64, peer: data.PeerId, message: i64, size: u64, task: u64 = 0, is_loaded: bool = false, is_copy: bool = false
+    /// The person has said where it goes.
+    is_placed: bool = false
+}
+/// A file that was not saved. `has_begun`: some of it had come.
+@derive(Copy, Eq) struct Refused { peer: data.PeerId, message: i64, has_begun: bool, is_placed: bool = false, why: Why = .Other }
+
+/// What the menu of a message, a note or a list wants. It needs the messages, so `did` does it.
+pub enum Chore {
+    SaveAs { peer: data.PeerId, message: i64, win: app.Win }
+    /// The photo, for the clipboard.
+    Copy { peer: data.PeerId, message: i64, win: app.Win }
+    Cancel { peer: data.PeerId, message: i64 }
+    /// `DocumentData::save` from the box about a file that has failed. The original does not go on where it stopped, and the server gives it anew.
+    Again { all: Vec<Refused>, win: app.Win }
+    /// The rest is about the list of downloads, which knows files by their document. Which of them have gone from the disk?
+    Look
+    Stop(i64)
+    /// In the program for it, and in Finder.
+    Open { at: app.At, document: i64 }
+    Find(i64)
+}
+/// A row in the list of downloads. `ready` is what has come of a file on its way.
+pub struct Entry { pub document: i64, pub name: str, pub size: u64, pub date: i32, pub peer: data.PeerId, pub message: i64, pub ready: Option<u64> = .None }
+
+/// What a click on a saved file does, once it is known that the file is still there.
+@derive(Copy) enum Click {
+    View { at: app.At, what: What, from_ms: Option<i64> = .None }
+    Open { at: app.At, peer: data.PeerId, message: i64 }
+    /// In Finder.
+    Show { peer: data.PeerId, message: i64 }
+    /// In a program that the person chooses.
+    With { at: app.At, peer: data.PeerId, message: i64, x: f32, y: f32 }
+    /// From the list of downloads. The message may not be loaded, or be gone.
+    Launch { at: app.At, document: i64 }
+    Find(i64)
+}
+fn Click.home(c: Click) -> Option<(data.PeerId, i64)> { match c { .View { what, .. } => what.home(), .Open { peer, message, .. } | .Show { peer, message } | .With { peer, message, .. } => .Some((peer, message)), .Launch { .. } | .Find(_) => .None } }
+
+struct Downloads {
+    saves: Vec<Save> = []
+    /// By document.
+    all: Map<i64, Download> = Map.new<i64, Download>()
+    is_read: bool = false
+    /// Clicks that wait for `Errand.Look`.
+    clicks: Vec<(u64, Click)> = []
+    /// For the person.
+    refused: Vec<Refused> = []
+    /// The folder of the person has gone, and a file went into the other one.
+    is_elsewhere: bool = false
+}
+
+/// The document of a message or of the page of its link, if it may be saved: `setForbidsFileSave`.
+fn saved_in(m: data.Message) -> Option<tl.d.Document> {
+    if m.sheet() is .Some(w) { return match w.document() { .Some(.Document(f)) => .Some(f.clone()), _ => .None } }
+    let .Some(.MessageMediaDocument(x)) = m.media() else { return .None }
+    if x.ttl_seconds.is_some() { return .None }
+    match x.document.get() { .Some(.Document(f)) => .Some(f.clone()), _ => .None }
+}
+
+/// Saves the document of a message in the folder, or asks in this window where it goes. `saved` tells how far it is, and the person hears of it when it fails.
+pub fn State.save(mut s: State, d: data.Store, peer: data.PeerId, message: i64, mut out: app.Out, win: app.Win = .Main) {
+    let .Some(m) = d.message(peer, message) else { return }
+    let .Some(f) = saved_in(m) else { return }
+    if s.save_at(f.id).is_some() { return }
+    if out.saving.path.is_empty() { return s.down.refused.push(Refused { peer, message, has_begun: false }) }
+    if out.kept(ASKS_PLACE) { return s.save_as(d, peer, message, win, mut out) }
+    let file = out.ticket()
+    s.down.saves.push(Save { document: f.id, file, peer, message, size: std.num.max(f.size, 0).to_u64() })
+    out.effects.push(.Fetch { account: out.at.account, order: create_in(file, name_for(f, stamp(out)), out) })
+}
+/// `DocumentFileNameForSave`: into the folder of the person, or else into the usual one.
+fn create_in(file: u64, name: str, out: app.Out) -> Errand {
+    let own = out.kept(OWN_FOLDER)
+    if own.is_empty() { .Create { file, folder: out.saving.path.clone(), name: name.clone() } } else { .Create { file, folder: move own, name: name.clone(), spare: out.saving.path.clone() } }
+}
+
+/// Stops it, and nothing of it stays.
+pub fn State.cancel(mut s: State, document: i64, mut out: app.Out) {
+    let .Some(i) = s.save_at(document) else { return }
+    let x = s.down.saves[i]
+    let _ = s.down.saves.try_remove(i)
+    s.drop_task(x.task, mut out)
+    out.effects.push(.Fetch { account: out.at.account, order: .Drop { file: x.file } })
+    s.forget_download(document, mut out)
+}
+
+pub fn State.saved(s: State, document: i64) -> Saved {
+    if s.save_at(document) is .Some(i) {
+        let x = s.down.saves[i]
+        return .Loading { ready: if x.is_loaded { x.size } else { s.ready(x.task) }, total: x.size }
+    }
+    match s.down.all.get_view(document) { .Some(x) => .There { path: x.path.clone() }, .None => .None }
+}
+
+/// Is the file of this message on its way?
+pub fn State.is_saving(s: State, d: data.Store, peer: data.PeerId, message: i64) -> bool { s.coming(d, peer, message).is_some() }
+fn State.coming(s: State, d: data.Store, peer: data.PeerId, message: i64) -> Option<i64> {
+    let f = saved_in(d.message(peer, message)?)?
+    if s.save_at(f.id).is_some() { .Some(f.id) } else { .None }
+}
+/// A message for the files of an account. A chore is done at once: `follow` has its turn only with the next event.
+pub fn did(mut a: app.Account, move m: Msg, mut out: app.Out) {
+    if m is .Do(x) { a.transfer.want(a.data, x, mut out) }
+    on(mut a.transfer, m, mut out)
+}
+fn State.want(mut s: State, d: data.Store, x: Chore, mut out: app.Out) {
+    match x {
+        .SaveAs { peer, message, win } => s.save_as(d, peer, message, win, mut out),
+        .Copy { peer, message, win } => s.grab(d, peer, message, .Clipboard, win, mut out),
+        .Cancel { peer, message } => if s.coming(d, peer, message) is .Some(id) { s.cancel(id, mut out) },
+        // There is one panel at a time, so of several files with a place of their own only the first asks again.
+        .Again { all, win } => for y in all { if y.is_placed { s.save_as(d, y.peer, y.message, win, mut out) } else { s.save(d, y.peer, y.message, mut out, win) } },
+        .Look => {
+            let all = Vec.new<Download>()
+            s.down.all.for_each { id, x => if s.save_at(id).is_none() { all.push(x.clone()) } }
+            let _ = s.look_for(all, mut out)
+        },
+        .Stop(id) => s.cancel(id, mut out),
+        .Open { at, document } => s.look_then(document, .Launch { at, document }, mut out),
+        .Find(document) => s.look_then(document, .Find(document), mut out),
+    }
+}
+
+/// `DownloadManager::loadingList`, `loadedList`: what is on its way first, and the newest of each before the others.
+pub fn State.listed(s: State) -> Vec<i64> {
+    let r: Vec<i64> = [x.document for x in s.down.saves]
+    r.reverse()
+    let old: Vec<i64> = [id for id in s.down.all.keys_view() if s.save_at(id).is_none()]
+    old.reverse()
+    for id in old { r.push(id) }
+    r
+}
+pub fn State.entry(s: State, d: data.Store, document: i64) -> Option<Entry> {
+    let known = s.down.all.get_cloned(document)
+    let name = match known { .Some(x) => std.path.file_name(x.path) ?? "", .None => "" }
+    let .Some(i) = s.save_at(document) else {
+        let x = known?
+        return .Some(Entry { document, name, size: x.size, date: x.date, peer: data.PeerId { raw: x.peer }, message: x.message })
+    }
+    let x = s.down.saves[i]
+    // There is no place for it yet.
+    if name.is_empty() { if d.message(x.peer, x.message) is .Some(m) { if saved_in(m) is .Some(f) { name = name_for(f, "") } } }
+    if !x.is_placed && name.ends_with(".part") { name = name[0..name.len() - 5].clone() }
+    .Some(Entry { document, name, size: x.size, date: 0, peer: x.peer, message: x.message, ready: .Some(if x.is_loaded { x.size } else { s.ready(x.task) }) })
+}
+
+/// The saved file of a message: its document, and where it lies.
+fn State.saved_of(s: State, d: data.Store, peer: data.PeerId, message: i64) -> Option<(i64, str)> {
+    let .Some(f) = saved_in(d.message(peer, message)?) else { return .None }
+    match s.saved(f.id) { .There { path } => .Some((f.id, path)), _ => .None }
+}
+pub fn State.has_saved(s: State, d: data.Store, peer: data.PeerId, message: i64) -> bool { s.saved_of(d, peer, message).is_some() }
+
+fn State.save_at(s: State, document: i64) -> Option<u64> { s.down.saves.find_index({ x => x.document == document }) }
+fn State.save_of(s: State, file: u64) -> Option<u64> { s.down.saves.find_index({ x => x.file == file }) }
+/// The message of a file that is saved by this task, and its document.
+fn State.saving(s: State, task: u64) -> Option<Save> { s.down.saves.get_cloned(s.down.saves.find_index({ x => x.task == task }) ?? std.u64.MAX) }
+
+/// At the first event of the account: what was saved before, without what has gone from the folder.
+fn State.read_downloads(mut s: State, mut out: app.Out) {
+    if s.down.is_read { return }
+    s.down.is_read = true
+    let was = out.kept(DOWNLOADS)
+    if was.is_empty() || out.saving.path.is_empty() { return }
+    let account = out.at.account
+    for x in was { if x.node != 0 { out.effects.push(.Fetch { account, order: .Clear { path: x.path.clone(), node: x.node } }) } else { s.down.all.insert(x.document, x.clone()) } }
+    if s.down.all.len() < was.len() { s.keep_downloads(mut out) }
+    let _ = s.look_for([x.clone() for x in was if x.node == 0], mut out)
+}
+fn State.look_for(s: State, all: Vec<Download>, mut out: app.Out) -> u64 {
+    let ticket = out.ticket()
+    if !all.is_empty() { out.effects.push(.Fetch { account: out.at.account, order: .Look { ticket, all: [(x.document, x.path.clone(), x.size) for x in all] } }) }
+    ticket
+}
+/// The person may have moved the file.
+fn State.look_then(mut s: State, document: i64, click: Click, mut out: app.Out) { if s.down.all.get_cloned(document) is .Some(x) { s.down.clicks.push((s.look_for([x], mut out), click)) } }
+fn State.keep_downloads(s: State, mut out: app.Out) {
+    let all = Vec.new<Download>()
+    s.down.all.for_each { _k, x => all.push(x.clone()) }
+    out.keep(DOWNLOADS, all)
+}
+fn State.note_download(mut s: State, x: Save, d: data.Store, path: str, size: u64, node: u64, mut out: app.Out) {
+    let _ = s.down.all.shift_remove(x.document)
+    s.down.all.insert(x.document, Download { document: x.document, date: out.date, path: path.clone(), size, peer: x.peer.raw, message: x.message, hash: d.hash_of(x.peer) ?? 0, node })
+    if s.down.all.len() > MOST_DOWNLOADS { let _ = s.down.all.shift_remove(s.down.all.keys_view()[0]) }
+    s.keep_downloads(mut out)
+}
+fn State.forget_download(mut s: State, document: i64, mut out: app.Out) { if s.down.all.shift_remove(document).is_some() { s.keep_downloads(mut out) } }
+
+/// What the thread did.
+pub fn fetched(mut a: app.Account, move x: Fetched, mut out: app.Out) { a.transfer.fetched(a.data, move x.what, mut out) }
+fn State.fetched(mut s: State, d: data.Store, move x: News, mut out: app.Out) {
+    match move x {
+        .Read { ticket, call, md5 } => s.was_read(ticket, move call, md5, mut out),
+        .Ready { file, path, node, is_spare } => if s.save_of(file) is .Some(i) {
+            if is_spare { s.down.is_elsewhere = true }
+            s.note_download(s.down.saves[i], d, path, 0, node, mut out)
+            s.load_file(d, i, mut out)
+        },
+        .Done { file, path, size } => if s.save_of(file) is .Some(i) {
+            s.note_download(s.down.saves[i], d, path, size, 0, mut out)
+            let _ = s.down.saves.try_remove(i)
+        } else { s.grab_done(file, path) },
+        .Broken { file, why } => if s.save_of(file) is .Some(i) {
+            // The first file is still where it was.
+            if s.down.saves[i].is_copy {
+                let x = s.down.saves[i]
+                let _ = s.down.saves.try_remove(i)
+                s.down.refused.push(Refused { peer: x.peer, message: x.message, has_begun: false, is_placed: true, why })
+            } else { s.fail_save(i, mut out, why) }
+        } else { s.grab_failed(file, why) },
+        // It comes from the server once more.
+        .Lost { file, to } => if s.save_of(file) is .Some(i) {
+            s.down.saves[i].is_copy = false
+            s.down.saves[i].is_loaded = false
+            out.effects.push(.Fetch { account: out.at.account, order: .CreateAt { file, path: to } })
+        },
+        .Gone { ticket, all } => {
+            let gone = all.len()
+            for document in all { if s.save_at(document).is_none() { s.forget_download(document, mut out) } }
+            let .Some(i) = s.down.clicks.find_index({ x => x.0 == ticket }) else { return }
+            if move s.down.clicks.try_remove(i) is .Some((_, click)) { if click.home() is .Some((peer, message)) {
+                if gone > 0 {
+                    // Who looks for the file did not ask for a new one.
+                    if !(click is .Show { .. }) && !(click is .With { .. }) { s.save(d, peer, message, mut out) }
+                    return
+                }
+                match click {
+                    .View { at, what, from_ms } => out.effects.push(.View { at, what, from_ms }),
+                    .Show { .. } => if s.saved_of(d, peer, message) is .Some((_, path)) { out.effects.push(.Reveal { path }) },
+                    .With { at, x, y, .. } => if s.saved_of(d, peer, message) is .Some((_, path)) { out.effects.push(.Say(.Opening(at, .With { path, x, y }))) },
+                    .Open { at, .. } => if s.saved_of(d, peer, message) is .Some((_, path)) { launch(at, d, peer, path, mut out) },
+                    .Launch { .. } | .Find(_) => {},
+                }
+            } else if gone == 0 { match click {
+                .Launch { at, document } => if s.down.all.get_view(document) is .Some(x) { launch(at, d, data.PeerId { raw: x.peer }, x.path, mut out) },
+                .Find(document) => if s.down.all.get_view(document) is .Some(x) { out.effects.push(.Reveal { path: x.path.clone() }) },
+                _ => {},
+            } } }
+        },
+    }
+}
+
+fn launch(at: app.At, d: data.Store, peer: data.PeerId, path: str, mut out: app.Out) {
+    let a = d.about(peer)
+    out.effects.push(.Say(.Opening(at, .Opened { path: path.clone(), is_trusted: a.kind == .Channel && a.is_verified })))
+}
+
+/// Asks the server, now that there is a place for the file.
+fn State.load_file(mut s: State, d: data.Store, i: u64, mut out: app.Out) {
+    let x = s.down.saves[i]
+    let f = match d.message(x.peer, x.message) { .Some(m) => saved_in(m), .None => Option<tl.d.Document>.None }
+    // Deleted meanwhile, or it has another file now.
+    let .Some(f) = f else { return s.fail_save(i, mut out) }
+    if f.id != x.document { return s.fail_save(i, mut out) }
+    let reference = match s.fresh_files.get_cloned(f.id) { .Some(r) => r, .None => f.file_reference.clone() }
+    let place = Place.File(.InputDocumentFileLocation(tl.d.InputDocumentFileLocation { id: f.id, access_hash: f.access_hash, file_reference: move reference, thumb_size: tl.Str.of("") }))
+    // `LoadToFileOnly`, or else `LoadToCacheAsWell`: then it may be here already.
+    let is_small = x.size > 0 && x.size <= MOST_KEPT
+    // First, because a file from the cache may come at once.
+    s.down.saves[i].task = s.last + 1
+    let _ = s.load(f.dc_id, move place, x.size, x.size, if is_small { "file ${f.dc_id} ${f.id}" } else { "" }, mut out, if is_small { 0 } else { x.file })
+}
+
+/// The server has given all of it. `bytes` is empty if they are in the file already.
+fn State.loaded_file(mut s: State, x: Save, move bytes: Vec<u8>, mut out: app.Out) {
+    let account = out.at.account
+    if !bytes.is_empty() { out.effects.push(.Fetch { account, order: .Write { file: x.file, at: 0, bytes: move bytes } }) }
+    out.effects.push(.Fetch { account, order: .Finish { file: x.file } })
+    if s.save_of(x.file) is .Some(i) {
+        s.down.saves[i].task = 0
+        s.down.saves[i].is_loaded = true
+    }
+}
+
+fn State.fail_save(mut s: State, i: u64, mut out: app.Out, why: Why = .Other) {
+    let x = s.down.saves[i]
+    s.cancel(x.document, mut out)
+    s.down.refused.push(Refused { peer: x.peer, message: x.message, has_begun: x.task != 0 || x.is_loaded, is_placed: x.is_placed, why })
+}
+
+/// Also when macOS or the person does not let the program into the folder.
+fn State.tell_refused(mut s: State, pack: lng.Pack, mut out: app.Out) {
+    let refused = std.mem.take(mut s.down.refused)
+    // One note for all that have the same reason.
+    while !refused.is_empty() {
+        let text = refused[0].says(pack)
+        let all: Vec<Refused> = [x for x in refused if x.says(pack) == text]
+        refused.retain({ x => x.says(pack) != text })
+        let ms: u64 = if all[0].why == .Other { 4000 } else { LONG_MS }
+        // Trying again helps only with another folder.
+        let button: (str, app.Msg) = if all[0].needs_folder() { to_folder(pack, out) } else { (lng.bot_download_retry.now(pack).to_owned(), .Transfer(out.at, .Do(.Again { all: move all, win: out.at.win() }))) }
+        out.note_with(app.Note { text: move text, ms, button: .Some(move button) })
+    }
+    if std.mem.replace(mut s.down.is_elsewhere, false) { out.note_with(app.Note { text: "The folder for downloads is gone. The file is in the usual one.", ms: LONG_MS, button: .Some(to_folder(pack, out)) }) }
+    s.tell_grabbed(pack, mut out)
+}
+/// For a note that says more than that something went wrong.
+const LONG_MS: u64 = 8000
+/// The original has one text for all of it, and its second half names a place in the settings that is not ours.
+fn Refused.says(x: Refused, pack: lng.Pack) -> str {
+    match x.why {
+        .Full => app.disk_is_full("try again"),
+        .Shut => if x.is_placed { "${app.NAME} can't save in this folder." } else { "${app.NAME} can't save in the folder for downloads." },
+        // The rest is what the button says.
+        .Other => {
+            let text = (if x.has_begun { lng.download_finish_failed } else { lng.download_path_failed }).now(pack).to_owned()
+            text.split("\n\n")[0].clone()
+        },
+    }
+}
+fn Refused.needs_folder(x: Refused) -> bool { x.why == .Shut && !x.is_placed }
+fn to_folder(pack: lng.Pack, out: app.Out) -> (str, app.Msg) { (lng.download_path.now(pack).to_owned(), .Transfer(out.at, .Folder)) }
+
+/// The message of a file that is saved.
+pub fn State.file_that_comes(s: State) -> Option<(data.PeerId, i64)> { if s.down.saves.is_empty() { .None } else { .Some((s.down.saves[0].peer, s.down.saves[0].message)) } }
+/// The account goes, or the program.
+pub fn State.cancel_saves(mut s: State, mut out: app.Out) { while !s.down.saves.is_empty() { s.cancel(s.down.saves[0].document, mut out) } }
+
+// Names. They come from strangers, so a file never leaves the folder and never hides in it.
+
+/// `DocumentFileNameForSave`, with `now` for a file without a name.
+fn name_for(f: tl.d.Document, now: str) -> str {
+    let (name, is_voice, is_video) = ("", false, false)
+    for a in f.attributes { match a {
+        .DocumentAttributeFilename(x) => name = x.file_name.shown(),
+        .DocumentAttributeAudio(x) => is_voice = x.is_voice(),
+        .DocumentAttributeVideo(_) => is_video = true,
+        _ => {},
+    } }
+    let mime = f.mime_type.shown()
+    if is_voice { return file_name("", "audio", now, if mime == "audio/mp3" { ".mp3" } else { ".ogg" }) }
+    file_name(name, if is_video { "video" } else { "doc" }, now, match mime {
+        "video/mp4" => ".mp4", "video/webm" => ".webm", "video/quicktime" => ".mov", "audio/mpeg" | "audio/mp3" => ".mp3", "audio/ogg" => ".ogg", "audio/mp4" => ".m4a"
+        "image/jpeg" => ".jpg", "image/png" => ".png", "image/gif" => ".gif", "image/webp" => ".webp", "application/pdf" => ".pdf", "application/zip" => ".zip"
+        _ => if is_video { ".mov" } else { ".unknown" },
+    })
+}
+/// `FileNameUnsafe` with `filedialogDefaultName`. `end` is for a file without a name.
+fn file_name(name: str, kind: str, now: str, end: str) -> str {
+    let clean = cleaned(if name.is_empty() { end } else { name })
+    trimmed(if clean.starts_with(".") { "${kind}_$now$clean" } else { clean })
+}
+/// `base::FileNameFromUserString`
+fn cleaned(name: str) -> str {
+    let r = ""
+    for c in harmless(name).chars() { if is_bad(c) { r.push("_") } else { std.text.push_char(mut r, c) } }
+    if r.is_empty() || r.ends_with(" ") || r.ends_with(".") { r.push("_") }
+    r
+}
+/// What a disk does not take.
+fn is_bad(c: u32) -> bool {
+    c == '/' || c == '\\' || c == '<' || c == '>' || c == ':' || c == '"' || c == '|' || c == '?' || c == '*'
+}
+/// Line breaks, marks that change the direction of letters, and what nobody sees: `harmless` says where it may stand.
+fn is_hiding(c: u32) -> bool {
+    c < 32 || c >= 0x7f && c <= 0x9f || c == 0xad || c == 0x061c || c >= 0x200b && c <= 0x200f || c >= 0x2028 && c <= 0x202e || c >= 0x2060 && c <= 0x206f || c == 0xfeff || c >= 0xe0000 && c <= 0xe007f
+}
+/// A disk takes names up to 255 bytes, and ` (10000).part` may follow. The end of the name stays, unless it is no end at all.
+fn trimmed(name: str) -> str {
+    if name.len() <= LONGEST { return name.clone() }
+    let (base, end) = ended(name)
+    if end.len() > LONGEST_END { return name[0..name.floor_char_boundary(LONGEST)].clone() }
+    "${base[0..base.floor_char_boundary(LONGEST - end.len())]}$end"
+}
+const LONGEST: u64 = 240
+const LONGEST_END: u64 = 32
+
+/// `yyyy-MM-dd_HH-mm-ss`, where the person is.
+fn stamp(out: app.Out) -> str {
+    let t = out.saving.locale.moment(out.date.to_i64())
+    "${t.date.year}-${two(t.date.month.to_u64())}-${two(t.date.day.to_u64())}_${two(t.time.hour.to_u64())}-${two(t.time.minute.to_u64())}-${two(t.time.second.to_u64())}"
+}
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }

@@ -1,0 +1,191 @@
+/// A new contact by the phone number: `AddContactBox`.
+namespace contacts
+
+@derive(Copy, Eq, Show) pub enum Part { First, Last, Phone }
+struct Adding {
+    at: app.At
+    first: ui.TextField = ui.TextField {}
+    last: ui.TextField = ui.TextField {}
+    phone: ui.TextField = ui.TextField {}
+    /// Who came with a number: it cannot be changed.
+    is_fixed: bool = false
+    /// Name and number were there from the beginning.
+    is_ready: bool = false
+    wrong: Option<Part> = .None
+    ticket: u64 = 0
+    /// Ours for the one in the request, and the name that was in it.
+    id: i64 = 0
+    sent: str = ""
+    /// The one is not on Telegram.
+    is_absent: bool = false
+}
+fn filled(text: str) -> ui.TextField {
+    let f = ui.TextField {}
+    f.set(text)
+    f
+}
+
+fn panel() -> ui.Id { ui.Id.root().child("window").child("add-contact").child("center").child("middle").child("panel") }
+fn Part.id(x: Part) -> ui.Id { panel().child(match x { .First => "first", .Last => "last", .Phone => "phone" }).child("field") }
+/// The order of the names in this language, and the number.
+fn parts_of(p: lng.Pack) -> [Part; 3] { if p.first_name_goes_second() { [.Last, .First, .Phone] } else { [.First, .Last, .Phone] } }
+
+fn State.open(mut s: State, first: str, last: str, phone: str, d: data.Store, p: lng.Pack, c: lng.Countries, mut out: app.Out) {
+    let has_name = !first.is_empty() || !last.is_empty()
+    // `Countries::ExtractPhoneCode`
+    let start = if phone.is_empty() { c.code_of(intro.digits_of(d.phone(d.me))) } else { phone.clone() }
+    s.editing = .None
+    s.leaving = .None
+    s.adding = .Some(Adding { at: out.at, first: filled(first), last: filled(last), phone: filled(write(start, start.len(), c).text), is_fixed: !phone.is_empty(), is_ready: has_name && !phone.is_empty() })
+    out.focus(out.at.win(), parts_of(p)[0].id())
+}
+
+/// `PhoneInput::correctValue`
+fn write(typed: str, caret: u64, c: lng.Countries) -> intro.Written {
+    let w = intro.write_number(typed, caret, c.groups(intro.digits_of(typed)))
+    // With a country it begins with a space, in the place of the plus.
+    if w.text.starts_with(" ") { intro.Written { text: "+${w.text[1..]}", at: w.at } } else { intro.Written { text: "+${w.text}", at: w.at + 1 } }
+}
+/// `IsValidPhone`: with the numbers of the test servers.
+fn is_phone(text: str) -> bool {
+    let x = intro.digits_of(text)
+    let n = x.len()
+    n >= 8 || x == "333" || (x.starts_with("42") && (n == 2 || n == 5 || n == 6 || x == "4242"))
+}
+
+fn State.on_adding(mut s: State, move m: Msg, p: lng.Pack, c: lng.Countries, mut out: app.Out) {
+    let .Some(x) = move std.mem.replace(mut s.adding, .None) else { return }
+    let win = out.at.win()
+    match move m {
+        .First(k) => if x.first.apply_change(k) is .Changed { x.wrong = .None },
+        .Last(k) => if x.last.apply_change(k) is .Changed { x.wrong = .None },
+        .Phone(k) => if !x.is_fixed && x.phone.apply_change(k) is .Changed {
+            x.wrong = .None
+            let w = write(x.phone.value, x.phone.selection.caret, c)
+            if w.text != x.phone.value {
+                x.phone.set(w.text)
+                x.phone.select(w.at, w.at)
+            }
+        },
+        .Entered(part) => {
+            let all = parts_of(p)
+            let i = (all.find_index({ y => y == part }) ?? 2) + 1
+            if i < 2 || (i == 2 && !x.is_fixed) { out.focus(win, all[i].id()) } else { x.save(p, mut out) }
+        },
+        .Save => x.save(p, mut out),
+        .Again => {
+            x = Adding { at: x.at }
+            out.focus(win, parts_of(p)[0].id())
+        },
+        .Closed => {
+            // The list of contacts may be below it. Without it the chat has the keyboard.
+            out.effects.push(.Say(.Chat(out.at, .Touch(.Back))))
+            out.effects.push(.Say(.Choose(out.at, .Back)))
+            return
+        },
+        _ => {},
+    }
+    s.adding = .Some(move x)
+}
+fn Adding.save(mut x: Adding, p: lng.Pack, mut out: app.Out) {
+    if x.ticket != 0 || x.is_absent { return }
+    let (first, last) = (x.first.value.trim().clone(), x.last.value.trim().clone())
+    let wrong: Option<Part> = if first.is_empty() && last.is_empty() { .Some(parts_of(p)[0]) } else if !is_phone(x.phone.value) { .Some(.Phone) } else { .None }
+    x.wrong = wrong
+    if wrong is .Some(part) { return out.focus(out.at.win(), part.id()) }
+    if first.is_empty() { first = std.mem.replace(mut last, "") }
+    x.id = out.random()
+    x.sent = first.clone()
+    let who = tl.InputContact { client_id: x.id, phone: tl.Str.of(x.phone.value.trim()), first_name: tl.Str.of(first), last_name: tl.Str.of(last) }
+    x.ticket = out.ask(tl.rpc.contacts.ImportContacts { contacts: [who] }) { f => .Contacts(.Imported(f)) }
+}
+fn State.got_imported(mut s: State, f: net.For<tl.contacts.ImportedContacts>, mut d: data.Store, p: lng.Pack, a: net.Answer, mut out: app.Out) {
+    let is_flood = false
+    let answer: Option<tl.contacts.ImportedContacts> = match move try a.read(f) {
+        .Ok(r) => .Some(move r),
+        .Err(e) => {
+            is_flood = intro.is_flood(e)
+            .None
+        },
+    }
+    if answer is .Some(r) { d.add_people(r.users, []) }
+    let .Some(was) = move std.mem.replace(mut s.adding, .None) else { return }
+    let x = move was
+    if x.ticket != f.id {
+        s.adding = .Some(move x)
+        return
+    }
+    x.ticket = 0
+    let id = x.id
+    let .Some(r) = answer else {
+        s.adding = .Some(move x)
+        return out.note((if is_flood { lng.flood_error } else { lng.bad_phone }).now(p))
+    }
+    let who: Option<data.PeerId> = if r.imported.is_empty() || r.imported[0].client_id != id { .None } else { .Some(data.PeerId.user(r.imported[0].user_id)) }
+    let .Some(peer) = who else {
+        x.is_absent = true
+        s.adding = .Some(move x)
+        return
+    }
+    out.effects.push(.Say(.Choose(out.at, .Closed)))
+    if d.about(peer).is_contact { out.effects.push(.Show { at: out.at, peer }) }
+}
+
+const WIDTH: f32 = 380.0
+const SIDE: f32 = 36.0
+const FONT: ui.Font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+
+/// Over the whole window, so `app.draw` calls it behind the list.
+pub fn draw(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    s.draw_editing(a, at, mut v, mut seen)
+    let .Some(x) = s.adding else { return }
+    if x.at != at { return }
+    let p = a.pack
+    let (t, kit) = (a.look.colors(), a.look.kit())
+    let title = if x.is_absent { "" } else { (if x.is_ready { lng.confirm_contact_data } else { lng.enter_contact_data }).now(p).to_owned() }
+    ui.kit.dialog(mut v, "add-contact", true, title, kit, .Contacts(at, .Closed)) { mut v =>
+        if x.is_absent {
+            v.text_box("text", lng.ContactNotJoined { name: x.sent.clone() }.now(p), .Fill, .Hug, v.style(ui.Style { color: .Some(t.text) }))
+        } else { for part in parts_of(p) { x.draw_part(part, a, at, mut v) } }
+        v.row("buttons", ui.Box { justify: .End, gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "cancel", (if x.is_absent { lng.close } else { lng.cancel }).now(p), ui.kit.ButtonStyle {}, kit, .Contacts(at, .Closed))
+            if x.is_absent { ui.kit.button(mut v, "again", lng.try_other_contact.now(p), ui.kit.ButtonStyle { kind: .Primary }, kit, .Contacts(at, .Again)) } else { ui.kit.button(mut v, "add", lng.add_contact.now(p), ui.kit.ButtonStyle { kind: .Primary, disabled: x.ticket != 0 }, kit, .Contacts(at, .Save)) }
+        }
+        if x.is_absent { v.key(.Enter, ui.Mods {}, .Contacts(at, .Again)) }
+    }
+}
+fn Adding.draw_part(x: Adding, part: Part, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    if part != .Phone { return draw_name(part, if part == .First { x.first } else { x.last }, part.id(), x.wrong == .Some(part), a, at, mut v) }
+    let p = a.pack
+    let t = a.look.colors()
+    let look = field_look(Part.Phone.id(), x.wrong == .Some(.Phone), x.is_fixed, a, mut v)
+    v.stack("phone", ui.Box { h: .Fixed(SIDE) }) { mut v =>
+        v.text_field("field", "", x.phone, ui.FieldSpec { w: .Fill, h: .Fixed(SIDE), style: look }) { move k => .Contacts(at, .Phone(move k)) }
+        v.describe_label(lng.contact_phone.now(p))
+        keys(.Phone, at, mut v)
+        // `_additionalPlaceholder`: what is still missing.
+        let groups = a.countries.groups(intro.digits_of(x.phone.value))
+        let rest = if groups.len() > 1 { intro.missing(x.phone.value, groups) } else if x.phone.value.len() < 6 { "  ${lng.contact_phone.now(p)}" } else { "" }
+        v.row("missing", ui.Box { h: .Fill, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: 11.0 + v.measure_text(x.phone.value, FONT), top: 0.0, right: 0.0, bottom: 0.0 } }) }) { mut v =>
+            v.text("dashes", rest, v.style(ui.Style { font: FONT, color: .Some(t.subtle) }))
+            v.decorative()
+        }
+    }
+}
+/// The field of a name, here and in the box of a contact.
+fn draw_name(part: Part, text: ui.TextField, id: ui.Id, is_wrong: bool, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let look = field_look(id, is_wrong, false, a, mut v)
+    v.stack(if part == .Last { "last" } else { "first" }, ui.Box { h: .Fixed(SIDE) }) { mut v =>
+        if part == .Last { v.text_field("field", lng.signup_lastname.now(a.pack), text, ui.FieldSpec { w: .Fill, h: .Fixed(SIDE), style: look }) { move k => .Contacts(at, .Last(move k)) } }
+        else { v.text_field("field", lng.signup_firstname.now(a.pack), text, ui.FieldSpec { w: .Fill, h: .Fixed(SIDE), style: look }) { move k => .Contacts(at, .First(move k)) } }
+        keys(part, at, mut v)
+    }
+}
+fn keys(part: Part, at: app.At, mut v: ui.View<app.Msg>) {
+    v.on_key(.Enter, ui.Mods {}, .Contacts(at, .Entered(part)))
+    v.on_key(.Escape, ui.Mods {}, .Contacts(at, .Closed))
+}
+fn field_look(id: ui.Id, is_wrong: bool, is_fixed: bool, a: app.State, mut v: ui.View<app.Msg>) -> ui.StyleId {
+    let t = a.look.colors()
+    v.style(ui.Style { font: FONT, pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, focus_for: id, bg: .Some(if is_fixed { t.surface } else { t.bg }), border_w: 1.0, border: .Some(if is_wrong { a.look.tint(.Danger) } else { t.border }) })
+}

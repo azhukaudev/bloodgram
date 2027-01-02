@@ -1,0 +1,345 @@
+/// A large account for long runs. Every chat, message and file follows from its number, and `Town.tick` says how many
+/// things have happened, so the server keeps nothing and does not grow itself.
+namespace mtp.crowd
+
+/// So many chats of each kind. In the first of each kind something happens, one after the other.
+const PEOPLE: i64 = 2000
+const GROUPS: i64 = 600
+const CHANNELS: i64 = 400
+pub const BUSY_PEOPLE: i64 = 200
+pub const BUSY_GROUPS: i64 = 40
+/// In this channel every post is a clip, and in this one only the last. Nothing else happens in them.
+pub const CLIPS_ONLY: Chat = Chat { kind: .Channel, n: 400 }
+pub const ONE_CLIP: Chat = Chat { kind: .Channel, n: 399 }
+/// Every post is a sticker that moves, each another one.
+pub const STICKERS_ONLY: Chat = Chat { kind: .Channel, n: 398 }
+/// Messages in each chat before the first thing happens.
+const OLD: i64 = 2000
+/// Seconds between two things: 300 in an hour.
+pub const EVERY: i64 = 12
+const PERSON: i64 = 1_000_000
+const GROUP: i64 = 2_000_000
+const CHANNEL: i64 = 3_000_000
+/// The first number of a message to a person that comes later. Between two of them is room for what we send.
+const NEW: i64 = 10_000_000
+const GAP: i64 = 16
+
+/// A bot. Nothing happens here but what the person does.
+pub const BOT: Chat = Chat { kind: .Person, n: 1900 }
+/// What the bot does when its button is pressed: it changes its message before or behind its answer, changes a picture, writes a new one, or puts a new one in the place of the old one.
+@derive(Copy, Eq, Show) pub enum Way { Before, Behind, Picture, New, Swap }
+pub struct Robot {
+    pub way: Way = .Before
+    /// Its newest message, and how often it was asked.
+    pub id: i32
+    pub asked: i64 = 0
+    /// Points that only happened with the bot.
+    points: i32 = 0
+    log: Vec<(i32, tl.Update)> = []
+}
+
+@derive(Copy, Eq) pub enum Kind { Person, Group, Channel }
+@derive(Copy, Eq) pub struct Chat { pub kind: Kind, pub n: i64 }
+
+/// A person, or a channel as groups are too.
+pub fn Chat.id(c: Chat) -> i64 { c.n + match c.kind { .Person => PERSON, .Group => GROUP, .Channel => CHANNEL } }
+fn chat_of(id: i64) -> Chat { if id > CHANNEL { Chat { kind: .Channel, n: id - CHANNEL } } else if id > GROUP { Chat { kind: .Group, n: id - GROUP } } else { Chat { kind: .Person, n: id - PERSON } } }
+fn Chat.tl_peer(c: Chat) -> tl.Peer { if c.kind == .Person { .PeerUser(tl.d.PeerUser { user_id: c.id() }) } else { .PeerChannel(tl.d.PeerChannel { channel_id: c.id() }) } }
+
+/// Of eight things four are messages of people, two of groups, one is a post and one says who is there.
+fn from_people(tick: i64) -> i64 { tick / 8 * 4 + std.num.min(tick % 8, 4) }
+fn in_groups(tick: i64) -> i64 { tick / 8 * 2 + std.num.min(std.num.max(tick % 8 - 4, 0), 2) }
+fn in_channels(tick: i64) -> i64 { tick / 8 + tick % 8 / 7 }
+/// How many of `all` fell to chat `n`, when they go around `busy` chats.
+fn share(all: i64, n: i64, busy: i64) -> i64 { if n > busy { 0 } else { (all + busy - n) / busy } }
+fn Chat.fresh(c: Chat, tick: i64) -> i64 {
+    match c.kind { .Person => share(from_people(tick), c.n, BUSY_PEOPLE), .Group => share(in_groups(tick), c.n, BUSY_GROUPS), .Channel => share(in_channels(tick), c.n, BUSY_GROUPS) }
+}
+/// The number of the message at a place, from the oldest on.
+fn Chat.message_at(c: Chat, place: i64) -> i32 {
+    (if c.kind != .Person { place + 1 } else if place < OLD { place * PEOPLE + c.n } else { NEW + (c.n - 1 + (place - OLD) * BUSY_PEOPLE) * GAP }).to_i32()
+}
+/// How many messages have a smaller number.
+fn Chat.before(c: Chat, id: i64) -> i64 {
+    if c.kind != .Person { return std.num.max(id - 1, 0) }
+    if id <= NEW { return std.num.min(std.num.max(id - c.n + PEOPLE - 1, 0) / PEOPLE, OLD) }
+    OLD + std.num.max((id - NEW + GAP - 1) / GAP - (c.n - 1) + BUSY_PEOPLE - 1, 0) / BUSY_PEOPLE
+}
+/// The thing that brought message number `k` of this chat, counted from 0.
+fn Chat.tick_of(c: Chat, k: i64) -> i64 {
+    match c.kind {
+        .Person => { let j = c.n - 1 + k * BUSY_PEOPLE
+            j / 4 * 8 + j % 4 },
+        .Group => { let j = c.n - 1 + k * BUSY_GROUPS
+            j / 2 * 8 + 4 + j % 2 },
+        .Channel => (c.n - 1 + k * BUSY_GROUPS) * 8 + 6,
+    }
+}
+/// In seconds behind the beginning.
+fn Chat.time_at(c: Chat, place: i64) -> i64 { if place < OLD { (place - OLD) * 600 - c.id() % 1000 * 7 - 60 } else { c.tick_of(place - OLD) * EVERY } }
+
+const WORDS: str = "The tide was out and the harbour lay quiet, so we walked along the wall to the lighthouse and back before the rain came. "
+
+fn text(seed: i64) -> str {
+    if seed % 12 == 9 { return WORDS.replace("the", "the $seed") }
+    let n = (seed * 37 % 90 + 8).to_u64()
+    "$seed ${WORDS[0..n]}"
+}
+fn size(t: mtp.Town, file: str) -> i64 { match t.files.get_view(file) { .Some(x) => x.len().to_i64(), .None => 0 } }
+fn document(t: mtp.Town, id: i64, file: str, mime: str, all: Vec<tl.DocumentAttribute>) -> tl.MessageMedia {
+    .MessageMediaDocument(tl.d.MessageMediaDocument { document: tl.Opt.of(tl.Document.Document(tl.d.Document { id, access_hash: 1, file_reference: [1u8], date: 1_600_000_000, mime_type: tl.Str.of(mime), size: size(t, file), dc_id: 2, attributes: all.clone() })) })
+}
+const STICKERS: i64 = 5_000_000_000
+const CLIPS: i64 = 6_000_000_000
+const PHOTOS: i64 = 7_000_000_000
+
+/// The bot's message that says how often it was asked, with a button for the next time.
+fn Robot.says(r: Robot, t: mtp.Town) -> tl.Message {
+    let button = tl.KeyboardInlineButton { text: tl.Str.of("Next"), r#type: .InlineButtonTypeCallback(tl.d.InlineButtonTypeCallback { data: std.bytes.of_str("${r.asked}") }) }
+    let media: tl.Opt<tl.MessageMedia> = if r.way != .Picture { .None } else { tl.Opt.of(.MessageMediaPhoto(tl.d.MessageMediaPhoto { photo: tl.Opt.of(photo(t, PHOTOS + r.asked)) })) }
+    .Message(tl.d.Message {
+        id: r.id, peer_id: BOT.tl_peer(), date: t.begun_at, message: tl.Str.of("Answer ${r.asked}"), media
+        reply_markup: tl.Opt.of(tl.ReplyMarkup.ReplyInlineMarkup(tl.d.ReplyInlineMarkup { rows: [tl.KeyboardInlineButtonRow { buttons: [button] }] }))
+    })
+}
+pub fn robot(way: Way) -> Robot { Robot { way, id: BOT.message_at(OLD - 1) } }
+/// Somebody has pressed the button.
+fn press(mut t: mtp.Town, mut r: Robot) -> tl.messages.BotCallbackAnswer {
+    r.asked += 1
+    let now = pts(t)
+    let all = Vec.new<tl.Update>()
+    if r.way is .New | .Swap {
+        if r.way == .Swap { all.push(.UpdateDeleteMessages(tl.d.UpdateDeleteMessages { messages: [r.id], pts: now + 1, pts_count: 1 })) }
+        r.id = (NEW - 100_000 + r.asked).to_i32()
+        all.push(.UpdateNewMessage(tl.d.UpdateNewMessage { message: r.says(t), pts: now + 1 + all.len().to_i32(), pts_count: 1 }))
+    } else { all.push(.UpdateEditMessage(tl.d.UpdateEditMessage { message: r.says(t), pts: now + 1, pts_count: 1 })) }
+    for k in 0..all.len() { r.log.push((now + 1 + k.to_i32(), all[k].clone())) }
+    r.points += all.len().to_i32()
+    let packet = mtp.boxed(tl.Updates.Updates(tl.d.Updates { updates: move all, users: [person(BOT.n)], chats: [], date: state(t).date, seq: 0 }))
+    if r.way == .Behind { t.behind.push(move packet) } else { t.before.push(move packet) }
+    tl.messages.BotCallbackAnswer { cache_time: 0 }
+}
+fn photo(t: mtp.Town, id: i64) -> tl.Photo {
+    .Photo(tl.d.Photo { id, access_hash: 1, file_reference: [1u8], date: 1_600_000_000, sizes: [.PhotoSize(tl.d.PhotoSize { r#type: tl.Str.of("y"), w: 1280, h: 960, size: size(t, "photo").to_i32() })], dc_id: 2 })
+}
+
+fn Chat.message(c: Chat, t: mtp.Town, place: i64) -> tl.Message {
+    if c == BOT && place == OLD - 1 { if t.robot is .Some(r) { return r.says(t) } }
+    let seed = c.id() % 1000 * 31 + place
+    let one = c.id() * 100_000 + place
+    let media: tl.Opt<tl.MessageMedia> = .None
+    let says = ""
+    match if c == CLIPS_ONLY || c == ONE_CLIP && place == OLD - 1 { 100 } else if c == ONE_CLIP { 1 } else if c == STICKERS_ONLY { 101 } else { seed % 12 } {
+        100 => media = tl.Opt.of(document(t, CLIPS * 1000 + one, "clip", "video/mp4", [.DocumentAttributeVideo(tl.d.DocumentAttributeVideo { duration: 6.0, w: 480, h: 270 }), .DocumentAttributeAnimated]))
+        0 => media = tl.Opt.of(.MessageMediaPhoto(tl.d.MessageMediaPhoto { photo: tl.Opt.of(photo(t, PHOTOS * 1000 + one)) }))
+        r if r == 3 || r == 101 => {
+            let k = if r == 101 { place % 1000 * 3 } else { seed / 12 % 60 }
+            let mime = if k % 3 == 0 { "application/x-tgsticker" } else { "image/webp" }
+            media = tl.Opt.of(document(t, STICKERS + k, if k % 3 == 0 { "moving" } else { "sticker" }, mime, [.DocumentAttributeImageSize(tl.d.DocumentAttributeImageSize { w: 512, h: 512 }), .DocumentAttributeSticker(tl.d.DocumentAttributeSticker { alt: tl.Str.of("\u{1f600}"), stickerset: .InputStickerSetEmpty })]))
+        },
+        6 if seed / 12 % 3 == 0 => media = tl.Opt.of(document(t, CLIPS * 1000 + one, "clip", "video/mp4", [.DocumentAttributeVideo(tl.d.DocumentAttributeVideo { duration: 6.0, w: 64, h: 36 }), .DocumentAttributeAnimated]))
+        _ => says = text(seed)
+    }
+    let is_ours = c.kind != .Channel && place < OLD && seed % 5 == 0
+    let from: Option<tl.Peer> = match c.kind { .Person | .Channel => .None, .Group => .Some(Chat { kind: .Person, n: sender(c, place) }.tl_peer()) }
+    .Message(tl.d.Message {
+        flags: if is_ours && c.kind == .Person { tl.d.Message.OUT } else if c.kind == .Channel { tl.d.Message.POST } else { 0 }
+        id: c.message_at(place), from_id: from, peer_id: c.tl_peer(), date: t.begun_at + c.time_at(place).to_i32(), message: tl.Str.of(says), media
+    })
+}
+fn sender(c: Chat, place: i64) -> i64 { 1 + (c.n * 7 + place * place) % PEOPLE }
+
+fn person(n: i64) -> tl.User {
+    let id = PERSON + n
+    let (flags, bot_info_version): (u64, Option<i32>) = if n == BOT.n { (tl.d.User.BOT, .Some(1)) } else { (0, .None) }
+    .User(tl.d.User { flags, bot_info_version, id, access_hash: .Some(id * 7), first_name: .Some(tl.Str.of("Person $n")), photo: tl.Opt.of(.UserProfilePhoto(tl.d.UserProfilePhoto { photo_id: id, dc_id: 2 })), status: tl.Opt.of(.UserStatusRecently(tl.d.UserStatusRecently {})) })
+}
+fn room(c: Chat) -> tl.Chat {
+    .Channel(tl.d.Channel { flags: if c.kind == .Group { tl.d.Channel.MEGAGROUP } else { tl.d.Channel.BROADCAST }, id: c.id(), access_hash: .Some(c.id() * 7), title: tl.Str.of(if c.kind == .Group { "Group ${c.n}" } else { "Channel ${c.n}" }), photo: .ChatPhoto(tl.d.ChatPhoto { photo_id: c.id(), dc_id: 2 }), date: 1_500_000_000 })
+}
+/// Who is named in these messages.
+struct Named { users: Vec<tl.User> = [], chats: Vec<tl.Chat> = [], known: Set<i64> = Set.new<i64>() }
+fn Named.add(mut x: Named, c: Chat) { if x.known.insert(c.id()) { if c.kind == .Person { x.users.push(person(c.n)) } else { x.chats.push(room(c)) } } }
+fn Named.of(mut x: Named, c: Chat, place: i64) {
+    x.add(c)
+    if c.kind == .Group { x.add(Chat { kind: .Person, n: sender(c, place) }) }
+}
+
+fn pts(t: mtp.Town) -> i32 { (1 + from_people(t.tick) + t.sent).to_i32() + match t.robot { .Some(r) => r.points, .None => 0 } }
+pub fn state(t: mtp.Town) -> tl.updates.State { tl.updates.State { pts: pts(t), qts: 1, date: t.begun_at + (t.tick * EVERY).to_i32(), seq: 1, unread_count: 0 } }
+
+fn every_chat(tick: i64) -> Vec<Chat> {
+    let all = Vec.new<(i64, Chat)>()
+    for (kind, n) in [(Kind.Person, PEOPLE), (.Group, GROUPS), (.Channel, CHANNELS)] { for i in 1..=n {
+        let c = Chat { kind, n: i }
+        all.push((0 - c.time_at(OLD + c.fresh(tick) - 1), c))
+    } }
+    std.sort.sort_by_key(mut all, { x => (x.0, x.1.id()) })
+    [x.1 for x in all]
+}
+fn dialog(t: mtp.Town, c: Chat) -> tl.Dialog {
+    let last = OLD + c.fresh(t.tick) - 1
+    let top = c.message_at(last)
+    .Dialog(tl.d.Dialog { peer: c.tl_peer(), top_message: top, read_inbox_max_id: if last >= OLD || c.n % 7 == 0 { c.message_at(last - 3) } else { top }, read_outbox_max_id: top, unread_count: if last >= OLD || c.n % 7 == 0 { 3 } else { 0 },
+        unread_mentions_count: 0, unread_reactions_count: 0, unread_poll_votes_count: 0, notify_settings: tl.PeerNotifySettings { mute_until: .Some(0) }, pts: if c.kind == .Person { .None } else { .Some((1 + c.fresh(t.tick)).to_i32()) } })
+}
+fn peer_of(p: tl.InputPeer) -> Option<Chat> {
+    match p { .InputPeerUser(x) if x.user_id > PERSON => .Some(chat_of(x.user_id)), .InputPeerChannel(x) => .Some(chat_of(x.channel_id)), _ => .None }
+}
+fn dialogs(t: mtp.Town, q: tl.rpc.messages.GetDialogs) -> tl.messages.Dialogs {
+    if q.folder_id == .Some(1) { return .Dialogs(tl.d.messages.Dialogs { dialogs: [], messages: [], chats: [], users: [] }) }
+    let all = every_chat(t.tick)
+    let from = match peer_of(q.offset_peer) { .Some(c) => (all.find_index({ x => x == c }) ?? 0) + 1, .None => 0 }
+    let x = Named {}
+    let messages = Vec.new<tl.Message>()
+    let rows = Vec.new<tl.Dialog>()
+    for c in all.slice(from, std.num.min(from + q.limit.to_u64(), all.len())) {
+        let last = OLD + c.fresh(t.tick) - 1
+        x.of(c, last)
+        rows.push(dialog(t, c))
+        messages.push(c.message(t, last))
+    }
+    .DialogsSlice(tl.d.messages.DialogsSlice { count: all.len().to_i32(), dialogs: move rows, messages: move messages, chats: x.chats.clone(), users: x.users.clone() })
+}
+fn history(t: mtp.Town, q: tl.rpc.messages.GetHistory) -> tl.messages.Messages {
+    let .Some(c) = peer_of(q.peer) else { return .Messages(tl.d.messages.Messages { messages: [], topics: [], chats: [], users: [] }) }
+    let all = OLD + c.fresh(t.tick)
+    // One behind the first one.
+    let end = (if q.offset_id == 0 { all } else { std.num.min(c.before(q.offset_id.to_i64()), all) }) - q.add_offset.to_i64()
+    let from = std.num.max(end - q.limit.to_i64(), 0)
+    end = std.num.min(end, all)
+    let x = Named {}
+    x.add(c)
+    let messages = Vec.new<tl.Message>()
+    let place = end - 1
+    while place >= from {
+        let id = c.message_at(place)
+        if (q.max_id == 0 || id < q.max_id) && id > q.min_id {
+            x.of(c, place)
+            messages.push(c.message(t, place))
+        }
+        place -= 1
+    }
+    if c.kind == .Person { .MessagesSlice(tl.d.messages.MessagesSlice { count: all.to_i32(), messages: move messages, topics: [], chats: x.chats.clone(), users: x.users.clone() }) }
+    else { .ChannelMessages(tl.d.messages.ChannelMessages { pts: (1 + c.fresh(t.tick)).to_i32(), count: all.to_i32(), messages: move messages, topics: [], chats: x.chats.clone(), users: x.users.clone() }) }
+}
+fn difference(t: mtp.Town, q: tl.rpc.updates.GetDifference) -> tl.updates.Difference {
+    let missed = pts(t).to_i64() - q.pts.to_i64()
+    if t.robot.is_none() { missed = std.num.min(missed, from_people(t.tick)) }
+    if missed <= 0 { return .DifferenceEmpty(tl.d.updates.DifferenceEmpty { date: state(t).date, seq: 1 }) }
+    let x = Named {}
+    let messages = Vec.new<tl.Message>()
+    // What the bot did is all there is then.
+    if t.robot is .Some(r) { return .Difference(tl.d.updates.Difference { new_messages: [], new_encrypted_messages: [], other_updates: [u.1.clone() for u in r.log if u.0 > q.pts], chats: [], users: [person(BOT.n)], state: state(t) }) }
+    for j in from_people(t.tick) - missed..from_people(t.tick) {
+        let c = Chat { kind: .Person, n: 1 + j % BUSY_PEOPLE }
+        x.add(c)
+        messages.push(c.message(t, OLD + j / BUSY_PEOPLE))
+    }
+    .Difference(tl.d.updates.Difference { new_messages: move messages, new_encrypted_messages: [], other_updates: [], chats: [], users: x.users.clone(), state: state(t) })
+}
+fn channel_difference(t: mtp.Town, q: tl.rpc.updates.GetChannelDifference) -> tl.updates.ChannelDifference {
+    let id = match q.channel { .InputChannel(x) => x.channel_id, _ => CHANNEL + 1 }
+    let c = chat_of(id)
+    let last = 1 + c.fresh(t.tick)
+    let x = Named {}
+    let messages = Vec.new<tl.Message>()
+    for place in OLD + q.pts.to_i64() - 1..OLD + last - 1 {
+        x.of(c, place)
+        messages.push(c.message(t, place))
+    }
+    if messages.is_empty() { return .ChannelDifferenceEmpty(tl.d.updates.ChannelDifferenceEmpty { flags: tl.d.updates.ChannelDifferenceEmpty.FINAL, pts: last.to_i32(), timeout: .Some(300) }) }
+    .ChannelDifference(tl.d.updates.ChannelDifference { flags: tl.d.updates.ChannelDifference.FINAL, pts: last.to_i32(), timeout: .Some(300), new_messages: move messages, other_updates: [], chats: x.chats.clone(), users: x.users.clone() })
+}
+fn file(t: mtp.Town, q: tl.rpc.upload.GetFile) -> tl.upload.File {
+    let (name, kind): (str, tl.storage.FileType) = match q.location {
+        .InputPhotoFileLocation(_) => ("photo", .FileJpeg),
+        .InputDocumentFileLocation(x) => if x.id >= CLIPS * 1000 { ("clip", .FileMp4) } else if (x.id - STICKERS) % 3 == 0 { ("moving", .FileUnknown) } else { ("sticker", .FileWebp) },
+        _ => ("face", .FileJpeg),
+    }
+    let bytes: Vec<u8> = []
+    if t.files.get_view(name) is .Some(all) { bytes = all.slice(std.num.min(q.offset.to_u64(), all.len()), std.num.min(q.offset.to_u64() + q.limit.to_u64(), all.len())) }
+    .File(tl.d.upload.File { r#type: kind, mtime: 1, bytes: move bytes })
+}
+
+/// The next thing that happens, for whoever listens.
+pub fn next(mut t: mtp.Town) {
+    let k = t.tick
+    t.tick += 1
+    let date = t.begun_at + (k * EVERY).to_i32()
+    let r = k % 8
+    if r == 7 {
+        let user_id = PERSON + 1 + k / 8 % BUSY_PEOPLE
+        let status: tl.UserStatus = if k / 8 % 2 == 0 { .UserStatusOnline(tl.d.UserStatusOnline { expires: date + 300 }) } else { .UserStatusOffline(tl.d.UserStatusOffline { was_online: date }) }
+        t.news.push(mtp.boxed(tl.Updates.UpdateShort(tl.d.UpdateShort { update: .UpdateUserStatus(tl.d.UpdateUserStatus { user_id, status }), date })))
+        return
+    }
+    let c = if r < 4 { Chat { kind: .Person, n: 1 + from_people(k) % BUSY_PEOPLE } } else if r < 6 { Chat { kind: .Group, n: 1 + in_groups(k) % BUSY_GROUPS } } else { Chat { kind: .Channel, n: 1 + in_channels(k) % BUSY_GROUPS } }
+    let place = OLD + c.fresh(t.tick) - 1
+    let x = Named {}
+    x.of(c, place)
+    let message = c.message(t, place)
+    let update: tl.Update = if c.kind == .Person { .UpdateNewMessage(tl.d.UpdateNewMessage { message, pts: pts(t), pts_count: 1 }) } else { .UpdateNewChannelMessage(tl.d.UpdateNewChannelMessage { message, pts: (1 + c.fresh(t.tick)).to_i32(), pts_count: 1 }) }
+    t.news.push(mtp.boxed(tl.Updates.Updates(tl.d.Updates { updates: [update], users: x.users.clone(), chats: x.chats.clone(), date, seq: 0 })))
+}
+
+fn sent(mut t: mtp.Town) -> tl.Updates {
+    t.sent += 1
+    let id = NEW + (from_people(t.tick) - 1) * GAP + 1 + t.sent % (GAP - 1)
+    .UpdateShortSentMessage(tl.d.UpdateShortSentMessage { flags: tl.d.UpdateShortSentMessage.OUT, id: id.to_i32(), pts: pts(t), pts_count: 1, date: state(t).date })
+}
+
+fn read<Q: tl.Object>(call: Vec<u8>, id: u32) -> Option<Q> {
+    if std.bytes.load_u32_le(call, 0) != id { return .None }
+    let r = tl.In.new(call.clone())
+    (try Q.read(mut r)).ok()
+}
+
+/// For `Town.answer`: what the town cannot say itself.
+pub fn answer(mut t: mtp.Town, call: Vec<u8>) -> Option<Vec<u8>> {
+    let id = std.bytes.load_u32_le(call, 0)
+    if id == tl.rpc.updates.GetState.ID { return .Some(mtp.boxed(state(t))) }
+    if id == tl.rpc.messages.GetPinnedDialogs.ID { return .Some(mtp.boxed(tl.messages.PeerDialogs { dialogs: [], messages: [], chats: [], users: [], state: state(t) })) }
+    if move read<tl.rpc.messages.GetDialogs>(call, tl.rpc.messages.GetDialogs.ID) is .Some(q) { return .Some(mtp.boxed(dialogs(t, q))) }
+    if move read<tl.rpc.messages.GetHistory>(call, tl.rpc.messages.GetHistory.ID) is .Some(q) { return .Some(mtp.boxed(history(t, q))) }
+    if move read<tl.rpc.upload.GetFile>(call, tl.rpc.upload.GetFile.ID) is .Some(q) { return .Some(mtp.boxed(file(t, q))) }
+    if move read<tl.rpc.updates.GetDifference>(call, tl.rpc.updates.GetDifference.ID) is .Some(q) { return .Some(mtp.boxed(difference(t, q))) }
+    if move read<tl.rpc.updates.GetChannelDifference>(call, tl.rpc.updates.GetChannelDifference.ID) is .Some(q) { return .Some(mtp.boxed(channel_difference(t, q))) }
+    if id == tl.rpc.messages.SendMessage.ID { return .Some(mtp.boxed(sent(mut t))) }
+    if id == tl.rpc.messages.GetBotCallbackAnswer.ID { if move std.mem.take(mut t.robot) is .Some(r) {
+        // `pts` counts those of the bot, too.
+        t.robot = .Some(r.clone())
+        let said = press(mut t, mut r)
+        t.robot = .Some(move r)
+        return .Some(mtp.boxed(said))
+    } }
+    if id == tl.rpc.messages.ReadHistory.ID { if t.robot is .Some(r) {
+        t.robot = .Some(Robot { points: r.points + 1, ..r.clone() })
+        return .Some(mtp.boxed(tl.messages.AffectedMessages { pts: pts(t), pts_count: 1 }))
+    } }
+    if id == tl.rpc.messages.ReadHistory.ID { return .Some(mtp.boxed(tl.messages.AffectedMessages { pts: pts(t), pts_count: 0 })) }
+    if id == tl.rpc.messages.GetScheduledHistory.ID { return .Some(mtp.boxed(tl.messages.Messages.Messages(tl.d.messages.Messages { messages: [], topics: [], chats: [], users: [] }))) }
+    if id == tl.rpc.account.GetNotifySettings.ID { return .Some(mtp.boxed(tl.PeerNotifySettings { mute_until: .Some(0) })) }
+    if id == tl.rpc.contacts.GetContacts.ID { return .Some(mtp.boxed(tl.contacts.Contacts.ContactsNotModified)) }
+    if id == tl.rpc.contacts.GetTopPeers.ID { return .Some(mtp.boxed(tl.contacts.TopPeers.TopPeersNotModified)) }
+    if id == tl.rpc.messages.GetStickerSet.ID { return .Some(mtp.boxed(tl.messages.StickerSet.StickerSetNotModified)) }
+    if id == tl.rpc.messages.GetAvailableReactions.ID { return .Some(mtp.boxed(tl.messages.AvailableReactions.AvailableReactionsNotModified)) }
+    if id == tl.rpc.help.GetTermsOfServiceUpdate.ID { return .Some(mtp.boxed(tl.help.TermsOfServiceUpdate.TermsOfServiceUpdateEmpty(tl.d.help.TermsOfServiceUpdateEmpty { expires: 2_000_000_000 }))) }
+    if move read<tl.rpc.users.GetFullUser>(call, tl.rpc.users.GetFullUser.ID) is .Some(q) {
+        let who = match q.id { .InputUser(x) => x.user_id, _ => PERSON + 1 }
+        return .Some(mtp.boxed(tl.users.UserFull { chats: [], users: [], full_user: tl.UserFull { id: who, settings: tl.PeerSettings {}, notify_settings: tl.PeerNotifySettings {}, common_chats_count: 0 } }))
+    }
+    if id == tl.rpc.channels.ReadHistory.ID || id == tl.rpc.account.UpdateStatus.ID || id == tl.rpc.messages.SetTyping.ID || id == tl.rpc.messages.SaveDraft.ID { return .Some(mtp.boxed(true)) }
+    .None
+}
+
+test "the numbers of a large account fit together" {
+    for tick in [0i64, 7, 1000, 12345] { for c in [Chat { kind: .Person, n: 1 }, Chat { kind: .Person, n: 200 }, Chat { kind: .Person, n: 201 }, Chat { kind: .Group, n: 3 }, Chat { kind: .Channel, n: 40 }] {
+        let all = OLD + c.fresh(tick)
+        for place in [0i64, 1, OLD - 1, all - 1] {
+            assert c.before(c.message_at(place).to_i64()) == place
+            if place > 0 { assert c.message_at(place) > c.message_at(place - 1) && c.time_at(place) > c.time_at(place - 1) }
+        }
+        if all > OLD { assert c.tick_of(all - 1 - OLD) < tick && c.tick_of(all - OLD) >= tick }
+    } }
+}

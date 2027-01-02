@@ -1,0 +1,94 @@
+/// The tab with the GIFs that the person has saved: `GifsListWidget`. They play here as in a chat, and a click sends one.
+/// With words in the search, what the bot has found takes their place: `data.GifSearch`. Still to come: sending one with words.
+namespace panel
+
+/// One of them, in the list. `id`: of the document, `message`: for whoever draws it.
+@derive(Copy) struct Tile { id: i64, message: i64, x: f32, y: f32, w: f32, h: f32 }
+/// Between two of them: `inlineResultsSkip`
+const GIF_GAP: f32 = 3.0
+/// A line is not higher.
+const GIF_HEIGHT: f32 = 110.0
+const GIFS_WIDE: f32 = WIDTH - 2.0 * PAD
+
+/// Lines that are as wide as the panel, each as high as its GIFs together ask for: `Mosaic::Layout`.
+fn tiles(d: data.Store, ids: Vec<i64>) -> Vec<Tile> {
+    let all = Vec.new<Tile>()
+    let line: Vec<(i64, i64, f32)> = []
+    let (y, wide): (f32, f32) = (0.0, 0.0)
+    let n = ids.len()
+    for i in 0..n {
+        let id = ids[i]
+        if d.film(id) is .Some(m) { if transfer.gif_shape(m) is .Some((w, h)) {
+            // One that is as flat or as narrow as a line shows its middle.
+            let shape = std.num.clamp(w.to_f32() / h.to_f32(), 0.5f32, 2.5)
+            line.push((id, m.id, shape))
+            wide += shape
+        } }
+        if line.is_empty() { continue }
+        let h = (GIFS_WIDE - GIF_GAP * (line.len() - 1).to_f32()) / wide
+        if h > GIF_HEIGHT && i + 1 < n { continue }
+        // The last line may be too short.
+        let h = std.num.min(h, GIF_HEIGHT)
+        let x: f32 = 0.0
+        for (id, message, shape) in line {
+            all.push(Tile { id, message, x, y, w: h * shape, h })
+            x += h * shape + GIF_GAP
+        }
+        y += h + GIF_GAP
+        line.clear()
+        wide = 0.0
+    }
+    all
+}
+/// Before the picture. What was there stays until the server has found something else.
+fn State.settle_gifs(mut s: State, d: data.Store, mut out: app.Out) {
+    if !s.is_searching() {
+        s.tiles = tiles(d, [f.id for f in d.stickers.gifs])
+        s.are_found = false
+    } else if d.found_gifs() is .Some(x) {
+        s.tiles = tiles(d, [g.file.id for g in x.all])
+        s.are_found = true
+        // `checkLoadMore`
+        if d.has_more_gifs() && s.scroll + 2.0 * s.room_for_list() > s.gifs_tall() { out.effects.push(.Say(.Panel(out.at, .Seek))) }
+    }
+}
+/// How high all of them are.
+fn State.gifs_tall(s: State) -> f32 { if s.tiles.is_empty() { 0.0 } else { s.tiles[s.tiles.len() - 1].y + s.tiles[s.tiles.len() - 1].h } }
+
+fn State.draw_gifs(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let t = a.look.colors()
+    let d = a.data(at)
+    let h = s.room_for_list()
+    if s.tiles.is_empty() {
+        return v.row("nothing", ui.Box { h: .Fixed(h), align: .Center, justify: .Center }) { mut v =>
+            if if s.is_searching() { d.found_gifs().is_none() } else { d.awaits_gifs() } { ui.kit.spinner(mut v, "sign", 20.0, t.muted) } else { v.text("text", (if s.is_searching() { lng.inline_bot_no_results } else { lng.gifs_no_saved }).now(a.pack), v.style(ui.Style { color: .Some(t.muted) })) }
+        }
+    }
+    let of: Kind = if s.are_found { .Found } else { .Recent }
+    // The tiles of a line have the same `y`.
+    let lines = Vec.new<(u64, u64)>()
+    for i in 0..s.tiles.len() { if i == 0 || s.tiles[i].y != s.tiles[i - 1].y { lines.push((i, i + 1)) } else { lines[lines.len() - 1].1 = i + 1 } }
+    let first = lines.find_index({ l => s.tiles[l.0].y + s.tiles[l.0].h > s.scroll }) ?? 0
+    let end = lines.find_index({ l => s.tiles[l.0].y >= s.scroll + h }) ?? lines.len()
+    let sides = v.style(ui.Style { pad: ui.Insets.xy(PAD, 0.0) })
+    v.list("gifs", ui.Box { h: .Fixed(h) }, ui.ListAt { first, end, anchor: first, top: s.tiles[lines[first].0].y - s.scroll, sticky: .None, count: lines.len() }) { mut v =>
+        seen.within(v)
+        for i in first..end {
+            let (from, till) = lines[i]
+            v.row_ix(i, ui.Box { h: .Fixed(s.tiles[from].h + GIF_GAP), gap: GIF_GAP, style: sides }) { mut v => for k in from..till {
+                let g = s.tiles[k]
+                let id = g.id
+                let .Some(m) = d.film(id) else { continue }
+                v.row_ix(k, ui.Box.fixed(g.w, g.h)) { mut v =>
+                    v.on_click(.Panel(at, .Stick { id, of }))
+                    transfer.photo(a, at, data.FILMS, m, "it", ui.Size { w: g.w, h: g.h }, ui.CornerRadii.new(6.0, 6.0, 6.0, 6.0), true, mut v, mut seen)
+                }
+                v.on_input_masked(ui.InputMask.of(.Down)) { move e => match e.kind {
+                    .Down { button, .. } if button is .Right || (button is .Left && e.mods.ctrl) => .Send(.Panel(at, .StickerMenu { id, of, x: e.rect.x + e.x, y: e.rect.y + e.y })),
+                    _ => .Pass,
+                } }
+            } }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind { .Wheel { dy, .. } => .Send(.Panel(at, .Rolled { by: dy })), _ => .Pass } }
+}

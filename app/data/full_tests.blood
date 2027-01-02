@@ -1,0 +1,289 @@
+namespace data
+
+const CLUB: PeerId = PeerId { raw: 2 << 48 | 77 }
+const NEWS: PeerId = PeerId { raw: 2 << 48 | 78 }
+const FAMILY: PeerId = PeerId { raw: 1 << 48 | 79 }
+fn club(flags: u64 = 0) -> tl.Chat { app.fake.group(77, "Club", tl.d.Channel.MEGAGROUP | flags) }
+/// One person, a supergroup, a channel and a small group.
+fn places() -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(1, 2)
+    let small: tl.Chat = .Chat(tl.d.Chat { id: 79, title: tl.Str.of("Family"), photo: .ChatPhotoEmpty, participants_count: 4, date: 1, version: 1 })
+    for i in 0..2 { d.s.accounts[i].data.add_people([], [club(), app.fake.group(78, "News", tl.d.Channel.BROADCAST), small.clone()]) }
+    d
+}
+fn enter(mut d: app.Drive, peer: PeerId) needs { parts.text.Shaper } { d.say(.Chatlist(app.At {}, .Chosen(peer))) }
+fn ask_again(mut d: app.Drive, peer: PeerId = CLUB) needs { parts.text.Shaper } {
+    d.s.out.at = app.At {}
+    d.s.accounts[0].data.want_full(peer, mut d.s.out)
+}
+fn has_asked(d: app.Drive) -> bool { d.asked<tl.rpc.channels.GetFullChannel>() is .Some(_) || d.asked<tl.rpc.messages.GetFullChat>() is .Some(_) }
+fn full_channel(id: i64, x: Option<tl.ChatReactions>, kinds: i32) -> tl.messages.ChatFull {
+    tl.messages.ChatFull { chats: [], users: [app.fake.user(5, "Eve")], full_chat: .ChannelFull(tl.d.ChannelFull {
+        id, about: tl.Str.of(""), read_inbox_max_id: 0, read_outbox_max_id: 0, unread_count: 0, chat_photo: .PhotoEmpty(tl.d.PhotoEmpty { id: 0 }), notify_settings: tl.PeerNotifySettings {}, bot_info: [], pts: 1
+        available_reactions: match x { .Some(r) => tl.Opt.of(r.clone()), .None => .None }, reactions_limit: if kinds == 0 { .None } else { .Some(kinds) }
+    }) }
+}
+fn say_full(mut d: app.Drive, x: Option<tl.ChatReactions>, kinds: i32 = 0) -> bool needs { parts.text.Shaper } { d.answer { q: tl.rpc.channels.GetFullChannel =>
+    assert q.channel is .InputChannel(c) && c.channel_id == 77 && c.access_hash == 77 * 7
+    full_channel(77, x, kinds)
+} }
+fn all_of(custom: bool) -> Option<tl.ChatReactions> { .Some(.ChatReactionsAll(tl.d.ChatReactionsAll { flags: if custom { tl.d.ChatReactionsAll.ALLOW_CUSTOM } else { 0 } })) }
+/// "all", "default", or how many.
+fn allowed(d: app.Drive, peer: PeerId = CLUB, account: u64 = 0) -> str { match d.s.accounts[account].data.full.get(peer) {
+    .Some(f) => match f.reactions { .All => "all", .Default => "default", .Some(xs) => "${xs.len()}" },
+    .None => "unknown",
+} }
+fn channel_changed(mut d: app.Drive, account: u64 = 0) needs { parts.text.Shaper } {
+    d.take(.Updates { account, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateChannel(tl.d.UpdateChannel { channel_id: 77 }), date: 1_700_002_000 }) })
+}
+
+test "opening a chat asks for its full info, each kind with its own request" { provide { parts.text.Shaper.Fixed } {
+    let d = places()
+    enter(mut d, PeerId.user(1))
+    assert !has_asked(d)
+    enter(mut d, CLUB)
+    assert say_full(mut d, all_of(true)) && allowed(d) == "all" && !has_asked(d)
+    // Those who come with the answer are known now.
+    assert d.s.accounts[0].data.short_name(PeerId.user(5)) == "Eve"
+    enter(mut d, NEWS)
+    assert d.answer { q: tl.rpc.channels.GetFullChannel =>
+        assert q.channel is .InputChannel(c) && c.channel_id == 78
+        full_channel(78, all_of(false), 3)
+    }
+    assert allowed(d, NEWS) == "default" && allowed(d) == "all"
+    assert d.s.accounts[0].data.full.get(NEWS) is .Some(f) && f.kinds == 3
+    enter(mut d, FAMILY)
+    assert d.answer { q: tl.rpc.messages.GetFullChat =>
+        assert q.chat_id == 79
+        tl.messages.ChatFull { chats: [], users: [], full_chat: .ChatFull(tl.d.ChatFull { id: 79, about: tl.Str.of(""), participants: .ChatParticipantsForbidden(tl.d.ChatParticipantsForbidden { chat_id: 79 }), notify_settings: tl.PeerNotifySettings {}, available_reactions: tl.Opt.of(tl.ChatReactions.ChatReactionsNone) }) }
+    }
+    assert allowed(d, FAMILY) == "0" && !has_asked(d)
+} }
+
+test "the full info of a channel says from which message on we may see it" { provide { parts.text.Shaper.Fixed } {
+    let d = places()
+    d.s.out.at = app.At {}
+    let xs: Vec<tl.Message> = [.Message(tl.d.Message { id: 14 - i, peer_id: .PeerChannel(tl.d.PeerChannel { channel_id: 77 }), date: 1_700_000_014 - i, message: tl.Str.of("Post") }) for i in 0i32..5]
+    d.s.accounts[0].data.add_messages(CLUB, xs, [], [], .Older(0))
+    ask_again(mut d)
+    // Without the field all stay.
+    assert say_full(mut d, .None)
+    assert d.s.accounts[0].data.between(CLUB, 0, END).len() == 5
+    d.wait(5001)
+    ask_again(mut d)
+    assert d.answer { _q: tl.rpc.channels.GetFullChannel =>
+        let x = full_channel(77, .None, 0)
+        let .ChannelFull(c) = x.full_chat else { return x }
+        tl.messages.ChatFull { full_chat: .ChannelFull(tl.d.ChannelFull { available_min_id: .Some(12), ..c.clone() }), ..x }
+    }
+    assert [m.id for m in d.s.accounts[0].data.between(CLUB, 0, END)] == [12, 13, 14]
+    assert d.s.accounts[0].data.message(CLUB, 12) is .Some(m) && m.text.text.is_empty()
+} }
+
+test "one request at a time, and none within 5 seconds of the answer" { provide { parts.text.Shaper.Fixed } {
+    let d = places()
+    for _ in 0..3 { ask_again(mut d) }
+    assert say_full(mut d, all_of(true)) && !has_asked(d)
+    d.wait(5000)
+    ask_again(mut d)
+    assert !has_asked(d)
+    d.wait(1)
+    ask_again(mut d)
+    // The old answer stays until the new one is here.
+    assert allowed(d) == "all"
+    assert say_full(mut d, .Some(.ChatReactionsSome(tl.d.ChatReactionsSome { reactions: [.ReactionEmoji(tl.d.ReactionEmoji { emoticon: tl.Str.of("🔥") })] }))) && allowed(d) == "1"
+} }
+
+test "after an error the next one asks at once, and what was known stays" { provide { parts.text.Shaper.Fixed } {
+    let d = places()
+    ask_again(mut d)
+    assert d.refuse<tl.rpc.channels.GetFullChannel>(500, "INTERNAL") && allowed(d) == "0" && !has_asked(d)
+    ask_again(mut d)
+    assert say_full(mut d, all_of(false))
+    d.wait(5001)
+    ask_again(mut d)
+    assert d.refuse<tl.rpc.channels.GetFullChannel>(500, "INTERNAL") && allowed(d) == "default"
+    ask_again(mut d)
+    // Nothing about reactions means that there are none.
+    assert say_full(mut d, .None) && allowed(d) == "0"
+} }
+
+test "a change of a supergroup asks at once, unless we are an admin there" { provide { parts.text.Shaper.Fixed } {
+    let d = places()
+    ask_again(mut d)
+    assert say_full(mut d, all_of(true))
+    channel_changed(mut d)
+    assert say_full(mut d, all_of(false)) && allowed(d) == "default"
+    // The answer goes to the account that has asked.
+    channel_changed(mut d, 1)
+    assert say_full(mut d, all_of(true)) && allowed(d, CLUB, 1) == "all" && allowed(d) == "default"
+    for flags in [tl.d.Channel.CREATOR, tl.d.Channel.LEFT] {
+        d.s.accounts[0].data.add_people([], [club(flags)])
+        channel_changed(mut d)
+        assert !has_asked(d)
+    }
+} }
+
+test "the full info of a big group says how many are in it" { provide { parts.text.Shaper.Fixed } {
+    let d = places()
+    enter(mut d, CLUB)
+    assert d.s.accounts[0].data.about(CLUB).members == 0
+    assert d.answer { _q: tl.rpc.channels.GetFullChannel => match full_channel(77, .None, 0) {
+        x => match x.full_chat {
+            .ChannelFull(c) => tl.messages.ChatFull { full_chat: .ChannelFull(tl.d.ChannelFull { participants_count: .Some(42), ..c.clone() }), chats: [], users: [] },
+            _ => x.clone(),
+        },
+    } }
+    assert d.s.accounts[0].data.about(CLUB).members == 42
+    // A group that comes once more without the number keeps it.
+    d.s.accounts[0].data.add_people([], [club()])
+    assert d.s.accounts[0].data.about(CLUB).members == 42
+} }
+
+const ANN: PeerId = PeerId { raw: 1 }
+fn say_person(mut d: app.Drive, flags: u64) -> bool needs { parts.text.Shaper } { d.answer { q: tl.rpc.users.GetFullUser =>
+    assert q.id is .InputUser(u) && u.user_id == 1 && u.access_hash == 7
+    app.fake.full(1, flags)
+} }
+fn asks_person(d: app.Drive) -> bool { d.asked<tl.rpc.users.GetFullUser>() is .Some(_) }
+fn of_ann(d: app.Drive) -> view Store from { d } { d.s.accounts[0].data }
+/// The server sends Ann once more, in short.
+fn again(mut d: app.Drive, flags: u64) { d.s.accounts[0].data.add_people([.User(tl.d.User { flags, id: 1, access_hash: .Some(7), first_name: .Some(tl.Str.of("Ann")) })], []) }
+
+test "the full info of a person comes when the chat is opened, and again after a change" { provide { parts.text.Shaper.Fixed } {
+    let d = places()
+    // Nobody has asked for it yet, so a change is no reason to.
+    hear(mut d, .UpdateUser(tl.d.UpdateUser { user_id: 1 }))
+    assert !asks_person(d)
+    enter(mut d, ANN)
+    let m = Message { id: 1000, date: 1, flags: 0, from: ANN, text: parts.text.plain("Hello") }
+    assert !of_ann(d).can_pin(ANN, m) && of_ann(d).is_blocked(ANN) is .None
+    assert say_person(mut d, tl.UserFull.CAN_PIN_MESSAGE) && !asks_person(d)
+    assert of_ann(d).can_pin(ANN, m) && of_ann(d).is_blocked(ANN) == .Some(false) && !of_ann(d).about(ANN).has_no_forwards
+    ask_again(mut d, ANN)
+    assert !asks_person(d)
+    hear(mut d, .UpdateUser(tl.d.UpdateUser { user_id: 1 }))
+    assert say_person(mut d, tl.UserFull.BLOCKED | tl.UserFull.READ_DATES_PRIVATE | tl.UserFull.NOFORWARDS_PEER_ENABLED)
+    assert !of_ann(d).can_pin(ANN, m) && of_ann(d).is_blocked(ANN) == .Some(true) && of_ann(d).hides_reads(ANN)
+    // What only the full info says stays when the person comes in short.
+    again(mut d, 0)
+    assert of_ann(d).about(ANN).has_no_forwards && !of_ann(d).about(ANN).is_off_by_us
+    // After an error it all stays, too, and the next one asks at once.
+    d.wait(5001)
+    ask_again(mut d, ANN)
+    assert d.refuse<tl.rpc.users.GetFullUser>(500, "INTERNAL") && of_ann(d).is_blocked(ANN) == .Some(true)
+    ask_again(mut d, ANN)
+    assert asks_person(d)
+} }
+
+test "a person who takes messages only from Premium, and one who takes no voice" { provide { parts.text.Shaper.Fixed } {
+    let d = places()
+    again(mut d, tl.d.User.CONTACT_REQUIRE_PREMIUM)
+    // Not a contact: before the full info nobody knows.
+    assert of_ann(d).can_write(ANN)
+    enter(mut d, ANN)
+    assert say_person(mut d, tl.UserFull.CONTACT_REQUIRE_PREMIUM) && of_ann(d).refusal(ANN) == .Some(.Premium)
+    again(mut d, tl.d.User.CONTACT_REQUIRE_PREMIUM)
+    assert of_ann(d).refusal(ANN) == .Some(.Premium)
+    // The flag goes and comes back: what was known is old.
+    again(mut d, 0)
+    assert of_ann(d).can_write(ANN)
+    again(mut d, tl.d.User.CONTACT_REQUIRE_PREMIUM)
+    assert of_ann(d).can_write(ANN)
+    // The short info has the flag, and the full one says that it is not so for us.
+    hear(mut d, .UpdateUser(tl.d.UpdateUser { user_id: 1 }))
+    assert say_person(mut d, tl.UserFull.VOICE_MESSAGES_FORBIDDEN) && of_ann(d).can_write(ANN)
+    assert of_ann(d).refusal_of(ANN, .Voice) == .Some(.Declined) && of_ann(d).refusal_of(ANN, .Round) == .Some(.Declined) && of_ann(d).refusal_of(ANN, .Video) is .None
+} }
+
+test "sharing is switched off and on by a message in the chat" { provide { parts.text.Shaper.Fixed } {
+    let d = places()
+    let cases: Vec<(i32, bool, bool, bool, bool)> = [(1001, true, true, true, true), (1002, false, true, false, false), (1003, true, false, true, false)]
+    for (id, is_on, is_mine, is_off, by_us) in cases {
+        let action = tl.MessageAction.MessageActionNoForwardsToggle(tl.d.MessageActionNoForwardsToggle { prev_value: !is_on, new_value: is_on })
+        let note = tl.Message.MessageService(tl.d.MessageService { flags: if is_mine { tl.d.MessageService.OUT } else { 0 }, id, from_id: .Some(app.fake.peer(if is_mine { 100 } else { 1 })), peer_id: app.fake.peer(1), date: id, action })
+        hear(mut d, .UpdateNewMessage(tl.d.UpdateNewMessage { message: note, pts: id - 999, pts_count: 1 }))
+        assert of_ann(d).message(ANN, id.to_i64()) is .Some(_)
+        assert of_ann(d).about(ANN).has_no_forwards == is_off && of_ann(d).about(ANN).is_off_by_us == by_us
+    }
+} }
+
+fn blocks(peer: i64, flags: u32) -> tl.Update { .UpdatePeerBlocked(tl.d.UpdatePeerBlocked { flags, peer_id: app.fake.peer(peer) }) }
+fn block_ann(mut d: app.Drive, is_on: bool) { d.s.out.at = app.At {}; d.s.accounts[0].data.block(ANN, is_on, mut d.s.out) }
+test "who is blocked" { provide { parts.text.Shaper.Fixed } {
+    let d = places()
+    hear(mut d, blocks(1, 1))
+    hear(mut d, blocks(999, 1))
+    assert of_ann(d).is_blocked(ANN) == .Some(true) && of_ann(d).is_blocked(PeerId.user(999)) is .None
+    // That is so already.
+    block_ann(mut d, true)
+    assert d.asked<tl.rpc.contacts.Block>() is .None
+    for _ in 0..2 { block_ann(mut d, false) }
+    assert d.answer { q: tl.rpc.contacts.Unblock =>
+        assert q.id is .InputPeerUser(p) && p.user_id == 1
+        true
+    }
+    assert of_ann(d).is_blocked(ANN) == .Some(false) && d.asked<tl.rpc.contacts.Unblock>() is .None
+    // After an error it stays as it was.
+    block_ann(mut d, true)
+    assert d.refuse<tl.rpc.contacts.Block>(400, "NO") && of_ann(d).is_blocked(ANN) == .Some(false)
+    // The person changes their mind before the answer: only the last word counts.
+    block_ann(mut d, true)
+    block_ann(mut d, false)
+    assert d.answer({ _q: tl.rpc.contacts.Unblock => true }) && d.answer({ _q: tl.rpc.contacts.Block => true }) && of_ann(d).is_blocked(ANN) == .Some(false)
+    // Only the stories are hidden from them.
+    hear(mut d, blocks(1, 2))
+    assert of_ann(d).is_blocked(ANN) == .Some(false)
+} }
+
+/// What `channels.getFullChannel` says of the entry in the list.
+fn say_entry(mut d: app.Drive, pts: i32, unread: i32, inbox: i32, outbox: i32, folder: Option<i32> = .None) needs { parts.text.Shaper } {
+    d.wait(5001)
+    ask_again(mut d)
+    assert d.answer { _q: tl.rpc.channels.GetFullChannel => match full_channel(77, .None, 0) { x => match x.full_chat {
+        .ChannelFull(c) => tl.messages.ChatFull { chats: [], users: [], full_chat: .ChannelFull(tl.d.ChannelFull { pts, unread_count: unread, read_inbox_max_id: inbox, read_outbox_max_id: outbox, folder_id: folder, ..c.clone() }) },
+        _ => x.clone(),
+    } } }
+}
+fn entry_of(d: app.Drive) -> (i32, i64, i64) { match d.s.accounts[0].data.chat(CLUB) { .Some(c) => (c.unread, c.read_till, c.read_out), .None => (-1, 0, 0) } }
+/// Whose entries are asked for now, in the order of the requests. "archive" is the row of the archive.
+fn entries_asked(mut d: app.Drive) -> Vec<str> needs { parts.text.Shaper } {
+    let out: Vec<str> = []
+    while d.asked<tl.rpc.messages.GetPeerDialogs>() is .Some((_, q)) {
+        for p in q.peers { out.push(match p { .InputDialogPeer(x) => if x.peer is .InputPeerChannel(c) { "${c.channel_id}" } else { "other" }, .InputDialogPeerFolder(_) => "archive", _ => "other" }) }
+        assert d.refuse<tl.rpc.messages.GetPeerDialogs>(500, "INTERNAL")
+    }
+    out
+}
+
+test "the full info of a channel brings the numbers of the list, or asks for the entry when the channel has gone on" { provide { parts.text.Shaper.Fixed } {
+    let d = town([club()])
+    let _ = entries_asked(mut d)
+    // `town`: the state of the channel is 5, and all is read as far as 1300.
+    assert entry_of(d) == (0, 1300, 1300)
+    say_entry(mut d, 5, 3, 1302, 1303)
+    assert entry_of(d) == (3, 1302, 1303) && entries_asked(mut d).is_empty()
+    // We have read more since.
+    say_entry(mut d, 5, 9, 1300, 1300)
+    assert entry_of(d) == (3, 1302, 1303) && entries_asked(mut d).is_empty()
+    say_entry(mut d, 6, 9, 1400, 1400)
+    assert entry_of(d) == (3, 1302, 1303) && entries_asked(mut d) == ["77"]
+} }
+
+test "a channel that has moved to the archive asks for both entries" { provide { parts.text.Shaper.Fixed } {
+    let d = town([club()])
+    let _ = entries_asked(mut d)
+    // Nobody has told us of an archive.
+    say_entry(mut d, 5, 1, 1302, 1302, .Some(1))
+    assert entry_of(d) == (1, 1302, 1302) && entries_asked(mut d).is_empty()
+    d.s.accounts[0].data.archived.is_told = true
+    say_entry(mut d, 5, 7, 1400, 1400, .Some(1))
+    assert entry_of(d) == (1, 1302, 1302) && entries_asked(mut d) == ["archive", "77"]
+} }
+
+test "a channel that the list does not have asks for its entry" { provide { parts.text.Shaper.Fixed } {
+    let d = places()
+    enter(mut d, CLUB)
+    let _ = entries_asked(mut d)
+    assert say_full(mut d, .None) && entries_asked(mut d) == ["77"]
+} }

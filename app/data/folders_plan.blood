@@ -1,0 +1,132 @@
+/// The page of the folders in the settings: what a person does there counts when the page is left, all of it together.
+/// `state->save` of `SetupFoldersList`.
+namespace data
+
+struct FolderPlan {
+    /// Whole folders, with the number that the server knows.
+    edits: Vec<Folder> = []
+    /// Until the page is left their numbers are -1, -2 and so on.
+    fresh: Vec<Folder> = []
+    gone: Vec<Dropped> = []
+}
+/// `leave`: chats that go with it.
+struct Dropped { id: i32, leave: Vec<PeerId> }
+/// The requests for it, but for the order, and the numbers that the new ones have got.
+struct PlanSent { waits: Vec<u64> = [], ids: Vec<(i32, i32)> = [] }
+pub struct FolderPlanRow { pub folder: Folder, pub is_gone: bool }
+
+/// The page is open.
+pub fn Store.begin_folder_plan(mut d: Store, mut out: app.Out) {
+    if !d.folders.is_loaded { d.load_folders(false, mut out) }
+    d.ask_suggested(mut out)
+    if d.folders.plan.is_none() { d.folders.plan = .Some(FolderPlan {}) }
+}
+pub fn Store.has_folder_plan(d: Store) -> bool { d.folders.plan.is_some() }
+/// What the page shows: also what another device changes meanwhile, unless the person has changed that folder here.
+pub fn Store.folder_plan_rows(d: Store) -> Vec<FolderPlanRow> {
+    let all = [f.clone() for f in d.folders.all if f.id != 0]
+    let .Some(x) = d.folders.plan else { return [FolderPlanRow { folder: f.clone(), is_gone: false } for f in all] }
+    for i in 0..all.len() { if x.edits.find_index({ e => e.id == all[i].id }) is .Some(k) { all[i] = x.edits[k].over(all[i]) } }
+    for f in x.fresh { all.push(f.clone()) }
+    [FolderPlanRow { folder: f.clone(), is_gone: x.gone.any({ g => g.id == f.id }) } for f in all]
+}
+/// `withChatlist`: whether it is shared is not changed on the page.
+fn Folder.over(f: Folder, now: Folder) -> Folder { Folder { is_shared: now.is_shared, has_links: now.has_links, ..f.clone() } }
+pub fn Store.planned_folder(d: Store, id: i32) -> Option<Folder> {
+    for r in d.folder_plan_rows() { if r.folder.id == id { return .Some(r.folder.clone()) } }
+    .None
+}
+/// `showLimitReached`: those that are removed do not count.
+pub fn Store.has_folder_plan_room(d: Store) -> bool {
+    let n = d.coming_folders()
+    for r in d.folder_plan_rows() { if !r.is_gone { n += 1 } }
+    d.folders.is_loaded && n < d.folder_limit()
+}
+/// `id` 0: a new one. False: there is no room for it.
+pub fn Store.put_folder_plan(mut d: Store, f: Folder) -> bool {
+    if f.id == 0 && !d.has_folder_plan_room() { return false }
+    let .Some(was) = move std.mem.replace(mut d.folders.plan, .None) else { return false }
+    let x = move was
+    let new = f.clone()
+    if f.id == 0 {
+        new.id = -1 - x.fresh.len().to_i32()
+        x.fresh.push(move new)
+    } else if f.id < 0 { x.fresh[(-1 - f.id).to_u64()] = move new } else {
+        x.edits.retain({ e => e.id != f.id })
+        x.edits.push(move new)
+    }
+    d.folders.plan = .Some(move x)
+    true
+}
+pub fn Store.drop_folder_plan(mut d: Store, id: i32, leave: Vec<PeerId>) {
+    let .Some(was) = move std.mem.replace(mut d.folders.plan, .None) else { return }
+    let x = move was
+    x.gone.retain({ g => g.id != id })
+    x.gone.push(Dropped { id, leave: leave.clone() })
+    d.folders.plan = .Some(move x)
+}
+/// False: the place is taken.
+pub fn Store.restore_folder_plan(mut d: Store, id: i32) -> bool {
+    if !d.has_folder_plan_room() { return false }
+    let .Some(was) = move std.mem.replace(mut d.folders.plan, .None) else { return false }
+    let x = move was
+    x.gone.retain({ g => g.id != id })
+    d.folders.plan = .Some(move x)
+    true
+}
+/// The page is left, or the program ends; there the original forgets it. First what goes, then the chats that go with a folder,
+/// then what is new or different, and with that the order. Each waits for the one before.
+pub fn Store.save_folder_plan(mut d: Store, mut out: app.Out) { let _ = d.send_folder_plan(mut out) }
+fn Store.send_folder_plan(mut d: Store, mut out: app.Out) -> PlanSent {
+    let sent = PlanSent {}
+    let .Some(x) = move std.mem.replace(mut d.folders.plan, .None) else { return sent }
+    let (gone, new): (Vec<Dropped>, Vec<Folder>) = ([], [])
+    let order: Vec<i32> = []
+    for f in d.folders.all {
+        if x.gone.find_index({ g => g.id == f.id }) is .Some(k) {
+            gone.push(x.gone[k].clone())
+            continue
+        }
+        order.push(f.id)
+        if x.edits.find_index({ e => e.id == f.id }) is .Some(k) {
+            let e = x.edits[k].over(f)
+            if e != f { new.push(move e) }
+        }
+    }
+    let used: Vec<i32> = []
+    for f in x.fresh {
+        let local = f.id
+        if x.gone.any({ g => g.id == f.id }) { continue }
+        let f = f.clone()
+        f.id = d.free_id(used)
+        used.push(f.id)
+        sent.ids.push((local, f.id))
+        order.push(f.id)
+        new.push(move f)
+    }
+    if !used.is_empty() { d.finish_held_folder(mut out) }
+    let last: u64 = 0
+    for g in gone {
+        d.drop_folder(g.id)
+        if !g.leave.is_empty() { continue }
+        last = out.ask(tl.rpc.messages.UpdateDialogFilter { id: g.id, filter: .None }, { f => .Data(.Folders(.Tried(f))) }, last)
+        d.owe(last, out)
+        sent.waits.push(last)
+    }
+    for g in gone {
+        if g.leave.is_empty() { continue }
+        let q = tl.rpc.chatlists.LeaveChatlist { chatlist: tl.InputChatlist { filter_id: g.id }, peers: [d.input(p) for p in g.leave] }
+        last = out.ask(q, { f => .Data(.Folders(.Left(f, 0, g.leave.clone()))) }, last)
+        d.owe(last, out)
+        sent.waits.push(last)
+    }
+    if new.is_empty() { return sent }
+    for f in new {
+        d.set_folder(f.clone())
+        last = out.ask(folder_request(d, f), { f => .Data(.Folders(.Tried(f))) }, last)
+        d.owe(last, out)
+        sent.waits.push(last)
+    }
+    d.order_folders(order, mut out, last)
+    sent
+}

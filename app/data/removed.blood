@@ -1,0 +1,108 @@
+/// Who was removed from a large group or a channel, and so cannot come back by a link: `ParticipantsBoxController` with `Role::Kicked`,
+/// `ChatParticipants::unblock`. Nobody asks for the list before it is looked at.
+namespace data
+
+/// `by`: who did it.
+@derive(Copy) pub struct Removal { pub id: PeerId, pub by: PeerId }
+struct Removals {
+    /// The server's order: whoever was removed last is the first one.
+    all: Vec<Removal> = []
+    ticket: u64 = 0
+    /// `_offset`: how many of the list of the server have been here, also those that nobody can show.
+    till: i32 = 0
+    is_whole: bool = false
+    /// `_kickRequests`: for these the server was asked already.
+    lifting: Vec<PeerId> = []
+}
+
+/// `canViewBanned`, and for a group `canEditPermissions`, whose box leads there.
+pub fn Store.sees_removed(d: Store, peer: PeerId) -> bool {
+    let a = d.about(peer)
+    if !peer.is_channel() || a.kind == .Monoforum || !a.is_in() { return false }
+    if a.is_group() { d.can_ban(peer) } else { a.is_creator || a.rights.is_admin }
+}
+/// `canRestrictParticipant`
+pub fn Store.can_lift(d: Store, peer: PeerId, id: PeerId) -> bool { peer.is_channel() && d.can_ban(peer) && d.has_say(peer, id) }
+/// `kickedCount`. 0: nobody, or nobody has said.
+pub fn Store.removed_count(d: Store, peer: PeerId) -> i32 { match d.full.get(peer) { .Some(f) => f.removed, .None => 0 } }
+pub fn Store.removed(d: Store, peer: PeerId) -> Vec<Removal> { match d.who.get(peer) { .Some(w) => w.removed.all.clone(), .None => [] } }
+pub fn Store.is_asking_removed(d: Store, peer: PeerId) -> bool { match d.who.get(peer) { .Some(w) => w.removed.ticket != 0, .None => false } }
+/// The server has told the beginning. False also after an error.
+pub fn Store.knows_removed(d: Store, peer: PeerId) -> bool { match d.who.get(peer) { .Some(w) => w.removed.till > 0 || w.removed.is_whole, .None => false } }
+
+/// Somebody opens the list. Those that are here stay until the new ones come.
+pub fn Store.open_removed(mut d: Store, peer: PeerId, mut out: app.Out) { if d.sees_removed(peer) { d.ask_removed(peer, true, mut out) } }
+/// The end of those that are here comes into sight.
+pub fn Store.more_removed(mut d: Store, peer: PeerId, mut out: app.Out) {
+    let i = d.who_at(peer)
+    if d.who.items[i].removed.ticket == 0 && !d.who.items[i].removed.is_whole && d.sees_removed(peer) { d.ask_removed(peer, d.who.items[i].removed.till == 0, mut out) }
+}
+/// Nobody looks at it any more.
+pub fn Store.close_removed(mut d: Store, peer: PeerId, mut out: app.Out) {
+    let i = d.who.find(peer) ?? return
+    out.cancel(d.who.items[i].removed.ticket)
+    let lifting = std.mem.replace(mut d.who.items[i].removed.lifting, [])
+    d.who.items[i].removed = Removals { lifting }
+}
+fn Store.ask_removed(mut d: Store, peer: PeerId, is_first: bool, mut out: app.Out) {
+    let i = d.who_at(peer)
+    out.cancel(d.who.items[i].removed.ticket)
+    let offset = if is_first { 0 } else { d.who.items[i].removed.till }
+    d.who.items[i].removed.ticket = out.ask(tl.rpc.channels.GetParticipants {
+        channel: d.input_channel(peer), filter: .ChannelParticipantsKicked(tl.d.ChannelParticipantsKicked { q: tl.Str.of("") }), offset, limit: if is_first { FIRST_MEMBERS } else { MORE_MEMBERS }, hash: 0
+    }) { f => .Data(.Who(.Away(f, peer, is_first))) }
+}
+fn Store.got_away(mut d: Store, f: net.For<tl.channels.ChannelParticipants>, peer: PeerId, is_first: bool, a: net.Answer, mut out: app.Out) {
+    let i = d.who_at(peer)
+    if d.who.items[i].removed.ticket != f.id { return }
+    d.who.items[i].removed.ticket = 0
+    let .Ok(.ChannelParticipants(x)) = move try a.read(f) else { return }
+    d.add_people(x.users, x.chats)
+    let all: Vec<Removal> = if is_first { [] } else { std.mem.replace(mut d.who.items[i].removed.all, []) }
+    let count = all.len()
+    for p in x.participants { if p is .ChannelParticipantBanned(y) {
+        let id = PeerId.of(y.peer)
+        if !d.has_peer(id) || all.any({ z => z.id == id }) || d.who.items[i].removed.lifting.contains(id) { continue }
+        all.push(Removal { id, by: PeerId.user(y.kicked_by) })
+        d.who.items[i].take_standing(p)
+    } }
+    let n = x.participants.len().to_i32()
+    d.who.items[i].removed.till = if is_first { n } else { d.who.items[i].removed.till + n }
+    // The original waits for an empty page, and gives up when a page brings nobody new.
+    d.who.items[i].removed.is_whole = n == 0 || (!is_first && all.len() == count)
+    d.who.items[i].removed.all = move all
+    if is_first {
+        let k = d.full_of(peer)
+        d.full.items[k].removed = x.count
+        // `kPreloadPagesCount`: the first page is small.
+        d.more_removed(peer, mut out)
+    }
+}
+/// The row goes at once.
+pub fn Store.drop_removed(mut d: Store, peer: PeerId, id: PeerId) {
+    let i = d.who_at(peer)
+    if !d.who.items[i].removed.all.any({ x => x.id == id }) { return }
+    d.who.items[i].removed.all.retain({ x => x.id != id })
+    // The original goes on where it was, and leaves out somebody.
+    d.who.items[i].removed.till -= 1
+}
+/// `ChatParticipants::unblock`: they may come again, and are not brought in.
+pub fn Store.lift(mut d: Store, peer: PeerId, id: PeerId, mut out: app.Out) {
+    let i = d.who_at(peer)
+    if !d.can_lift(peer, id) || d.who.items[i].removed.lifting.contains(id) { return }
+    let _ = out.ask(tl.rpc.channels.EditBanned { channel: d.input_channel(peer), participant: d.input(id), banned_rights: tl.ChatBannedRights { flags: 0, until_date: 0 } }) { f => .Data(.Who(.Lifted(f, peer, id))) }
+    d.who.items[i].removed.lifting.push(id)
+    d.drop_removed(peer, id)
+}
+fn Store.got_lifted(mut d: Store, f: net.For<tl.Updates>, peer: PeerId, id: PeerId, a: net.Answer, mut out: app.Out) {
+    let i = d.who_at(peer)
+    d.who.items[i].removed.lifting.retain({ x => x != id })
+    let .Ok(u) = move try a.read(f) else { return d.recheck_removed(peer, mut out) }
+    d.apply(move u, mut out)
+    d.who.items[i].stands.insert(id, .Out)
+    // `updateFullForced`
+    let k = d.full_of(peer)
+    if d.full.items[k].removed > 0 { d.full.items[k].removed -= 1 } else { d.ask_full(peer, mut out) }
+}
+/// The server said something about one of them, and only it knows who is left. The original leaves out also somebody who stays removed.
+pub fn Store.recheck_removed(mut d: Store, peer: PeerId, mut out: app.Out) { if d.knows_removed(peer) { d.open_removed(peer, mut out) } }

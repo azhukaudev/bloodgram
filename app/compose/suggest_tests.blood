@@ -1,0 +1,213 @@
+namespace compose
+
+fn use_tags(mut d: app.Drive, text: str) needs { parts.text.Shaper } { d.say(.Data(at(), .Tags(.Used { of: .Sent, text: text.clone() }))) }
+/// The tags in the list, with `>` before the one that is lit.
+fn listed(d: app.Drive) -> str {
+    let h = here(d).hints
+    std.text.join([match h.all[i] { .Tag(t) => if h.lit == .Some(i) { ">$t" } else { t.clone() }, .Person(id) => { let name = d.s.accounts[0].data.short_name(id); if h.lit == .Some(i) { ">$name" } else { name.to_owned() } }, .Emoji(e) => if h.lit == .Some(i) { ">${e.text()}" } else { e.text() }, .Command(c) => if h.lit == .Some(i) { ">/${c.word}" } else { "/${c.word}" } } for i in 0..h.all.len()], " ")
+}
+fn key(mut d: app.Drive, k: ui.KeyIn) needs { parts.text.Shaper } { d.say(.Compose(at(), .Field(.Key { key: k, mods: ui.Mods {} }))) }
+fn asked_for(text: str, to: u64, from: u64 = std.u64.MAX) -> str {
+    let f = parts.writing.State { text: parts.text.plain(text), from: std.num.min(from, to), to }
+    match sought(f) { .Some(x) => x.word, .None => "-" }
+}
+
+test "what stands before the caret asks for hashtags" {
+    let all = [("#", 1u64, "#"), ("#news", 5, "#news"), ("#news", 3, "#ne"), ("see #a_1", 8, "#a_1"), ("(#x", 3, "#x"), ("##x", 3, "#x"), ("a\n#x", 4, "#x"), ("#при", 7, "#при")]
+    for (text, to, word) in all { std.test.assert_eq(text, asked_for(text, to), word) }
+    // A letter before the sign, a sign behind it, a space.
+    let none = [("", 0u64), ("a#x", 3), ("_#x", 3), ("#x-", 3), ("#x ", 3), ("#x", 0), ("news", 4), ("🙂", 4)]
+    for (text, to) in none { std.test.assert_eq(text, asked_for(text, to), "-") }
+    assert asked_for("#news", 5, 2) == "-"
+    let long = "x".repeat(64)
+    assert asked_for("#$long", 65) == "#$long" && asked_for("#x$long", 66) == "-"
+}
+
+test "the hashtags that were used most come first, and one goes into the text" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    use_tags(mut d, "#Neuigkeit")
+    use_tags(mut d, "#news #new")
+    use_tags(mut d, "#news #École #other")
+    write(mut d, "See ")
+    assert listed(d) == ""
+    write(mut d, "#")
+    assert listed(d) == ">news other École new Neuigkeit" && here(d).field.suggesting
+    write(mut d, "NE")
+    assert listed(d) == ">news new Neuigkeit"
+    key(mut d, .Down)
+    assert listed(d) == "news >new Neuigkeit"
+    key(mut d, .Enter)
+    assert text(d) == "See #new " && listed(d) == "" && draft(d, 2) == "See #new "
+    assert d.asked<tl.rpc.messages.SendMessage>() is .None
+    // Accents do not matter. What is written in full is not offered.
+    write(mut d, "#eco")
+    assert listed(d) == ">École"
+    write(mut d, "le")
+    assert listed(d) == "" && !here(d).field.suggesting
+} }
+
+test "the space behind the caret is not doubled, and the rest of a word stays" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    use_tags(mut d, "#news")
+    for (was, to, then) in [("a #ne b", 5u64, "a #news b"), ("#neXY", 3, "#news XY"), ("#ne", 3, "#news ")] {
+        d.s.open[0].field.field.set(parts.text.plain(was))
+        d.s.open[0].field.field.from = to
+        d.s.open[0].field.field.to = to
+        d.say(.Woke)
+        assert listed(d) == ">news"
+        key(mut d, .Tab)
+        std.test.assert_eq(was, text(d), then)
+    }
+} }
+
+test "the first one is lit, the arrows go round, and with nothing lit Enter sends" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    use_tags(mut d, "#one #two")
+    write(mut d, "#")
+    assert listed(d) == ">two one"
+    for x in ["two >one", "two one", ">two one"] {
+        key(mut d, .Down)
+        std.test.assert_eq("down", listed(d), x)
+    }
+    key(mut d, .Up)
+    key(mut d, .Up)
+    assert listed(d) == "two >one"
+    // The pointer takes it over.
+    write(mut d, "t")
+    assert listed(d) == ">two"
+    d.say(.Compose(at(), .Pointed))
+    assert listed(d) == "two"
+    enter(mut d)
+    assert text(d) == "" && listed(d) == "" && d.asked<tl.rpc.messages.SendMessage>() is .Some(_)
+} }
+
+test "Escape closes the list and nothing else" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    use_tags(mut d, "#one #two")
+    write(mut d, "#")
+    key(mut d, .Escape)
+    assert listed(d) == "" && text(d) == "#" && d.s.open.len() == 1 && !here(d).field.suggesting
+    // Until something else stands there.
+    d.say(.Woke)
+    assert listed(d) == ""
+    write(mut d, "t")
+    assert listed(d) == ">two"
+} }
+
+test "while an input method composes a word Enter takes nothing" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    use_tags(mut d, "#one")
+    write(mut d, "#")
+    assert listed(d) == ">one"
+    d.say(.Compose(at(), .Field(.Half { text: "o", caret: 1 })))
+    assert listed(d) == "" && !here(d).field.suggesting
+    d.say(.Compose(at(), .Field(.Text { text: "o" })))
+    assert text(d) == "#o" && listed(d) == ">one"
+} }
+
+test "a hashtag is forgotten with its cross" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    use_tags(mut d, "#one #two")
+    write(mut d, "#")
+    d.say(.Compose(at(), .Drop(.Tag("two"))))
+    assert listed(d) == ">one" && text(d) == "#"
+    d.say(.Compose(at(), .Drop(.Tag("one"))))
+    assert listed(d) == "" && !here(d).field.suggesting
+} }
+
+test "the list of hashtags stays in place and in sight" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let r = std.rand.seeded(seed)
+    let d = opened()
+    for i in 0..12 { use_tags(mut d, "#tag$i") }
+    write(mut d, "#")
+    let rows = feed(d).rows.len()
+    let (first, end, height) = (feed(d).first, feed(d).end, here(d).height)
+    for _ in 0..80 {
+        match r.below(5) {
+            0 => d.say(.Compose(at(), .Rolled { by: r.below(400).to_i64().to_f32() - 200.0 })),
+            1 => key(mut d, .Up),
+            2 => d.say(.Compose(at(), .Drop(.Tag("tag${r.below(12)}")))),
+            _ => key(mut d, .Down),
+        }
+        let h = here(d).hints
+        let n = h.all.len().to_f32()
+        assert h.scroll >= 0.0 && h.scroll + h.height <= std.num.max(n * HINT, h.height) && h.height <= HINTS * HINT
+        assert feed(d).rows.len() == rows && feed(d).first == first && feed(d).end == end && here(d).height == height
+    }
+    key(mut d, .Down)
+    if here(d).hints.lit is .Some(i) {
+        let h = here(d).hints
+        assert i.to_f32() * HINT >= h.scroll && (i + 1).to_f32() * HINT <= h.scroll + h.height
+    } else { assert !listed(d).contains(">") }
+} }
+
+test "how the list of hashtags looks" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened()
+    defer d.close()
+    let _ = d.turn()
+    for t in ["#مرحبا #weekend", "#новости #weekend", "#ny", "#weekend #${"wonderful".repeat(7)}", "#photo #weekend", "#photo #train2026"] { use_tags(mut d, t) }
+    d.typed(.Main, "See you there #")
+    assert here(d).hints.all.len() == 7
+    d.key(.Main, ui.engine.HOST_KEY_DOWN)
+    assert here(d).hints.lit == .Some(1)
+    d.save(.Main, "tags")
+    d.light()
+    d.save(.Main, "tags-light")
+    d.key(.Main, 27)
+    assert listed(d) == "" && d.s.open.len() == 1
+    d.typed(.Main, "p")
+    assert listed(d) == ">photo"
+    // The smallest window, with a field as high as it gets.
+    d.say(.Compose(at(), .Field(.Text { text: "h\n".repeat(20) })))
+    d.typed(.Main, "#")
+    let _ = d.r.with_window(.Main) { mut sh => let _ = sh.post_event(ui.engine.EV_RESIZE, 0, 380 * 16, 480 * 16) }
+    for _ in 0..3 { let _ = d.turn() }
+    d.save(.Main, "tags-small")
+    assert here(d).hints.height >= HINT && here(d).hints.rows.any({ r => r.name.text.text.ends_with("…") })
+    // A press on a row.
+    d.key(.Main, 9)
+    assert text(d).ends_with("#weekend ")
+} }
+
+fn in_card() -> ui.Id { ui.Id.root().child("window").child("hints").child("card").child("rows") }
+test "a click takes a hashtag, and its cross takes it away" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = opened()
+    defer d.close()
+    use_tags(mut d, "#news #new")
+    let _ = d.turn()
+    d.typed(.Main, "See #ne")
+    assert listed(d) == ">new news"
+    // Nothing stays lit under the pointer, and beside the word it is the same row.
+    assert d.hover(.Main, in_card().child("news").child("to"))
+    assert listed(d) == "new news"
+    assert d.press(.Main, in_card().child("news").child("to"))
+    assert text(d) == "See #news " && here(d).field.focus
+    d.typed(.Main, "#ne")
+    assert d.press(.Main, in_card().child("new").child("drop"))
+    assert listed(d).contains("news") && !listed(d).contains("new ") && text(d) == "See #news #ne"
+    // The wheel over the list turns the list.
+    use_tags(mut d, "#news1 #news2 #news3 #news4 #news5 #news6 #news7 #news8 #news9")
+    let _ = d.turn()
+    let .Some((x, y)) = d.middle(.Main, in_card()) else { return assert false }
+    d.wheel(.Main, x, y, 40)
+    assert here(d).hints.scroll > 0.0
+} }
+
+test "the box for files stands over the list" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = opened()
+    defer d.close()
+    use_tags(mut d, "#news #new")
+    d.files.insert("/a.txt", [1u8])
+    let _ = d.turn()
+    d.typed(.Main, "#ne")
+    d.say(.Files(at(), .Choose))
+    assert d.choose(["/a.txt"])
+    let _ = d.turn()
+    assert d.s.files.placed(at()) is .Some(_) && !d.hover(.Main, in_card())
+    // Escape is for the box, and then the list is there again.
+    d.key(.Main, 27)
+    assert d.s.files.placed(at()) is .None && text(d) == "#ne"
+    assert listed(d) == ">new news" && d.hover(.Main, in_card())
+    d.key(.Main, 27)
+    assert listed(d) == "" && text(d) == "#ne"
+} }

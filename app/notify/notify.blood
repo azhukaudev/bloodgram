@@ -1,0 +1,342 @@
+/// Notifications for new messages, and the number on the icon in the Dock (`window/notifications_manager.cpp`). It keeps only which
+/// message and when. What is true about it, the store is asked anew each time: a message that was read or deleted meanwhile
+/// is not shown, and one that is shown goes away.
+/// What the person has chosen about them: `wishes.blood`, and the pages for it: `page.blood`, `kind.blood`.
+/// Still to come: reactions, votes, answering in the notification, the picture of the chat.
+namespace notify
+
+@derive(Copy) struct Id { account: u64, peer: data.PeerId, message: i64 }
+@derive(Copy) struct Wait { id: Id, due: u64 }
+/// Parts of an album or forwards of one author, until no more come.
+@derive(Copy) struct Held { id: Id, forwards: i32, due: u64, is_silent: bool }
+/// Lies in Notification Centre. `me` because the account may be gone when it has to be taken away.
+@derive(Copy) struct Shown { id: Id, me: data.PeerId, was_muted: bool }
+
+pub struct State {
+    waits: Vec<Wait> = []
+    held: Option<Held> = .None
+    shown: Vec<Shown> = []
+    /// Who calls now: `calls.blood`.
+    rings: Vec<Ring> = []
+    /// The number on the icon.
+    pub badge: str = ""
+    /// What waits in each account, `Session::unreadWithMentionsBadge`.
+    waits_by: Vec<data.Badges> = []
+    has_asked: bool = false
+    /// What macOS said last. Until it says something else nobody hears of it.
+    pub allowed: mac.Allowed = .Yes
+    is_front: bool = false
+    /// The screen is locked: no names and no words.
+    hides: bool = false
+    jumped: u64 = 0
+    page: Page = Page {}
+}
+@derive(Copy) pub enum Msg {
+    Due
+    Page(app.At, PageMsg)
+}
+
+const MS: u64 = 1_000_000
+/// `kMinimalDelay`, `kMinimalForwardDelay`, `kMinimalAlertDelay`, `kWaitingForAllGroupedDelay`, in milliseconds
+const LEAST: u64 = 100
+const LEAST_FORWARD: u64 = 500
+const BETWEEN: u64 = 500
+const ALL_PARTS: u64 = 1000
+/// `kNotificationTextLimit`
+const LONGEST: u64 = 255
+/// `tl.d.Message`
+const MENTIONED: u32 = 0x10
+const SILENT: u32 = 0x2000
+const SCHEDULED: u32 = 0x40000
+
+/// The `id` of the button.
+const READ: str = "read"
+
+/// Somebody wrote just now, or calls: `System::schedule`.
+pub fn heard(mut s: State, mut d: data.Store, news: data.News, mut out: app.Out) {
+    if news is .Called { by, id, date, is_video } { return s.called(d, by, id, date, is_video, out) }
+    if news is .CallEnded { id } { return s.call_ended(id, out) }
+    let .New { peer, id: message } = news else { return }
+    if verdict(mut d, peer, message, mut out) == .Skip { return }
+    let least = match d.message(peer, message) { .Some(m) => if m.fwd().is_some() { LEAST_FORWARD } else { LEAST }, .None => LEAST }
+    s.waits.push(Wait { id: Id { account: out.at.account, peer, message }, due: out.now + d.notify_delay(least, out) * MS })
+}
+
+@derive(Copy, Eq) enum Verdict { Skip, Wait, Show { is_silent: bool } }
+
+/// `HistoryItem::showNotification`, `skipNotification`, `System::computeSkipState`
+fn verdict(mut d: data.Store, peer: data.PeerId, id: i64, mut out: app.Out) -> Verdict {
+    if d.is_paused { return .Skip }
+    let about = d.about(peer)
+    if about.is_left || about.is_forbidden { return .Skip }
+    let is_chat = !(about.kind == .Person || about.kind == .Bot)
+    let .Some(m) = d.message(peer, id) else { return .Skip }
+    // What we planned to send tells that it went out.
+    let is_plan = m.flags & SCHEDULED != 0 && (m.is_out() || peer == d.me)
+    if (m.is_out() || peer == d.me) && !is_plan { return .Skip }
+    let room = d.room_of(peer, id)
+    if !is_plan && d.has_read_in(room, id) { return .Skip }
+    if m.fwd() is .Some(f) { if f.is_imported() { return .Skip } }
+    let is_silent = m.flags & SILENT != 0
+    if is_silent && has_joined(m) { return .Skip }
+    // `HistoryItem::mentionsMe`: what was pinned names everybody.
+    let names_us = m.flags & MENTIONED != 0 && (!is_pin(m) || out.kept(PINS))
+    let by: Option<data.PeerId> = if names_us && is_chat { .Some(m.from) } else { .None }
+    let is_known = d.knows_notify_in(room, mut out)
+    let is_by_known = match by { .Some(p) => d.knows_notify(p, mut out), .None => true }
+    if !is_known || d.mute_until_in(room) is .None { return .Wait }
+    is_silent = is_silent || !d.has_sound_in(room)
+    if !d.is_muted_in(room, out.date) { return .Show { is_silent } }
+    // Who names us is heard in a muted chat too, unless that person is muted.
+    if by is .Some(p) {
+        if !is_by_known || d.mute_until(p) is .None { return .Wait }
+        if !d.is_muted(p, out.date) { return .Show { is_silent } }
+    }
+    if is_plan { .Show { is_silent: true } } else { .Skip }
+}
+/// "Ann joined Telegram"
+fn has_joined(m: data.Message) -> bool { match m.more.get() { .Some(x) => match x.action { .Some(a) => a is .MessageActionContactSignUp, .None => false }, .None => false } }
+fn is_pin(m: data.Message) -> bool { match m.more.get() { .Some(x) => match x.action { .Some(a) => a is .MessageActionPinMessage, .None => false }, .None => false } }
+
+/// Behind every message and every input: shows what is due, takes away what is no longer true, and counts. `active`: the account
+/// that the person sees.
+pub fn look(mut s: State, mut all: Vec<app.Account>, active: u64, p: lng.Pack, hides: bool, mut out: app.Out) {
+    if out.is_over { return }
+    let here = out.at
+    s.hides = hides
+    if !s.has_asked && all.any({ a => a.stage == .In }) {
+        s.has_asked = true
+        out.effects.push(.AskNotices)
+    }
+    // `accountSelected`
+    if !out.kept(ALL_ACCOUNTS) { s.waits.retain({ w => w.id.account == active }) }
+    s.show_due(mut all, p, mut out)
+    s.check_shown(all, mut out)
+    s.waits_by = [waiting(a, out) for a in all]
+    let sum: i64 = 0
+    for w in s.waits_by { sum += w.count.to_i64() }
+    let badge = short_number(sum)
+    if badge != s.badge {
+        s.badge = badge.clone()
+        out.effects.push(.Badge(move badge))
+    }
+    out.at = here
+}
+
+/// A window of the program has the keyboard, or none. Whoever comes back may have been in System Settings.
+pub fn State.front(mut s: State, is_front: bool, mut out: app.Out) {
+    if is_front && !s.is_front { out.effects.push(.LookNotices) }
+    s.is_front = is_front
+}
+
+/// `System::showNext`
+fn State.show_due(mut s: State, mut all: Vec<app.Account>, p: lng.Pack, mut out: app.Out) {
+    let next: u64 = 0
+    let now: Vec<(Wait, bool)> = []
+    let rest: Vec<Wait> = []
+    for w in s.waits {
+        if all[w.id.account].stage != .In { continue }
+        out.at = app.At { account: w.id.account }
+        match verdict(mut all[w.id.account].data, w.id.peer, w.id.message, mut out) {
+            .Skip => {},
+            // The answer of the server brings us back here.
+            .Wait => rest.push(w),
+            .Show { is_silent } => if w.due <= out.now { now.push((w, is_silent)) } else {
+                rest.push(w)
+                next = app.sooner(next, w.due)
+            },
+        }
+    }
+    s.waits = move rest
+    now.sort_by { a, b => if a.0.due != b.0.due { a.0.due.cmp(b.0.due) } else { a.0.id.message.cmp(b.0.id.message) } }
+    for (w, is_silent) in now {
+        let .Some(m) = all[w.id.account].data.message(w.id.peer, w.id.message) else { continue }
+        let forwards: i32 = if m.fwd().is_some() { 1 } else { 0 }
+        let is_part = forwards != 0 || m.group() != 0
+        if s.held is .Some(h) {
+            if is_part && is_same(all, h.id, w.id) { forwards += h.forwards } else { s.show_held(all, p, mut out) }
+        }
+        if is_part { s.held = .Some(Held { id: w.id, forwards, due: out.now + ALL_PARTS * MS, is_silent }) }
+        else { s.show(all, w.id, 0, is_silent, p, mut out) }
+    }
+    if s.held is .Some(h) { if h.due <= out.now { s.show_held(all, p, mut out) } else { next = app.sooner(next, h.due) } }
+    next = app.sooner(next, s.rings_till())
+    out.at = app.NOTES_AT
+    if next == 0 { out.never("notify") } else { out.later("notify", (next - out.now + MS - 1) / MS, .Notify(.Due)) }
+}
+
+/// Of one album, or forwarded in one go.
+fn is_same(all: Vec<app.Account>, a: Id, b: Id) -> bool {
+    if a.account != b.account || a.peer != b.peer { return false }
+    let d = all[a.account].data
+    let .Some(x) = d.message(a.peer, a.message) else { return false }
+    let .Some(y) = d.message(b.peer, b.message) else { return false }
+    let apart = x.date.to_i64() - y.date.to_i64()
+    if apart > 1 || apart < -1 || d.room_of(a.peer, a.message) != d.room_of(b.peer, b.message) { return false }
+    (x.group() != 0 && x.group() == y.group()) || (x.fwd().is_some() && y.fwd().is_some() && x.from == y.from)
+}
+
+/// `System::showGrouped`
+fn State.show_held(mut s: State, all: Vec<app.Account>, p: lng.Pack, mut out: app.Out) {
+    let .Some(h) = s.held else { return }
+    s.held = .None
+    let a = all[h.id.account]
+    if a.stage != .In || a.data.message(h.id.peer, h.id.message) is .None { return }
+    let is_ours = match a.data.message(h.id.peer, h.id.message) { .Some(m) => m.is_out() || h.id.peer == a.data.me, .None => true }
+    if !is_ours && a.data.has_read_in(a.data.room_of(h.id.peer, h.id.message), h.id.message) { return }
+    s.show(all, h.id, h.forwards, h.is_silent, p, mut out)
+}
+
+fn State.show(mut s: State, all: Vec<app.Account>, id: Id, forwards: i32, is_silent: bool, p: lng.Pack, mut out: app.Out) {
+    let a = all[id.account]
+    let .Some(m) = a.data.message(id.peer, id.message) else { return }
+    let many = all.filter({ x => x.stage == .In }).len() > 1
+    let is_heard = !is_silent && out.kept(SOUNDS)
+    // `flashBounceNotify` does not ask whether there is something to see.
+    if !is_silent && out.kept(JUMPS) && (s.jumped == 0 || out.now >= s.jumped + BETWEEN * MS) {
+        s.jumped = out.now
+        out.effects.push(.Bounce)
+    }
+    if !out.kept(SHOWS) { return }
+    let note = words(a.data, p, id.peer, m, forwards, hidden(s.hides, out), out.date)
+    if many { note.title.push(" → ${account_name(a)}") }
+    if is_heard { note.sound = .System }
+    out.effects.push(.Notice(move note))
+    s.shown.retain({ x => name_of(x.me, x.id) != name_of(a.data.me, id) })
+    s.shown.push(Shown { id, me: a.data.me, was_muted: a.data.is_muted_in(a.data.room_of(id.peer, id.message), out.date) })
+}
+
+fn account_name(a: app.Account) -> str { match a.data.peers.get(a.data.me) { .Some(x) => x.name.clone(), .None => "+${a.phone}" } }
+
+/// `NotifyView`, `Manager::getNotificationOptions`
+@derive(Copy, Eq) enum Hidden { Nothing, Text, All }
+fn hidden(is_locked: bool, out: app.Out) -> Hidden { if is_locked || !out.kept(NAMES) { .All } else if out.kept(TEXTS) { .Nothing } else { .Text } }
+
+/// `NativeManager::doShowNotification`
+fn words(d: data.Store, p: lng.Pack, peer: data.PeerId, m: data.Message, forwards: i32, hides: Hidden, now: i32) -> mac.Note {
+    let id = name_of(d.me, Id { account: 0, peer, message: m.id })
+    let room = d.room_of(peer, m.id)
+    let group = match room.part { .Topic(root) => "${d.me.raw}/${peer.raw}/$root/", _ => "${d.me.raw}/${peer.raw}/" }
+    if hides == .All { return mac.Note { id, group, title: app.NAME.clone(), body: lng.notification_preview.now(p).to_owned() } }
+    let is_plan = m.flags & SCHEDULED != 0 && (m.is_out() || peer == d.me)
+    let title = if is_plan && peer == d.me { lng.notification_reminder.now(p).to_owned() } else { d.title(p, peer) }
+    if room.part is .Topic(root) { if d.topic(peer, root) is .Some(t) { title = "${t.title} ($title)" } }
+    if is_plan { title = "📅 $title" }
+    let body = if hides == .Text { lng.notification_preview.now(p).to_owned() }
+        else if forwards > 1 { lng.ForwardMessages { count: lng.Count.of(forwards.to_i64()) }.now(p) }
+        else if m.group() != 0 { lng.in_dlg_album.now(p).to_owned() }
+        else { "${if forwards == 1 { "➡️" } else { "" }}${text(d, p, peer, m, now)}" }
+    let buttons: Vec<mac.Button> = if is_plan || hides == .Text { [] } else { [mac.Button { id: READ, title: lng.context_mark_read.now(p).to_owned() }] }
+    mac.Note { id, group, title, subtitle: header(d, p, peer, m), body, buttons: move buttons }
+}
+/// `HistoryItem::notificationHeader`: who wrote it, if the title does not say so.
+fn header(d: data.Store, p: lng.Pack, peer: data.PeerId, m: data.Message) -> str {
+    if m.is_service() { return "" }
+    if m.is_out() && m.flags & SCHEDULED != 0 && peer != d.me { return lng.from_you.now(p).to_owned() }
+    let about = d.about(peer)
+    let is_person = about.kind == .Person || about.kind == .Bot
+    if is_person || (about.kind == .Channel && !about.has_signature_profiles) { "" } else { d.sender(p, m.from) }
+}
+/// `HistoryItem::notificationText`, with ▚ over what is covered in the message.
+fn text(d: data.Store, p: lng.Pack, peer: data.PeerId, m: data.Message, now: i32) -> str {
+    let t = if m.is_service() { message.service(d, p, peer, m, now) } else { chatlist.preview(d, p, peer, m, chatlist.Options { hide_sender: true, ignore_group: true }).text }
+    let out = ""
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < t.text.len() {
+        if n == LONGEST {
+            out.push("…")
+            break
+        }
+        let next = after(t.text, i)
+        let is_covered = false
+        for x in t.marks { if x.kind == .Spoiler && x.from <= i && i < x.to { is_covered = true } }
+        if is_covered { out.push("▚") } else { out.push(t.text[i..next]) }
+        i = next
+        n += 1
+    }
+    // The preview has cut it already: it counts bytes.
+    if n < LONGEST && t.text.len() + 4 > chatlist.LONGEST { out.push("…") }
+    out
+}
+/// Where the next character begins.
+fn after(t: str, i: u64) -> u64 {
+    let k = i + 1
+    while k < t.len() && !t.is_char_boundary(k) { k += 1 }
+    k
+}
+
+/// Takes away what was read, deleted or muted, and what belongs to a chat or an account that is gone.
+fn State.check_shown(mut s: State, all: Vec<app.Account>, mut out: app.Out) {
+    let ids: Vec<str> = []
+    let rest: Vec<Shown> = []
+    for x in s.shown { if is_true(all, x, out.date) { rest.push(x) } else { ids.push(name_of(x.me, x.id)) } }
+    if ids.is_empty() { return }
+    s.shown = move rest
+    out.effects.push(.TakeBack(move ids))
+}
+fn is_true(all: Vec<app.Account>, x: Shown, now: i32) -> bool {
+    let a = all[x.id.account]
+    if a.stage != .In || a.data.me != x.me { return false }
+    let about = a.data.about(x.id.peer)
+    if about.is_left || about.is_forbidden { return false }
+    let .Some(m) = a.data.message(x.id.peer, x.id.message) else { return false }
+    let room = a.data.room_of(x.id.peer, x.id.message)
+    if !m.is_out() && x.id.peer != a.data.me && a.data.has_read_in(room, x.id.message) { return false }
+    x.was_muted || !a.data.is_muted_in(room, now)
+}
+
+/// The end of the program: `clearAllFast`.
+pub fn State.end(mut s: State, mut out: app.Out) {
+    s.waits = []
+    s.held = .None
+    let ids = [name_of(x.me, x.id) for x in s.shown]
+    for r in s.rings { if r.is_told { ids.push(r.name()) } }
+    s.rings = []
+    s.shown = []
+    if !ids.is_empty() { out.effects.push(.TakeBack(move ids)) }
+}
+
+// -- Answers
+
+/// Says after a restart too which message it was.
+fn name_of(me: data.PeerId, id: Id) -> str { "${me.raw}/${id.peer.raw}/${id.message}/" }
+/// The person, the chat and the message of an `id`.
+pub fn read_name(id: str) -> Option<(data.PeerId, data.PeerId, i64)> {
+    let x = id.split("/")
+    if x.len() != 4 { return .None }
+    .Some((data.PeerId { raw: (try std.num.parse_u64(x[0])).ok()? }, data.PeerId { raw: (try std.num.parse_u64(x[1])).ok()? }, (try std.num.parse_i64(x[2])).ok()?))
+}
+pub fn is_read(button: Option<str>) -> bool { match button { .Some(b) => b == READ, .None => false } }
+
+/// `Manager::openNotificationMessage`: where the chat opens. At a message only if it names the person, or if it was planned; else 0,
+/// where the person stopped reading.
+pub fn place(d: data.Store, peer: data.PeerId, id: i64) -> i64 {
+    let .Some(m) = d.message(peer, id) else { return 0 }
+    let kind = d.about(peer).kind
+    let is_person = kind == .Person || kind == .Bot
+    if kind != .Channel && (m.is_out() || (m.flags & MENTIONED != 0 && !is_person)) { id } else { 0 }
+}
+
+/// The person has answered one of this chat or topic, and needs the others no more.
+pub fn State.forget(mut s: State, d: data.Store, account: u64, room: data.Room, mut out: app.Out) {
+    let is_of = [x.id.account == account && x.id.peer == room.peer && (room.part == .Whole || d.room_of(x.id.peer, x.id.message) == room) for x in s.shown]
+    let ids: Vec<str> = []
+    let rest: Vec<Shown> = []
+    for i in 0..s.shown.len() { if is_of[i] { ids.push(name_of(s.shown[i].me, s.shown[i].id)) } else { rest.push(s.shown[i]) } }
+    s.shown = move rest
+    if !ids.is_empty() { out.effects.push(.TakeBack(move ids)) }
+}
+
+// -- The number
+
+/// `Domain::updateUnreadBadge`
+fn waiting(a: app.Account, out: app.Out) -> data.Badges {
+    if a.stage != .In { return data.Badges {} }
+    a.data.waits_in_all(out.kept(MUTED_TOO), out.kept(MESSAGES), out.date)
+}
+pub fn State.waits_in(s: State, account: u64) -> data.Badges { s.waits_by.get_cloned(account) ?? data.Badges {} }
+/// `FormatUnreadCounterShort`
+fn short_number(n: i64) -> str {
+    if n <= 0 { "" } else if n < 1000 { "$n" } else if n < 1_000_000 { "${n / 1000}K" } else if n < 1_000_000_000 { "${n / 1_000_000}M" } else { "${n / 1_000_000_000}B" }
+}

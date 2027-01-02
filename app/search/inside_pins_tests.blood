@@ -1,0 +1,155 @@
+namespace search
+
+/// The list of the pinned messages of Eve is open, and everything that it asked for has come.
+fn pinned(server: chat.Server) -> app.Drive needs { parts.text.Shaper } {
+    let d = server.open()
+    let _ = server.serve(mut d)
+    d.say(.Chat(at(), .List))
+    let _ = server.serve(mut d)
+    d
+}
+fn seek_pins(mut d: app.Drive, text: str) needs { parts.text.Shaper } {
+    say(mut d, .Open { room: data.Room.whole(chat.EVE), is_pins: true })
+    seek(mut d, text)
+}
+fn find_pins(server: chat.Server, mut d: app.Drive, ids: Vec<i32>) -> bool needs { parts.text.Shaper } {
+    d.answer { _q: tl.rpc.messages.Search => tl.messages.Messages.Messages(tl.d.messages.Messages { messages: [server.message(id) for id in ids], topics: [], chats: [], users: [] }) }
+}
+/// The marked message of the list, the letters that are lit in it, and whether one sees it.
+fn lit(d: app.Drive) -> str {
+    let .Some(l) = d.s.open[0].list.get_view(0) else { return "no list" }
+    let sees = match l.row(l.marked) { .Some(i) => i >= l.first && i < l.end, .None => false }
+    "${l.marked} ${match l.lit { .Some((from, to)) => "$from-$to", .None => "all" }} $sees"
+}
+
+test "a result among the pinned messages is shown in their list" { provide { parts.text.Shaper.Fixed } {
+    let server = chat.Server { ids: chat.count_to(400), pins: [i * 4 for i in chat.count_to(100)] }
+    let d = pinned(server)
+    assert lit(d) == "0 all false"
+    seek_pins(mut d, "Mess")
+    let .Some((_, q)) = d.asked<tl.rpc.messages.Search>() else { assert false }
+    assert q.q.shown() == "Mess" && q.filter is .InputMessagesFilterPinned && q.limit == 50 && q.offset_id == 0
+    assert find_pins(server, mut d, [400, 384, 8]) && lit(d) == "400 0-7 true"
+    say(mut d, .Step { is_newer: false })
+    assert lit(d) == "384 0-7 true"
+    // The mark goes after a while.
+    d.wait(2_000)
+    assert d.s.open[0].list[0].marked == 0
+    // The same row again, although no row has come or gone.
+    say(mut d, .Step { is_newer: true })
+    assert lit(d) == "400 0-7 true"
+    // The chat behind has not moved, and the search stands over the list.
+    assert d.s.open[0].s.marked == 0 && is_inside(d.s, at())
+    say(mut d, .Listed)
+    say(mut d, .Chosen(384))
+    assert lit(d) == "384 0-7 true" && !is_inside_listed(d.s, at())
+} }
+
+test "a pinned message that comes late is marked when it is there" { provide { parts.text.Shaper.Fixed } {
+    // The first page of them does not have the oldest ones.
+    let server = chat.Server { ids: chat.count_to(3000), pins: [i * 10 for i in chat.count_to(300)] }
+    let d = pinned(server)
+    assert d.s.open[0].list[0].row(20) is .None
+    seek_pins(mut d, "message")
+    assert find_pins(server, mut d, [20])
+    // Longer than a mark stays.
+    d.wait(5_000)
+    assert lit(d) == "0 all false"
+    let _ = server.serve(mut d)
+    assert lit(d) == "20 0-7 true"
+    d.wait(2_000)
+    assert d.s.open[0].list[0].marked == 0
+} }
+
+test "the search goes with the list, and Escape goes back step by step" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let server = chat.Server { ids: chat.count_to(60), pins: [10, 30, 50, 55] }
+    let d = pinned(server)
+    defer d.close()
+    d.save(.Main, "pins_button")
+    d.key(.Main, F, app.CMD)
+    d.typed(.Main, "mess")
+    d.wait(DELAY)
+    assert find_pins(server, mut d, [55, 50, 30, 10]) && lit(d) == "55 0-7 true"
+    d.save(.Main, "pins")
+    d.key(.Main, 13)
+    assert lit(d) == "50 0-7 true"
+    assert d.press(.Main, app.root().child("chat").child("head").child("count")) && is_inside_listed(d.s, at())
+    d.light()
+    d.save(.Main, "pins_list_light")
+    d.key(.Main, 27)
+    assert !is_inside_listed(d.s, at()) && is_inside(d.s, at())
+    d.key(.Main, 27)
+    assert !is_inside(d.s, at()) && !d.s.open[0].list.is_empty()
+    // The list has the keyboard, and Cmd+F works again.
+    d.key(.Main, F, app.CMD)
+    assert is_inside(d.s, at())
+    d.say(.Chat(at(), .Unlist))
+    assert !is_inside(d.s, at()) && d.s.open.len() == 1
+    // In the chat it is for all messages again.
+    d.key(.Main, F, app.CMD)
+    assert is_inside(d.s, at()) && !d.s.search.inside[0].s.is_pins
+} }
+
+fn date_button() -> ui.Id { app.root().child("chat").child("head").child("date").child("action") }
+/// The server has this message as the first one of the chosen day, or none.
+fn first_of_day(server: chat.Server, mut d: app.Drive, id: Option<i32>) -> bool needs { parts.text.Shaper } {
+    d.answer { q: tl.rpc.messages.GetHistory =>
+        assert q.offset_date != 0 && q.add_offset == -1 && q.limit == 1
+        let messages: Vec<tl.Message> = []
+        if id is .Some(id) { messages.push(server.message(id)) }
+        tl.messages.Messages.Messages(tl.d.messages.Messages { messages: move messages, topics: [], chats: [], users: [] })
+    }
+}
+fn pick_day(mut d: app.Drive) needs { parts.text.Shaper } { d.say(.Calendar(at(), .Month(.Pick { day: std.time.Date { year: 2023, month: 11, day: 13 } }))) }
+
+test "a day goes to the nearest pinned message in the list" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let server = chat.Server { ids: chat.count_to(410), pins: [i * 4 for i in chat.count_to(100)] }
+    let d = pinned(server)
+    defer d.close()
+    d.key(.Main, F, app.CMD)
+    d.save(.Main, "pins_date")
+    // The day of what one sees in the list, not in the chat behind it.
+    let l = d.s.open[0].list[0]
+    let top = l.rows[l.first].id
+    assert calendar.date_at(d.s, at()).to_i64() == 1_699_900_000 + top
+    // The next newer one, a pinned one itself, and the newest when all are older or the day has nothing behind it.
+    let days: Vec<(Option<i32>, i64)> = [(.Some(201), 204), (.Some(100), 100), (.Some(405), 400), (.Some(1), 4), (.None, 400)]
+    for (id, goal) in days {
+        assert d.press(.Main, date_button()) && d.s.calendar.placed(at()).is_some()
+        pick_day(mut d)
+        assert first_of_day(server, mut d, id) && d.s.calendar.placed(at()).is_none()
+        std.test.assert_eq("goal", lit(d), "$goal all true")
+        d.wait(2_000)
+        assert lit(d) == "0 all false"
+    }
+    // The chat behind has not moved, and the search has the keyboard.
+    assert d.s.open[0].s.marked == 0 && !d.s.open[0].list.is_empty()
+    d.typed(.Main, "a")
+    assert d.s.search.inside[0].s.query == "a"
+    d.s.out.effects = []
+    for _ in 0..3 { let _ = d.turn() }
+    assert d.s.out.effects.is_empty()
+} }
+
+test "the list stays until the pinned messages of a far day are here" { provide { parts.text.Shaper.Fixed } {
+    let server = chat.Server { ids: chat.count_to(3000), pins: [i * 10 for i in chat.count_to(300)] }
+    let d = pinned(server)
+    say(mut d, .Open { room: data.Room.whole(chat.EVE), is_pins: true })
+    let ids = [r.id for r in d.s.open[0].list[0].rows]
+    d.say(.Calendar(at(), .Opened { room: data.Room.whole(chat.EVE), date: 0, is_search: true, is_pins: true }))
+    pick_day(mut d)
+    assert first_of_day(server, mut d, .Some(15))
+    assert lit(d) == "0 all false" && ids == [r.id for r in d.s.open[0].list[0].rows]
+    let _ = server.serve(mut d)
+    assert lit(d) == "20 all true"
+} }
+
+test "a result that is chosen in the meantime wins over the day" { provide { parts.text.Shaper.Fixed } {
+    let server = chat.Server { ids: chat.count_to(3000), pins: [i * 10 for i in chat.count_to(300)] }
+    let d = pinned(server)
+    say(mut d, .Open { room: data.Room.whole(chat.EVE), is_pins: true })
+    d.say(.Chat(at(), .Nearest { id: 15 }))
+    d.say(.Chat(at(), .Listed { id: 3000, query: "" }))
+    let _ = server.serve(mut d)
+    assert d.s.open[0].list[0].marked == 3000
+} }

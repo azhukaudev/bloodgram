@@ -1,0 +1,353 @@
+namespace reactions
+
+const GROUP: data.PeerId = data.PeerId { raw: 2 << 48 | 77 }
+const ME: i64 = 9
+fn at() -> app.At { app.At {} }
+fn sign_of(s: str) -> tl.Reaction { .ReactionEmoji(tl.d.ReactionEmoji { emoticon: tl.Str.of(s) }) }
+/// Emoji, how many, and the place among one's own or -1.
+fn has(xs: [(str, i32, i32)], new_from: i64 = 0, flags: u32 = tl.MessageReactions.CAN_SEE_LIST) -> tl.MessageReactions {
+    let results = [tl.ReactionCount { reaction: sign_of(x.0), count: x.1, chosen_order: if x.2 >= 0 { .Some(x.2) } else { .None } } for x in xs]
+    let recent: Option<Vec<tl.MessagePeerReaction>> = .None
+    if new_from != 0 { recent = .Some([tl.MessagePeerReaction { flags: tl.MessagePeerReaction.UNREAD, peer_id: app.fake.peer(new_from), date: 1, reaction: sign_of(xs[0].0) }]) }
+    tl.MessageReactions { flags, results: move results, recent_reactions: move recent }
+}
+fn in_group() -> tl.Peer { .PeerChannel(tl.d.PeerChannel { channel_id: 77 }) }
+fn said(id: i32, from: i64, text: str, r: Option<tl.MessageReactions>, peer: tl.Peer = in_group()) -> tl.Message {
+    .Message(tl.d.Message { flags: if from == ME { tl.d.Message.OUT } else { 0 }, id, from_id: .Some(app.fake.peer(from)), peer_id: peer, date: 1_699_900_000 + id, message: tl.Str.of(text)
+        reactions: match r { .Some(x) => tl.Opt.of(x.clone()), .None => .None } })
+}
+/// A group with these messages, the oldest first, and they can be seen.
+fn talk(move all: Vec<tl.Message>) -> app.Drive needs { parts.text.Shaper, ui.WindowHost } {
+    let d = app.Drive.with_chats(1)
+    d.s.accounts[0].data.add_people([app.fake.user(1, "Ann"), app.fake.user(2, "Bob"), app.fake.me(ME, "Me")], [app.fake.group(77, "Friends")])
+    d.say(.Chatlist(at(), .Chosen(GROUP)))
+    all.reverse()
+    assert d.answer { _q: tl.rpc.messages.GetHistory => tl.messages.Messages.Messages(tl.d.messages.Messages { messages: all.clone(), topics: [], chats: [], users: [] }) }
+    for _ in 0..3 { let _ = d.turn() }
+    d
+}
+fn hear(mut d: app.Drive, id: i32, r: tl.MessageReactions) needs { parts.text.Shaper } {
+    d.take(.Updates { account: 0, updates: news([.UpdateMessageReactions(tl.d.UpdateMessageReactions { peer: in_group(), msg_id: id, reactions: r.clone() })]) })
+}
+/// Makes the window as large as this. `.Shell(.Sized)` is only what the program hears of it.
+fn resize(mut d: app.Drive, w: i32, h: i32) needs { ui.WindowHost, parts.text.Shaper } {
+    let _ = d.r.with_window(.Main) { mut sh => let _ = sh.post_event(ui.engine.EV_RESIZE, 0, w * 16, h * 16) }
+    for _ in 0..3 { let _ = d.turn() }
+}
+fn news(move all: Vec<tl.Update>) -> tl.Updates { .Updates(tl.d.Updates { updates: move all, users: [], chats: [], date: 0, seq: 0 }) }
+
+/// As "👍 3, *🔥 1": those of the person have a star.
+fn seen(d: app.Drive, id: i64) -> str {
+    let s = d.s.open[0].s
+    let i = s.rows.find_index({ r => r.id == id }) ?? return "no row"
+    let .Some(p) = s.placed(i) else { return "not placed" }
+    std.text.join([if c.is_mine { "*${name(c.what)} ${c.count}" } else { "${name(c.what)} ${c.count}" } for c in p.reactions.chips], ", ")
+}
+fn name(r: tl.Reaction) -> str { match r { .ReactionEmoji(x) => x.emoticon.shown(), .ReactionPaid => "paid", _ => "custom" } }
+/// The middle of a reaction in the list.
+fn place_of(d: app.Drive, id: i64, k: u64) -> (f32, f32) {
+    let s = d.s.open[0].s
+    let y = s.top
+    for i in s.first..s.end {
+        if s.rows[i].id == id {
+            let assert .Some(p) = s.placed(i)
+            let r = p.reactions.chips[k].at
+            return (p.reactions_x + r.x + r.w / 2.0, y + s.rows[i].lead.height() + p.reactions_y + r.y + r.h / 2.0)
+        }
+        y += s.rows[i].h
+    }
+    (0.0, 0.0)
+}
+fn down(mut d: app.Drive, p: (f32, f32)) needs { parts.text.Shaper } { d.say(.Chat(at(), .Touch(.Down { x: p.0, y: p.1, clicks: 1, mods: ui.Mods {} }))) }
+fn up(mut d: app.Drive, p: (f32, f32)) needs { parts.text.Shaper } { d.say(.Chat(at(), .Touch(.Up { x: p.0, y: p.1 }))) }
+fn tap(mut d: app.Drive, id: i64, k: u64) needs { parts.text.Shaper } {
+    let p = place_of(d, id, k)
+    down(mut d, p)
+    up(mut d, p)
+}
+/// What the server hears of the person's reactions to a message, and its answer. "none" for an empty list, "" for no request.
+fn sent(mut d: app.Drive, r: tl.MessageReactions) -> str needs { parts.text.Shaper } {
+    let out = ""
+    let _ = d.answer { q: tl.rpc.messages.SendReaction =>
+        assert !q.is_add_to_recent() && !q.is_big()
+        out = match q.reaction { .Some(xs) => std.text.join([name(x) for x in xs], " "), .None => "none" }
+        news([.UpdateMessageReactions(tl.d.UpdateMessageReactions { peer: in_group(), msg_id: q.msg_id, reactions: r.clone() })])
+    }
+    out
+}
+
+test "a click adds a reaction, another click takes it back" { provide { parts.text.Shaper.Fixed } {
+    provide { ui.WindowHost } {
+        let d = talk([said(1, 1, "Lunch?", .Some(has([("👍", 3, -1), ("🔥", 1, -1)])))])
+        assert seen(d, 1) == "👍 3, 🔥 1"
+        tap(mut d, 1, 1)
+        // It stays where it is.
+        assert seen(d, 1) == "👍 3, *🔥 2"
+        // What the server says in between is older.
+        hear(mut d, 1, has([("👍", 7, -1)]))
+        assert seen(d, 1) == "👍 3, *🔥 2"
+        assert sent(mut d, has([("👍", 4, -1), ("🔥", 2, 0)])) == "🔥" && seen(d, 1) == "👍 4, *🔥 2"
+        // Without Premium there is one, so the first makes room.
+        tap(mut d, 1, 0)
+        assert seen(d, 1) == "*👍 5, 🔥 1"
+        // A request that nobody needs any more is cancelled.
+        tap(mut d, 1, 0)
+        assert seen(d, 1) == "👍 4, 🔥 1"
+        assert sent(mut d, has([("👍", 4, -1), ("🔥", 1, -1)])) == "none" && sent(mut d, has([])) == ""
+        hear(mut d, 1, has([("❤", 1, 0)]))
+        tap(mut d, 1, 0)
+        assert seen(d, 1) == ""
+        d.close()
+    }
+} }
+
+test "a click on a star leads to the phone" { provide { parts.text.Shaper.Fixed } {
+    provide { ui.WindowHost } {
+        let r = has([])
+        r.results.push(tl.ReactionCount { reaction: .ReactionPaid, count: 50 })
+        let d = talk([said(1, 1, "Lunch?", .Some(move r))])
+        tap(mut d, 1, 0)
+        assert d.asked<tl.rpc.messages.SendReaction>() is .None && d.s.notes.all.any({ x => x.note.text == "Open Telegram on your phone" })
+        d.close()
+    }
+} }
+
+fn see(mut d: app.Drive, ids: [i64], active: bool = true) needs { parts.text.Shaper } {
+    d.take(.Seen { win: .Main, active, things: [app.Thing.Reactions { peer: GROUP, id: x } for x in ids] })
+}
+/// How many messages with new reactions the list of chats knows of.
+fn waiting(d: app.Drive) -> i32 { match d.s.accounts[0].data.chat(GROUP) { .Some(c) => c.entry.reactions, .None => -1 } }
+
+test "with Premium there are three, and the oldest stay" { provide { parts.text.Shaper.Fixed } {
+    provide { ui.WindowHost } {
+        let d = talk([said(1, 1, "Lunch?", .Some(has([("👍", 9, 2), ("🔥", 7, 0), ("🎉", 5, 1), ("😁", 1, -1)])))])
+        d.s.accounts[0].data.add_people([.User(tl.d.User { flags: tl.d.User.SELF | tl.d.User.PREMIUM, id: ME, first_name: .Some(tl.Str.of("Me")) })], [])
+        tap(mut d, 1, 3)
+        assert seen(d, 1) == "👍 8, *🔥 7, *🎉 5, *😁 2" && sent(mut d, has([("👍", 1, -1)])) == "🔥 🎉 😁"
+        // The server may say another number.
+        d.s.accounts[0].data.got_config(.Some(app.fake.config([("reactions_user_max_premium", app.fake.json_number(2.0))])), mut d.s.out)
+        hear(mut d, 1, has([("👍", 9, 1), ("🔥", 7, 0), ("🎉", 5, -1)]))
+        tap(mut d, 1, 2)
+        assert sent(mut d, has([])) == "🔥 🎉"
+        d.close()
+    }
+} }
+
+test "who may not react hears it, but can take back" { provide { parts.text.Shaper.Fixed } {
+    provide { ui.WindowHost } {
+        let note = tl.Message.MessageService(tl.d.MessageService { id: 2, from_id: .Some(app.fake.peer(1)), peer_id: in_group(), date: 1_699_900_002, action: .MessageActionScreenshotTaken, reactions: tl.Opt.of(has([("👍", 1, -1)])) })
+        let d = talk([said(1, 1, "Rules", .Some(has([("👍", 3, 0), ("🔥", 2, -1)]))), note])
+        // A note of the service takes them only when it says so.
+        tap(mut d, 2, 0)
+        assert seen(d, 2) == "👍 1" && sent(mut d, has([])) == ""
+        d.s.accounts[0].data.add_people([], [.Channel(tl.d.Channel { flags: tl.d.Channel.MEGAGROUP, id: 77, title: tl.Str.of("Friends"), photo: .ChatPhotoEmpty, date: 0
+            default_banned_rights: tl.Opt.of(tl.ChatBannedRights { flags: tl.ChatBannedRights.SEND_REACTIONS, until_date: 0 }) })])
+        tap(mut d, 1, 1)
+        assert seen(d, 1) == "*👍 3, 🔥 2" && sent(mut d, has([])) == ""
+        assert !d.s.notes.all.is_empty()
+        tap(mut d, 1, 0)
+        assert sent(mut d, has([])) == "none"
+        d.close()
+    }
+} }
+
+test "a press does not hit a reaction that came under it" { provide { parts.text.Shaper.Fixed } {
+    provide { ui.WindowHost } {
+        let d = talk([said(1, 1, "Hi", .Some(has([("👍", 3, -1), ("🔥", 1, -1)])))])
+        let p = place_of(d, 1, 0)
+        down(mut d, p)
+        hear(mut d, 1, has([("🔥", 5, -1), ("👍", 3, -1)]))
+        up(mut d, p)
+        assert seen(d, 1) == "🔥 5, 👍 3" && sent(mut d, has([])) == ""
+        d.close()
+    }
+} }
+
+test "what comes in short keeps ours, and asks again when something is new" { provide { parts.text.Shaper.Fixed } {
+    provide { ui.WindowHost } {
+        let d = talk([said(1, 1, "a", .Some(has([("👍", 3, 0)]))), said(2, ME, "b", .None)])
+        hear(mut d, 2, has([("🔥", 1, -1)], 1))
+        hear(mut d, 1, has([("🎉", 5, -1), ("👍", 4, -1)], 0, tl.MessageReactions.MIN))
+        assert seen(d, 1) == "🎉 5, *👍 4"
+        hear(mut d, 2, has([("🔥", 2, -1)], 0, tl.MessageReactions.MIN))
+        assert seen(d, 2) == "🔥 1"
+        d.wait(20_000)
+        assert d.answer { q: tl.rpc.messages.GetMessagesReactions =>
+            assert q.id == [1, 2]
+            news([.UpdateMessageReactions(tl.d.UpdateMessageReactions { peer: in_group(), msg_id: 2, reactions: has([("🔥", 2, -1)], 1) })])
+        }
+        assert seen(d, 2) == "🔥 2"
+        d.close()
+    }
+} }
+
+test "what can be seen is asked for every 20 seconds" { provide { parts.text.Shaper.Fixed } {
+    provide { ui.WindowHost } {
+        let d = talk([said(1, 1, "a", .Some(has([("👍", 3, -1)]))), said(2, 1, "b", .Some(has([("🔥", 1, -1)]))), said(3, 1, "c", .None), said(4, 1, "d", .Some(has([("🎉", 1, -1)])))])
+        see(mut d, [1, 2, 3])
+        d.wait(19_000)
+        assert d.asked<tl.rpc.messages.GetMessagesReactions>() is .None
+        d.wait(1_000)
+        // Nobody asks for a message that never had one, or for what cannot be seen.
+        assert d.answer { q: tl.rpc.messages.GetMessagesReactions =>
+            assert q.id == [1, 2] && q.peer is .InputPeerChannel(c) && c.channel_id == 77
+            news([.UpdateMessageReactions(tl.d.UpdateMessageReactions { peer: in_group(), msg_id: 1, reactions: has([("👍", 4, -1)]) })])
+        }
+        // The server is silent about the second one: it has none any more.
+        assert seen(d, 1) == "👍 4" && seen(d, 2) == ""
+        d.wait(19_000)
+        assert d.asked<tl.rpc.messages.GetMessagesReactions>() is .None
+        d.wait(1_000)
+        // An error takes nothing away. The next round is 20 seconds later.
+        assert d.refuse<tl.rpc.messages.GetMessagesReactions>(500, "INTERNAL") && seen(d, 1) == "👍 4"
+        d.wait(19_000)
+        assert d.asked<tl.rpc.messages.GetMessagesReactions>() is .None
+        d.wait(1_000)
+        assert d.asked<tl.rpc.messages.GetMessagesReactions>().is_some()
+        // One that is on its way is not asked for twice, and after the chat is closed nobody asks.
+        d.wait(60_000)
+        d.say(.Chatlist(at(), .Chosen(data.PeerId.user(1))))
+        assert d.answer { _q: tl.rpc.messages.GetMessagesReactions => news([]) }
+        d.wait(60_000)
+        assert d.asked<tl.rpc.messages.GetMessagesReactions>() is .None
+        d.close()
+    }
+} }
+
+test "new reactions count as read when a person sees them" { provide { parts.text.Shaper.Fixed } {
+    provide { ui.WindowHost } {
+        let d = talk([said(1, ME, "a", .None), said(2, ME, "b", .None)])
+        assert waiting(d) == 0
+        // The first one comes as an edit.
+        d.take(.Updates { account: 0, updates: news([.UpdateEditChannelMessage(tl.d.UpdateEditChannelMessage { message: said(1, ME, "a", .Some(has([("👍", 1, -1)], 1))), pts: 2, pts_count: 1 })]) })
+        assert seen(d, 1) == "👍 1" && waiting(d) == 1
+        hear(mut d, 2, has([("🔥", 1, -1)], 2))
+        assert waiting(d) == 2
+        see(mut d, [1, 2], false)
+        assert waiting(d) == 2 && d.asked<tl.rpc.channels.ReadMessageContents>() is .None
+        see(mut d, [1, 2])
+        assert waiting(d) == 0
+        assert d.answer { q: tl.rpc.channels.ReadMessageContents => assert q.id == [1, 2]; true }
+        see(mut d, [1, 2])
+        assert d.asked<tl.rpc.channels.ReadMessageContents>() is .None && seen(d, 1) == "👍 1"
+        d.close()
+    }
+} }
+
+test "what a chat with reactions looks like" { provide { parts.text.Shaper.Live } {
+    provide { ui.WindowHost, std.sys.SystemEnv } {
+        let many: [(str, i32, i32); 9] = [("👍", 1_234_567, -1), ("❤", 45_300, -1), ("🔥", 812, 0), ("🎉", 77, -1), ("😁", 31, -1), ("🤔", 12, -1), ("👏", 9, -1), ("😢", 2, -1), ("🙏", 1, -1)]
+        let odd = has([("👍", 1, -1)])
+        odd.results.push(tl.ReactionCount { reaction: .ReactionPaid, count: 50 })
+        odd.results.push(tl.ReactionCount { reaction: .ReactionCustomEmoji(tl.d.ReactionCustomEmoji { document_id: 5 }), count: 3, chosen_order: .Some(0) })
+        let note = tl.Message.MessageService(tl.d.MessageService { id: 7, from_id: .Some(app.fake.peer(1)), peer_id: in_group(), date: 1_699_900_007, action: .MessageActionScreenshotTaken, reactions: tl.Opt.of(has([("😁", 2, 0), ("👍", 1, -1)])) })
+        let d = talk([
+            said(1, 1, "Lunch at one?", .Some(has([("👍", 3, 0), ("🔥", 1, -1)]))), said(2, 2, "Yes", .Some(has([("❤", 1, -1)])))
+            said(3, ME, "The place at the corner has a new menu, and it is not even that expensive any more.", .Some(has([("👍", 2, -1), ("🎉", 1, 0)]))), said(4, 2, "ok", .None)
+            said(5, 1, "All of them", .Some(has(many))), said(6, 2, "Stars and a custom one", .Some(move odd)), note, said(8, ME, "Ok", .Some(has([("👍", 1, -1)])))
+        ])
+        d.save(.Main, "reactions")
+        d.light()
+        d.save(.Main, "reactions_light")
+        assert d.clean(.Main) == ""
+        resize(mut d, 380, 480)
+        d.save(.Main, "reactions_least")
+        d.close()
+    }
+} }
+
+/// Two messages with reactions, and the server has been asked once and has answered.
+fn polled() -> app.Drive needs { parts.text.Shaper, ui.WindowHost } {
+    let d = talk([said(1, 1, "a", .Some(has([("👍", 3, -1)]))), said(2, 1, "b", .Some(has([("🔥", 1, -1)])))])
+    assert polls(mut d, 20_000)
+    d
+}
+/// Whether the server is asked for reactions in this time. It gets an answer.
+fn polls(mut d: app.Drive, ms: u64) -> bool needs { parts.text.Shaper, ui.WindowHost } {
+    for _ in 0..3 { let _ = d.turn() }
+    d.wait(ms)
+    let had = d.answer { q: tl.rpc.messages.GetMessagesReactions =>
+        assert q.id.len() == 2
+        news([.UpdateMessageReactions(tl.d.UpdateMessageReactions { peer: in_group(), msg_id: 1, reactions: has([("👍", 3, -1)]) }), .UpdateMessageReactions(tl.d.UpdateMessageReactions { peer: in_group(), msg_id: 2, reactions: has([("🔥", 1, -1)]) })])
+    }
+    assert d.asked<tl.rpc.messages.GetMessagesReactions>() is .None
+    had
+}
+fn has_timer(d: app.Drive) -> bool { d.s.out.timers.any({ t => t.name == "reactions" }) }
+fn has_read(d: app.Drive) -> bool { d.asked<tl.rpc.messages.ReadMessageContents>().is_some() || d.asked<tl.rpc.channels.ReadMessageContents>().is_some() }
+/// Nothing is asked for ten minutes, and no timer would wake the Mac for it. Back in sight, it is asked at once.
+fn rests(mut d: app.Drive, move hide: app.Input, move show: app.Input) needs { parts.text.Shaper, ui.WindowHost } {
+    d.take(move hide)
+    assert !polls(mut d, 600_000) && !has_timer(d)
+    d.take(move show)
+    assert polls(mut d, 0) && !polls(mut d, 19_000) && polls(mut d, 1_000)
+}
+
+test "nobody asks for reactions in a window that is covered, or behind a locked screen" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = polled()
+    defer d.close()
+    rests(mut d, .Covered([.Main]), .Covered([]))
+    rests(mut d, .Locked(true), .Locked(false))
+    // Another window is not this one.
+    d.take(.Covered([.Chat(7)]))
+    assert polls(mut d, 20_000)
+} }
+
+test "nobody asks for reactions while the main window is closed" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = polled()
+    defer d.close()
+    d.say(.Shell(.Closed(.Main)))
+    assert !polls(mut d, 600_000) && !has_timer(d)
+    d.say(.Shell(.Front))
+    assert polls(mut d, 0)
+} }
+
+test "nobody asks for reactions behind new terms, or for an account that is not shown" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = polled()
+    defer d.close()
+    d.s.accounts[0].data.terms.now = .Some(intro.some_terms())
+    d.say(.Woke)
+    assert !polls(mut d, 600_000) && !has_timer(d)
+    d.s.accounts[0].data.terms.now = .None
+    d.say(.Woke)
+    assert polls(mut d, 0)
+    d.s.accounts.push(app.Account { stage: .In })
+    d.say(.Account { index: 1 })
+    assert !polls(mut d, 600_000) && !has_timer(d)
+} }
+
+test "each window of a chat asks for what it shows" { provide { parts.text.Shaper.Fixed } {
+    let s = data.Store {}
+    let out = app.Out { now: 1_000_000_000 }
+    let ids: Vec<i64> = [1, 2]
+    for id in ids { s.reacting.heard.insert((GROUP, id), 1) }
+    out.at = at()
+    s.watch_reactions(GROUP, [1], mut out)
+    out.at = app.At { window: 1 }
+    s.watch_reactions(GROUP, [1, 2], mut out)
+    s.watch_reactions(GROUP, [], mut out)
+    assert s.reacting.shown == [(0, GROUP, 1)]
+} }
+
+test "what comes into a covered window is not read, and is read when the person sees it" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = polled()
+    defer d.close()
+    d.take(.Covered([.Main]))
+    for _ in 0..3 { let _ = d.turn() }
+    hear(mut d, 2, has([("🔥", 2, -1)], 1))
+    for _ in 0..3 { let _ = d.turn() }
+    assert !has_read(d)
+    d.take(.Covered([]))
+    for _ in 0..3 { let _ = d.turn() }
+    assert has_read(d)
+} }
+
+fn custom(id: i64) -> tl.MessageReactions { tl.MessageReactions { results: [tl.ReactionCount { reaction: .ReactionCustomEmoji(tl.d.ReactionCustomEmoji { document_id: id }), count: 3 }] } }
+
+test "a custom emoji on a reaction is asked for when somebody sees it" { provide { parts.text.Shaper.Fixed, ui.WindowHost } {
+    let d = talk([said(1, 1, "one", .Some(custom(5))), said(2, 2, "two", .Some(has([("👍", 1, -1)]))), said(3, 1, "three", .Some(custom(6)))])
+    defer d.close()
+    for _ in 0..3 { let _ = d.turn() }
+    let assert .Some((_, q)) = d.asked<tl.rpc.messages.GetCustomEmojiDocuments>()
+    assert q.document_id == [6, 5]
+} }

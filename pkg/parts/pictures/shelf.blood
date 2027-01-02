@@ -1,0 +1,162 @@
+/// The pictures of one window. `ui` never drops a picture and takes 1,024, so somebody has to choose.
+namespace parts.pictures
+
+/// How good a picture is. A better one replaces a worse one, never the other way round.
+@derive(Copy, Eq, Hash, Show)
+pub enum Stage {
+    /// From inside the message.
+    Tiny
+    /// A thumbnail, or a photo that is still loading.
+    Part
+    Whole
+}
+
+fn Stage.rank(s: Stage) -> u64 { match s { .Tiny => 0, .Part => 1, .Whole => 2 } }
+
+/// `ui` takes 1,024. `Movers` has 500, and the rest is for others in the window.
+const MOST: u64 = 500
+/// Worse pictures stay below the best one until it has faded in.
+const LAYERS: u64 = 3
+/// Longer than `ui` needs for `fade_enter`.
+const FADE_NS: u64 = 500000000
+
+/// What to draw for a key: the best picture on top. For `photo` and `avatar`.
+@derive(Copy)
+pub struct Shown {
+    priv layers: [ui.ImageId; 3]
+    priv count: u64
+    /// The number of the lowest layer. A layer keeps its number, so `ui` knows it again.
+    priv first: u64
+    priv fades: bool
+    pub stage: Stage
+    pub width: u32
+    pub height: u32
+}
+
+/// The best that is there.
+pub fn Shown.top(s: Shown) -> ui.ImageId { s.layers[s.count - 1] }
+/// A picture that has no shelf, like that of a video that plays.
+pub fn Shown.of(image: ui.ImageId, width: u32, height: u32) -> Shown {
+    let none = ui.ImageId.none()
+    Shown { layers: [image, none, none], count: 1, first: 0, fades: false, stage: .Whole, width, height }
+}
+
+struct Kept { shown: Shown, bytes: [u64; 3], put_ns: u64, seen: u64 }
+
+/// The key is the app's: a photo and its size, a user, a sticker.
+pub struct Shelf<K> {
+    priv kept: std.Map<K, Kept>
+    priv most_bytes: u64
+    priv bytes: u64
+    priv pictures: u64
+    priv turn: u64
+}
+
+/// `most_bytes` of pixels, four to a pixel. What is on the screen stays, even above that.
+pub fn Shelf.new<K>(most_bytes: u64) -> Shelf<K> {
+    Shelf { kept: std.Map.new<K, Kept>(), most_bytes, bytes: 0, pictures: 0, turn: 0 }
+}
+
+/// For `draw`. `.None`: load it.
+pub fn Shelf.get<K: std.Eq + std.Hash>(s: Shelf<K>, key: K) -> Option<Shown> {
+    let .Some(i) = s.kept.index_of_opt(key) else { return .None }
+    .Some(s.kept.values_view()[i].shown)
+}
+
+/// Whether there is no picture as good as this.
+pub fn Shelf.lacks<K: std.Eq + std.Hash>(s: Shelf<K>, key: K, stage: Stage) -> bool { match s.get(key) { .Some(h) => h.stage.rank() < stage.rank(), .None => true } }
+
+/// Takes a picture that a worker has read. False if there is a better one already or the window refuses it, as it does
+/// with a side above 16,384.
+pub fn Shelf.put<K: std.Eq + std.Hash>(mut s: Shelf<K>, mut w: ui.Window, move key: K, picture: native.image.Picture, stage: Stage, now_ns: u64) -> bool needs { ui.WindowHost } {
+    let had = s.get(key)
+    if had is .Some(h) { if h.stage.rank() > stage.rank() { return false } }
+    let bytes = picture.rgba.len()
+    s.make_room(mut w, bytes, 1)
+    let id = w.upload_image(picture.rgba, picture.width.to_u64(), picture.height.to_u64())
+    if id == ui.ImageId.none() { return false }
+    s.bytes += bytes
+    s.pictures += 1
+    let none = ui.ImageId.none()
+    let fresh = Kept { shown: Shown { layers: [none, none, none], count: 0, first: 0, fades: true, stage, width: 0, height: 0 }, bytes: [0, 0, 0], put_ns: 0, seen: s.turn }
+    let i = s.kept.ensure(move key, move fresh)
+    if s.kept.values_view()[i].shown.count == LAYERS { s.drop_lowest(mut w, i) }
+    s.kept.with_value_mut(i) { mut k =>
+        k.shown.layers[k.shown.count] = id
+        k.bytes[k.shown.count] = bytes
+        k.shown.count += 1
+        k.shown.fades = true
+        k.shown.stage = stage
+        k.shown.width = picture.width
+        k.shown.height = picture.height
+        k.put_ns = now_ns
+    }
+    true
+}
+
+/// After a turn: `seen` are the keys that are on the screen now. Everything else goes when there is too much, first what
+/// was not on the screen for the longest time.
+pub fn Shelf.sweep<K: std.Eq + std.Hash>(mut s: Shelf<K>, mut w: ui.Window, seen: [K], now_ns: u64) needs { ui.WindowHost } {
+    s.turn += 1
+    let turn = s.turn
+    for key in seen {
+        if s.kept.index_of_opt(key) is .Some(i) { s.kept.with_value_mut(i) { mut k => k.seen = turn } }
+    }
+    for i in 0..s.kept.len() {
+        let k = s.kept.values_view()[i]
+        if !k.shown.fades || now_ns < k.put_ns + FADE_NS { continue }
+        let extra = k.shown.count - 1
+        for _ in 0..extra { s.drop_lowest(mut w, i) }
+        s.kept.with_value_mut(i) { mut k => k.shown.fades = false }
+    }
+    s.make_room(mut w, 0, 0)
+}
+
+/// Before the window closes this is not needed: its pictures go with it.
+pub fn Shelf.remove<K: std.Eq + std.Hash>(mut s: Shelf<K>, mut w: ui.Window, key: K) needs { ui.WindowHost } {
+    let .Some(i) = s.kept.index_of_opt(key) else { return }
+    let count = s.kept.values_view()[i].shown.count
+    for _ in 0..count { s.drop_lowest(mut w, i) }
+    let _ = s.kept.remove(key)
+}
+
+/// Bytes of pixels on the shelf.
+pub fn Shelf.bytes_used<K>(s: Shelf<K>) -> u64 { s.bytes }
+
+pub fn Shelf.len<K>(s: Shelf<K>) -> u64 { s.kept.len() }
+
+fn Shelf.drop_lowest<K>(mut s: Shelf<K>, mut w: ui.Window, i: u64) needs { ui.WindowHost } {
+    let id = ui.ImageId.none()
+    let bytes: u64 = 0
+    s.kept.with_value_mut(i) { mut k =>
+        id = k.shown.layers[0]
+        bytes = k.bytes[0]
+        for l in 1..LAYERS {
+            k.shown.layers[l - 1] = k.shown.layers[l]
+            k.bytes[l - 1] = k.bytes[l]
+        }
+        k.shown.count -= 1
+        k.shown.first += 1
+    }
+    w.release_image(id)
+    s.bytes -= bytes
+    s.pictures -= 1
+}
+
+fn Shelf.make_room<K: std.Eq + std.Hash>(mut s: Shelf<K>, mut w: ui.Window, bytes: u64, pictures: u64) needs { ui.WindowHost } {
+    if s.bytes + bytes <= s.most_bytes && s.pictures + pictures <= MOST { return }
+    let old = Vec.new<(u64, u64)>()
+    for i in 0..s.kept.len() {
+        let seen = s.kept.values_view()[i].seen
+        if seen < s.turn { old.push((seen, i)) }
+    }
+    old.sort()
+    let gone = Vec.new<u64>()
+    for o in old {
+        if s.bytes + bytes <= s.most_bytes && s.pictures + pictures <= MOST { break }
+        let count = s.kept.values_view()[o.1].shown.count
+        for _ in 0..count { s.drop_lowest(mut w, o.1) }
+        gone.push(o.1)
+    }
+    if gone.len() > 0 { s.kept.retain({ _key, k => k.shown.count > 0 }) }
+}

@@ -1,0 +1,287 @@
+/// The page with the list of proxies: `ProxiesBoxController`.
+namespace proxies
+
+struct Page {
+    at: app.At
+    /// How high the main window is, in which it stands.
+    window: f32
+    rows: Vec<Row> = []
+    /// Number of the last row.
+    last: u64 = 0
+    /// The proxy that was chosen when it was deleted, and whether it was in use. `_lastSelectedProxy`, `_lastSelectedProxyUsed`
+    lost: Option<(Proxy, bool)> = .None
+    scroll: f32 = 0.0
+    /// The row that the arrow keys have reached, or 0.
+    marked: u64 = 0
+    menu: Option<Menu> = .None
+    edit: Option<Edit> = .None
+    several: Several = Several {}
+}
+/// A deleted proxy keeps its row until the page closes, and can come back. `PROXIES` does not have it any more.
+struct Row { id: u64, proxy: Proxy, is_deleted: bool = false }
+/// `id` is a row, or 0 for the menu of the list.
+struct Menu { id: u64, all: Vec<Deed>, state: ui.kit.MenuState = ui.kit.MenuState { open: true } }
+
+/// What the menu of a row offers.
+@derive(Copy, Eq, Show) enum Deed { Edit, Select, Browse, Share, Code, Delete, Restore, Paste, ShareAll, DeleteAll }
+
+const ROW: f32 = 44.0
+
+fn Page.find(p: Page, id: u64) -> Option<u64> { p.rows.find_index({ r => r.id == id }) }
+fn Page.with(p: Page, x: Proxy) -> Option<u64> { p.rows.find_index({ r => r.proxy == x }) }
+fn Page.add(mut p: Page, proxy: Proxy) -> u64 {
+    p.last += 1
+    p.rows.push(Row { id: p.last, proxy: proxy.clone() })
+    p.last
+}
+
+fn State.on_page(mut s: State, move m: Msg, mut out: app.Out) {
+    if m is .Opened { return s.open(mut out) }
+    let .Some(p) = move std.mem.replace(mut s.page, .None) else { return }
+    // Below `p` is the page, and `s` has none. It comes back at the end.
+    match move m {
+        .Closed => if p.menu.is_some() { p.menu = .None } else if p.edit.is_some() { p.edit = .None } else if p.several.is_on() {
+            p.several = Several {}
+        } else {
+            for t in move std.mem.take(mut s.trials) { if t.result.is_none() { out.effects.push(.Proxies(.Drop { ticket: t.ticket })) } }
+            return
+        },
+        .Chosen(id) => {
+            p.marked = 0
+            s.used(mut p, id, mut out)
+        },
+        .Scrolled { by } => if p.menu.is_none() {
+            p.scroll = std.num.clamp(p.scroll + by, 0.0, p.end(out))
+            if p.several.press is .Some(h) { p.pull(h.y, mut out) }
+        },
+        .Grip(g) => p.grip(g, mut out),
+        .DeleteSeveral => for i in 0..p.rows.len() { if p.several.ids.contains(p.rows[i].id) { s.delete(mut p, i, mut out) } },
+        .Menu(_) if p.several.is_on() => {},
+        .Moved(by) => p.move_by(by, out),
+        .Entered => if p.menu is .Some(menu) {
+            if menu.state.highlighted is .Some(i) { s.picked(mut p, i.to_u64(), mut out) }
+        } else { s.used(mut p, p.marked, mut out) },
+        .Menu(0) => p.menu = .Some(Menu { id: 0, all: p.deeds() }),
+        .Menu(id) => if p.find(id) is .Some(i) {
+            let state = s.page_of(p.rows[i].proxy, out.values.get(PROXIES, 0))
+            let all: Vec<Deed> = [.Edit]
+            if !p.rows[i].is_deleted { all.push(.Select) }
+            if !p.rows[i].is_deleted && state is .NeedsBrowser | .Failed { all.push(.Browse) }
+            if p.rows[i].proxy.kind != .Http { all.push(.Share) }
+            if p.rows[i].proxy.code().is_some() { all.push(.Code) }
+            all.push(if p.rows[i].is_deleted { .Restore } else { .Delete })
+            p.menu = .Some(Menu { id, all: move all })
+        },
+        .Picked(i) => s.picked(mut p, i, mut out),
+        .Add => p.edit(0, Proxy { kind: .Mtproto }, mut out),
+        .Save => s.save(mut p, mut out),
+        .Next(part) => if p.edit is .Some(e) { match e.after(part) {
+            .Some(next) => out.focus(out.at.win(), field_id(next)),
+            .None => s.save(mut p, mut out),
+        } },
+        .Kind(k) => if move std.mem.replace(mut p.edit, .None) is .Some(e) {
+            e.kind = k
+            e.wrong = .None
+            p.edit = .Some(move e)
+        },
+        .Typed(part, x) => if move std.mem.replace(mut p.edit, .None) is .Some(e) {
+            if e.typed(part, x) { out.focus(out.at.win(), field_id(.Port)) }
+            p.edit = .Some(move e)
+        },
+        .ToHost => if move std.mem.replace(mut p.edit, .None) is .Some(e) {
+            e.host.select(e.host.value.len(), e.host.value.len())
+            out.focus(out.at.win(), field_id(.Host))
+            p.edit = .Some(move e)
+        },
+        _ => {},
+    }
+    p.tidy()
+    s.page = .Some(move p)
+}
+
+/// Every proxy is checked anew when the page opens.
+fn State.open(mut s: State, mut out: app.Out) {
+    if s.page.is_some() { return }
+    let p = Page { at: out.at, window: s.window }
+    for x in out.values.get(PROXIES, 0).list {
+        let _ = p.add(x)
+        s.refresh(x, mut out)
+    }
+    s.page = .Some(move p)
+}
+/// The page stood there, and the place is gone.
+pub fn State.leave(mut s: State, at: app.At, mut out: app.Out) {
+    while s.page is .Some(p) && p.at == at { s.on_page(.Closed, mut out) }
+}
+
+/// `refreshChecker`. A check does not work for "Web".
+fn State.refresh(mut s: State, x: Proxy, mut out: app.Out) { if x.kind != .Web { s.check(x, mut out) } }
+
+/// A click without a pointer, or Enter: while rows are selected it selects.
+fn State.used(mut s: State, mut p: Page, id: u64, mut out: app.Out) { if p.several.is_on() { p.toggle(id) } else { s.apply(p, id, mut out) } }
+
+/// `applyItem`
+fn State.apply(mut s: State, p: Page, id: u64, mut out: app.Out) {
+    let .Some(i) = p.find(id) else { return }
+    let x = out.values.get(PROXIES, 0)
+    let now: Option<Proxy> = .Some(p.rows[i].proxy.clone())
+    if !p.rows[i].is_deleted && (x.use != .Own || x.chosen != now) { s.choose(now, .Own, mut out) }
+}
+
+fn State.picked(mut s: State, mut p: Page, at: u64, mut out: app.Out) {
+    let .Some(m) = move std.mem.replace(mut p.menu, .None) else { return }
+    let deed = m.all.get_cloned(at)
+    match deed {
+        .Some(.Paste) => return out.effects.push(.Say(.Proxies(out.at, .Paste))),
+        .Some(.ShareAll) => return out.effects.push(.Say(.Proxies(out.at, .CopyAll))),
+        .Some(.DeleteAll) => {
+            for i in 0..p.rows.len() { s.delete(mut p, i, mut out) }
+            return
+        },
+        _ => {},
+    }
+    let .Some(i) = p.find(m.id) else { return }
+    match deed {
+        .Some(.Code) => out.effects.push(.Say(.Proxies(out.at, .ShowCode(m.id)))),
+        .Some(.Share) => out.effects.push(.Say(.Proxies(out.at, .Copy(m.id)))),
+        .Some(.Edit) => p.edit(m.id, p.rows[i].proxy.clone(), mut out),
+        .Some(.Select) => p.toggle(m.id),
+        .Some(.Browse) => s.browse(mut out),
+        .Some(.Delete) => s.delete(mut p, i, mut out),
+        .Some(.Restore) => s.restore(mut p, i, mut out),
+        _ => {},
+    }
+}
+/// The menu of the list.
+fn Page.deeds(p: Page) -> Vec<Deed> {
+    let r: Vec<Deed> = [.Paste]
+    if p.rows.any({ x => !x.is_deleted && x.proxy.kind != .Http }) { r.push(.ShareAll) }
+    if p.rows.any({ x => !x.is_deleted }) { r.push(.DeleteAll) }
+    r
+}
+
+/// `setDeleted`
+fn State.delete(mut s: State, mut p: Page, i: u64, mut out: app.Out) {
+    if p.rows[i].is_deleted { return }
+    p.rows[i].is_deleted = true
+    let proxy = p.rows[i].proxy.clone()
+    let x = out.values.get(PROXIES, 0)
+    x.list.retain({ y => y != proxy })
+    let is_chosen = match x.chosen { .Some(c) => c == proxy, .None => false }
+    let was_on = x.use == .Own
+    if is_chosen {
+        p.lost = .Some((proxy, was_on))
+        x.chosen = .None
+    }
+    x.keep(mut out)
+    if is_chosen && was_on { s.choose(.None, .System, mut out) }
+}
+fn State.restore(mut s: State, mut p: Page, i: u64, mut out: app.Out) {
+    if !p.rows[i].is_deleted { return }
+    p.rows[i].is_deleted = false
+    let proxy = p.rows[i].proxy.clone()
+    let x = out.values.get(PROXIES, 0)
+    // In front of the next one that is still there.
+    let at = x.list.len()
+    for r in p.rows[i + 1..] { if !r.is_deleted {
+        at = x.list.find_index({ y => y == r.proxy }) ?? at
+        break
+    } }
+    let _ = try x.list.insert(at, proxy.clone())
+    let back: Option<bool> = .None
+    if x.chosen.is_none() && p.lost is .Some(l) { if l.0 == proxy { back = .Some(l.1) } }
+    if back.is_some() {
+        p.lost = .None
+        x.chosen = .Some(proxy.clone())
+    }
+    x.keep(mut out)
+    if back == .Some(true) { s.choose(.Some(proxy), .Own, mut out) }
+}
+
+/// What was typed becomes a proxy of the list, and it is used at once: `addNewItemBox`, `editItemBox`.
+fn State.save(mut s: State, mut p: Page, mut out: app.Out) {
+    let .Some(e) = move std.mem.replace(mut p.edit, .None) else { return }
+    let x = match e.proxy() {
+        .Ok(x) => x,
+        .Err(part) => {
+            e.wrong = .Some(part)
+            out.focus(out.at.win(), field_id(part))
+            p.edit = .Some(move e)
+            return
+        },
+    }
+    let old = p.find(e.id)
+    let same = p.with(x)
+    if same is .Some(j) && old != same {
+        let id = p.rows[j].id
+        // The list has it already: `replaceItemWith`.
+        if old is .Some(i) {
+            s.restore(mut p, i, mut out)
+            let gone = p.rows[i].proxy.clone()
+            s.forget(gone, mut out)
+            let all = out.values.get(PROXIES, 0)
+            all.list.retain({ y => y != gone })
+            all.keep(mut out)
+            let _ = p.rows.try_remove(i)
+        }
+        if p.find(id) is .Some(j) { s.restore(mut p, j, mut out) }
+        return s.apply(p, id, mut out)
+    }
+    if old is .Some(i) {
+        // `replaceItemValue`
+        s.restore(mut p, i, mut out)
+        let was = p.rows[i].proxy.clone()
+        s.forget(was, mut out)
+        let all = out.values.get(PROXIES, 0)
+        if all.list.find_index({ y => y == was }) is .Some(k) { all.list[k] = x.clone() }
+        for k in 0..all.preferred.len() { if all.preferred[k] == was { all.preferred[k] = x.clone() } }
+        all.keep(mut out)
+        p.rows[i].proxy = x.clone()
+        s.refresh(x, mut out)
+        return s.apply(p, e.id, mut out)
+    }
+    s.add(mut p, x, mut out)
+}
+/// `addNewItem`
+fn State.add(mut s: State, mut p: Page, x: Proxy, mut out: app.Out) {
+    let all = out.values.get(PROXIES, 0)
+    all.list.push(x.clone())
+    all.keep(mut out)
+    let id = p.add(x)
+    s.refresh(x, mut out)
+    p.show(p.rows.len() - 1, out)
+    s.apply(p, id, mut out)
+}
+
+// The list
+
+/// Whether there is another one to switch to. Deleted ones count, so that nothing jumps under the pointer.
+fn Page.has_rotation(p: Page) -> bool { p.rows.len() > 1 }
+/// The height of the list: whole rows, and the page has to fit into the smallest window.
+fn Page.list_height(p: Page, window: f32, x: Settings) -> f32 {
+    let more = if !p.has_rotation() { 0.0 } else if x.rotates { 72.0 } else { 32.0 }
+    ROW * std.num.clamp(((window - more - 304.0) / ROW).floor(), 2.0, 6.0)
+}
+fn Page.height(p: Page, out: app.Out) -> f32 { p.list_height(p.window, out.values.get(PROXIES, 0)) }
+fn Page.end(p: Page, out: app.Out) -> f32 { std.num.max(p.rows.len().to_f32() * ROW - p.height(out), 0.0) }
+fn Page.show(mut p: Page, i: u64, out: app.Out) {
+    let top = i.to_f32() * ROW
+    p.scroll = std.num.clamp(p.scroll, top + ROW - p.height(out), top)
+}
+/// The arrow keys, in the menu when it is open.
+fn Page.move_by(mut p: Page, by: i64, out: app.Out) {
+    if move std.mem.replace(mut p.menu, .None) is .Some(m) {
+        let list = [ui.kit.MenuEntry.Action { id: "", label: "" } for _x in m.all]
+        let _ = if by > 0 { m.state.move_next(list) } else { m.state.move_prev(list) }
+        p.menu = .Some(move m)
+        return
+    }
+    if p.rows.is_empty() { return }
+    let last = p.rows.len() - 1
+    let i: u64 = match p.find(p.marked) {
+        .Some(i) => if by > 0 { std.num.min(i + 1, last) } else if i > 0 { i - 1 } else { 0 },
+        .None => if by > 0 { 0 } else { last },
+    }
+    p.marked = p.rows[i].id
+    p.show(i, out)
+}

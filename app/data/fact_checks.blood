@@ -1,0 +1,80 @@
+/// The notes of fact checkers under posts: `Data::Factchecks`. A post only says that there is one, and `hash` tells which. Its
+/// text the server gives when somebody sees the post.
+namespace data
+
+/// `kRequestDelay`, in milliseconds
+const CHECK_DELAY: u64 = 1000
+const CHECKS: str = "fact checks"
+
+struct FactChecks {
+    /// Seen, and not asked for yet.
+    waiting: Vec<(PeerId, i64)> = []
+    /// One request at a time.
+    is_asking: bool = false
+}
+
+/// None if it says nothing at all: `MessageFactcheck::empty`.
+fn told_check(x: tl.FactCheck) -> tl.Opt<tl.FactCheck> {
+    let has_text = x.text.get() is .Some(t) && !t.text.text.is_empty()
+    if !has_text && x.country is .None && x.hash == 0 { .None } else { tl.Opt.of(x.clone()) }
+}
+/// `setFactcheck`: the same one that still has to be asked for says less than what we have.
+fn stays(old: tl.FactCheck, new: tl.FactCheck) -> bool { old.hash == new.hash && (new.is_need_check() || !old.is_need_check()) }
+
+/// The same message came once more, and takes the place of this one.
+fn Message.keep_check(mut m: Message, was: Message) {
+    let .Some(old) = was.more.get() else { return }
+    let .Some(new) = m.more.get() else { return }
+    let .Some(x) = new.factcheck.get() else { return }
+    let more = new.to_owned()
+    if old.factcheck.get() is .Some(o) && stays(o, x) { more.factcheck = old.factcheck.clone() }
+    more.asked_check = old.asked_check
+    m.more = tl.Opt.of(move more)
+}
+
+/// Somebody sees this message. The loop says so in every turn.
+fn Store.want_factcheck(mut d: Store, peer: PeerId, id: i64, mut out: app.Out) {
+    let .Some(i) = d.chats.find(peer) else { return }
+    let .Some(k) = d.chats.items[i].find(id) else { return }
+    // `hasUnrequestedFactcheck`
+    let .Some(x) = d.chats.items[i].messages[k].more.get() else { return }
+    let .Some(c) = x.factcheck.get() else { return }
+    if !c.is_need_check() || c.hash == x.asked_check { return }
+    let more = More { asked_check: c.hash, ..x.to_owned() }
+    d.chats.items[i].messages[k].more = tl.Opt.of(move more)
+    if d.checks.waiting.contains((peer, id)) { return }
+    let is_first = d.checks.waiting.is_empty()
+    let is_other = !is_first && d.checks.waiting[0].0 != peer
+    d.checks.waiting.push((peer, id))
+    if is_other { d.ask_checks(mut out) } else if is_first { out.later(CHECKS, CHECK_DELAY, .Data(out.at, .FactChecks)) }
+}
+/// `Factchecks::request`: those of one chat.
+fn Store.ask_checks(mut d: Store, mut out: app.Out) {
+    out.never(CHECKS)
+    if d.checks.is_asking { return }
+    let all = std.mem.replace(mut d.checks.waiting, [])
+    let waiting = [x for x in all if d.message(x.0, x.1).is_some()]
+    if waiting.is_empty() { return }
+    let peer = waiting[0].0
+    let ids = [x.1 for x in waiting if x.0 == peer]
+    d.checks.waiting = [x for x in waiting if x.0 != peer]
+    d.checks.is_asking = true
+    let _ = out.ask(tl.rpc.messages.GetFactCheck { peer: d.input(peer), msg_id: [id.to_i32() for id in ids] }) { f => .Data(.FactChecks(f, peer, ids.clone())) }
+}
+/// Those that the server leaves out, or all after an error, have none.
+fn Store.got_checks(mut d: Store, f: net.For<Vec<tl.FactCheck>>, peer: PeerId, ids: Vec<i64>, a: net.Answer, mut out: app.Out) {
+    d.checks.is_asking = false
+    let all: Vec<tl.FactCheck> = (try a.read(f)).ok() ?? []
+    for i in 0..ids.len() { d.set_check(peer, ids[i], if all.get_view(i) is .Some(x) { told_check(x) } else { .None }) }
+    d.ask_checks(mut out)
+}
+/// `setFactcheck`
+fn Store.set_check(mut d: Store, peer: PeerId, id: i64, move new: tl.Opt<tl.FactCheck>) {
+    let .Some(i) = d.chats.find(peer) else { return }
+    let .Some(k) = d.chats.items[i].find(id) else { return }
+    let more = match d.chats.items[i].messages[k].more.get() { .Some(x) => x.to_owned(), .None => More {} }
+    if more.factcheck.get() is .Some(o) { if new.get() is .Some(n) { if stays(o, n) { return } } } else if new is .None { return }
+    more.factcheck = move new
+    d.chats.items[i].messages[k].more = tl.Opt.of(move more)
+    d.news.push(.Changed { peer, id })
+}

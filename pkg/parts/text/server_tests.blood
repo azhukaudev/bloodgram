@@ -1,0 +1,89 @@
+namespace parts.text
+
+fn bytes(t: Rich) -> str {
+    let entities = entities(t, { id => .Some(.InputUser(tl.d.InputUser { user_id: id, access_hash: 7 })) })
+    let w = tl.Out.new()
+    w.u32(entities.len().to_u32())
+    for e in entities { e.write(mut w) }
+    std.enc.hex_str(w.b.view_of())
+}
+
+fn text_of(hex: str) -> str fails { std.Malformed } { std.text.from_utf8(std.enc.hex_decode_vec(hex)?)? }
+
+/// A line of fixtures/send.txt: `kind,from,till,data;` for each mark, places in UTF-16 units.
+fn marks_of(text: str, field: str) -> Rich fails { std.Malformed, std.Overflow } {
+    let out = plain(text)
+    let asked: Vec<tl.Units> = []
+    for part in field.split(";") {
+        if part.is_empty() { continue }
+        let f = part.split(",")
+        let data = text_of(f[3])?
+        let from = std.num.parse_i64(f[1])?.to_i32()
+        asked.push(tl.Units { offset: from, length: std.num.parse_i64(f[2])?.to_i32() - from })
+        let kind: Kind = match f[0] {
+            "b" => .Bold
+            "i" => .Italic
+            "u" => .Underline
+            "~" => .Strike
+            "s" => .Spoiler
+            "c" => .Code
+            "p" => .Pre
+            "q" => .Quote { folded: data == "1" }
+            "@" => .MentionName { user: std.num.parse_i64(data)? }
+            "e" => .Emoji { id: std.num.parse_u64(data)?.to_i64() }
+            "d" => {
+                let p = data.split(":")
+                .Date { at: std.num.parse_i64(p[0])?.to_i32(), flags: std.num.parse_u64(p[1])?.to_u32() }
+            }
+            _ => .Link
+        }
+        let keeps = kind is .Link | .Pre
+        out.marks.push(Mark { from: 0, to: 0, kind, data: if keeps { data } else { "" } })
+    }
+    let places = tl.spans(text, asked)
+    for i in 0..places.len() {
+        out.marks[i].from = places[i].from
+        out.marks[i].to = places[i].to
+    }
+    out
+}
+
+/// For another seed: `SEND_REF=/tmp/7.txt blood test pkg/parts -k original`.
+test "what goes to the server is what the original sends" {
+    provide { std.sys.Host } {
+        for line in std.sys.Fs.read_text(std.sys.Env.var("SEND_REF") ?? "pkg/parts/text/fixtures/send.txt")?.lines() {
+            let f = line.split("|")
+            let t = marks_of(text_of(f[0])?, f[1])?
+            std.test.assert_eq("draft of ${line}", bytes(nested(t)), f[2])
+            let out = outgoing(t)
+            std.test.assert_eq("text of ${line}", std.enc.hex_str(std.bytes.of_str(out.text)), f[3])
+            std.test.assert_eq("entities of ${line}", bytes(out), f[4])
+        }
+    }
+}
+
+test "entities of the server become marks" {
+    let t = received("\u{1f600} site", [
+        .MessageEntityTextUrl(tl.d.MessageEntityTextUrl { offset: 3, length: 4, url: tl.Str.of("a.b") })
+        .MessageEntityTextUrl(tl.d.MessageEntityTextUrl { offset: 0, length: 1, url: tl.Str.of("Internal:x") })
+        .MessageEntityBold(tl.d.MessageEntityBold { offset: 90, length: 4 })
+        .MessageEntityHashtag(tl.d.MessageEntityHashtag { offset: 0, length: 2 })
+    ])
+    assert t.marks == [Mark { from: 0, to: 4, kind: .Hashtag }, Mark { from: 5, to: 9, kind: .Link, data: "a.b" }]
+}
+
+test "marks beside a tab stay on their words" {
+    let t = plain("a\t\tb\r\nc")
+    t.mark(2, 4, .Bold)
+    t.mark(5, 7, .Italic)
+    assert outgoing(t) == Rich {
+        text: "a    b\nc"
+        marks: [Mark { from: 3, to: 6, kind: .Bold }, Mark { from: 6, to: 8, kind: .Italic }]
+    }
+}
+
+test "nothing goes out when all of it is spaces" {
+    let t = plain(" \n\u{200b}\t")
+    t.mark(0, 1, .Code)
+    assert outgoing(t) == Rich {}
+}

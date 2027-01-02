@@ -1,0 +1,183 @@
+/// Changing a message that was sent (`HistoryWidget::saveEditMessage`, `Api::EditTextMessage`). What it is changed to stands in a
+/// draft of its own beside the one of the chat (`localEditDraft`), with the message in `reply`, and never goes to the cloud. A plan
+/// is there by the number of the server: its id changes with its time.
+/// Still to come: tasks. Its file is changed in `swap.blood`.
+namespace data
+
+/// A request to change a message, `id` as in its draft. `text` is what stood in the field.
+struct Change { field: Field, id: i64, text: str, ticket: u64 }
+
+pub enum Edited {
+    Sent
+    /// The message is not here yet, and only with it we know what to send.
+    Waits
+    /// Nothing is left. The original offers to delete the message.
+    Empty
+    /// By so many characters.
+    TooLong(i64)
+}
+
+const EDITS: disk.Kept<Vec<Stored>> = disk.Kept { name: "edits", of: .Account, first: [] }
+/// `DraftKey::ScheduledEdit`
+const PLAN_EDITS: disk.Kept<Vec<Stored>> = disk.Kept { name: "plan_edits", of: .Account, first: [] }
+
+/// The text of the change that was begun in this field. Lent until the store changes.
+pub fn Store.edit_draft(d: Store, field: Field) -> Option<view Draft> { d.edits.get_view(field) }
+/// The message that is changed in this field, or 0.
+pub fn Store.edited(d: Store, field: Field) -> i64 {
+    let id = d.edit_key(field)
+    if field.desk == .Chat || id == 0 { id } else { d.planned(field.room.peer, id.to_i32()) ?? 0 }
+}
+/// How its draft calls it.
+pub fn Store.edit_key(d: Store, field: Field) -> i64 { match d.edit_draft(field) { .Some(x) => match x.reply { .Some(r) => r.id, .None => 0 }, .None => 0 } }
+fn Store.put_edit(mut d: Store, field: Field, move x: Draft, mut out: app.Out) {
+    d.edits.insert(field, move x)
+    d.store_edits(mut out, field.desk)
+}
+
+/// `findItemToEdit`: of an album the message that has the words, else its first one.
+pub fn Store.edit_target(d: Store, peer: PeerId, id: i64) -> i64 {
+    let all = d.album(peer, id)
+    for x in all { if d.message(peer, x) is .Some(m) { if !m.text.text.is_empty() { return x } } }
+    all.get_cloned(0) ?? id
+}
+
+/// `lastEditableMessage`, or 0. While something of ours is on its way there is none.
+pub fn Store.last_edit(d: Store, field: Field, now: i32) -> i64 {
+    let peer = field.room.peer
+    if field.desk == .Plans {
+        let all = d.plans_of(peer)
+        if all.len() == 0 || all[all.len() - 1].is_local() { return 0 }
+        for i in 0..all.len() { if d.can_edit(peer, all[all.len() - 1 - i], now) { return d.edit_target(peer, all[all.len() - 1 - i].id) } }
+        return 0
+    }
+    let .Some(r) = d.range_in(field.room, END) else { return 0 }
+    let all = d.ids_in(field.room, r.from, END)
+    if all.is_empty() || all[all.len() - 1] > END { return 0 }
+    for i in 0..all.len() { if d.message(peer, all[all.len() - 1 - i]) is .Some(m) { if d.can_edit(peer, m, now) { return d.edit_target(peer, m.id) } } }
+    0
+}
+
+/// False if this message is not ours to change. A plan is changed below the plans.
+pub fn Store.begin_edit(mut d: Store, room: Room, id: i64, mut out: app.Out) -> bool {
+    let .Some(m) = d.message(room.peer, id) else { return false }
+    if !d.can_edit(room.peer, m, out.date) { return false }
+    let .Some(number) = server_id(id) else { return false }
+    let (text, link) = (m.text.clone(), link_of_message(m))
+    let page: Option<tl.WebPage> = match m.media() { .Some(.MessageMediaWebPage(p)) => .Some(p.webpage.clone()), _ => .None }
+    if page is .Some(w) { let _ = d.hear_page(w, out.date) }
+    let end = text.text.len()
+    let field = if is_plan(id) { room.plans() } else { room.field() }
+    d.stop_change(field, mut out)
+    d.put_edit(field, Draft { text: move text, from: end, to: end, link: move link, reply: .Some(ReplyTo { peer: room.peer, id: number.to_i64() }) }, mut out)
+    true
+}
+pub fn Store.set_edit(mut d: Store, field: Field, text: parts.text.Rich, from: u64, to: u64, mut out: app.Out) {
+    let id = d.edit_key(field)
+    let link = match d.edit_draft(field) { .Some(x) => x.link.clone(), .None => Link {} }
+    if id != 0 { d.put_edit(field, Draft { text: text.clone(), from, to, link: move link, reply: .Some(ReplyTo { peer: field.room.peer, id }) }, mut out) }
+}
+/// `cancelEdit`: the draft of the chat is in the field again.
+pub fn Store.end_edit(mut d: Store, field: Field, mut out: app.Out) {
+    d.stop_change(field, mut out)
+    d.close_edit(field, mut out)
+}
+/// These messages are about to be deleted.
+pub fn Store.end_edits(mut d: Store, peer: PeerId, ids: Vec<i64>, mut out: app.Out) {
+    for field in [x for x in d.edits.keys_view() if x.room.peer == peer && ids.contains(d.edited(x))] { d.end_edit(field, mut out) }
+}
+fn Store.close_edit(mut d: Store, field: Field, mut out: app.Out) {
+    if d.edits.remove(field) is .None { return }
+    d.store_edits(mut out, field.desk)
+    d.news.push(.Draft { field })
+}
+fn Store.stop_change(mut d: Store, field: Field, mut out: app.Out) {
+    let .Some(i) = d.changes.find_index({ x => x.field == field }) else { return }
+    out.cancel(d.changes[i].ticket)
+    let _ = d.changes.try_remove(i)
+}
+/// `EditTextChanged`. Without the message nobody knows, so it may have.
+pub fn Store.has_changes(d: Store, field: Field) -> bool {
+    let .Some(x) = d.edit_draft(field) else { return false }
+    let .Some(m) = d.message(field.room.peer, d.edited(field)) else { return true }
+    parts.text.outgoing(x.text) != parts.text.outgoing(m.text)
+}
+
+/// `allowsEditCaption`: the words stand below a picture or a file, so there may be none.
+fn Message.has_caption(m: Message) -> bool { match m.media() { .Some(x) => x is .MessageMediaPhoto(_) | .MessageMediaDocument(_), .None => false } }
+
+/// `captionLengthCurrent`, in characters.
+fn Store.caption_limit(d: Store) -> i64 { if d.about(d.me).is_premium { d.config.int("caption_length_limit_premium", 2048) } else { d.config.int("caption_length_limit_default", 1024) } }
+/// By so many characters a caption is too long.
+pub fn Store.caption_over(d: Store, text: parts.text.Rich) -> i64 { characters(text.text) - d.caption_limit() }
+
+pub fn Store.save_edit(mut d: Store, field: Field, mut out: app.Out) -> Edited {
+    if d.changes.find_index({ x => x.field == field }).is_some() { return .Sent }
+    let (peer, is_later) = (field.room.peer, field.desk == .Plans)
+    let id = d.edit_key(field)
+    let .Some(m) = d.message(peer, d.edited(field)) else {
+        if !is_later && !d.is_lost(peer, id) { return .Waits }
+        d.end_edit(field, mut out)
+        return .Sent
+    }
+    let .Some(x) = d.edit_draft(field) else { return .Sent }
+    let was = x.text.text.clone()
+    let text = parts.text.outgoing(parts.text.typed(x.text, m.text.text))
+    let link = x.link.clone()
+    if text.text.is_empty() && !(link.is_named() && link.is_manual) && !m.has_caption() { return .Empty }
+    let over = characters(was) - if m.has_caption() { d.caption_limit() } else { d.text_limit().to_i64() }
+    if over > 0 { return .TooLong(over) }
+
+    // `ComputeEditMessageFlags`
+    let flags: u32 = if link.is_removed { tl.rpc.messages.EditMessage.NO_WEBPAGE } else { 0 }
+    if if m.has_caption() { m.flags.to_u64() & tl.d.Message.INVERT_MEDIA != 0 } else { link.is_named() && link.is_above } { flags |= tl.rpc.messages.EditMessage.INVERT_MEDIA }
+    let media: tl.Opt<tl.InputMedia> = if link.is_named() { tl.Opt.of(link.media()) } else { .None }
+    let entities = d.entities(text)
+    let q = tl.rpc.messages.EditMessage {
+        flags, peer: d.input(peer), id: id.to_i32(), message: if text.text.is_empty() && m.media() is .None { .None } else { .Some(tl.Str.of(text.text)) }
+        media: move media, entities: if entities.is_empty() { .None } else { .Some(move entities) }
+        // Without its time it would go out at once.
+        schedule_date: if is_later { .Some(m.date) } else { .None }, schedule_repeat_period: if is_later { m.every() } else { .None }
+    }
+    let ticket = out.ask(q) { f => .Data(.Edited(f, field)) }
+    d.changes.push(Change { field, id, text: move was, ticket })
+    .Sent
+}
+/// `ComputeRealUnicodeCharactersCount`
+fn characters(t: str) -> i64 {
+    let n: i64 = 0
+    for i in 0..t.len() { if t.byte(i) & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+fn has_link(t: parts.text.Rich) -> bool { t.marks.any({ m => m.kind == .Link }) || !parse.links(t.text, parse.Find { hashtags: false, mentions: false, commands: false }).is_empty() }
+
+fn Store.edit_done(mut d: Store, f: net.For<tl.Updates>, field: Field, a: net.Answer, mut out: app.Out) {
+    let .Some(i) = d.changes.find_index({ x => x.ticket == f.id }) else { return }
+    let .Some(x) = move d.changes.try_remove(i) else { return }
+    let why = ""
+    match move try a.read(f) {
+        .Ok(u) => d.apply(move u, mut out),
+        .Err(e) => why = e.what.clone(),
+    }
+    if !why.is_empty() && why != "MESSAGE_NOT_MODIFIED" { return d.news.push(.NotEdited { field, why }) }
+    // Whoever has gone on writing stays in it.
+    if d.edit_key(field) == x.id { if d.edit_draft(field) is .Some(e) { if e.text.text == x.text { d.close_edit(field, mut out) } } }
+}
+
+/// `itemRemoved`: nobody answers or changes a message that is gone. For plans: `check_plan_edit`.
+fn Store.unmention(mut d: Store, peer: PeerId, id: i64) {
+    if id <= END { let _ = d.lost.insert((peer, id)) }
+    // It may be in more than one room.
+    let fields = [x for x in d.edits.keys_view() if x.room.peer == peer && x.desk == .Chat]
+    for x in d.drafts.keys_view() { if x.room.peer == peer && x.desk == .Chat && !fields.contains(x) { fields.push(x) } }
+    for field in fields {
+        let has_edit = d.edited(field) == id
+        if has_edit { let _ = d.edits.remove(field) }
+        let has_reply = match d.draft(field) { .Some(x) => match x.reply { .Some(r) => r.peer == peer && r.id == id, .None => false }, .None => false }
+        if has_reply { if d.drafts.remove(field) is .Some(x) {
+            let rest = Draft { reply: .None, ..move x }
+            if !rest.is_empty() { d.drafts.insert(field, move rest) }
+        } }
+        if has_edit || has_reply { d.news.push(.Draft { field }) }
+    }
+}

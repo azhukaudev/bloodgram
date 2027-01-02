@@ -1,0 +1,451 @@
+/// The viewer: one for the whole program, with the photo or video of a message, or the photo of a person or a chat itself (`face.blood`): `Media::View::OverlayWidget`. It is no window. It lies
+/// over the one in which somebody clicked, and the chats can be seen behind it.
+namespace viewer
+
+pub struct State { shown: Option<Shown> = .None, menu: Option<Menu> = .None, caption: Option<Caption> = .None
+    /// The question whether this photo shall be deleted.
+    asks: Option<data.Face> = .None
+    /// What had the keyboard in each window without a viewer over it.
+    before: Vec<(app.Win, ui.Id)> = []
+}
+/// What is open of a peer: the photo or video of the message with this number, or a photo of the peer itself (`face.blood`). Only
+/// through it can somebody reach the message, so whoever does something to it also says what becomes of a face.
+@derive(Copy, Eq) enum What { Message(i64), Face(data.Face) }
+@derive(Copy) struct Shown { at: app.At, peer: data.PeerId, what: What, place: Place = Place {}, held: Option<Held> = .None
+    /// It was opened from the settings, and lies over their box.
+    is_above: bool = false
+    /// Another one becomes the current one, and this was it. The viewer closes when that is done.
+    was_now: Option<i64> = .None
+    /// The person deletes the photo that is open.
+    leaves: Option<Leaving> = .None
+    /// The chat's photos and videos around this one are wanted: `_sharedMedia`. Only for a message.
+    key: i64 = 0
+    /// 1 if it was reached from an older one, -1 from a newer one, 0 if it was opened.
+    by: i64 = 0
+    /// How far the wheel has turned since the last step.
+    wheel: f32 = 0.0
+    film: Option<Film> = .None
+    /// The video fills the window, and the window the screen: `_fullScreenVideo`.
+    full: Option<Full> = .None
+    turned: Option<Turned> = .None
+    was_touched: bool = false
+}
+fn Shown.message_in(x: Shown, d: data.Store) -> Option<view data.Message> { match x.what { .Message(id) => d.message(x.peer, id), .Face(_) => .None } }
+/// The button is down since the pointer was at `x` and `y`. `is_on`: on the picture, and not beside it.
+@derive(Copy) struct Held { x: f32, y: f32, from: Place, is_on: bool, has_moved: bool = false }
+/// `had`: the window was in full screen before. `is_there`: macOS has done it.
+@derive(Copy) struct Full { had: bool, is_there: bool = false }
+/// A click at a side went on, and the pointer still rests there. At the last photo that side is gone, and one more click must not
+/// close the viewer: `_lastAction`.
+@derive(Copy) struct Turned { at: Option<(f32, f32)> = .None }
+
+/// Points are measured from the middle of the window.
+@derive(Copy) pub enum Msg {
+    Zoomed { factor: f32, x: f32, y: f32 }
+    /// Between its own pixels and as large as fits.
+    Natural { x: f32, y: f32 }
+    Down { x: f32, y: f32, clicks: u32 = 1 }
+    Moved { x: f32, y: f32 }
+    Up
+    /// The window lost the pointer.
+    Dropped
+    /// To the next photo of the chat with 1, to the one before with -1.
+    Stepped { by: i64 }
+    /// The same with a click at the side.
+    Turned { by: i64 }
+    Wheeled { by: f32 }
+    Film(FilmMsg)
+    Bar(BarMsg)
+    Caption(CaptionMsg)
+    Face(FaceMsg)
+    /// The video fills the screen, or no longer: `playbackToggleFullScreen`.
+    Filled
+    /// One step out: the menu, the box with the speed, full screen, the viewer.
+    Back
+    Closed
+}
+
+/// `QApplication::startDragDistance`
+const DRAG: f32 = 10.0
+/// `mediaviewDeltaFromLastAction`
+const REST: f32 = 5.0
+/// One press of Cmd and plus.
+const STEP: f32 = 1.5
+/// So many points of the wheel are one photo: `QWheelEvent::DefaultDeltasPerStep`. A trackpad gives half a degree for each.
+const NOTCH: f32 = 40.0
+const TRACK: f32 = 60.0
+/// `kPreloadCount`
+const AHEAD: i64 = 3
+/// How wide the sides are that take a click, and how much of them is left free above and below.
+const EDGE: f32 = 72.0
+const EDGE_TOP: f32 = 60.0
+const DISC: f32 = 40.0
+const CLOSER: [u32; 4] = ['+', '=', '*', ']']
+const FARTHER: [u32; 2] = ['-', '_']
+/// For words on `parts.pictures.PLATE`. When the picture is white, no other colour can be read there.
+const WHITE: ui.Color = ui.Color.srgb(255, 255, 255, 1.0)
+const BLACK: ui.Color = ui.Color.srgb(0, 0, 0, 1.0)
+/// `mediaviewBg`, `#222222eb`: on white both come out as 51. `ui` mixes light and Qt mixes numbers, so it needs less of what is behind.
+const TINT: ui.Color = ui.Color.srgb(34, 34, 34, 0.98)
+
+/// The box of the viewer in its window.
+pub fn id() -> ui.Id { ui.Id.root().child("window").child("viewer") }
+/// It has the keyboard, so that it hears Space go down and up. A button that somebody reached with Tab takes Space and Enter for itself.
+pub fn picture_id() -> ui.Id { id().child("room") }
+/// It lies over this window: nobody uses or reads what is behind it.
+pub fn State.is_over(s: State, w: app.Win) -> bool { if s.shown is .Some(x) { x.at.win() == w } else { false } }
+/// Behind each turn of a window without a viewer: `id` has the keyboard. `ui` takes it away below the viewer and does not give it back.
+pub fn State.keep_keys(mut s: State, w: app.Win, id: ui.Id) {
+    if id.is_none() || s.before.contains((w, id)) { return }
+    s.before.retain({ x => x.0 != w })
+    s.before.push((w, id))
+}
+
+/// Shows the photo or video of a message, in the place of another one. `from_ms`: where the video begins.
+pub fn open(mut s: State, mut accounts: Vec<app.Account>, at: app.At, peer: data.PeerId, message: i64, mut out: app.Out, from_ms: Option<i64> = .None) {
+    let is_same = match s.shown { .Some(x) => x.at == at && x.peer == peer && x.what == .Message(message), .None => false }
+    if !is_same {
+        s.drop(mut accounts, mut out)
+        out.at = at
+        let x = Shown { at, peer, what: .Message(message), key: message }
+        if from_ms is .Some(t) { begin(mut x, mut accounts[at.account], t, mut out) } else { begin_new(mut x, mut accounts[at.account], mut out) }
+        s.shown = .Some(x)
+        accounts[at.account].data.open_fleeting(peer, message, mut out)
+        out.focus(at.win(), picture_id())
+    }
+    if s.shown is .Some(x) { look(mut accounts[at.account], x, true, mut out) }
+    transfer.want_photo(mut accounts[at.account], peer, message, mut out)
+}
+/// It loads, also if that failed before.
+fn want(mut a: app.Account, x: Shown, mut out: app.Out) {
+    match x.what {
+        .Face(f) => transfer.want_portrait(mut a, x.peer, f, mut out),
+        .Message(id) => transfer.want_photo(mut a, x.peer, id, mut out),
+    }
+}
+
+/// `sharedMediaType`: a GIF is not one of the photos and videos of the chat. The chat's list of GIFs (`Type::GIF`) is not here yet,
+/// so nothing comes before it or behind it. The picture in the page of a link is none of them, either, and nor is one that vanishes.
+fn is_alone(d: data.Store, peer: data.PeerId, id: i64) -> bool { match d.message(peer, id) { .Some(m) => transfer.is_gif(m) || m.is_fleeting() || m.sheet().is_some(), .None => false } }
+fn look(mut a: app.Account, x: Shown, again: bool, mut out: app.Out) {
+    match x.what {
+        .Face(f) => a.data.look_faces(x.peer, f, mut out, again),
+        .Message(id) => if !is_alone(a.data, x.peer, id) { a.data.look_shared(x.peer, x.key, mut out, again) },
+    }
+}
+
+/// `nextSharedMediaEntity`: the photo that comes next on this side, over what cannot be shown yet. The other number is the last one
+/// that we know there.
+fn next(a: app.Account, peer: data.PeerId, from: i64, by: i64) -> (Option<i64>, i64) {
+    let last = from
+    while a.data.shared_near(peer, last, by) is .Some(id) {
+        last = id
+        if a.data.message(peer, id) is .Some(m) { if transfer.can_view(a, m) { return (.Some(id), id) } }
+    }
+    (.None, last)
+}
+/// Can the person go on there, or may there be more?
+fn has_next(a: app.Account, x: Shown, by: i64) -> bool {
+    match x.what {
+        .Face(f) => a.data.face_near(x.peer, f, by).is_some() || !a.data.is_face_whole(x.peer, f, by < 0),
+        .Message(id) => {
+            if id <= 0 || data.is_plan(id) || is_alone(a.data, x.peer, id) { return false }
+            let (found, last) = next(a, x.peer, id, by)
+            found.is_some() || !a.data.is_shared_whole(x.peer, last, by > 0)
+        },
+    }
+}
+/// `moveToNext`
+fn step(mut x: Shown, mut a: app.Account, by: i64, mut out: app.Out) {
+    match x.what {
+        .Face(f) => step_face(mut x, mut a, f, by, mut out),
+        .Message(id) => step_message(mut x, mut a, id, by, mut out),
+    }
+}
+fn step_message(mut x: Shown, mut a: app.Account, from: i64, by: i64, mut out: app.Out) {
+    if is_alone(a.data, x.peer, from) { return }
+    let (found, last) = next(a, x.peer, from, by)
+    x.key = a.data.shared_key(x.peer, x.key, last)
+    look(mut a, x, true, mut out)
+    let .Some(id) = found else { return }
+    end(mut x, mut a, mut out)
+    x = Shown { what: .Message(id), place: Place {}, held: .None, by, ..x }
+    begin_new(mut x, mut a, mut out)
+    want(mut a, x, mut out)
+}
+/// `preloadData`: what a person may want to see now.
+fn neighbours(d: data.Store, x: Shown, id: i64) -> Vec<i64> {
+    if is_alone(d, x.peer, id) { return [] }
+    let on = if x.by == 0 { 1 } else { AHEAD }
+    let way: i64 = if x.by < 0 { -1 } else { 1 }
+    let all = Vec.new<i64>()
+    for i in -1..=on { if d.shared_near(x.peer, id, i * way) is .Some(y) { if i != 0 { all.push(y) } } }
+    all
+}
+
+pub fn on(mut s: State, mut accounts: Vec<app.Account>, windows: shell.State, m: Msg, mut out: app.Out) {
+    let .Some(x) = s.shown else { return }
+    out.at = x.at
+    if m is .Closed { return s.close(mut accounts, mut out) }
+    if m is .Back && s.menu.is_some() { return s.menu = .None }
+    if m is .Back && x.film is .Some(film) && film.is_choosing { return on(mut s, mut accounts, windows, .Film(.Choosing), mut out) }
+    if m is .Back && x.full.is_none() { return s.close(mut accounts, mut out) }
+    if m is .Bar(m) { return s.on_bar(mut accounts, x, m, mut out) }
+    if m is .Caption(m) { return s.on_caption(mut accounts, x, m, mut out) }
+    if m is .Face(m) { return s.on_face(mut accounts, x, m, mut out) }
+    let window = windows.size(x.at.win(), out)
+    let .Some(f) = frame(accounts[x.at.account].data, x, window) else { return }
+    let p = f.hold(x.place)
+    match m {
+        // There is only the video then, and it stays as it is.
+        .Zoomed { .. } | .Natural { .. } | .Stepped { .. } | .Turned { .. } | .Wheeled { .. } if x.full.is_some() => {},
+        .Back | .Filled => x.fill(windows.is_full(x.at.win()), mut out),
+        .Zoomed { factor, x: px, y: py } => x.place = f.zoom(p, factor, px, py),
+        .Natural { x: px, y: py } => x.place = f.turn_natural(p, px, py),
+        .Down { x: px, y: py, clicks } => {
+            let is_on = x.full.is_some() || f.has(p, px, py)
+            let is_double = clicks % 2 == 0 && is_on && x.film.is_some()
+            // Two clicks that open the viewer do not close it.
+            let is_rest = clicks > 1 && !x.was_touched
+            x.was_touched = true
+            // In that strip a person moves the window.
+            let is_free = py + window.h / 2.0 >= shell.corner(out).h && !x.rests(px, py)
+            x.held = if is_free && !is_double && !is_rest { .Some(Held { x: px, y: py, from: p, is_on }) } else { .None }
+            if x.held.is_some() && is_on && x.can_fill() { on_film(mut x, mut accounts[x.at.account], .Pressed { x: px }, mut out) }
+            // `handleDoubleClick`: the first click has stopped the video.
+            if is_double {
+                x.fill(windows.is_full(x.at.win()), mut out)
+                on_film(mut x, mut accounts[x.at.account], .Toggled, mut out)
+            }
+        },
+        .Moved { x: px, y: py } => if x.held is .Some(h) {
+            let has_moved = h.has_moved || (px - h.x).abs() + (py - h.y).abs() >= DRAG
+            x.held = .Some(Held { has_moved, ..h })
+            let is_fast = x.film is .Some(film) && film.hold is .Fast { .. }
+            // Who drags the picture wants no other speed.
+            on_film(mut x, mut accounts[x.at.account], if has_moved && !is_fast { .LetGo } else { .Dragged { x: px } }, mut out)
+            if has_moved && h.is_on && x.full.is_none() && !is_fast { x.place = f.hold(Place { x: h.from.x + px - h.x, y: h.from.y + py - h.y, scale: p.scale }) }
+        } else {
+            if x.turned is .Some(t) { x.turned = if t.at.is_none() { .Some(Turned { at: .Some((px, py)) }) } else if x.rests(px, py) { .Some(t) } else { .None } }
+            on_film(mut x, mut accounts[x.at.account], .Stirred, mut out)
+        },
+        // `handleMouseRelease`
+        .Up => {
+            let is_fast = x.film is .Some(film) && film.hold is .Fast { .. }
+            on_film(mut x, mut accounts[x.at.account], .LetGo, mut out)
+            if x.held is .Some(h) && !h.has_moved && !is_fast {
+                if h.is_on && x.film.is_some() { on_film(mut x, mut accounts[x.at.account], .Toggled, mut out) }
+                else if h.is_on && has_failed(accounts[x.at.account], x) { want(mut accounts[x.at.account], x, mut out) }
+                else { return s.close(mut accounts, mut out) }
+            }
+            x.held = .None
+        },
+        .Dropped => {
+            on_film(mut x, mut accounts[x.at.account], .LetGo, mut out)
+            x.held = .None
+        },
+        .Stepped { by } => step(mut x, mut accounts[x.at.account], by, mut out),
+        .Turned { by } => {
+            step(mut x, mut accounts[x.at.account], by, mut out)
+            x.turned = .Some(Turned {})
+        },
+        .Wheeled { by } => {
+            x.wheel += by
+            while x.wheel.abs() >= 1.0 {
+                let way = if x.wheel > 0.0 { 1.0f32 } else { -1.0f32 }
+                x.wheel -= way
+                step(mut x, mut accounts[x.at.account], if way > 0.0 { 1 } else { -1 }, mut out)
+            }
+        },
+        .Film(m) => on_film(mut x, mut accounts[x.at.account], m, mut out),
+        .Closed | .Bar(_) | .Caption(_) | .Face(_) => {},
+    }
+    // It was about the other picture.
+    if s.shown is .Some(was) && was.what != x.what { s.menu = .None }
+    s.shown = .Some(x)
+}
+fn has_failed(a: app.Account, x: Shown) -> bool {
+    match x.what {
+        .Face(f) => a.transfer.has_failed_portrait(x.peer, f),
+        .Message(id) => match a.data.message(x.peer, id) { .Some(m) => a.transfer.has_failed(m, x.peer), .None => false },
+    }
+}
+fn Shown.rests(x: Shown, px: f32, py: f32) -> bool {
+    let .Some(t) = x.turned else { return false }
+    match t.at { .Some(p) => (px - p.0).abs() < REST && (py - p.1).abs() < REST, .None => true }
+}
+fn Shown.can_fill(x: Shown) -> bool { if x.film is .Some(f) { !f.is_gif } else { false } }
+/// To full screen, or back to what was before: `playbackToggleFullScreen`.
+fn Shown.fill(mut x: Shown, is_full: bool, mut out: app.Out) {
+    if x.full is .Some(f) {
+        x.full = .None
+        if !f.had { out.effects.push(.Full { win: x.at.win(), on: false }) }
+    } else if x.can_fill() {
+        x.full = .Some(Full { had: is_full })
+        x.place = Place {}
+        if !is_full { out.effects.push(.Full { win: x.at.win(), on: true }) }
+    }
+}
+
+/// The person closes it, and the keyboard is where it was.
+fn State.close(mut s: State, mut accounts: Vec<app.Account>, mut out: app.Out) {
+    let .Some(x) = s.shown else { return }
+    s.drop(mut accounts, mut out)
+    for y in s.before { if y.0 == x.at.win() { out.focus(y.0, y.1) } }
+}
+/// Something else comes at this place, or the place goes.
+pub fn State.leave(mut s: State, mut accounts: Vec<app.Account>, at: app.At, mut out: app.Out) {
+    if s.shown is .Some(x) && x.at == at { s.drop(mut accounts, mut out) }
+    s.before.retain({ x => x.0 != at.win() })
+}
+fn State.drop(mut s: State, mut accounts: Vec<app.Account>, mut out: app.Out) {
+    let .Some(x) = s.shown else { return }
+    let here = std.mem.replace(mut out.at, x.at)
+    if x.full.is_some() { x.fill(false, mut out) }
+    end(mut x, mut accounts[x.at.account], mut out)
+    accounts[x.at.account].transfer.want_none()
+    if x.what is .Message(id) { accounts[x.at.account].data.close_fleeting(x.peer, id) }
+    s.shown = .None
+    s.menu = .None
+    s.asks = .None
+    out.at = here
+}
+
+/// The message of a sent photo gets its real number.
+pub fn heard(mut s: State, account: u64, n: data.News) {
+    let .Some(x) = s.shown else { return }
+    if n is .Renamed { peer, was, id } { if x.at.account == account && x.peer == peer && x.what == .Message(was) { s.shown = .Some(Shown { what: .Message(id), key: id, ..x }) } }
+}
+/// After every event: the viewer closes when its photo is gone, and when nobody may see the account.
+pub fn follow(mut s: State, mut accounts: Vec<app.Account>, windows: shell.State, mut out: app.Out) {
+    let .Some(x) = s.shown else { return }
+    out.at = x.at
+    if !goes_on(mut x, mut accounts[x.at.account], mut out) { return s.close(mut accounts, mut out) }
+    if x.what is .Face(f) { x.what = .Face(accounts[x.at.account].data.settled_face(x.peer, f)) }
+    if x.was_now is .Some(photo) { if !accounts[x.at.account].data.is_face_now(x.peer, data.Face { photo }) { return s.close(mut accounts, mut out) } }
+    let a = accounts[x.at.account].data.terms.now.is_some() || accounts[x.at.account].data.is_paused || accounts[x.at.account].stage != .In
+    if a || has_burnt(accounts[x.at.account].data, x) || pixels(accounts[x.at.account].data, x).is_none() { return s.close(mut accounts, mut out) }
+    out.at = x.at
+    // Who leaves full screen with the green button leaves this, too.
+    if x.full is .Some(f) { if windows.is_full(x.at.win()) { x.full = .Some(Full { is_there: true, ..f }) } else if f.is_there { x.full = .None } }
+    if frame(accounts[x.at.account].data, x, windows.size(x.at.win(), out)) is .Some(f) {
+        let size = f.size(f.hold(x.place).scale)
+        if x.film is .Some(film) { x.film = .Some(film.with_room(size, mut out)) }
+    }
+    s.shown = .Some(x)
+    look(mut accounts[x.at.account], x, false, mut out)
+    match x.what {
+        .Face(f) => {
+            let next = faces_near(accounts[x.at.account].data, x, f)
+            transfer.want_portraits(mut accounts[x.at.account], x.peer, next, mut out)
+        },
+        .Message(id) => {
+            let next = neighbours(accounts[x.at.account].data, x, id)
+            transfer.want_next(mut accounts[x.at.account], x.peer, next, mut out)
+        },
+    }
+}
+
+fn pixels(d: data.Store, x: Shown) -> Option<ui.Size> {
+    let id = match x.what { .Face(f) => return transfer.portrait_pixels(d, x.peer, f), .Message(id) => id }
+    if d.chat(x.peer) is .Some(c) { if c.is_cleared { return .None } }
+    if !d.shows(x.peer, id) { return .None }
+    let .Some(m) = d.message(x.peer, id) else { return .None }
+    if x.film is .Some(f) && f.size.is_some() { return f.size }
+    transfer.pixels(m)
+}
+fn frame(d: data.Store, x: Shown, window: ui.Size) -> Option<Frame> { match pixels(d, x) { .Some(p) => .Some(Frame.new(p, window, x.full.is_some())), .None => .None } }
+
+/// Only the video is there.
+fn Shown.is_quiet(x: Shown) -> bool { if x.film is .Some(f) { !f.has_controls() } else { false } }
+/// The shape of the pointer.
+pub fn State.cursor(s: State) -> ui.PointerCursor {
+    if s.caption is .Some(c) && s.shown is .Some(x) { if c.is_over && s.menu.is_none() && !x.is_quiet() { return .Pointer } }
+    .Default
+}
+
+/// Which one of the photos and videos of the chat it is. The original says "Photo" for a video, too.
+fn number(d: data.Store, pack: lng.Pack, x: Shown) -> Option<str> {
+    let id = match x.what { .Face(f) => return .Some(face_number(d, pack, x.peer, f)), .Message(id) => id }
+    if d.shared_number(x.peer, id) is .Some((n, amount)) { if amount > 1 { return .Some(lng.SearchMessagesNOfAmount { n: "$n", amount: "$amount" }.now(pack)) } }
+    .None
+}
+
+/// Over all that stands at this place, if the viewer is there.
+pub fn draw(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let .Some(x) = s.shown else { return }
+    if x.at != at { return }
+    let window = a.shell.size(at.win(), a.out)
+    let m: Option<view data.Message> = x.message_in(a.data(x.at))
+    let .Some(f) = frame(a.data(x.at), x, window) else { return }
+    let p = f.hold(x.place)
+    let is_full = x.full.is_some()
+    v.stack("viewer", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(if is_full { BLACK } else { TINT }), clip_children: true }) }) { mut v =>
+        let size = f.size(p.scale)
+        // `ui` has no offset. A child lies over the middle of its box, and room on one side moves it from there.
+        let pad = ui.Insets { left: std.num.max(p.x * 2.0, 0.0f32), right: std.num.max(-p.x * 2.0, 0.0f32), top: std.num.max(p.y * 2.0, 0.0f32), bottom: std.num.max(-p.y * 2.0, 0.0f32), specified: true }
+        v.row("room", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("place", ui.Box { w: .Fixed(size.w + pad.left + pad.right), h: .Fixed(size.h + pad.top + pad.bottom), pad }) { mut v =>
+                if x.what is .Face(f) { transfer.portrait(a, x.at, x.peer, f, "photo", size, mut v, mut seen) }
+                if m is .Some(m) { if x.film is .Some(film) { draw_film(film, a, x, m, size, mut v, mut seen) } else { transfer.large_photo(a, x.at, x.peer, m, "photo", size, mut v, mut seen) } }
+            }
+        }
+        let (has_film, can_hold) = (x.film.is_some(), x.can_fill())
+        v.on_input { move e =>
+            let (px, py) = (e.x - e.rect.w / 2.0, e.y - e.rect.h / 2.0)
+            match e.kind {
+                .Wheel { dx, dy, precise } => if e.mods.cmd { .Send(.Viewer(.Zoomed { factor: std.f32.exp(-dy / if precise { 200.0 } else { 40.0 }), x: px, y: py })) }
+                    else if dx.abs() > dy.abs() { .Pass } else { .Send(.Viewer(.Wheeled { by: dy / if precise { TRACK } else { NOTCH } })) },
+                .Down { button: .Left, clicks } => .Send(.Viewer(.Down { x: px, y: py, clicks })),
+                .Down { button: .Right, .. } => .Send(.Viewer(.Bar(.Asked { x: e.x, y: e.y }))),
+                .Down { button: .Middle, .. } => .Send(.Viewer(.Natural { x: px, y: py })),
+                .Move => .Send(.Viewer(.Moved { x: px, y: py })),
+                .Up { button: .Left } => .Send(.Viewer(.Up)),
+                .Cancel => .Send(.Viewer(.Dropped)),
+                .Key { key: .Space, repeat } if can_hold && e.mods == ui.Mods {} => if repeat { .Take } else { .Send(.Viewer(.Film(.Pressed { x: 0.0 }))) },
+                .Key { key: .Space | .Enter, repeat } if has_film && e.mods == ui.Mods {} => if repeat { .Take } else { .Send(.Viewer(.Film(.Toggled))) },
+                .KeyUp { key: .Space } if can_hold => .Send(.Viewer(.Film(.Spaced))),
+                .Blur if can_hold => .Send(.Viewer(.Film(.LetGo))),
+                _ => .Pass,
+            }
+        }
+        for mods in [ui.Mods { cmd: true }, ui.Mods { cmd: true, shift: true }] {
+            for ch in CLOSER { v.key(.Char { ch }, mods, .Viewer(.Zoomed { factor: STEP, x: 0.0, y: 0.0 })) }
+            for ch in FARTHER { v.key(.Char { ch }, mods, .Viewer(.Zoomed { factor: 1.0 / STEP, x: 0.0, y: 0.0 })) }
+        }
+        v.key(.Char { ch: '0' }, ui.Mods { cmd: true }, .Viewer(.Natural { x: 0.0, y: 0.0 }))
+        v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Viewer(.Bar(.Did(.Copy))))
+        for shift in [false, true] { v.key(.Char { ch: 's' }, ui.Mods { cmd: true, shift }, .Viewer(.Bar(.Did(.SaveAs)))) }
+        v.key(.Escape, ui.Mods {}, .Viewer(.Back))
+        for (key, by) in [(ui.KeyIn.Left, -1i64), (.Right, 1)] { v.key(key, ui.Mods {}, .Viewer(if is_full { .Film(.Skipped { by: by * SKIP_SHORT }) } else { .Stepped { by } })) }
+        let is_quiet = is_full || x.is_quiet()
+        v.row("sides", ui.Box { h: .Fill, pad: ui.Insets.xy(0.0, EDGE_TOP), justify: .SpaceBetween }) { mut v =>
+            side(mut v, "before", lng.mac_menu_player_previous.now(a.pack), "chevron.left", !is_quiet && has_next(a.accounts[x.at.account], x, -1), -1)
+            side(mut v, "next", lng.mac_menu_player_next.now(a.pack), "chevron.right", !is_quiet && has_next(a.accounts[x.at.account], x, 1), 1)
+        }
+        if x.film is .Some(film) { draw_controls(film, a, window, is_full, mut v) }
+        if !is_quiet {
+            if s.caption is .Some(c) { draw_caption(c, a, x, mut v, mut seen) }
+            draw_head(x, a, m, window, mut v)
+        }
+        if x.film is .Some(film) { draw_paces(film, a, window, mut v) }
+    }
+    draw_menu(s, a, mut v)
+    if s.asks.is_some() { ask_face(a, mut v) }
+}
+
+/// One side of the window: a click there goes on.
+fn side(mut v: ui.View<app.Msg>, key: str, label: str, symbol: str, is_there: bool, by: i64) {
+    if !is_there { return v.spacer(key, .Fixed(EDGE), .Fill) }
+    v.stack(key, ui.Box { w: .Fixed(EDGE), h: .Fill }) { mut v =>
+        let none = ui.Color.clear()
+        v.button_box("action", "", .Fill, .Fill, v.style(ui.Style { bg: .Some(none), hover_bg: .Some(none), pressed_bg: .Some(none) }), .Viewer(.Turned { by }))
+        v.describe_label(label)
+        v.col("over", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            v.row("disc", ui.Box { w: .Fixed(DISC), h: .Fixed(DISC), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(parts.pictures.PLATE), radius: DISC / 2.0 }) }) { mut v =>
+                v.system_symbol("sign", symbol, 18.0, 16.0, ui.FACE_MEDIUM, .Color { color: WHITE })
+            }
+        }
+    }
+}

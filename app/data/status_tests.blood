@@ -1,0 +1,199 @@
+namespace data
+
+/// Is there a request about the status, and does it say online? Answers it.
+fn told(mut d: app.Drive) -> Option<bool> needs { parts.text.Shaper } {
+    let r: Option<bool> = .None
+    let _ = d.answer { q: tl.rpc.account.UpdateStatus =>
+        r = .Some(!q.offline)
+        true
+    }
+    r
+}
+/// The answer of `help.getConfig`, with nothing in it but this.
+fn server(period: i32, idle: i32) -> tl.Config {
+    tl.Config {
+        online_update_period_ms: period, offline_idle_timeout_ms: idle, test_mode: false, dc_options: [], dc_txt_domain_name: tl.Str.of(""), me_url_prefix: tl.Str.of("")
+        offline_blur_timeout_ms: 0, online_cloud_timeout_ms: 0, notify_cloud_delay_ms: 0, notify_default_delay_ms: 0, push_chat_period_ms: 0, push_chat_limit: 0
+        edit_time_limit: 0, revoke_time_limit: 0, revoke_pm_time_limit: 0, rating_e_decay: 0, stickers_recent_limit: 0, channels_read_media_period: 0
+        call_receive_timeout_ms: 0, call_ring_timeout_ms: 0, call_connect_timeout_ms: 0, call_packet_timeout_ms: 0, caption_length_max: 0, message_length_max: 0
+        webfile_dc_id: 0, date: 0, expires: 0, this_dc: 0, chat_size_max: 0, megagroup_size_max: 0
+        forwarded_count_max: 0
+    }
+}
+
+const SECOND: u64 = 1_000_000_000
+
+test "the server hears that the person came, stays, and left" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    d.s.tell_status(.None)
+    assert told(mut d).is_none()
+    d.s.tell_status(.Some(.Main))
+    assert told(mut d) == .Some(true)
+    // Not again before two minutes are over.
+    d.s.out.now += 119 * SECOND
+    d.s.tell_status(.Some(.Main))
+    assert told(mut d).is_none()
+    d.s.out.now += SECOND
+    assert d.s.accounts[0].data.status.due() == d.s.out.now
+    d.s.tell_status(.Some(.Main))
+    assert told(mut d) == .Some(true)
+    d.s.tell_status(.None)
+    assert told(mut d) == .Some(false)
+    d.s.out.now += 500 * SECOND
+    d.s.tell_status(.None)
+    assert told(mut d).is_none() && d.s.accounts[0].data.status.due() == 0
+} }
+
+test "a person who does nothing is offline, for as long as the server says" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    d.take(.Config { account: 0, config: server(60_000, 10_000) })
+    d.s.tell_status(.Some(.Main))
+    assert told(mut d) == .Some(true)
+    assert d.s.due(.Some(.Main)) == d.s.out.now + 10 * SECOND
+    d.s.out.idle = 10 * SECOND
+    d.s.tell_status(.Some(.Main))
+    assert told(mut d) == .Some(false)
+    // Looks for the person all the time now, but only while the window is in front.
+    assert d.s.due(.Some(.Main)) == d.s.out.now + 900_000_000 && d.s.due(.None) == 0
+    d.s.out.idle = 0
+    d.s.tell_status(.Some(.Main))
+    assert told(mut d) == .Some(true)
+    d.s.out.now += 60 * SECOND
+    d.s.tell_status(.Some(.Main))
+    assert told(mut d) == .Some(true)
+    // Nonsense changes nothing.
+    d.take(.Config { account: 0, config: server(0, -1) })
+    assert d.s.accounts[0].data.status.period == 60_000 && d.s.out.away_after == 10 * SECOND
+} }
+
+test "another program of the person goes offline, and we say that we are here" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    let me = d.s.accounts[0].data.me.raw.to_i64()
+    for is_here in [true, false] {
+        let focus: Option<app.Win> = if is_here { .Some(.Main) } else { .None }
+        d.s.tell_status(focus)
+        let _ = told(mut d)
+        d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateUserStatus(tl.d.UpdateUserStatus { user_id: me, status: .UserStatusOffline(tl.d.UserStatusOffline { was_online: d.s.out.date }) }), date: d.s.out.date }) })
+        d.s.tell_status(focus)
+        assert told(mut d) == if is_here { .Some(true) } else { .None }
+        // Said once.
+        d.s.tell_status(focus)
+        assert told(mut d).is_none()
+    }
+} }
+
+test "only the account that the person looks at is online" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1, 2)
+    d.s.tell_status(.Some(.Main))
+    assert d.s.accounts[0].data.status.is_online && !d.s.accounts[1].data.status.is_online
+    d.say(.Account { index: 1 })
+    d.s.tell_status(.Some(.Main))
+    assert !d.s.accounts[0].data.status.is_online && d.s.accounts[1].data.status.is_online
+    // A window that is no more.
+    d.s.tell_status(.Some(.Chat(9)))
+    assert !d.s.accounts[0].data.status.is_online && !d.s.accounts[1].data.status.is_online
+} }
+
+test "a word that did not go out yet is taken back" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    d.s.tell_status(.Some(.Main))
+    let first = d.s.accounts[0].data.status.ticket
+    d.s.tell_status(.None)
+    assert d.s.out.effects.find_index({ e => match e { .Cancel { ticket, .. } => ticket == first, _ => false } }).is_some()
+    assert !d.s.out.waiting.contains(first)
+} }
+
+test "the program ends when the server knows that we are offline, or after a while" { provide { parts.text.Shaper.Fixed } {
+    for is_heard in [true, false] {
+        let d = app.Drive.with_chats(1, 2)
+        d.s.tell_status(.Some(.Main))
+        assert told(mut d) == .Some(true)
+        d.say(.Shell(.Quit))
+        assert d.s.is_leaving()
+        d.s.part()
+        d.s.tell_status(.Some(.Main))
+        assert d.s.is_leaving() && d.s.due(.None) == d.s.out.now + 3 * SECOND / 2
+        if is_heard { assert told(mut d) == .Some(false) } else { d.s.out.now += 3 * SECOND / 2 }
+        assert !d.s.is_leaving()
+    }
+    // Somebody who is offline can have something to say too.
+    for is_heard in [true, false] {
+        let d = app.Drive.with_chats(1)
+        d.say(.Shell(.Quit))
+        d.s.out.at = app.At { account: 0 }
+        d.s.out.stay_for(d.s.out.ask(tl.rpc.updates.GetState {}) { f => .Data(.State(f, false)) })
+        assert d.s.is_leaving()
+        d.s.part()
+        assert d.s.is_leaving()
+        if is_heard { assert d.answer { _q: tl.rpc.updates.GetState => app.fake.state() } } else { d.s.out.now += 3 * SECOND / 2 }
+        assert !d.s.is_leaving()
+    }
+    let d = app.Drive.with_chats(1)
+    d.say(.Shell(.Quit))
+    assert !d.s.is_leaving()
+} }
+
+test "an account that is gone tells nothing" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    d.s.tell_status(.Some(.Main))
+    let _ = told(mut d)
+    d.take(.SignedOut { account: 0 })
+    d.s.tell_status(.Some(.Main))
+    assert told(mut d).is_none() && !d.s.is_leaving()
+} }
+
+fn line(d: app.Drive, peer: PeerId) -> str { match d.s.accounts[0].data.status_line(d.s.pack, peer, d.s.out.date) { .Some(x) => x.text.clone(), .None => "-" } }
+fn bot(id: i64, name: str, users: Option<i32> = .None) -> tl.User {
+    .User(tl.d.User { flags: tl.d.User.BOT, id, access_hash: .Some(1), first_name: .Some(tl.Str.of("Bot")), username: .Some(tl.Str.of(name)), bot_active_users: users })
+}
+
+test "what stands under a name" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    let small = tl.d.Chat { id: 60, title: tl.Str.of("Team"), photo: .ChatPhotoEmpty, participants_count: 1, date: 1, version: 1 }
+    let big = tl.d.Channel { flags: tl.d.Channel.MEGAGROUP, id: 50, access_hash: .Some(1), title: tl.Str.of("Walkers"), photo: .ChatPhotoEmpty, date: 1, participants_count: .Some(12345) }
+    d.s.accounts[0].data.add_people([app.fake.user(777000, "Telegram"), app.fake.user(333000, "Help"), bot(20, "WeatherApp"), bot(21, "weather_bot"), bot(22, "weather_bot", .Some(2000))], [
+        .Chat(small.clone()), .Chat(tl.d.Chat { flags: tl.d.Chat.LEFT, id: 61, ..small.clone() }), .Channel(big.clone())
+        .Channel(tl.d.Channel { flags: 0, id: 51, ..big.clone() }), .Channel(tl.d.Channel { flags: 0, id: 52, participants_count: .None, ..big.clone() })
+    ])
+    let want = [
+        (d.s.accounts[0].data.me, "-"), (PeerId.user(777000), "service notifications"), (PeerId.user(333000), "support")
+        (PeerId.user(20), "app"), (PeerId.user(21), "bot"), (PeerId.user(22), "2,000 monthly users")
+        (PeerId.chat(60), "1 member"), (PeerId.chat(61), "group is inaccessible")
+        (PeerId.channel(50), "12,345 members"), (PeerId.channel(51), "12,345 subscribers"), (PeerId.channel(52), "channel")
+    ]
+    for (peer, text) in want { std.test.assert_eq("${peer.raw}", line(d, peer), text) }
+    assert d.s.accounts[0].data.status_ages(d.s.pack, PeerId.user(20), d.s.out.date) == std.i64.MAX
+} }
+
+/// In how many seconds the window looks at the time again.
+fn ages(d: app.Drive) -> u64 {
+    let all = [t.due for t in d.s.out.timers if t.name == "ages"]
+    assert all.len() == 1
+    (all[0] - d.s.out.now) / SECOND
+}
+fn pass_time(mut d: app.Drive, seconds: i32) needs { parts.text.Shaper } {
+    d.s.out.date += seconds
+    d.s.out.now += seconds.to_u64() * SECOND
+    d.wait(0)
+}
+
+test "the line under the name changes when its time comes" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    let one = PeerId.user(1)
+    d.say(.Chatlist(app.At {}, .Chosen(one)))
+    hear(mut d, .UpdateUserStatus(tl.d.UpdateUserStatus { user_id: 1, status: .UserStatusOnline(tl.d.UserStatusOnline { expires: d.s.out.date + 40 }) }))
+    assert line(d, one) == "online" && ages(d) == 40
+    // Something else that happens does not move the clock.
+    pass_time(mut d, 10)
+    d.say(.Woke)
+    assert line(d, one) == "online" && ages(d) == 30
+    pass_time(mut d, 30)
+    std.test.assert_eq("gone", line(d, one), "last seen just now")
+    assert ages(d) == 60
+    pass_time(mut d, 60)
+    std.test.assert_eq("a minute", line(d, one), "last seen 1 minute ago")
+    assert ages(d) == 60
+    // Hidden times say no more than that, and need no clock of their own: the list has one for its dates.
+    hear(mut d, .UpdateUserStatus(tl.d.UpdateUserStatus { user_id: 1, status: .UserStatusRecently(tl.d.UserStatusRecently {}) }))
+    assert line(d, one) == "last seen recently" && ages(d) == 600
+} }

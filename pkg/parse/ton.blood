@@ -1,0 +1,104 @@
+/// Addresses of the wallet (`wallet/wallet_ton_connect_link.cpp`, `Wallet::OpenSendGramsLink`).
+namespace parse
+
+/// A site or app that wants to know the wallet.
+@derive(Eq, Show)
+pub struct TonConnect {
+    pub kind: ConnectKind
+    /// 64 hexadecimal digits, but for `.Bare`.
+    pub client: str = ""
+    /// Begins with "https://". Only for `.Connect`, like `proof`.
+    pub manifest: str = ""
+    /// What the wallet has to sign to prove that it is the owner's.
+    pub proof: Option<str> = .None
+    pub trace: str = ""
+    /// Where the person goes afterwards, as the address says it.
+    pub back: str = ""
+}
+@derive(Copy, Eq, Show) pub enum ConnectKind { Bare, OpenPending, Connect }
+
+/// `TonConnectStartParamQuery`: the parameter of a bot can hold a whole query.
+priv fn connect_query(startapp: str) -> Option<str> {
+    let .Some(rest) = (try std.text.strip_prefix(startapp, "tonconnect-")).ok() else { return .None }
+    .Some(rest.replace("--", "%").replace("__", "=").replace("-", "&"))
+}
+
+priv fn is_hex(text: str) -> bool {
+    for i in 0..text.len() { if std.num.digit_value(text.byte(i)) >= 16 { return false } }
+    true
+}
+
+/// `ParseTonConnectLink`
+priv fn ton_connect(query: str) -> Address {
+    if query.len() > 8192 { return .Broken(.Wallet) }
+    let q = Query { all: [] }
+    for part in up_to(query, "#").split("&") {
+        let name = decoded(up_to(part, "="))
+        if !name.is_empty() { q.all.push(Param { name, value: decoded(behind(part, "=")) }) }
+    }
+    let id = get(q, "id")
+    let request = find_param(q, "r")
+    if (has(q, "v") && get(q, "v") != "2") || (has(q, "id") && !(id.len() == 64 && is_hex(id))) || (request.is_some() && !(has(q, "v") && has(q, "id"))) { return .Broken(.Wallet) }
+    let out = TonConnect { kind: if request.is_some() { .Connect } else if has(q, "id") { .OpenPending } else { .Bare }, client: id, back: get(q, "ret") }
+    if request is .Some(json) {
+        let ok = read_request(json, mut out) catch { std.json.Bad { .. } => false }
+        if !ok { return .Broken(.Wallet) }
+    }
+    let trace = get(q, "trace_id")
+    let parts = trace.split("-")
+    if parts.len() == 5 && std.text.join(parts.map({ x => "${x.len()}" }), "-") == "8-4-4-4-12" && parts.all({ x => is_hex(x) }) { out.trace = trace }
+    .Connect(out)
+}
+
+/// `ParseConnectRequest`. What has another type than expected counts as missing.
+priv fn read_request(json: str, mut out: TonConnect) -> bool fails { std.json.Bad } {
+    let c = std.json.Cursor.new(json)
+    let whole = c
+    whole.skip_value()?
+    let manifest = text_of(c, "manifestUrl")? ?? ""
+    let u = std.url.parse(manifest) catch { std.Malformed { .. } => return false }
+    // A browser would also take "https:a.b" and "https:///a.b".
+    if !manifest.starts_with("https://") || manifest.starts_with("https:///") { return false }
+    if !whole.at_end() || !(is_host(u.host) || u.host.starts_with("[")) || !u.userinfo.is_empty() { return false }
+    let .Some(items) = c.get_field("items")? else { return false }
+    if items.kind()? != .Array { return false }
+    let address = false
+    while items.next_elem()? is .Some(item) {
+        match text_of(item, "name")? ?? "" {
+            "ton_addr" => { address = true }
+            "ton_proof" if out.proof.is_none() => {
+                out.proof = text_of(item, "payload")?
+                if out.proof.is_none() { return false }
+            }
+            _ => {}
+        }
+    }
+    out.manifest = manifest
+    address
+}
+priv fn text_of(c: std.json.Cursor, name: str) -> Option<str> fails { std.json.Bad } {
+    if c.kind()? != .Object { return .None }
+    let .Some(x) = c.get_field(name)? else { return .None }
+    if x.kind()? == .Str { .Some(x.as_str()?) } else { .None }
+}
+
+/// `ParseLinkAmount`: grams with up to nine digits after the point.
+priv fn nano_of(text: str) -> Option<i64> {
+    if text.is_empty() { return .Some(0) }
+    let point = text.find(".") ?? text.len()
+    let fraction = if point < text.len() { text[point + 1..] } else { "0" }
+    if !is_digits(text[0..point]) || !is_digits(fraction) { return .None }
+    let nano: i64 = 0
+    for i in 0..fraction.len() {
+        let digit = (fraction.byte(i) - '0').to_i64()
+        if i < 9 { nano = nano * 10 + digit } else if digit != 0 { return .None }
+    }
+    for _ in std.num.min(fraction.len(), 9)..9 { nano *= 10 }
+    let .Some(grams) = to_i64(text[0..point]) else { return .None }
+    if grams > (std.i64.MAX - nano) / 1000000000 { .None } else { .Some(grams * 1000000000 + nano) }
+}
+
+priv fn send_grams(to: str, amount: str) -> Address {
+    let .Some(nano) = nano_of(amount) else { return .Broken(.Wallet) }
+    if to.is_empty() && !amount.is_empty() { .Broken(.Wallet) } else { .SendGrams { to: to.clone(), nano } }
+}

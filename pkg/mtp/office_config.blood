@@ -1,0 +1,247 @@
+/// The settings of the server: what mtp_instance.cpp does for `help.getConfig`. The program only learns what came.
+namespace mtp
+
+const CONFIG_BECOMES_OLD: i64 = 120000
+const CONFIG_BECOMES_OLD_FOR_BLOCKED: i64 = 8000
+const MAX_CONFIG_SLEEP: i64 = 3600000
+
+/// A `help.getConfig` that waits for its answer.
+struct ConfigRequest {
+    id: i32
+    dc: i32
+    /// To an address of `SpecialConfig`. Such an answer is good for other addresses only.
+    is_special: bool
+    /// Seconds before the last new try.
+    delay: i64 = 0
+    timer: Timer = Timer {}
+}
+
+struct Configs {
+    phone: str = ""
+    /// At most one.
+    loader: Vec<ConfigLoader> = []
+    /// `_httpUnixtimeLoader`, at most one.
+    clock: Vec<SpecialConfig> = []
+    requests: Vec<ConfigRequest> = []
+    ids: LastIds = LastIds {}
+    loaded_at: i64 = 0
+    expires_at: i64 = 0
+    expiry: Timer = Timer {}
+    is_blocked_mode: bool = false
+}
+
+fn Office.place(o: Office, h: Hub) -> LoaderPlace { LoaderPlace { main_dc: o.main_dc, is_test_mode: h.net.is_test_mode, ids: o.configs.ids } }
+
+/// Asks for new settings, if nobody does already. The program does this when it starts, once `main_dc` is known.
+pub fn Office.request_config(mut o: Office, mut h: Hub) needs { std.sys.Clock } {
+    if !o.configs.loader.is_empty() || h.net.is_keys_destroyer || o.main_dc == 0 { return }
+    let p = o.place(h)
+    let loader = ConfigLoader.new(o.configs.phone, o.options.proxy.kind != .None)
+    loader.load(mut p)
+    o.configs.ids = p.ids
+    o.configs.loader.push(move loader)
+    o.follow_loader(mut h)
+}
+
+pub fn Office.request_config_if_old(mut o: Office, mut h: Hub) needs { std.sys.Clock } {
+    let timeout = if o.configs.is_blocked_mode { CONFIG_BECOMES_OLD_FOR_BLOCKED } else { CONFIG_BECOMES_OLD }
+    if now() - o.configs.loaded_at >= timeout { o.request_config(mut h) }
+}
+
+fn Office.check_config_age(mut o: Office, mut h: Hub) needs { std.sys.Clock } {
+    let left = o.configs.expires_at - now()
+    if left > 0 { o.configs.expiry.once(std.num.min(left, MAX_CONFIG_SLEEP)) } else { o.request_config(mut h) }
+}
+
+/// Some addresses are only for some countries, so call this with every number that somebody enters.
+pub fn Office.set_phone(mut o: Office, phone: str, mut h: Hub) needs { std.sys.Clock, std.sys.Random } {
+    o.configs.phone = phone.clone()
+    if o.configs.loader.is_empty() { return }
+    let p = o.place(h)
+    o.configs.loader[0].set_phone(phone, mut p)
+    o.configs.ids = p.ids
+    o.follow_loader(mut h)
+}
+
+/// New settings for all sessions. They learn them with the next `restart_all` or `re_init`.
+pub fn Office.use_options(mut o: Office, move options: SessionOptions, mut h: Hub) needs { std.sys.Clock } {
+    let is_other = !options.proxy.same(o.options.proxy)
+    o.options = move options
+    if !o.configs.loader.is_empty() {
+        o.configs.loader[0].set_proxy_on(o.options.proxy.kind != .None)
+        o.follow_loader(mut h)
+    }
+    if is_other { o.drop_clock(mut h) }
+}
+
+/// Does what the loader wants.
+fn Office.follow_loader(mut o: Office, mut h: Hub) needs { std.sys.Clock } {
+    if o.configs.loader.is_empty() { return }
+    let special = o.configs.loader[0].special_request
+    for op in std.mem.replace(mut o.configs.loader[0].ops, Vec.new<LoaderOp>()) {
+        match op {
+            .Send { id, dc } => {
+                o.configs.requests.push(ConfigRequest { id, dc, is_special: id == special })
+                let _ = h.net.callbacks.insert(id)
+                o.send_config(dc, id, mut h)
+            },
+            .Drop { id } => if o.take_config_request(id, mut h) is .Some(r) { o.cancel(r.dc, id, mut h) },
+            .Kill { dc } => o.kill(dc, mut h),
+            .Web { op } => h.net.ask_web(op),
+        }
+    }
+}
+
+fn Office.send_config(mut o: Office, dc: i32, id: i32, mut h: Hub) needs { std.sys.Clock } {
+    let body = Vec.new<u8>()
+    body.push_u32_le(tl.rpc.help.GetConfig.ID)
+    let r = Request.new(move body)
+    r.request_id = id
+    r.needs_layer = true
+    o.send(dc, move r, 0, mut h)
+}
+
+fn Office.take_config_request(mut o: Office, id: i32, mut h: Hub) -> Option<ConfigRequest> {
+    let .Some(i) = o.configs.requests.find_index({ r => r.id == id }) else { return .None }
+    let _ = h.net.callbacks.remove(id)
+    o.configs.requests.try_remove(i)
+}
+
+/// Keeps the answers for the program, and uses its own.
+fn Office.take_config_answers(mut o: Office, move responses: Vec<Response>, mut h: Hub, u: UnixTime) -> Vec<Response> needs { std.sys.Clock } {
+    let r = Vec.new<Response>()
+    for x in move responses { if x.request_id >= o.configs.ids.request { o.config_answered(x, mut h, u) } else { r.push(move x) } }
+    r
+}
+
+fn Office.config_answered(mut o: Office, x: Response, mut h: Hub, u: UnixTime) needs { std.sys.Clock } {
+    let .Some(i) = o.configs.requests.find_index({ r => r.id == x.request_id }) else { return }
+    if body_id(x.body) == ID_RPC_ERROR && read_all<tl.RpcError>(x.body) is .Some(e) {
+        if !o.try_config_again(i, e, mut h) { let _ = o.take_config_request(x.request_id, mut h) }
+        return
+    }
+    let .Some(r) = o.take_config_request(x.request_id, mut h) else { return }
+    let from = tl.In.new(x.body.clone())
+    let .Some(config) = move (try tl.Config.read(mut from)).ok() else { return }
+    if r.is_special { o.use_addresses(config.dc_options, mut h) } else { o.config_done(config, mut h, u) }
+}
+
+/// `onErrorDefault`, as far as it matters here. False if nothing helps.
+fn Office.try_config_again(mut o: Office, i: u64, e: tl.RpcError, mut h: Hub) -> bool needs { std.sys.Clock } {
+    let what = e.error_message.text
+    if e.error_code < 0 || e.error_code >= 500 {
+        let was = o.configs.requests[i].delay
+        o.configs.requests[i].delay = if was == 0 { 1 } else if was > 60 { was } else { was * 2 }
+        o.configs.requests[i].timer.once(o.configs.requests[i].delay * 1000 + 10)
+        return true
+    }
+    if flood_seconds(what) is .Some(seconds) {
+        o.configs.requests[i].timer.once(seconds * 1000 + 10)
+        return true
+    }
+    if what != "CONNECTION_NOT_INITED" && what != "CONNECTION_LAYER_INVALID" { return false }
+    let (id, dc) = (o.configs.requests[i].id, o.configs.requests[i].dc)
+    o.start(dc, mut h)
+    if o.find(dc) is .Some(seat) { h.net.dcenters.values[h.net.dc(h.data.values[o.data(seat, h)].dcenter)].connection_inited = false }
+    o.send_config(dc, id, mut h)
+    true
+}
+
+/// How long to wait after `FLOOD_WAIT_5`.
+pub fn flood_seconds(error: str) -> Option<i64> {
+    for name in ["FLOOD_WAIT_", "FLOOD_PREMIUM_WAIT_", "SLOWMODE_WAIT_"] {
+        if !error.starts_with(name) || error.len() == name.len() { continue }
+        for i in name.len()..error.len() { if !is_digit(error.byte(i)) { return .None } }
+        // `toInt` makes 0 of a number that is too large.
+        let n = (try std.num.parse_i64(error[name.len()..])).ok() ?? 0
+        let seconds = if n > std.i32.MAX.to_i64() { 0 } else { n }
+        return if name == "SLOWMODE_WAIT_" && seconds >= 3 { .None } else { .Some(seconds) }
+    }
+    .None
+}
+
+fn Office.config_done(mut o: Office, c: tl.Config, mut h: Hub, u: UnixTime) needs { std.sys.Clock } {
+    if !o.configs.loader.is_empty() {
+        o.configs.loader[0].close()
+        o.follow_loader(mut h)
+        o.configs.loader.clear()
+    }
+    o.configs.loaded_at = now()
+    if c.test_mode == h.net.is_test_mode {
+        o.configs.is_blocked_mode = c.is_blocked_mode()
+        o.use_addresses(c.dc_options, mut h)
+        h.net.posts.push(.Config { config: c.clone() })
+    }
+    o.configs.expires_at = now() + (c.expires.to_i64() - u.now().to_i64()) * 1000
+    o.check_config_age(mut h)
+}
+
+fn Office.use_addresses(o: Office, list: [tl.DcOption], mut h: Hub) { o.follow_addresses(h.net.options.set_from_list(list), mut h) }
+/// `updateDcOptions`: more addresses.
+pub fn Office.add_addresses(o: Office, list: [tl.DcOption], mut h: Hub) { o.follow_addresses(h.net.options.add_from_list(list), mut h) }
+fn Office.follow_addresses(o: Office, changed: Vec<i32>, mut h: Hub) {
+    for dc in changed { o.options_changed(dc, mut h) }
+    if !changed.is_empty() { h.net.posts.push(.AddressesChanged) }
+}
+
+/// Only an MTProto proxy that hides as TLS needs the time from elsewhere, and this goes around it.
+fn Office.sync_http_time(mut o: Office, mut h: Hub, u: UnixTime) needs { std.sys.Clock, std.sys.Random } {
+    if u.http_valid() || !o.configs.clock.is_empty() || !(o.options.proxy.kind is .None | .Mtproto) { return }
+    o.configs.clock.push(SpecialConfig.new(true, h.net.is_test_mode, "", mut o.configs.ids.web))
+    o.follow_clock(mut h)
+}
+
+fn Office.follow_clock(mut o: Office, mut h: Hub) {
+    if o.configs.clock.is_empty() { return }
+    for op in std.mem.replace(mut o.configs.clock[0].ops, Vec.new<WebOp>()) { h.net.ask_web(op) }
+    if o.configs.clock[0].is_done { o.drop_clock(mut h) }
+}
+
+fn Office.drop_clock(mut o: Office, mut h: Hub) {
+    let .Some(old) = o.configs.clock.try_pop() else { return }
+    old.close()
+    for op in old.ops { h.net.ask_web(op) }
+}
+
+/// False if the request was for somebody else.
+fn Office.config_web_answer(mut o: Office, id: u64, a: WebAnswer, mut h: Hub, u: UnixTime) -> bool needs { std.sys.Clock, native.crypto.Sys } {
+    if !o.configs.loader.is_empty() && o.configs.loader[0].answered(id, a, u) {
+        o.follow_loader(mut h)
+        return true
+    }
+    if o.configs.clock.is_empty() || !o.configs.clock[0].answered(id, a, u) { return false }
+    o.follow_clock(mut h)
+    true
+}
+
+fn Office.next_config_timer(o: Office) -> i64 {
+    let r = o.configs.expiry.next
+    for x in o.configs.loader { r = sooner(r, x.next_timer()) }
+    for x in o.configs.clock { r = sooner(r, x.timer.next) }
+    for x in o.configs.requests { r = sooner(r, x.timer.next) }
+    r
+}
+
+fn Timer.is_due(t: Timer) -> bool needs { std.sys.Clock } { t.is_active() && t.next <= now() }
+
+fn Office.run_config_timers(mut o: Office, mut h: Hub) needs { std.sys.Clock, std.sys.Random } {
+    if !o.configs.loader.is_empty() {
+        let p = o.place(h)
+        o.configs.loader[0].run_timers(mut h.net.options, mut p)
+        o.configs.ids = p.ids
+        o.follow_loader(mut h)
+    }
+    if !o.configs.clock.is_empty() && o.configs.clock[0].timer.is_due() {
+        o.configs.clock[0].send_next(mut o.configs.ids.web)
+        o.follow_clock(mut h)
+    }
+    for i in 0..o.configs.requests.len() {
+        if !o.configs.requests[i].timer.is_due() { continue }
+        o.configs.requests[i].timer.cancel()
+        o.send_config(o.configs.requests[i].dc, o.configs.requests[i].id, mut h)
+    }
+    if o.configs.expiry.is_due() {
+        o.configs.expiry.cancel()
+        o.check_config_age(mut h)
+    }
+}

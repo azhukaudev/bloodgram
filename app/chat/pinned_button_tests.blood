@@ -1,0 +1,154 @@
+namespace chat
+
+fn button(text: str, kind: tl.InlineButtonType) -> tl.KeyboardInlineButton { tl.KeyboardInlineButton { text: tl.Str.of(text), r#type: kind.clone() } }
+fn opens(url: str) -> tl.InlineButtonType { .InlineButtonTypeUrl(tl.d.InlineButtonTypeUrl { url: tl.Str.of(url) }) }
+fn asks_bot(data: str, flags: u32 = 0) -> tl.InlineButtonType { .InlineButtonTypeCallback(tl.d.InlineButtonTypeCallback { flags, data: std.bytes.of_str(data) }) }
+/// A pinned message of Ann with these rows of buttons.
+fn with_buttons(id: i32, text: str, rows: Vec<Vec<tl.KeyboardInlineButton>>) -> tl.Message {
+    let k = tl.d.ReplyInlineMarkup { rows: [tl.KeyboardInlineButtonRow { buttons: r.clone() } for r in rows] }
+    match said(id, text) { .Message(m) => .Message(tl.d.Message { flags: tl.d.Message.PINNED, from_id: .Some(app.fake.peer(1)), reply_markup: tl.Opt.of(tl.ReplyMarkup.ReplyInlineMarkup(k)), ..m.clone() }), x => x.clone() }
+}
+fn alone(text: str, kind: tl.InlineButtonType) -> app.Drive needs { parts.text.Shaper } { talk([with_buttons(1, "Vote now", [[button(text, kind)]]), said(2, "x")]) }
+/// Ann is a bot.
+fn make_bot(mut d: app.Drive, flags: u64 = 0) needs { parts.text.Shaper } {
+    d.s.accounts[0].data.add_people([.User(tl.d.User { flags: tl.d.User.BOT | flags, id: 1, access_hash: .Some(7), first_name: .Some(tl.Str.of("Ann")) })], [])
+    d.say(.Woke)
+}
+fn bot_label(d: app.Drive) -> str { match feed(d).pins.line { .Some(l) => l.button.clone(), .None => "" } }
+fn press_it(mut d: app.Drive) needs { parts.text.Shaper } { if one_button(d) is .Some(b) { d.say(.Actions(at(), .Press { peer: GROUP, id: 1, button: b.clone() })) } }
+fn one_button(d: app.Drive) -> Option<tl.KeyboardInlineButton> { actions.only_button(d.s.accounts[0].data, GROUP, d.s.accounts[0].data.message(GROUP, 1)?) }
+fn reply_with(mut d: app.Drive, flags: u32, message: str, url: str = "") -> bool needs { parts.text.Shaper } {
+    d.answer { q: tl.rpc.messages.GetBotCallbackAnswer =>
+        assert q.msg_id == 1 && !q.is_game() && q.peer is .InputPeerChannel(p) && p.channel_id == 77
+        assert q.data is .Some(x) && x == std.bytes.of_str("yes")
+        tl.messages.BotCallbackAnswer { flags, message: if message.is_empty() { .None } else { .Some(tl.Str.of(message)) }, url: if url.is_empty() { .None } else { .Some(tl.Str.of(url)) }, cache_time: 0 }
+    }
+}
+test "the only button of a bot stands in the pinned bar" { provide { parts.text.Shaper.Fixed } {
+    assert bot_label(alone("Vote", asks_bot("yes"))) == "Vote"
+    assert bot_label(alone("Two\nlines", opens("https://example.com"))) == "Two lines"
+    // Long words are cut, and the text beside them has the rest.
+    let long = alone("Take part in the great vote of this year", opens("https://example.com"))
+    let .Some(l) = feed(long).pins.line else { return assert false }
+    assert l.button.ends_with("…") && l.button_w <= PIN_WORDS + PIN_AROUND
+    // What is not alone, and what says nothing.
+    assert bot_label(alone(" ", asks_bot("yes"))) == ""
+    let b = button("Vote", asks_bot("yes"))
+    assert bot_label(talk([with_buttons(1, "Vote", [[b.clone(), b.clone()]])])) == ""
+    assert bot_label(talk([with_buttons(1, "Vote", [[b.clone()], [b.clone()]])])) == ""
+    assert bot_label(talk([with_buttons(1, "Vote", [])])) == ""
+} }
+
+test "a button of a bot asks it once, and its answer is shown" { provide { parts.text.Shaper.Fixed } {
+    let d = alone("Vote", asks_bot("yes"))
+    press_it(mut d)
+    let n = d.waits()
+    press_it(mut d)
+    assert d.waits() == n
+    assert reply_with(mut d, 0, "Counted.")
+    assert says(d, "Counted.") && d.s.actions.said is .None
+    // Then it can be pressed again. This answer has to be read.
+    press_it(mut d)
+    assert reply_with(mut d, tl.messages.BotCallbackAnswer.ALERT, "The vote is over.")
+    assert d.s.actions.said is .Some(x) && x.text == "The vote is over."
+    d.say(.Actions(at(), .Away))
+    assert d.s.actions.said is .None
+    // A bot that never answers may have done it. Nothing is said, and the button works again.
+    press_it(mut d)
+    assert d.refuse<tl.rpc.messages.GetBotCallbackAnswer>(400, "BOT_RESPONSE_TIMEOUT")
+    assert !says(d, "Couldn't complete the request. Please try again.") && d.s.actions.said is .None
+    press_it(mut d)
+    assert reply_with(mut d, 0, "", "https://example.com/result")
+    assert d.waits() == n - 1
+} }
+
+test "a button that we cannot follow yet says so" { provide { parts.text.Shaper.Fixed } {
+    let site = tl.InlineButtonType.InlineButtonTypeUrlAuth(tl.d.InlineButtonTypeUrlAuth { url: tl.Str.of("https://example.com"), button_id: 1 })
+    for kind in [site, .InlineButtonTypeBuy, .InlineButtonTypeGame, asks_bot("yes", tl.d.InlineButtonTypeCallback.REQUIRES_PASSWORD)] {
+        let d = alone("Go", kind)
+        assert bot_label(d) == "Go"
+        let n = d.waits()
+        press_it(mut d)
+        assert says(d, lng.intro_qr_step1.now(d.s.pack)) && d.waits() == n && d.s.links.asked(at()).is_none()
+    }
+    let off = alone("Over", .InlineButtonTypeDisabled)
+    assert bot_label(off) == "Over"
+    press_it(mut off)
+    assert off.s.notes.all.is_empty()
+} }
+
+test "a bot may change its button before it answers" { provide { parts.text.Shaper.Fixed } {
+    let d = alone("Vote", asks_bot("yes"))
+    press_it(mut d)
+    let n = d.waits()
+    let was = one_button(d)
+    let edit = tl.Update.UpdateEditChannelMessage(tl.d.UpdateEditChannelMessage { message: with_buttons(1, "Vote now", [[button("Undo", asks_bot("no"))]]), pts: 2, pts_count: 1 })
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: edit, date: 0 }) })
+    d.say(.Woke)
+    assert bot_label(d) == "Undo"
+    // Somebody who still saw the old one does not press the new one.
+    if was is .Some(b) { d.say(.Actions(at(), .Press { peer: GROUP, id: 1, button: b.clone() })) }
+    assert d.waits() == n
+    press_it(mut d)
+    assert d.waits() == n + 1
+} }
+
+test "a button of a bot opens an address or copies a text" { provide { parts.text.Shaper.Fixed } {
+    let d = alone("Open", opens("https://example.com/a"))
+    press_it(mut d)
+    // Nobody has seen the address, so we ask.
+    assert d.s.links.asked(at()).is_some()
+    let sure = alone("Open", opens("https://example.com/a"))
+    make_bot(mut sure, tl.d.User.VERIFIED)
+    press_it(mut sure)
+    assert sure.s.links.asked(at()).is_none()
+    let c = alone("Copy", .InlineButtonTypeCopy(tl.d.InlineButtonTypeCopy { copy_text: tl.Str.of("CODE-1") }))
+    press_it(mut c)
+    assert taken(mut c) == "CODE-1" && says(c, lng.text_copied.now(c.s.pack))
+} }
+
+test "a stranger whom one can report gets no button in the bar" { provide { parts.text.Shaper.Fixed } {
+    let eve = app.fake.peer(5)
+    let m = match with_buttons(1, "Win a car", [[button("Win", opens("https://example.com"))]]) { .Message(x) => tl.Message.Message(tl.d.Message { peer_id: eve, from_id: .Some(eve), ..x.clone() }), x => x.clone() }
+    for (flags, can_report, words) in [(0u64, true, ""), (0, false, "Win"), (tl.d.User.CONTACT, true, "Win"), (tl.d.User.BOT, true, "Win")] {
+        let d = app.Drive.with_chats(1)
+        d.s.accounts[0].data.add_people([.User(tl.d.User { flags, id: 5, access_hash: .Some(35), first_name: .Some(tl.Str.of("Eve")) }), app.fake.me(9, "Me")], [])
+        d.say(.Chatlist(at(), .Chosen(EVE)))
+        let x = app.fake.full(5)
+        x.full_user.pinned_msg_id = .Some(1)
+        if can_report { x.full_user.settings = tl.PeerSettings { flags: tl.PeerSettings.REPORT_SPAM } }
+        assert d.answer { _q: tl.rpc.users.GetFullUser => x.clone() }
+        assert d.answer { _q: tl.rpc.messages.GetHistory => tl.messages.Messages.Messages(tl.d.messages.Messages { messages: [m.clone()], topics: [], chats: [], users: [] }) }
+        d.say(.Woke)
+        assert pin(d) == 1
+        std.test.assert_eq("$flags $can_report", bot_label(d), words)
+    }
+} }
+
+test "with such a button a right click on the bar offers the list" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = talk([with_buttons(1, "The great vote of this year: which of the two should it be? مرحبا 🙂", [[button("🗳 Vote", asks_bot("yes"))]]), said(2, "x")])
+    defer d.close()
+    let _ = d.turn()
+    d.save(.Main, "pinned-bot")
+    // In the bar, on its words: `UI_BUTTON_RIGHT`.
+    d.click(.Main, 420, 66, 0x1_0000)
+    assert d.s.actions.menu is .Some(m) && m.all == [.Pins]
+    d.save(.Main, "pinned-bot-menu")
+    d.say(.Actions(at(), .Picked(0)))
+    assert d.s.open[0].list.len() == 1 && d.s.actions.menu is .None
+    d.say(.Chat(at(), .Unlist))
+    // The button itself.
+    d.click(.Main, 860, 66)
+    assert reply_with(mut d, tl.messages.BotCallbackAnswer.ALERT, "You have already voted. The result comes on Friday, when all votes are counted, and nobody can change it before that.")
+    let _ = d.turn()
+    d.save(.Main, "pinned-bot-alert")
+    d.key(.Main, 13)
+    assert d.s.actions.said is .None
+    d.light()
+    d.save(.Main, "pinned-bot-light")
+    let long = talk([with_buttons(1, "The great vote of this year", [[button("Take part in the great vote", asks_bot("yes"))]]), said(2, "x")])
+    defer long.close()
+    let _ = long.turn()
+    resize(mut long, 520, 480)
+    long.save(.Main, "pinned-bot-narrow")
+} }

@@ -1,0 +1,207 @@
+#!/usr/bin/python3 -I
+"""What tools/bundle makes and refuses, with a made-up pair, a small program of the system and a certificate of its own. It starts
+only a program of a few lines, which shows nothing."""
+import hashlib, os, pathlib, plistlib, re, subprocess, tempfile
+
+TOOLS = pathlib.Path(__file__).resolve().parent
+ID, HASH = "7654321", "00112233445566778899aabbccddeeff"
+
+
+def run(*args, api="/nowhere", signing=None, tool="bundle"):
+    # Not the environment of the person: the real pair and the real certificate must not be found here.
+    env = {"PATH": "/usr/bin:/bin", "HOME": "/nowhere", "BLOODGRAM_API": str(api)}
+    if signing:
+        env["BLOODGRAM_SIGNING"] = str(signing)
+    r = subprocess.run([TOOLS / tool, *args], env=env, capture_output=True, text=True)
+    said = r.stdout + r.stderr
+    assert HASH not in said and ID not in said, "the pair was printed"
+    return r.returncode, said
+
+
+def keychains():
+    """Which ones this Mac searches, and the one where programs put what is new."""
+    return [subprocess.run(["/usr/bin/security", c], capture_output=True, text=True).stdout for c in ["list-keychains", "default-keychain", "login-keychain"]]
+
+
+def requirement(app):
+    return subprocess.run(["codesign", "--display", "--requirements", "-", app], check=True, capture_output=True, text=True).stdout
+
+
+def fits(app, requirement):
+    return subprocess.run(["codesign", "--verify", "--strict", f"-R={requirement.split('=> ')[1].strip()}", app], capture_output=True).returncode == 0
+
+
+# Nothing takes the links from Telegram, unless somebody asks for it.
+code, usual = run("--plist")
+usual = plistlib.loads(usual.encode())
+assert code == 0 and "CFBundleURLTypes" not in usual and "CFBundleDocumentTypes" not in usual
+assert usual["CFBundleIdentifier"] == "io.github.bloodgram.app"
+# What a person saves may be a program of somebody else.
+assert usual["LSFileQuarantineEnabled"] is True
+# macOS ends a program that uses these without a reason.
+assert usual["NSDownloadsFolderUsageDescription"] and usual["NSMicrophoneUsageDescription"]
+claims = plistlib.loads(run("--plist", "--links")[1].encode())["CFBundleURLTypes"]
+assert [s for c in claims for s in c["CFBundleURLSchemes"]] == ["tg", "tonsite", "ton"]
+
+
+def lab(t):
+    """A bundle with a program that says "ours", and a library that says "foreign" wherever it is loaded."""
+    (t / "ours.c").write_text('#include <stdio.h>\nint main(void) { puts("ours"); return 0; }\n')
+    (t / "foreign.c").write_text('#include <stdio.h>\n__attribute__((constructor)) static void start(void) { puts("foreign"); }\n')
+    app, library = t / "Lab.app", t / "foreign.dylib"
+    (app / "Contents/MacOS").mkdir(parents=True)
+    (app / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "io.github.bloodgram.lab", "CFBundleExecutable": "Lab", "CFBundlePackageType": "APPL"}))
+    subprocess.run(["clang", t / "ours.c", "-o", app / "Contents/MacOS/Lab"], check=True)
+    subprocess.run(["clang", "-dynamiclib", t / "foreign.c", "-o", library], check=True)
+
+    def says():
+        return subprocess.run([app / "Contents/MacOS/Lab"], env={"DYLD_INSERT_LIBRARIES": str(library)}, check=True, capture_output=True, text=True).stdout.split()
+
+    return app, says
+
+
+def sign_by_hand(app, *how):
+    subprocess.run(["codesign", "--force", *how, "--sign", "-", app], check=True, capture_output=True)
+
+
+with tempfile.TemporaryDirectory(suffix=".noindex") as t:
+    t = pathlib.Path(t)
+    api, app = t / "api", t / "Bloodgram.app"
+
+    def write(text, mode=0o600):
+        api.write_text(text)
+        api.chmod(mode)
+
+    def refuses(why):
+        code, said = run(app, "--binary", "/usr/bin/true", api=api)
+        assert code != 0 and why in said and not app.exists() and not list(t.glob(".bundle-*")), (code, said)
+
+    refuses("is missing")
+    write(f"{ID}\n{HASH}\n", 0o644)
+    refuses("others can read")
+    for bad in ["", ID, HASH, f"{HASH}\n{ID}\n", f"{ID}\n{HASH}0\n", f"0\n{HASH}\n", f"{ID}\n{HASH}\nmore\n", f"4294967296\n{HASH}"]:
+        write(bad)
+        refuses("a line each")
+    write(f"17349\n{HASH}\n")
+    refuses("the pair for tests")
+
+    write(f"{ID}\n{HASH}\n")
+    # A path in the program itself is refused. One that the linker noted for debuggers goes.
+    for path, is_fine in [("/Users/ann/src/a.c", False), ("/nowhere/src/a.c", False), (f"{TOOLS.parent}/a.c", False), ("a.c", True)]:
+        (t / "a.c").write_text(f'#include <stdio.h>\nint main(void) {{ puts("{path}"); return 0; }}\n')
+        subprocess.run(["clang", "-g", "-c", "a.c"], cwd=t, check=True)
+        subprocess.run(["clang", "a.o", "-o", "program"], cwd=t, check=True)
+        assert os.fsencode(t) in (t / "program").read_bytes()
+        code, said = run(app, "--binary", t / "program", api=api)
+        if is_fine:
+            assert code == 0 and os.fsencode(t) not in (app / "Contents/MacOS/Bloodgram").read_bytes(), said
+        else:
+            assert code != 0 and "paths of this Mac" in said and not app.exists(), (code, said)
+    # The second one takes the place of the first.
+    for _ in range(2):
+        code, said = run(app, "--binary", "/usr/bin/true", api=api)
+        assert code == 0 and "signed only for this Mac" in said, said
+    assert not list(t.glob(".bundle-*"))
+    inside = app / "Contents"
+    key = inside / "Resources/telegram-api"
+    assert key.read_text() == f"{ID}\n{HASH}\n" and key.stat().st_mode & 0o777 == 0o600
+    assert plistlib.loads((inside / "Info.plist").read_bytes()) == usual
+    assert (inside / "MacOS" / usual["CFBundleExecutable"]).is_file() and (inside / "Resources" / f"{usual['CFBundleIconFile']}.icns").is_file()
+    texts = {f.name: f.read_text() for f in (inside / "Resources/Licences").iterdir()}
+    assert "GNU GENERAL PUBLIC LICENSE" in texts["LICENSE.txt"] and "unofficial Telegram client" in texts["LEGAL.txt"]
+    # No other program gets its code into ours.
+    small, says = lab(t)
+    sign_by_hand(small)
+    assert says() == ["foreign", "ours"]
+    code, said = run("--sign", small, tool="certificate")
+    assert code == 0 and says() == ["ours"], (said, says())
+    # One that would let it in is refused, and so is every other right.
+    assert run("--check", app)[0] == 0 and run("--check", small)[0] == 0
+    (t / "more").write_bytes(plistlib.dumps({"com.apple.security.device.audio-input": True, "com.apple.security.cs.disable-library-validation": True}))
+    rights = TOOLS / "Bloodgram.entitlements"
+    for how, why in [(["--entitlements", rights], "without the hardened runtime"), (["--options", "runtime"], "may do something else"), (["--options", "runtime", "--entitlements", t / "more"], "disable-library-validation")]:
+        sign_by_hand(small, *how)
+        code, said = run("--check", small)
+        assert code != 0 and why in said, (how, said)
+    # Another key is another program.
+    key.write_text(f"1\n{HASH}\n")
+    assert subprocess.run(["codesign", "--verify", "--strict", app], capture_output=True).returncode != 0
+
+    # `tools/licences` ran after the last change of a library.
+    root = TOOLS.parent
+    pins = re.findall(r"^\[([\w-]+)\]\n(.*?)(?=^\[|\Z)", (root / "native/pins.toml").read_text(), re.M | re.S)
+    linked = [(name, pin) for name, pin in pins if "\narchives = " in pin or name in ["tlottie", "tmarkdown", "tmath"]]
+    assert len(linked) > 10
+    for name, pin in linked:
+        if name != "tdesktop_rust":
+            for value in re.findall(r'^(?:version|commit) = "(.+)"$', pin, re.M):
+                assert f"\n{name}" in texts["Libraries.txt"] and value in texts["Libraries.txt"], f"{name} {value}: run tools/licences"
+    blood = re.search(r'toolchain: "([\d.]+)"', (root / "workspace.blood").read_text())[1]
+    assert f"\nBlood {blood}, " in texts["Libraries.txt"], "run tools/licences"
+
+    # A folder of somebody else stays.
+    other = t / "Other.app"
+    (other / "Contents").mkdir(parents=True)
+    assert run(other, "--binary", "/usr/bin/true", api=api)[0] != 0 and other.is_dir()
+
+    # With the certificate two versions are one program for macOS.
+    before = keychains()
+    try:
+        ours, theirs = t / "with a space" / "signing", t / "other"
+        prints = []
+        for folder in [ours, theirs]:
+            code, said = run(signing=folder, tool="certificate")
+            password = (folder / "password").read_text()
+            assert code == 0 and len(password) == 64 and password not in said, said
+            assert folder.stat().st_mode & 0o77 == 0 and not any(f.stat().st_mode & 0o77 for f in folder.iterdir())
+            prints.append(said.split()[-1])
+        assert prints[0] != prints[1]
+        # The one that is there stays.
+        kept = (ours / "certificate.pem").read_bytes()
+        assert run(signing=ours, tool="certificate")[0] != 0 and (ours / "certificate.pem").read_bytes() == kept
+
+        def signed(name, binary, signing):
+            app = t / f"{name}.app"
+            code, said = run(app, "--binary", binary, api=api, signing=signing)
+            assert code == 0 and f"signed with the certificate in {signing}, SHA-1 " in said, said
+            return app
+
+        one, two, three = signed("One", "/usr/bin/true", ours), signed("Two", "/usr/bin/false", ours), signed("Three", "/usr/bin/true", theirs)
+        assert f'identifier "io.github.bloodgram.app" and certificate leaf = H"{prints[0]}"' in requirement(one)
+        assert fits(two, requirement(one)) and not fits(three, requirement(one)) and not fits(app, requirement(one))
+
+        # What other people get.
+        shop = t / "shop"
+        code, said = run("--zip", shop, "--binary", "/usr/bin/true", api=api)
+        assert code != 0 and "needs the certificate" in said and not list(shop.iterdir()), said
+        code, said = run("--zip", TOOLS, "--binary", "/usr/bin/true", api=api, signing=ours)
+        assert code != 0 and "git does not ignore" in said, said
+        for mask in [0o022, 0o077]:
+            os.umask(mask)
+            code, said = run("--zip", shop, "--binary", "/usr/bin/true", api=api, signing=ours)
+            assert code == 0, said
+        os.umask(0o022)
+        name = f"Bloodgram-{usual['CFBundleVersion']}.zip"
+        assert sorted(os.listdir(shop)) == [name, f"{name}.sha256", "bloodgram.rb"]
+        subprocess.run(["shasum", "-a", "256", "-c", f"{name}.sha256"], cwd=shop, check=True, capture_output=True)
+        checksum = hashlib.sha256((shop / name).read_bytes()).hexdigest()
+        cask = (shop / "bloodgram.rb").read_text()
+        assert f'version "{usual["CFBundleVersion"]}"\n  sha256 "{checksum}"' in cask and HASH not in cask
+        subprocess.run(["ditto", "-x", "-k", shop / name, t / "there"], check=True)
+        there = t / "there/Bloodgram.app"
+        assert (there / "Contents/Resources/telegram-api").read_text() == f"{ID}\n{HASH}\n"
+        for f in [there, *there.rglob("*")]:
+            assert f.stat().st_mode & 0o777 == (0o755 if f.is_dir() or f.name == "Bloodgram" else 0o644), f
+        assert run("--check", there)[0] == 0 and fits(there, requirement(one)) and not list(there.rglob("._*"))
+
+        # Neither a folder that is not there nor a keychain that stays shut leaves a bundle or signs in another way.
+        (theirs / "password").write_text("0" * 64)
+        for folder, why in [(t / "none", "is missing"), (theirs, "unlock-keychain failed")]:
+            code, said = run(t / "Four.app", "--binary", "/usr/bin/true", api=api, signing=folder)
+            assert code != 0 and why in said and not (t / "Four.app").exists(), (code, said)
+        ours.chmod(0o755)
+        assert "others can open" in run(t / "Four.app", "--binary", "/usr/bin/true", api=api, signing=ours)[1]
+        assert not list(t.glob("**/.signing-*")) and not list(t.glob(".bundle-*"))
+    finally:
+        assert keychains() == before, "the keychains of this Mac are not as before"
+print("ok: bundle")

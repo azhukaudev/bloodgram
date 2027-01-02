@@ -1,0 +1,273 @@
+/// Who has reacted to a message: the row in its menu, and the list with one tab for each reaction
+/// (`Api::WhoReacted`, `HistoryView::Reactions::Controller`, `CreateTabs`).
+namespace actions
+
+struct Vote { peer: data.PeerId, date: i32, what: tl.Reaction }
+/// `By`: the first ones, and how many reactions there are.
+enum Votes { None, Asked(u64), By(Vec<Vote>, u64) }
+/// As far as the server has told them. `next` is empty before the first page and after the last.
+struct Page { list: Vec<Vote> = [], next: str = "" }
+
+enum Tab { Read, Every, One(tl.Reaction) }
+/// The list of those who have read it or reacted. `title` stays as it was in the menu. Without a reaction there are no tabs.
+struct People {
+    at: app.At, peer: data.PeerId, id: i64, title: str
+    read: Vec<Reader> = []
+    tabs: Vec<(Tab, u64)> = [], tab: u64 = 0
+    /// `_all`, `_filtered`
+    every: Page = Page {}, one: Page = Page {}
+    ticket: u64 = 0
+    /// Their reactions were taken away. A late page may still have them.
+    gone: Vec<data.PeerId> = []
+    /// Of the tab that is shown.
+    all: Vec<Row> = [], room: f32 = 0.0
+}
+struct Row { peer: data.PeerId, what: Option<tl.Reaction> = .None, date: str, name: parts.text.Short = parts.text.Short {}, words: str = "", host: u64 = 0, width: f32 = 0.0 }
+
+/// `kContextReactionsLimit`, `kPerPageFirst`, `kPerPage`
+const IN_MENU: i32 = 50
+const FIRST_PAGE: i32 = 20
+const NEXT_PAGE: i32 = 100
+
+/// `HistoryItem::canViewReactions`
+pub fn can_view(d: data.Store, peer: data.PeerId, m: data.Message) -> bool {
+    !d.has_tags(peer, m) && match m.reactions() { .Some(r) => r.is_can_see_list() && !r.results.is_empty(), .None => false }
+}
+fn is_crowd(x: Deed) -> bool { match x { .WhoRead(_) | .WhoReacted => true, _ => false } }
+
+/// `WhoReactedIds`
+fn ask_votes(d: data.Store, q: Ask, all: Vec<Deed>, mut out: app.Out) -> Votes {
+    let id = d.album(q.peer, q.id).get_cloned(0) ?? q.id
+    let .Some(m) = d.message(q.peer, id) else { return .None }
+    if !all.any({ x => is_crowd(x) }) || !can_view(d, q.peer, m) { return .None }
+    .Asked(out.ask(tl.rpc.messages.GetMessageReactionsList { peer: d.input(q.peer), id: id.to_i32(), limit: IN_MENU }) { f => .Actions(.Votes(f)) })
+}
+/// Those that we know (`peerLoaded`).
+fn votes_of(mut d: data.Store, x: tl.messages.MessageReactionsList) -> Vec<Vote> {
+    d.add_people(x.users, x.chats)
+    [Vote { peer: data.PeerId.of(r.peer_id), date: r.date, what: r.reaction.clone() } for r in x.reactions if d.knows(data.PeerId.of(r.peer_id))]
+}
+fn State.got_votes(mut s: State, mut d: data.Store, f: net.For<tl.messages.MessageReactionsList>, a: net.Answer, now: u64) {
+    let answer = move (try a.read(f)).ok()
+    let votes: Votes = match answer { .Some(x) => .By(votes_of(mut d, x), std.num.max(x.count, 0).to_u64()), .None => .None }
+    let .Some(m) = move std.mem.replace(mut s.menu, .None) else { return }
+    if m.votes is .Asked(id) && id == f.id {
+        m.votes = move votes
+        if answer is .Some(x) { d.learn_givers(m.ask.peer, m.reacts, .None, x, now) }
+        m.lose_people()
+    }
+    s.menu = .Some(move m)
+}
+/// The server said nothing of either. The original says "Nobody" here, which nobody knows.
+fn Menu.lose_people(mut m: Menu) {
+    if !(m.votes is .None) || !(m.readers is .Hidden) { return }
+    m.all.retain({ x => !is_crowd(x) })
+    if m.all.len() > 0 && m.all[m.all.len() - 1] == .Line { let _ = m.all.try_pop() }
+}
+
+fn Menu.read(m: Menu) -> Vec<Reader> { match m.readers { .By(all) => all.clone(), _ => [] } }
+/// `Action::refreshText`, and whether there is somebody. `play` is empty when nobody tells who has read it.
+fn Menu.crowd(m: Menu, play: Option<data.Play>, d: data.Store, pack: lng.Pack) -> (str, bool) {
+    if m.readers is .Asked(_) || m.votes is .Asked(_) { return (lng.context_seen_loading.now(pack).to_owned(), false) }
+    let read = m.read()
+    let (votes, full): (Vec<Vote>, u64) = match m.votes { .By(all, n) => (all.clone(), n), _ => ([], 0) }
+    let silent = [r for r in read if !votes.any({ x => x.peer == r.peer })]
+    let users = votes.len() + silent.len()
+    if users == 1 { return (d.name(if votes.is_empty() { silent[0].peer } else { votes[0].peer }).to_owned(), true) }
+    let count = std.num.max(full, users)
+    let words = if full > 0 && full <= read.len() {
+        // `StringWithReacted`: so many of those who have read it.
+        lng.ContextSeenReacted { count: lng.Count.short(full.to_i64()) }.now(pack).replace("$full", "$full/${read.len()}")
+    } else if play is .Some(p) && !(count > 0 && (full > users || silent.is_empty())) { counted(p, count, pack) }
+    else if count == 0 { lng.context_seen_reacted_none.now(pack).to_owned() }
+    else if full > read.len() { reactions_in(full, pack) }
+    else { lng.ContextSeenReacted { count: lng.Count.short(count.to_i64()) }.now(pack) }
+    (words, count > 0)
+}
+fn reactions_in(n: u64, pack: lng.Pack) -> str { lng.ContextSeenReactionsCount { count: lng.Count.short(n.to_i64()) }.now(pack) }
+
+/// `showAllChosen`, `DefaultSelectedTab`: those who have read it come first, if they are more than those who reacted.
+fn State.show_people(mut s: State, d: data.Store, m: Menu, x: Deed, pack: lng.Pack, mut out: app.Out) {
+    let (title, _) = m.crowd(match x { .WhoRead(p) => .Some(p), _ => .None }, d, pack)
+    let voted = match m.votes { .By(all, _) => all.len(), _ => 0 }
+    let read = if m.read().len() > voted { m.read() } else { [] }
+    let id = d.album(m.ask.peer, m.ask.id).get_cloned(0) ?? m.ask.id
+    let p = People { at: out.at, peer: m.ask.peer, id, title, read, tabs: if voted > 0 { tabs_of(d, m.ask.peer, id, read.len()) } else { [] } }
+    p.start(d, pack, mut out)
+    s.people = .Some(move p)
+}
+fn State.show_voters(mut s: State, d: data.Store, peer: data.PeerId, id: i64, what: tl.Reaction, pack: lng.Pack, mut out: app.Out) {
+    let tabs = tabs_of(d, peer, id, 0)
+    let .Some(i) = tabs.find_index({ x => match x.0 { .One(r) => data.is_same(r, what), _ => false } }) else { return }
+    s.menu = .None
+    s.is_found = false
+    let p = People { at: out.at, peer, id, title: reactions_in(tabs[0].1, pack), tabs, tab: i }
+    p.start(d, pack, mut out)
+    s.people = .Some(move p)
+}
+/// `CreateTabs`
+fn tabs_of(d: data.Store, peer: data.PeerId, id: i64, read: u64) -> Vec<(Tab, u64)> {
+    let out: Vec<(Tab, u64)> = []
+    let .Some(m) = d.message(peer, id) else { return out }
+    let .Some(r) = m.reactions() else { return out }
+    let all: Vec<(u64, tl.Reaction)> = [(std.num.max(c.count, 0).to_u64(), c.reaction.clone()) for c in r.results]
+    all.sort_by { a, b => b.0.cmp(a.0) }
+    let n: u64 = 0
+    for x in all { n += x.0 }
+    if read > 0 { out.push((.Read, read)) }
+    out.push((.Every, n))
+    for x in all { out.push((.One(x.1.clone()), x.0)) }
+    out
+}
+
+fn People.shown(p: People) -> Tab { match p.tabs.get_cloned(p.tab) { .Some(x) => x.0, .None => .Read } }
+fn People.start(mut p: People, d: data.Store, pack: lng.Pack, mut out: app.Out) {
+    p.fill(pack, out.date)
+    if !p.tabs.is_empty() { p.load(d, mut out) }
+}
+/// `showReaction`
+fn People.turn(mut p: People, d: data.Store, i: u64, pack: lng.Pack, mut out: app.Out) {
+    if i == p.tab || i >= p.tabs.len() { return }
+    out.cancel(p.ticket)
+    p.ticket = 0
+    p.tab = i
+    if p.shown() is .One(r) { p.one = Page { list: [Vote { peer: x.peer, date: x.date, what: x.what.clone() } for x in p.every.list if data.is_same(x.what, r)] } }
+    p.start(d, pack, mut out)
+}
+/// `loadMore`. Those who have read it are here already, and meanwhile the first reactions are asked for.
+fn People.load(mut p: People, d: data.Store, mut out: app.Out) {
+    let what: tl.Opt<tl.Reaction> = match p.shown() { .One(r) => tl.Opt.of(r), _ => .None }
+    let is_one = what.is_some()
+    let next = if is_one { p.one.next.clone() } else { p.every.next.clone() }
+    if !is_one && next.is_empty() && !p.every.list.is_empty() { return }
+    out.cancel(p.ticket)
+    let q = tl.rpc.messages.GetMessageReactionsList { peer: d.input(p.peer), id: p.id.to_i32(), reaction: move what, offset: if next.is_empty() { .None } else { .Some(tl.Str.of(next)) }, limit: if next.is_empty() { FIRST_PAGE } else { NEXT_PAGE } }
+    p.ticket = out.ask(q) { f => .Actions(.More(f, is_one)) }
+}
+/// `loadMoreRows`: the end of the list, with so many in it, can be seen.
+pub fn more(mut s: State, d: data.Store, count: u64, mut out: app.Out) {
+    let .Some(p) = move std.mem.replace(mut s.people, .None) else { return }
+    if p.has_more() && p.ticket == 0 && count == p.all.len() { p.load(d, mut out) }
+    s.people = .Some(move p)
+}
+fn People.has_more(p: People) -> bool { !p.tabs.is_empty() && match p.shown() { .Read => false, .Every => !p.every.next.is_empty(), .One(_) => !p.one.next.is_empty() } }
+fn State.got_more(mut s: State, mut d: data.Store, pack: lng.Pack, f: net.For<tl.messages.MessageReactionsList>, is_one: bool, a: net.Answer, mut out: app.Out) {
+    let answer = move (try a.read(f)).ok()
+    let .Some(p) = move std.mem.replace(mut s.people, .None) else { return }
+    if p.ticket == f.id {
+        p.ticket = 0
+        if answer is .Some(x) {
+            let new = [y.clone() for y in votes_of(mut d, x) if !p.gone.contains(y.peer)]
+            d.learn_givers(p.peer, p.id, match p.shown() { .One(r) => .Some(r), _ => .None }, x, out.now)
+            let next = match x.next_offset { .Some(o) => o.shown(), .None => "" }
+            let is_further = next != (if is_one { p.one.next } else { p.every.next })
+            let had = p.all.len()
+            if is_one { p.one.add(new, next) } else { p.every.add(new, next) }
+            p.fill(pack, out.date)
+            // The end of the list is where it was, so nobody would say again that it can be seen.
+            if p.all.len() == had && is_further && p.has_more() { p.load(d, mut out) }
+        }
+    }
+    s.people = .Some(move p)
+}
+/// `appendRow`: nobody stands there twice with the same reaction.
+fn Page.add(mut p: Page, new: Vec<Vote>, next: str) {
+    for x in new { if !p.list.any({ y => y.peer == x.peer && data.is_same(y.what, x.what) }) { p.list.push(Vote { peer: x.peer, date: x.date, what: x.what.clone() }) } }
+    p.next = next.clone()
+}
+/// `applyReactionsRemoved`: nothing of `who` is left on this message. Without any reaction there are only those who have read it.
+fn State.lose_voter(mut s: State, d: data.Store, who: data.PeerId, pack: lng.Pack, mut out: app.Out) {
+    let .Some(p) = move std.mem.replace(mut s.people, .None) else { return }
+    p.gone.push(who)
+    p.every.list.retain({ x => x.peer != who })
+    p.one.list.retain({ x => x.peer != who })
+    let was = p.shown()
+    let is_bare = match d.message(p.peer, p.id) { .Some(m) => m.reactions().is_none(), .None => true }
+    if is_bare && p.read.is_empty() { return }
+    let every: u64 = if is_bare || p.read.is_empty() { 0 } else { 1 }
+    p.tabs = if is_bare { [] } else { tabs_of(d, p.peer, p.id, p.read.len()) }
+    p.title = if is_bare { seen_by(p.read.len(), pack) } else { reactions_in(p.tabs[every].1, pack) }
+    let to = p.tabs.find_index({ x => is_same_tab(x.0, was) })
+    p.tab = to ?? every
+    if is_bare { out.cancel(p.ticket) }
+    if is_bare || to.is_some() { p.fill(pack, out.date) } else {
+        out.cancel(p.ticket)
+        p.ticket = 0
+        p.start(d, pack, mut out)
+    }
+    if p.all.is_empty() && p.ticket == 0 && p.has_more() { p.load(d, mut out) }
+    s.people = .Some(move p)
+}
+fn is_same_tab(a: Tab, b: Tab) -> bool { match a { .Read => b is .Read, .Every => b is .Every, .One(x) => if b is .One(y) { data.is_same(x, y) } else { false } } }
+fn seen_by(n: u64, pack: lng.Pack) -> str { lng.ContextSeenText { count: lng.Count.of(n.to_i64()) }.now(pack) }
+fn day_of(at: i32, pack: lng.Pack, now: i32) -> str { if at == 0 { "" } else { read_date(pack, at, now) } }
+/// The rows of the tab that is shown.
+fn People.fill(mut p: People, pack: lng.Pack, now: i32) {
+    p.all = match p.shown() {
+        .Read => [Row { peer: x.peer, date: day_of(x.date, pack, now) } for x in p.read],
+        .Every => [Row { peer: x.peer, what: .Some(x.what.clone()), date: day_of(x.date, pack, now) } for x in p.every.list],
+        .One(_) => [Row { peer: x.peer, what: .Some(x.what.clone()), date: day_of(x.date, pack, now) } for x in p.one.list],
+    }
+}
+
+const TAB: f32 = 60.0
+const TABS_IN_ROW: u64 = 5
+const TAB_HIGH: f32 = 32.0
+
+fn People.draw(p: People, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let t = a.look.colors()
+    // One's own row has no cross, but its place.
+    let is_admin = a.data(at).about(p.peer).can_delete
+    let row = v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0), radius: 6.0, hover_bg: .Some(t.border) })
+    let small = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    // The place is there before the people are, so that nothing jumps.
+    let count = if p.tabs.is_empty() { p.all.len() } else { std.num.max(p.tabs[p.tab].1, p.all.len()) }
+    ui.kit.dialog(mut v, "people", true, p.title, a.look.kit(), .Actions(at, .Away)) { mut v =>
+        if !p.tabs.is_empty() { v.grid("tabs", ui.Box { w: .Hug, h: .Hug }, [ui.GridTrack.Fixed { pt: TAB } for _ in 0..TABS_IN_ROW]) { mut v =>
+            for i in 0..p.tabs.len() { tab(p.tabs[i].0, p.tabs[i].1, i, i == p.tab, a, at, mut v) }
+        } }
+        v.scroll("all", ui.Box { h: .Fixed(std.num.min(std.num.max(count, 1).to_f32() * PERSON, p.room)) }) { mut v =>
+            seen.within(v)
+            v.col("rows", ui.Box { h: .Hug }) { mut v =>
+                if p.all.is_empty() { v.text_box("none", (if p.ticket != 0 { lng.contacts_loading } else { lng.context_seen_reacted_none }).now(a.pack), .Fill, .Fixed(PERSON), v.style(ui.Style { color: .Some(t.muted), pad: ui.Insets.xy(8.0, 12.0) })) }
+                for i in 0..p.all.len() {
+                    let x = p.all[i]
+                    v.row_ix(i, ui.Box { h: .Fixed(PERSON), gap: 8.0, align: .Center, style: row }) { mut v =>
+                        if i + 1 == p.all.len() && p.has_more() { seen.mark(v, .LastVoter { count: p.all.len() }) }
+                        v.on_click(.Actions(at, .Person(x.peer)))
+                        transfer.face(a, at, x.peer, "face", FACE, mut v, mut seen)
+                        v.col("text", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                            x.name.draw(mut v, "name", a.look.ink())
+                            if !x.date.is_empty() { v.text("date", x.date, small) }
+                        }
+                        let given = match x.what { .Some(r) => reactions.sign(r), .None => "" }
+                        if !given.is_empty() { v.text("sign", given, v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_REGULAR) })) }
+                        if x.what is .Some(r) && is_admin {
+                            if a.data(at).can_take(p.peer, x.peer) { ui.kit.icon_button(mut v, "take", lng.context_delete_this_reaction.now(a.pack), "xmark", .Sm, .Ghost, a.look.kit(), .Actions(at, .Take { who: x.peer, what: r.clone() })) }
+                            else { v.stack("take", ui.Box { w: .Fixed(ui.kit.ButtonSize.Sm.metrics().h), h: .Fixed(1.0) }) { mut _v => } }
+                        }
+                        v.describe_label(if given.is_empty() { "${x.words}, ${x.date}" } else { "${x.words}, $given, ${x.date}" })
+                    }
+                }
+            }
+        }
+    }
+}
+fn tab(x: Tab, count: u64, i: u64, is_on: bool, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let t = a.look.colors()
+    let n = lng.shorten(count.to_i64()).text
+    let style = v.style(ui.Style { corners: .Capsule, bg: .Some(if is_on { t.border } else { ui.Color.clear() }), hover_bg: .Some(t.border) })
+    v.row_ix(i, ui.Box { w: .Fixed(TAB), h: .Fixed(TAB_HIGH), gap: 4.0, align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(.Actions(at, .Tab(i)))
+        let (symbol, label) = match x {
+            .Read => ("eye", seen_by(count, a.pack)),
+            .Every => ("face.smiling", reactions_in(count, a.pack)),
+            .One(r) => ("", "${reactions.sign(r)}, $n"),
+        }
+        if x is .One(r) { v.text("sign", reactions.sign(r), v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR) })) }
+        else { v.icon("symbol", symbol, ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { weight: 1, pt_size: 13.0, tint: .Color { color: t.text } }) }
+        v.text("count", n, v.style(ui.Style { color: .Some(if is_on { t.text } else { t.muted }), font: ui.Font { size_pt: 13.0, tabular_digits: true } }))
+        v.describe(if is_on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.describe_label(label)
+    }
+}

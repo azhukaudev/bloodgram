@@ -1,0 +1,125 @@
+namespace data
+
+const SIGNED: i32 = 1_700_003_000
+const WEEK_S: i32 = 604_800
+fn of_hash(hash: i64, is_unsure: bool) -> tl.Authorization {
+    tl.Authorization { flags: if is_unsure { tl.Authorization.UNCONFIRMED } else { 0 }, hash, device_model: tl.Str.of("D$hash"), platform: tl.Str.of(""), system_version: tl.Str.of(""), api_id: 1, app_name: tl.Str.of("A"), app_version: tl.Str.of("1")
+        date_created: SIGNED, date_active: SIGNED, ip: tl.Str.of(""), country: tl.Str.of(""), r#region: tl.Str.of("") }
+}
+fn of_hashes(unsure: [i64], sure: [i64] = []) -> tl.account.Authorizations {
+    let all: Vec<tl.Authorization> = [of_hash(x, true) for x in unsure]
+    for x in sure { all.push(of_hash(x, false)) }
+    tl.account.Authorizations { authorization_ttl_days: 180, authorizations: move all }
+}
+/// The server tells of a sign-in.
+fn signs_in(mut d: app.Drive, hash: i64, date: i32 = SIGNED, is_unsure: bool = true) needs { parts.text.Shaper } {
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { date: SIGNED, update: .UpdateNewAuthorization(tl.d.UpdateNewAuthorization { flags: if is_unsure { tl.d.UpdateNewAuthorization.UNCONFIRMED } else { 0 }, hash, date: .Some(date), device: .Some(tl.Str.of("D$hash")), location: .Some(tl.Str.of("Berlin")) }) }) })
+}
+fn unsure(d: app.Drive) -> Vec<i64> { [x.hash for x in d.s.accounts[0].data.sessions.doubts.all] }
+fn kept_unsure(d: app.Drive) -> Vec<i64> { [x.hash for x in d.s.out.values.get(UNSURE, 0)] }
+fn does_session(mut d: app.Drive, move m: SessionMsg) needs { parts.text.Shaper } { d.say(.Data(app.At {}, .Sessions(move m))) }
+
+test "a new sign-in waits for an answer, and is over when any device has given one" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    signs_in(mut d, 5)
+    signs_in(mut d, 6, SIGNED - 10)
+    signs_in(mut d, 5, SIGNED - 1)
+    assert unsure(d) == [5, 6] && kept_unsure(d) == [5, 6] && d.s.accounts[0].data.sessions.doubts.all[0].date == SIGNED
+    // Nothing is asked for: the bar has all it needs.
+    assert d.waits() == 0
+    signs_in(mut d, 5, SIGNED, false)
+    assert unsure(d) == [6] && kept_unsure(d) == [6]
+    // It is late, and does not come back. A newer one does.
+    signs_in(mut d, 5)
+    assert unsure(d) == [6]
+    signs_in(mut d, 5, SIGNED + 1)
+    assert unsure(d) == [6, 5]
+    // The list says who is still unsure, but knows nothing of one that came behind the question.
+    does_session(mut d, .Look)
+    signs_in(mut d, 7)
+    assert d.answer { _q: tl.rpc.account.GetAuthorizations => of_hashes([5], [6]) }
+    assert unsure(d) == [5, 7] && kept_unsure(d) == [5, 7]
+} }
+
+test "after a week nobody is asked any more" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    signs_in(mut d, 5, SIGNED - WEEK_S)
+    assert unsure(d).is_empty()
+    signs_in(mut d, 6, SIGNED - WEEK_S + 100)
+    signs_in(mut d, 7, SIGNED)
+    d.wait(99_000)
+    assert unsure(d) == [6, 7]
+    d.s.out.date = SIGNED + 100
+    d.wait(1_000)
+    assert unsure(d) == [7] && kept_unsure(d) == [7]
+} }
+
+test "at the start only who has doubts asks for the list" { provide { parts.text.Shaper.Fixed } {
+    for has_doubts in [false, true] {
+        let d = app.Drive.with_chats(1)
+        if has_doubts { signs_in(mut d, 5) }
+        let e = app.State.new(1)
+        e.out.values = d.s.out.values.clone()
+        e.out.date = SIGNED
+        e.accounts[0].data.read_unsure(mut e.out)
+        assert e.accounts[0].data.sessions.doubts.all.len() == (if has_doubts { 1 } else { 0 })
+        assert (e.accounts[0].data.sessions.asked != 0) == has_doubts
+    }
+} }
+
+test "one answer goes for all, and what fails stays" { provide { parts.text.Shaper.Fixed } {
+    for is_me in [true, false] {
+        let d = app.Drive.with_chats(1)
+        does_session(mut d, .Look)
+        assert d.answer { _q: tl.rpc.account.GetAuthorizations => of_hashes([], [1, 5, 6, 7]) }
+        for hash in 5..8 { signs_in(mut d, hash.to_i64()) }
+        does_session(mut d, .Review { is_me })
+        assert d.s.accounts[0].data.sessions.doubts.is_busy() && d.s.accounts[0].data.owes(d.s.out) && d.waits() == 3
+        // The other answer comes too late.
+        does_session(mut d, .Review { is_me: !is_me })
+        assert d.waits() == 3
+        if is_me {
+            assert d.answer { q: tl.rpc.account.ChangeAuthorizationSettings =>
+                assert q.hash == 5 && q.is_confirmed() && q.flags == 8
+                true
+            }
+            assert d.refuse<tl.rpc.account.ChangeAuthorizationSettings>(400, "HASH_INVALID") && d.refuse<tl.rpc.account.ChangeAuthorizationSettings>(500, "OH_NO")
+        } else {
+            assert d.answer { q: tl.rpc.account.ResetAuthorization => q.hash == 5 }
+            assert d.refuse<tl.rpc.account.ResetAuthorization>(400, "HASH_INVALID") && d.refuse<tl.rpc.account.ResetAuthorization>(500, "OH_NO")
+        }
+        assert unsure(d) == [7] && kept_unsure(d) == [7] && !d.s.accounts[0].data.sessions.doubts.is_busy()
+        assert d.s.accounts[0].data.sessions.find(5).is_some() == is_me
+        assert d.answer { _q: tl.rpc.account.GetAuthorizations => of_hashes([7], [1]) }
+        assert unsure(d) == [7] && d.waits() == 0
+        // Who was answered does not come back.
+        signs_in(mut d, 5)
+        assert unsure(d) == [7]
+    }
+} }
+
+test "a server that does not answer is not waited for" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    signs_in(mut d, 5)
+    does_session(mut d, .Review { is_me: false })
+    d.wait(29_000)
+    assert d.s.accounts[0].data.sessions.doubts.is_busy()
+    d.wait(1_000)
+    assert !d.s.accounts[0].data.sessions.doubts.is_busy() && unsure(d) == [5] && d.asked<tl.rpc.account.ResetAuthorization>().is_none()
+    assert d.answer { _q: tl.rpc.account.GetAuthorizations => of_hashes([5]) } && d.waits() == 0
+    // It can be tried again, and has its full time.
+    does_session(mut d, .Review { is_me: false })
+    assert d.answer { _q: tl.rpc.account.ResetAuthorization => true }
+    assert unsure(d).is_empty()
+} }
+
+test "one that is ended in the list is no question any more" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    does_session(mut d, .Look)
+    assert d.answer { _q: tl.rpc.account.GetAuthorizations => of_hashes([], [1, 5]) }
+    signs_in(mut d, 5)
+    does_session(mut d, .End(5))
+    assert d.answer { _q: tl.rpc.account.ResetAuthorization => true }
+    assert d.answer { _q: tl.rpc.account.GetAuthorizations => of_hashes([], [1]) }
+    assert unsure(d).is_empty()
+} }

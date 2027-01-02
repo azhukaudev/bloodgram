@@ -1,0 +1,547 @@
+/// The server of the walk: a handful of chats, and a memory. `mtp.crowd` is larger but forgets what it is told, and here a rule
+/// asks whether a message came twice. It answers the bytes of a call, without a network, so the same steps always end the same way.
+namespace walk
+
+/// The person who uses the program.
+const ME: i64 = 900
+/// Somebody who is no contact and has not written yet.
+const STRANGER: i64 = 5
+const LINK: str = "All of this leads to one page, and it takes more than one line of the chat, so that a press in the middle of the message finds it"
+const SOUND_MS: u64 = 8000
+
+@derive(Copy, Eq, Show) enum Kind { Person, Group, Crowd, Channel }
+struct Letter { id: i32, is_ours: bool, from: i64, text: str, date: i32, edited: Option<i32> = .None, media: Option<tl.MessageMedia> = .None
+    /// The chat was cleared, and this line keeps its place in the list.
+    is_cleared: bool = false
+}
+struct Room {
+    kind: Kind, id: i64, name: str
+    letters: Vec<Letter> = []
+    /// What the person has read, and what the others have.
+    read: i32 = 0, heard: i32 = 0
+    is_gone: bool = false
+    is_archived: bool = false
+    /// Only large groups and channels count for themselves: the number of the last letter, which no other ever gets, and what happened.
+    last: i32 = 0
+    pts: i32 = 1, log: Vec<(i32, tl.Update)> = []
+}
+struct Village {
+    rooms: Vec<Room> = []
+    pts: i32 = 1, log: Vec<(i32, tl.Update)> = []
+    date: i32 = 1_700_003_000
+    /// The number of the last letter to a person or a small group.
+    last: i32 = 0
+    /// The random numbers of what was sent, and the letters they became.
+    taken: Map<i64, i32> = Map.new<i64, i32>()
+    /// Every text that the program has sent, whatever became of it.
+    had: Vec<str> = []
+    /// All photos and files are this one.
+    file: Vec<u8> = []
+    photos: i64 = 100
+    /// The photos of the person themself, from new to old. The first one is what others see.
+    faces: Vec<i64> = [93i64, 92, 91]
+    /// Whom the person has blocked, by their places in `rooms`, and where else they are signed in.
+    blocked: Vec<u64> = []
+    sessions: Vec<i64> = [5i64, 6]
+    /// The folders of the person, and whether they have said that the stranger is no nuisance.
+    folders: Vec<tl.DialogFilter> = []
+    is_known: bool = false
+    /// For who listens.
+    news: Vec<tl.Updates> = []
+    /// The next calls fail with this.
+    failures: Vec<(i32, str)> = []
+    has_failed: bool = false
+    /// One of them was to clear a chat.
+    keeps: bool = false
+    /// All calls so far, as one number.
+    heard: u64 = 0
+    /// Calls that it does not know, by number.
+    unknown: Map<u32, u64> = Map.new<u32, u64>()
+}
+
+fn Room.has_own_count(r: Room) -> bool { r.kind == .Crowd || r.kind == .Channel }
+fn Room.peer(r: Room) -> data.PeerId { match r.kind { .Person => data.PeerId.user(r.id), .Group => data.PeerId.chat(r.id), _ => data.PeerId.channel(r.id) } }
+fn Room.tl_peer(r: Room) -> tl.Peer { match r.kind { .Person => .PeerUser(tl.d.PeerUser { user_id: r.id }), .Group => .PeerChat(tl.d.PeerChat { chat_id: r.id }), _ => .PeerChannel(tl.d.PeerChannel { channel_id: r.id }) } }
+fn Room.top(r: Room) -> i32 { if r.letters.is_empty() { 0 } else { r.letters[r.letters.len() - 1].id } }
+/// What is deleted for good counts as read, up to this message or, with 0, to the newest.
+fn Room.read_till(mut r: Room, id: i32) { r.read = std.num.max(r.read, if id == 0 { r.top() } else { std.num.min(id, r.top()) }) }
+fn Room.unread(r: Room) -> i32 {
+    let n: i32 = 0
+    for x in r.letters { if !x.is_ours && x.id > r.read { n += 1 } }
+    n
+}
+/// The person may write there.
+fn Room.is_open(r: Room) -> bool { r.id != 32 }
+/// It stands in the list of chats.
+fn Room.is_there(r: Room) -> bool { !r.is_gone && !r.letters.is_empty() }
+
+fn Village.new(move file: Vec<u8>) -> Village {
+    let v = Village { file: move file }
+    for (kind, id, name, n) in [(Kind.Person, 1i64, "Person 1", 120i32), (.Person, 2, "Person 2", 3), (.Person, 3, "Person 3", 1), (.Person, 4, "\u{645}\u{631}\u{62d}\u{628}\u{627} \u{1f469}\u{200d}\u{1f680} A name that is a good deal longer than any row has room for", 30), (.Person, ME, "Me", 2), (.Person, STRANGER, "Stranger", 0)
+        (.Group, 11, "Small group", 25), (.Crowd, 21, "Large group", 90), (.Channel, 31, "Own channel", 12), (.Channel, 32, "Channel", 40)] {
+        v.rooms.push(Room { kind, id, name: name.clone() })
+        let at = v.rooms.len() - 1
+        for i in 0..n { v.put(at, i % 4 == 1 && id != 32, "Old $i${if i % 5 == 0 { " and some more words, so that it takes more than one line of a chat in a window that is not very wide" } else { "" }}", if i % 7 == 2 { .Some(v.photo()) } else { .None }) }
+        // Where a person sees them at once: a link that says something else than where it leads, and a voice message.
+        if id == 2 || id == 21 {
+            v.put(at, false, LINK)
+            v.put(at, false, "", .Some(v.sound()))
+        }
+        v.rooms[at].read = v.rooms[at].top()
+        v.rooms[at].heard = v.rooms[at].top()
+    }
+    v.folders = [.DialogFilter(tl.d.DialogFilter { id: 2, title: tl.TextWithEntities { text: tl.Str.of("Work"), entities: [] }, pinned_peers: [], include_peers: [input(1i64), input(3)], exclude_peers: [] })]
+    v
+}
+fn input(user_id: i64) -> tl.InputPeer { .InputPeerUser(tl.d.InputPeerUser { user_id, access_hash: user_id * 7 }) }
+/// A new photo.
+fn Village.photo(mut v: Village) -> tl.MessageMedia {
+    v.photos += 1
+    .MessageMediaPhoto(tl.d.MessageMediaPhoto { photo: tl.Opt.of(.Photo(tl.d.Photo { id: v.photos, access_hash: 1, file_reference: [1u8], date: 1, sizes: [.PhotoSize(tl.d.PhotoSize { r#type: tl.Str.of("y"), w: 320, h: 240, size: v.file.len().to_i32() })], dc_id: 2 })) })
+}
+fn Village.sound(mut v: Village) -> tl.MessageMedia {
+    v.photos += 1
+    .MessageMediaDocument(tl.d.MessageMediaDocument { flags: tl.d.MessageMediaDocument.VOICE, document: tl.Opt.of(.Document(tl.d.Document { id: v.photos, access_hash: 1, file_reference: [1u8], date: 1, mime_type: tl.Str.of("audio/ogg"), size: v.file.len().to_i64(), dc_id: 2
+        attributes: [.DocumentAttributeAudio(tl.d.DocumentAttributeAudio { flags: tl.d.DocumentAttributeAudio.VOICE, duration: (SOUND_MS / 1000).to_i32(), waveform: .Some(Vec.filled(63, 90u8)) })] })) })
+}
+/// What a message holds that was sent with this.
+fn Village.holds(mut v: Village, media: tl.InputMedia) -> tl.MessageMedia { match media {
+    .InputMediaUploadedDocument(x) => {
+        v.photos += 1
+        .MessageMediaDocument(tl.d.MessageMediaDocument { document: tl.Opt.of(.Document(tl.d.Document { id: v.photos, access_hash: 1, file_reference: [1u8], date: 1, mime_type: x.mime_type.clone(), size: v.file.len().to_i64(), dc_id: 2, attributes: x.attributes.clone() })) })
+    },
+    // Of an album, and `uploadMedia` has given it.
+    .InputMediaPhoto(x) => if x.id is .InputPhoto(y) { .MessageMediaPhoto(tl.d.MessageMediaPhoto { photo: tl.Opt.of(.Photo(tl.d.Photo { id: y.id, access_hash: 1, file_reference: [1u8], date: 1, sizes: [.PhotoSize(tl.d.PhotoSize { r#type: tl.Str.of("y"), w: 320, h: 240, size: v.file.len().to_i32() })], dc_id: 2 })) }) } else { v.photo() },
+    _ => v.photo(),
+} }
+/// A letter more, without a word to anybody.
+fn Village.put(mut v: Village, at: u64, is_ours: bool, text: str, media: Option<tl.MessageMedia> = .None) -> Letter {
+    v.date += 1
+    let id = (if v.rooms[at].has_own_count() { v.rooms[at].last } else { v.last }) + 1
+    if v.rooms[at].has_own_count() { v.rooms[at].last = id } else { v.last = id }
+    let r = v.rooms[at]
+    let from = if is_ours || r.id == ME { ME } else if r.kind == .Person { r.id } else { (id % 4 + 1).to_i64() }
+    let x = Letter { id, is_ours: is_ours || r.id == ME, from, text: text.clone(), date: v.date, media: media.clone() }
+    v.rooms[at].letters.push(x.clone())
+    x
+}
+
+fn Village.me(v: Village) -> tl.User {
+    let photo: tl.UserProfilePhoto = if v.faces.is_empty() { .UserProfilePhotoEmpty } else { .UserProfilePhoto(tl.d.UserProfilePhoto { photo_id: v.faces[0], dc_id: 2 }) }
+    match app.fake.me(ME, "Me") { .User(x) => .User(tl.d.User { photo: tl.Opt.of(photo), ..x }), x => x }
+}
+fn Village.picture(v: Village, id: i64) -> tl.Photo { .Photo(tl.d.Photo { id, access_hash: 1, file_reference: [1u8], date: 1, sizes: [.PhotoSize(tl.d.PhotoSize { r#type: tl.Str.of("y"), w: 320, h: 240, size: v.file.len().to_i32() })], dc_id: 2 }) }
+fn Village.users(v: Village) -> Vec<tl.User> {
+    let all: Vec<tl.User> = []
+    for r in v.rooms { if r.kind == .Person { all.push(if r.id == ME { v.me() } else { .User(tl.d.User { id: r.id, access_hash: .Some(r.id * 7), first_name: .Some(tl.Str.of(r.name)), photo: tl.Opt.of(.UserProfilePhoto(tl.d.UserProfilePhoto { photo_id: r.id, dc_id: 2 })) }) }) } }
+    all
+}
+fn Village.chats(v: Village) -> Vec<tl.Chat> {
+    let all: Vec<tl.Chat> = []
+    for r in v.rooms { match r.kind {
+        .Person => {},
+        .Group => all.push(if r.is_gone { .ChatForbidden(tl.d.ChatForbidden { id: r.id, title: tl.Str.of(r.name) }) } else { .Chat(tl.d.Chat { flags: tl.d.Chat.CREATOR, id: r.id, title: tl.Str.of(r.name), photo: .ChatPhotoEmpty, participants_count: 5, date: 1, version: 1 }) }),
+        _ => all.push(if r.is_gone { .ChannelForbidden(tl.d.ChannelForbidden { flags: if r.kind == .Crowd { tl.d.ChannelForbidden.MEGAGROUP } else { tl.d.ChannelForbidden.BROADCAST }, id: r.id, access_hash: r.id * 7, title: tl.Str.of(r.name) }) }
+            else { app.fake.group(r.id, r.name, (if r.kind == .Crowd { tl.d.Channel.MEGAGROUP } else { tl.d.Channel.BROADCAST }) | (if r.id == 31 || r.id > 99 { tl.d.Channel.CREATOR } else { 0 })) }),
+    } }
+    all
+}
+fn Room.show(r: Room, x: Letter) -> tl.Message {
+    if x.is_cleared { return .MessageService(tl.d.MessageService { flags: if x.is_ours && r.id != ME { tl.d.MessageService.OUT } else { 0 }, id: x.id, peer_id: r.tl_peer(), date: x.date, action: .MessageActionHistoryClear }) }
+    let is_post = r.kind == .Channel
+    .Message(tl.d.Message { flags: if is_post { if x.is_ours { tl.d.Message.POST | tl.d.Message.OUT } else { tl.d.Message.POST } } else if x.is_ours && r.id != ME { tl.d.Message.OUT } else { 0 }, id: x.id, from_id: if is_post || r.kind == .Person { .None } else { .Some(.PeerUser(tl.d.PeerUser { user_id: x.from })) }
+        peer_id: r.tl_peer(), date: x.date, message: tl.Str.of(x.text), edit_date: x.edited
+        entities: if x.text == LINK { .Some([.MessageEntityTextUrl(tl.d.MessageEntityTextUrl { offset: 0, length: LINK.len().to_i32(), url: tl.Str.of("https://example.org/a") })]) } else { .None }
+        media: match x.media { .Some(m) => tl.Opt.of(m.clone()), .None => .None } })
+}
+fn Village.state(v: Village) -> tl.updates.State { tl.updates.State { pts: v.pts, qts: 1, date: v.date, seq: 1, unread_count: 0 } }
+fn Village.updates(v: Village, all: Vec<tl.Update>) -> tl.Updates { .Updates(tl.d.Updates { updates: all.clone(), users: v.users(), chats: v.chats(), date: v.date, seq: 0 }) }
+
+/// Counts something that happened in a chat, and writes it down. `make` gets the number.
+fn Village.count(mut v: Village, at: u64, by: i32, make: |i32| -> tl.Update) -> tl.Update {
+    if v.rooms[at].has_own_count() {
+        v.rooms[at].pts += by
+        let u = make(v.rooms[at].pts)
+        v.rooms[at].log.push((v.rooms[at].pts, u.clone()))
+        u
+    } else {
+        v.pts += by
+        let u = make(v.pts)
+        v.log.push((v.pts, u.clone()))
+        u
+    }
+}
+fn Village.tell_new(mut v: Village, at: u64, x: Letter) -> tl.Update {
+    let (message, own) = (v.rooms[at].show(x), v.rooms[at].has_own_count())
+    v.count(at, 1) { pts => if own { .UpdateNewChannelMessage(tl.d.UpdateNewChannelMessage { message: message.clone(), pts, pts_count: 1 }) } else { .UpdateNewMessage(tl.d.UpdateNewMessage { message: message.clone(), pts, pts_count: 1 }) } }
+}
+fn Village.tell_edited(mut v: Village, at: u64, x: Letter) -> tl.Update {
+    let (message, own) = (v.rooms[at].show(x), v.rooms[at].has_own_count())
+    v.count(at, 1) { pts => if own { .UpdateEditChannelMessage(tl.d.UpdateEditChannelMessage { message: message.clone(), pts, pts_count: 1 }) } else { .UpdateEditMessage(tl.d.UpdateEditMessage { message: message.clone(), pts, pts_count: 1 }) } }
+}
+/// Takes these letters away. Nothing if there are none of them.
+fn Village.drop(mut v: Village, at: u64, ids: Vec<i32>) -> Option<tl.Update> {
+    let gone: Vec<i32> = [x.id for x in v.rooms[at].letters if ids.contains(x.id)]
+    if gone.is_empty() { return .None }
+    v.rooms[at].letters.retain({ x => !gone.contains(x.id) })
+    let (own, channel_id, n) = (v.rooms[at].has_own_count(), v.rooms[at].id, gone.len().to_i32())
+    .Some(v.count(at, n) { pts => if own { .UpdateDeleteChannelMessages(tl.d.UpdateDeleteChannelMessages { channel_id, messages: gone.clone(), pts, pts_count: n }) } else { .UpdateDeleteMessages(tl.d.UpdateDeleteMessages { messages: gone.clone(), pts, pts_count: n }) } })
+}
+
+/// All words of this have been here. A message can come in two parts.
+fn Village.has_had(v: Village, text: str) -> bool { text.split(" ").all({ x => x.is_empty() || v.had.any({ y => y.contains(x) }) }) }
+
+// What happens without the person.
+
+/// Somebody writes, or the person does on a telephone.
+fn Village.arrives(mut v: Village, at: u64, text: str, is_ours: bool = false) {
+    if v.rooms[at].is_gone || (is_ours && !v.rooms[at].is_open()) { return }
+    let x = v.put(at, is_ours, text)
+    let u = v.tell_new(at, x)
+    v.news.push(v.updates([u]))
+}
+/// The last letter but `back` gets other words.
+fn Village.changes(mut v: Village, at: u64, back: u64, text: str) {
+    let n = v.rooms[at].letters.len()
+    if v.rooms[at].is_gone || back >= n || v.rooms[at].letters[n - 1 - back].is_cleared { return }
+    v.date += 1
+    v.rooms[at].letters[n - 1 - back].text = text.clone()
+    v.rooms[at].letters[n - 1 - back].edited = .Some(v.date)
+    let u = v.tell_edited(at, v.rooms[at].letters[n - 1 - back].clone())
+    v.news.push(v.updates([u]))
+}
+fn Village.loses(mut v: Village, at: u64, back: u64) {
+    let n = v.rooms[at].letters.len()
+    if v.rooms[at].is_gone || back >= n || v.rooms[at].letters[n - 1 - back].is_cleared { return }
+    if move v.drop(at, [v.rooms[at].letters[n - 1 - back].id]) is .Some(u) { v.news.push(v.updates([u])) }
+}
+/// The person is thrown out of a group, or the other side of a talk deletes all of it.
+fn Village.vanishes(mut v: Village, at: u64) {
+    if v.rooms[at].is_gone { return }
+    let id = v.rooms[at].id
+    match v.rooms[at].kind {
+        .Person => if move v.drop(at, [x.id for x in v.rooms[at].letters]) is .Some(u) { v.news.push(v.updates([u])) },
+        .Group => {
+            v.rooms[at].is_gone = true
+            v.news.push(v.updates([.UpdateChat(tl.d.UpdateChat { chat_id: id })]))
+        },
+        _ => {
+            v.rooms[at].is_gone = true
+            v.news.push(v.updates([.UpdateChannel(tl.d.UpdateChannel { channel_id: id })]))
+        },
+    }
+}
+/// The others have read everything.
+fn Village.is_read(mut v: Village, at: u64) {
+    if v.rooms[at].is_gone || v.rooms[at].heard == v.rooms[at].top() || v.rooms[at].kind == .Channel { return }
+    v.rooms[at].heard = v.rooms[at].top()
+    let (peer, max_id, channel_id) = (v.rooms[at].tl_peer(), v.rooms[at].heard, v.rooms[at].id)
+    let u: tl.Update = if v.rooms[at].has_own_count() { .UpdateReadChannelOutbox(tl.d.UpdateReadChannelOutbox { channel_id, max_id }) } else { v.count(at, 1) { pts => .UpdateReadHistoryOutbox(tl.d.UpdateReadHistoryOutbox { peer, max_id, pts, pts_count: 1 }) } }
+    v.news.push(v.updates([u]))
+}
+
+// What the program asks.
+
+fn read<Q: tl.Object>(call: Vec<u8>, id: u32) -> Option<Q> {
+    if std.bytes.load_u32_le(call, 0) != id { return .None }
+    let r = tl.In.new(call.clone())
+    (try Q.read(mut r)).ok()
+}
+fn Village.room(v: Village, p: tl.InputPeer) -> Option<u64> {
+    let (kinds, id): (Vec<Kind>, i64) = match p { .InputPeerSelf => ([.Person], ME), .InputPeerUser(x) => ([.Person], x.user_id), .InputPeerChat(x) => ([.Group], x.chat_id), .InputPeerChannel(x) => ([.Crowd, .Channel], x.channel_id), _ => return .None }
+    v.rooms.find_index({ r => r.id == id && kinds.contains(r.kind) && !r.is_gone })
+}
+fn Village.channel(v: Village, c: tl.InputChannel) -> Option<u64> { match c { .InputChannel(x) => v.rooms.find_index({ r => r.id == x.channel_id && r.has_own_count() && !r.is_gone }), _ => .None } }
+fn nobody() -> Vec<u8> { mtp.failure(400, "PEER_ID_INVALID") }
+fn private_one() -> Vec<u8> { mtp.failure(400, "CHANNEL_PRIVATE") }
+
+fn Village.pages(v: Village, at: u64, messages: Vec<tl.Message>, count: i32) -> tl.messages.Messages {
+    if v.rooms[at].has_own_count() { .ChannelMessages(tl.d.messages.ChannelMessages { pts: v.rooms[at].pts, count, messages: messages.clone(), topics: [], chats: v.chats(), users: v.users() }) }
+    else { .MessagesSlice(tl.d.messages.MessagesSlice { count, messages: messages.clone(), topics: [], chats: v.chats(), users: v.users() }) }
+}
+/// These letters of a chat, from the newest on, as `getHistory` and `search` take them.
+fn Village.page(v: Village, at: u64, which: Vec<Letter>, offset_id: i32, add_offset: i32, limit: i32, max_id: i32, min_id: i32) -> tl.messages.Messages {
+    let n = which.len().to_i32()
+    let older: i32 = 0
+    for x in which { if offset_id == 0 || x.id < offset_id { older += 1 } }
+    let end = older - add_offset
+    let from = std.num.max(end - limit, 0)
+    end = std.num.min(end, n)
+    let messages: Vec<tl.Message> = []
+    let i = end - 1
+    while i >= from {
+        let x = which[i.to_u64()]
+        if (max_id == 0 || x.id < max_id) && x.id > min_id { messages.push(v.rooms[at].show(x)) }
+        i -= 1
+    }
+    v.pages(at, messages, n)
+}
+fn Village.dialog(v: Village, r: Room) -> tl.Dialog {
+    .Dialog(tl.d.Dialog { peer: r.tl_peer(), top_message: r.top(), read_inbox_max_id: r.read, read_outbox_max_id: r.heard, unread_count: r.unread(), unread_mentions_count: 0, unread_reactions_count: 0, unread_poll_votes_count: 0
+        notify_settings: tl.PeerNotifySettings { mute_until: .Some(0) }, pts: if r.has_own_count() { .Some(r.pts) } else { .None }, folder_id: if r.is_archived { .Some(1) } else { .None } })
+}
+fn Village.rows(v: Village, which: Vec<u64>) -> (Vec<tl.Dialog>, Vec<tl.Message>) {
+    let rows: Vec<tl.Dialog> = []
+    let tops: Vec<tl.Message> = []
+    for at in which {
+        let r = v.rooms[at]
+        rows.push(v.dialog(r))
+        if !r.letters.is_empty() { tops.push(r.show(r.letters[r.letters.len() - 1])) }
+    }
+    (move rows, move tops)
+}
+fn Village.list(v: Village, is_archive: bool) -> Vec<u64> {
+    let all: Vec<(i32, u64)> = []
+    for i in 0..v.rooms.len() { if v.rooms[i].is_there() && v.rooms[i].is_archived == is_archive { all.push((0 - v.rooms[i].letters[v.rooms[i].letters.len() - 1].date, i)) } }
+    std.sort.sort_by_key(mut all, { x => x })
+    [x.1 for x in all]
+}
+/// What was written down since.
+fn since(log: Vec<(i32, tl.Update)>, pts: i32) -> (Vec<tl.Message>, Vec<tl.Update>) {
+    let new: Vec<tl.Message> = []
+    let other: Vec<tl.Update> = []
+    for (n, u) in log { if n > pts { match u {
+        .UpdateNewMessage(x) => new.push(x.message.clone()),
+        .UpdateNewChannelMessage(x) => new.push(x.message.clone()),
+        _ => other.push(u.clone()),
+    } } }
+    (move new, move other)
+}
+
+/// The answer to a call, or an error.
+fn Village.answer(mut v: Village, call: Vec<u8>) -> Vec<u8> {
+    let id = std.bytes.load_u32_le(call, 0)
+    for b in call { v.heard = mix(v.heard ^ b.to_u64()) }
+    if !v.failures.is_empty() { if v.failures.try_remove(0) is .Some(x) {
+        v.has_failed = true
+        v.keeps = v.keeps || id == tl.rpc.messages.DeleteHistory.ID || id == tl.rpc.channels.DeleteHistory.ID
+        return mtp.failure(x.0, x.1)
+    } }
+    if move v.about_letters(call) is .Some(x) { return x }
+    if move v.about_chats(call) is .Some(x) { return x }
+    if move v.about_pages(call) is .Some(x) { return x }
+    if id == tl.rpc.updates.GetState.ID { return mtp.boxed(v.state()) }
+    if id == tl.rpc.help.GetAppConfig.ID { return mtp.boxed(app.fake.config([])) }
+    if id == tl.rpc.help.GetTermsOfServiceUpdate.ID { return mtp.boxed(app.fake.no_terms()) }
+    if id == tl.rpc.account.GetSimBindState.ID { return mtp.boxed(app.fake.sim(false)) }
+    if id == tl.rpc.account.GetNotifySettings.ID { return mtp.boxed(tl.PeerNotifySettings { mute_until: .Some(0) }) }
+    if id == tl.rpc.messages.GetStickerSet.ID { return mtp.boxed(tl.messages.StickerSet.StickerSetNotModified) }
+    if id == tl.rpc.messages.GetAvailableReactions.ID { return mtp.boxed(tl.messages.AvailableReactions.AvailableReactionsNotModified) }
+    if id == tl.rpc.contacts.GetTopPeers.ID { return mtp.boxed(tl.contacts.TopPeers.TopPeersNotModified) }
+    if id == tl.rpc.contacts.GetContacts.ID { return mtp.boxed(app.fake.contacts([u.clone() for u in v.users() if u is .User(x) && x.id < 4])) }
+    if id == tl.rpc.messages.GetDialogFilters.ID { return mtp.boxed(tl.messages.DialogFilters { filters: v.folders.clone() }) }
+    for yes in [tl.rpc.messages.ReportReadMetrics.ID, tl.rpc.upload.SaveFilePart.ID, tl.rpc.upload.SaveBigFilePart.ID, tl.rpc.account.UpdateStatus.ID, tl.rpc.messages.SetTyping.ID, tl.rpc.messages.SaveDraft.ID, tl.rpc.messages.ToggleDialogPin.ID, tl.rpc.account.UpdateNotifySettings.ID] { if id == yes { return mtp.boxed(true) } }
+    v.unknown.insert(id, (v.unknown.lookup(id) ?? 0) + 1)
+    mtp.failure(400, "INPUT_METHOD_INVALID")
+}
+
+/// Takes what the person sends into a chat, each with its random number, text and file.
+fn Village.sends(mut v: Village, peer: tl.InputPeer, all: Vec<(i64, str, Option<tl.MessageMedia>)>, date: Option<i32>) -> Vec<u8> {
+    let .Some(at) = v.room(peer) else { return nobody() }
+    if !v.rooms[at].is_open() { return mtp.failure(403, "CHAT_WRITE_FORBIDDEN") }
+    for x in all { v.had.push(x.1.clone()) }
+    if date.is_some() { return mtp.failure(400, "SCHEDULE_DATE_INVALID") }
+    for (random_id, _, _) in all { if v.taken.contains(random_id) { return mtp.failure(500, "RANDOM_ID_DUPLICATE") } }
+    let told: Vec<tl.Update> = []
+    let had_unread = v.rooms[at].unread() > 0
+    for (random_id, text, media) in all {
+        let x = v.put(at, true, text, media)
+        // Who writes has read what came before.
+        v.rooms[at].read = x.id
+        v.taken.insert(random_id, x.id)
+        let u = v.tell_new(at, x)
+        let pts = v.pts
+        if all.len() == 1 && media.is_none() && v.rooms[at].kind == .Person && v.rooms[at].id != ME {
+            if had_unread { v.tell_read(at) }
+            return mtp.boxed(tl.Updates.UpdateShortSentMessage(tl.d.UpdateShortSentMessage { flags: tl.d.UpdateShortSentMessage.OUT, id: x.id, pts, pts_count: 1, date: x.date }))
+        }
+        told.push(.UpdateMessageID(tl.d.UpdateMessageID { id: x.id, random_id }))
+        told.push(move u)
+    }
+    if had_unread { v.tell_read(at) }
+    mtp.boxed(v.updates(told))
+}
+/// A message may have come while the one of the person was on its way, and only the server knows that it is read.
+fn Village.tell_read(mut v: Village, at: u64) {
+    let (peer, max_id, channel_id) = (v.rooms[at].tl_peer(), v.rooms[at].read, v.rooms[at].id)
+    let u: tl.Update = if v.rooms[at].has_own_count() { .UpdateReadChannelInbox(tl.d.UpdateReadChannelInbox { channel_id, max_id, still_unread_count: 0, pts: v.rooms[at].pts }) } else { v.count(at, 1) { pts => .UpdateReadHistoryInbox(tl.d.UpdateReadHistoryInbox { peer, max_id, still_unread_count: 0, pts, pts_count: 1 }) } }
+    v.news.push(v.updates([u]))
+}
+fn Village.about_letters(mut v: Village, call: Vec<u8>) -> Option<Vec<u8>> {
+    if move read<tl.rpc.messages.GetHistory>(call, tl.rpc.messages.GetHistory.ID) is .Some(q) {
+        let .Some(at) = v.room(q.peer) else { return .Some(nobody()) }
+        return .Some(mtp.boxed(v.page(at, v.rooms[at].letters, q.offset_id, q.add_offset, q.limit, q.max_id, q.min_id)))
+    }
+    if move read<tl.rpc.messages.Search>(call, tl.rpc.messages.Search.ID) is .Some(q) {
+        let .Some(at) = v.room(q.peer) else { return .Some(nobody()) }
+        // Nobody has sent a picture or a link here.
+        let which: Vec<Letter> = if q.filter is .InputMessagesFilterEmpty { [x.clone() for x in v.rooms[at].letters if x.text.contains(q.q.text)] } else { [] }
+        return .Some(mtp.boxed(v.page(at, which, q.offset_id, q.add_offset, q.limit, q.max_id, q.min_id)))
+    }
+    if move read<tl.rpc.messages.GetMessages>(call, tl.rpc.messages.GetMessages.ID) is .Some(q) {
+        let messages: Vec<tl.Message> = []
+        for x in q.id { if x is .InputMessageID(y) {
+            let found: tl.Message = .MessageEmpty(tl.d.MessageEmpty { id: y.id })
+            for r in v.rooms { if !r.has_own_count() { for l in r.letters { if l.id == y.id { found = r.show(l) } } } }
+            messages.push(move found)
+        } }
+        return .Some(mtp.boxed(tl.messages.Messages.Messages(tl.d.messages.Messages { messages: move messages, topics: [], chats: v.chats(), users: v.users() })))
+    }
+    if move read<tl.rpc.channels.GetMessages>(call, tl.rpc.channels.GetMessages.ID) is .Some(q) {
+        let .Some(at) = v.channel(q.channel) else { return .Some(private_one()) }
+        let messages: Vec<tl.Message> = []
+        for x in q.id { if x is .InputMessageID(y) {
+            let found: tl.Message = .MessageEmpty(tl.d.MessageEmpty { id: y.id })
+            for l in v.rooms[at].letters { if l.id == y.id { found = v.rooms[at].show(l) } }
+            messages.push(move found)
+        } }
+        return .Some(mtp.boxed(v.pages(at, messages, messages.len().to_i32())))
+    }
+    if move read<tl.rpc.messages.SendMessage>(call, tl.rpc.messages.SendMessage.ID) is .Some(q) { return .Some(v.sends(q.peer, [(q.random_id, q.message.text.clone(), .None)], q.schedule_date)) }
+    if move read<tl.rpc.messages.SendMedia>(call, tl.rpc.messages.SendMedia.ID) is .Some(q) { return .Some(v.sends(q.peer, [(q.random_id, q.message.text.clone(), .Some(v.holds(q.media)))], q.schedule_date)) }
+    if move read<tl.rpc.messages.SendMultiMedia>(call, tl.rpc.messages.SendMultiMedia.ID) is .Some(q) {
+        let all: Vec<(i64, str, Option<tl.MessageMedia>)> = []
+        for x in q.multi_media { all.push((x.random_id, x.message.text.clone(), .Some(v.holds(x.media)))) }
+        return .Some(v.sends(q.peer, all, q.schedule_date))
+    }
+    if move read<tl.rpc.messages.UploadMedia>(call, tl.rpc.messages.UploadMedia.ID) is .Some(q) { return .Some(mtp.boxed(v.holds(q.media))) }
+    if move read<tl.rpc.upload.GetFile>(call, tl.rpc.upload.GetFile.ID) is .Some(q) {
+        let from = std.num.min(q.offset.to_u64(), v.file.len())
+        let bytes = v.file.slice(from, std.num.min(from + q.limit.to_u64(), v.file.len()))
+        return .Some(mtp.boxed(tl.upload.File.File(tl.d.upload.File { r#type: .FileJpeg, mtime: 0, bytes: move bytes })))
+    }
+    if move read<tl.rpc.messages.EditMessage>(call, tl.rpc.messages.EditMessage.ID) is .Some(q) {
+        let .Some(at) = v.room(q.peer) else { return .Some(nobody()) }
+        let .Some(i) = v.rooms[at].letters.find_index({ x => x.id == q.id }) else { return .Some(mtp.failure(400, "MESSAGE_ID_INVALID")) }
+        let text = match q.message { .Some(x) => x.text.clone(), .None => "" }
+        if v.rooms[at].letters[i].text == text { return .Some(mtp.failure(400, "MESSAGE_NOT_MODIFIED")) }
+        v.date += 1
+        v.had.push(text.clone())
+        v.rooms[at].letters[i].text = move text
+        v.rooms[at].letters[i].edited = .Some(v.date)
+        let u = v.tell_edited(at, v.rooms[at].letters[i].clone())
+        return .Some(mtp.boxed(v.updates([u])))
+    }
+    if move read<tl.rpc.messages.DeleteMessages>(call, tl.rpc.messages.DeleteMessages.ID) is .Some(q) {
+        let before = v.pts
+        for at in 0..v.rooms.len() { if !v.rooms[at].has_own_count() { let _ = v.drop(at, q.id) } }
+        return .Some(mtp.boxed(tl.messages.AffectedMessages { pts: v.pts, pts_count: v.pts - before }))
+    }
+    if move read<tl.rpc.channels.DeleteMessages>(call, tl.rpc.channels.DeleteMessages.ID) is .Some(q) {
+        let .Some(at) = v.channel(q.channel) else { return .Some(private_one()) }
+        let before = v.rooms[at].pts
+        let _ = v.drop(at, q.id)
+        return .Some(mtp.boxed(tl.messages.AffectedMessages { pts: v.rooms[at].pts, pts_count: v.rooms[at].pts - before }))
+    }
+    if move read<tl.rpc.messages.DeleteHistory>(call, tl.rpc.messages.DeleteHistory.ID) is .Some(q) {
+        let .Some(at) = v.room(q.peer) else { return .Some(nobody()) }
+        let before = v.pts
+        v.rooms[at].read_till(q.max_id)
+        let top = v.rooms[at].top()
+        let keeps = q.flags & tl.rpc.messages.DeleteHistory.JUST_CLEAR != 0 && (q.max_id == 0 || top <= q.max_id)
+        let _ = v.drop(at, [x.id for x in v.rooms[at].letters if (q.max_id == 0 || x.id <= q.max_id) && !(keeps && x.id == top)])
+        if keeps && !v.rooms[at].letters.is_empty() {
+            let last = v.rooms[at].letters[v.rooms[at].letters.len() - 1]
+            v.rooms[at].letters = [Letter { text: "", media: .None, edited: .None, is_cleared: true, ..last.clone() }]
+        }
+        return .Some(mtp.boxed(tl.messages.AffectedHistory { pts: v.pts, pts_count: v.pts - before, offset: 0 }))
+    }
+    if move read<tl.rpc.messages.ReadHistory>(call, tl.rpc.messages.ReadHistory.ID) is .Some(q) {
+        let .Some(at) = v.room(q.peer) else { return .Some(nobody()) }
+        v.rooms[at].read = std.num.max(v.rooms[at].read, std.num.min(q.max_id, v.rooms[at].top()))
+        let (peer, max_id, left) = (v.rooms[at].tl_peer(), v.rooms[at].read, v.rooms[at].unread())
+        let _ = v.count(at, 1) { pts => .UpdateReadHistoryInbox(tl.d.UpdateReadHistoryInbox { peer, max_id, still_unread_count: left, pts, pts_count: 1 }) }
+        return .Some(mtp.boxed(tl.messages.AffectedMessages { pts: v.pts, pts_count: 1 }))
+    }
+    if move read<tl.rpc.channels.ReadHistory>(call, tl.rpc.channels.ReadHistory.ID) is .Some(q) {
+        let .Some(at) = v.channel(q.channel) else { return .Some(private_one()) }
+        v.rooms[at].read = std.num.max(v.rooms[at].read, std.num.min(q.max_id, v.rooms[at].top()))
+        return .Some(mtp.boxed(true))
+    }
+    .None
+}
+
+fn Village.about_chats(mut v: Village, call: Vec<u8>) -> Option<Vec<u8>> {
+    if move read<tl.rpc.messages.GetDialogs>(call, tl.rpc.messages.GetDialogs.ID) is .Some(q) {
+        let (rows, tops) = v.rows(if q.offset_id != 0 { [] } else { v.list(q.folder_id == .Some(1)) })
+        let hidden = v.list(true)
+        if q.folder_id != .Some(1) && q.offset_id == 0 && !hidden.is_empty() {
+            let n = hidden.len().to_i32()
+            let r = v.rooms[hidden[0]]
+            rows.push(.DialogFolder(tl.d.DialogFolder { flags: tl.d.DialogFolder.PINNED, folder: tl.Folder { id: 1, title: tl.Str.of("Archive") }, peer: r.tl_peer(), top_message: r.top(), unread_muted_peers_count: 0, unread_unmuted_peers_count: n, unread_muted_messages_count: 0, unread_unmuted_messages_count: n }))
+            tops.push(r.show(r.letters[r.letters.len() - 1]))
+        }
+        return .Some(mtp.boxed(tl.messages.Dialogs.Dialogs(tl.d.messages.Dialogs { dialogs: move rows, messages: move tops, chats: v.chats(), users: v.users() })))
+    }
+    if move read<tl.rpc.folders.EditPeerFolders>(call, tl.rpc.folders.EditPeerFolders.ID) is .Some(q) {
+        let moved: Vec<tl.FolderPeer> = []
+        for x in q.folder_peers { if v.room(x.peer) is .Some(at) {
+            v.rooms[at].is_archived = x.folder_id == 1
+            moved.push(tl.FolderPeer { peer: v.rooms[at].tl_peer(), folder_id: x.folder_id })
+        } }
+        let n = moved.len().to_i32()
+        v.pts += n
+        let u: tl.Update = .UpdateFolderPeers(tl.d.UpdateFolderPeers { folder_peers: move moved, pts: v.pts, pts_count: n })
+        v.log.push((v.pts, u.clone()))
+        return .Some(mtp.boxed(v.updates([u])))
+    }
+    if move read<tl.rpc.messages.GetPinnedDialogs>(call, tl.rpc.messages.GetPinnedDialogs.ID) is .Some(_) { return .Some(mtp.boxed(tl.messages.PeerDialogs { dialogs: [], messages: [], chats: [], users: [], state: v.state() })) }
+    if move read<tl.rpc.messages.GetPeerDialogs>(call, tl.rpc.messages.GetPeerDialogs.ID) is .Some(q) {
+        let which: Vec<u64> = []
+        for x in q.peers { if x is .InputDialogPeer(y) { if v.room(y.peer) is .Some(at) { which.push(at) } } }
+        let (rows, tops) = v.rows(which)
+        return .Some(mtp.boxed(tl.messages.PeerDialogs { dialogs: move rows, messages: move tops, chats: v.chats(), users: v.users(), state: v.state() }))
+    }
+    if move read<tl.rpc.updates.GetDifference>(call, tl.rpc.updates.GetDifference.ID) is .Some(q) {
+        let (new, other) = since(v.log, q.pts)
+        for r in v.rooms { if r.has_own_count() && (r.pts > 1 || r.is_gone) { other.push(if r.is_gone { .UpdateChannel(tl.d.UpdateChannel { channel_id: r.id }) } else { .UpdateChannelTooLong(tl.d.UpdateChannelTooLong { flags: 1, channel_id: r.id, pts: .Some(r.pts) }) }) } }
+        if new.is_empty() && other.is_empty() { return .Some(mtp.boxed(tl.updates.Difference.DifferenceEmpty(tl.d.updates.DifferenceEmpty { date: v.date, seq: 1 }))) }
+        return .Some(mtp.boxed(tl.updates.Difference.Difference(tl.d.updates.Difference { new_messages: move new, new_encrypted_messages: [], other_updates: move other, chats: v.chats(), users: v.users(), state: v.state() })))
+    }
+    if move read<tl.rpc.updates.GetChannelDifference>(call, tl.rpc.updates.GetChannelDifference.ID) is .Some(q) {
+        let .Some(at) = v.channel(q.channel) else { return .Some(private_one()) }
+        let (new, other) = since(v.rooms[at].log, q.pts)
+        let pts = v.rooms[at].pts
+        if new.is_empty() && other.is_empty() { return .Some(mtp.boxed(tl.updates.ChannelDifference.ChannelDifferenceEmpty(tl.d.updates.ChannelDifferenceEmpty { flags: tl.d.updates.ChannelDifferenceEmpty.FINAL, pts, timeout: .Some(300) }))) }
+        return .Some(mtp.boxed(tl.updates.ChannelDifference.ChannelDifference(tl.d.updates.ChannelDifference { flags: tl.d.updates.ChannelDifference.FINAL, pts, timeout: .Some(300), new_messages: move new, other_updates: move other, chats: v.chats(), users: v.users() })))
+    }
+    if move read<tl.rpc.contacts.Search>(call, tl.rpc.contacts.Search.ID) is .Some(q) {
+        let peers: Vec<tl.Peer> = [r.tl_peer() for r in v.rooms if !r.is_gone && r.name.contains(q.q.text)]
+        return .Some(mtp.boxed(tl.contacts.Found { my_results: move peers, results: [], chats: v.chats(), users: v.users() }))
+    }
+    if move read<tl.rpc.messages.SearchGlobal>(call, tl.rpc.messages.SearchGlobal.ID) is .Some(q) {
+        let messages: Vec<tl.Message> = []
+        for at in 0..v.rooms.len() { for x in v.rooms[at].letters { if messages.len() < 20 && q.filter is .InputMessagesFilterEmpty && x.text.contains(q.q.text) { messages.push(v.rooms[at].show(x)) } } }
+        return .Some(mtp.boxed(tl.messages.Messages.Messages(tl.d.messages.Messages { messages: move messages, topics: [], chats: v.chats(), users: v.users() })))
+    }
+    if move read<tl.rpc.users.GetUsers>(call, tl.rpc.users.GetUsers.ID) is .Some(q) {
+        let all = v.users()
+        return .Some(mtp.boxed([u.clone() for u in all if q.id.any({ x => match u { .User(y) => match x { .InputUserSelf => y.id == ME, .InputUser(z) => z.user_id == y.id, _ => false }, _ => false } })]))
+    }
+    if move read<tl.rpc.users.GetFullUser>(call, tl.rpc.users.GetFullUser.ID) is .Some(q) {
+        let who = match q.id { .InputUser(x) => x.user_id, _ => ME }
+        let full = app.fake.full(who)
+        full.users = v.users()
+        if who != ME { full.full_user.profile_photo = tl.Opt.of(v.picture(who)) } else if !v.faces.is_empty() { full.full_user.profile_photo = tl.Opt.of(v.picture(v.faces[0])) }
+        return .Some(mtp.boxed(full))
+    }
+    if move read<tl.rpc.messages.GetFullChat>(call, tl.rpc.messages.GetFullChat.ID) is .Some(q) {
+        let people: Vec<tl.ChatParticipant> = [.ChatParticipantCreator(tl.d.ChatParticipantCreator { user_id: ME })]
+        for user_id in 1i64..5 { people.push(.ChatParticipant(tl.d.ChatParticipant { user_id, inviter_id: ME, date: 1 })) }
+        let full: tl.ChatFull = .ChatFull(tl.d.ChatFull { id: q.chat_id, about: tl.Str.of("About it"), participants: .ChatParticipants(tl.d.ChatParticipants { chat_id: q.chat_id, participants: move people, version: 1 }), notify_settings: tl.PeerNotifySettings {} })
+        return .Some(mtp.boxed(tl.messages.ChatFull { full_chat: move full, chats: v.chats(), users: v.users() }))
+    }
+    if move read<tl.rpc.channels.GetFullChannel>(call, tl.rpc.channels.GetFullChannel.ID) is .Some(q) {
+        let .Some(at) = v.channel(q.channel) else { return .Some(private_one()) }
+        let r = v.rooms[at]
+        let full: tl.ChatFull = .ChannelFull(tl.d.ChannelFull { flags: tl.d.ChannelFull.CAN_VIEW_PARTICIPANTS, id: r.id, about: tl.Str.of("About it"), participants_count: .Some(5), read_inbox_max_id: r.read, read_outbox_max_id: r.heard, unread_count: r.unread()
+            chat_photo: .PhotoEmpty(tl.d.PhotoEmpty { id: 0 }), notify_settings: tl.PeerNotifySettings {}, bot_info: [], pts: r.pts })
+        return .Some(mtp.boxed(tl.messages.ChatFull { full_chat: move full, chats: v.chats(), users: v.users() }))
+    }
+    if move read<tl.rpc.channels.GetParticipants>(call, tl.rpc.channels.GetParticipants.ID) is .Some(q) {
+        if v.channel(q.channel) is .None { return .Some(private_one()) }
+        let people: Vec<tl.ChannelParticipant> = if q.offset == 0 && (q.filter is .ChannelParticipantsRecent) { [.ChannelParticipant(tl.d.ChannelParticipant { user_id, date: 1 }) for user_id in 1i64..5] } else { [] }
+        return .Some(mtp.boxed(tl.channels.ChannelParticipants.ChannelParticipants(tl.d.channels.ChannelParticipants { count: people.len().to_i32(), participants: move people, chats: v.chats(), users: v.users() })))
+    }
+    .None
+}

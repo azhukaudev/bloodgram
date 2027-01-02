@@ -1,0 +1,197 @@
+namespace storage
+
+const GB: u64 = 1024 * MB
+fn at() -> app.At { app.At {} }
+fn page() -> ui.Id { settings.page_id("storage") }
+/// What the thread was told, and forgets it.
+fn told(mut d: app.Drive) -> str {
+    let r: Vec<str> = []
+    let rest: Vec<app.Effect> = []
+    for e in move std.mem.take(mut d.s.out.effects) { match move e {
+        .Cache { account, wish: .Measure } => r.push("$account measure"),
+        .Cache { account, wish: .Clear } => r.push("$account clear"),
+        .Cache { account, wish: .Limit(x) } => r.push("$account limit ${x.files / MB} ${x.videos / MB} ${x.seconds / DAY}"),
+        x => rest.push(move x),
+    } }
+    d.s.out.effects = move rest
+    std.text.join(r, ", ")
+}
+fn counted(mut d: app.Drive, bytes: u64, is_cleared: bool = false, account: u64 = 0) needs { ui.WindowHost, parts.text.Shaper } {
+    d.take(.Found(transfer.Reply { account, answer: .Size { bytes, is_cleared } }))
+    let _ = d.turn()
+}
+fn notes(d: app.Drive) -> str { std.text.join([x.note.text.clone() for x in d.s.notes.all], "|") }
+fn opened(accounts: u64 = 1) -> app.Drive needs { ui.WindowHost, parts.text.Shaper } {
+    let d = app.Drive.with_chats(3, accounts)
+    d.say(.Settings(at(), .Opened))
+    d.say(.Settings(at(), .Chosen("storage")))
+    let _ = d.turn()
+    d
+}
+
+test "the sliders have the places of the original" {
+    assert [total_at(i) / MB for i in 0..SIZES] == [200u64, 300, 400, 500, 600, 700, 800, 900, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192, 9216, 10240]
+    assert [videos_at(i) / MB for i in 0..SIZES] == [100u64, 200, 300, 400, 500, 600, 700, 800, 900, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192, 9216]
+    assert [time_at(i) / DAY for i in 0..TIMES] == [7u64, 14, 21, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365, 0]
+    for i in 0..SIZES { assert place(total_at(i), SIZES, total_at) == i && place(videos_at(i), SIZES, videos_at) == i }
+    let p = lng.Pack.english()
+    assert std.text.join([time_text(p, time_at(i)) for i in 0..TIMES], ", ") == "1 week, 2 weeks, 3 weeks, 1 month, 2 months, 3 months, 4 months, 5 months, 6 months, 7 months, 8 months, 9 months, 10 months, 11 months, 12 months, Never"
+    assert limit_text(p, 900 * MB) == "900 MB" && limit_text(p, 10 * GB) == "10 GB"
+}
+
+test "one limit moves the other, and 100 MB stay for the rest" {
+    let first = transfer.Room {}
+    // The total goes down below the videos: they take half of it.
+    let low = with_total(first, 200 * MB)
+    assert (low.files, low.videos) == (100 * MB, 100 * MB)
+    let middle = with_total(first, GB)
+    assert (middle.files, middle.videos) == (GB - 500 * MB, 500 * MB)
+    let high = with_total(first, 10 * GB)
+    assert (high.files, high.videos) == (9 * GB, GB)
+    // The videos go up above the total: it gets twice as much, or all there is.
+    let more = with_videos(first, 3 * GB)
+    assert (more.files, more.videos) == (3 * GB, 3 * GB)
+    let most = with_videos(first, 9 * GB)
+    assert (most.files, most.videos) == (GB, 9 * GB)
+    for i in 0..SIZES { for j in 0..SIZES {
+        let a = with_total(with_videos(first, videos_at(i)), total_at(j))
+        assert a.files + a.videos == total_at(j) && a.files >= LEAST && a.videos >= LEAST
+        let b = with_videos(with_total(first, total_at(i)), videos_at(j))
+        assert b.videos == videos_at(j) && b.files >= LEAST && b.files + b.videos <= 10 * GB
+    } }
+}
+
+test "the page counts, and its sliders are kept for the account" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened()
+    defer d.close()
+    assert told(mut d) == "0 measure"
+    // Nothing to clear before the thread has counted.
+    assert d.middle(.Main, page().child("space").child("cache").child("clear")) is .None
+    counted(mut d, 734_003_200)
+    d.save(.Main, "storage-dark")
+    let slider = page().child("space").child("total").child("slider")
+    let .Some(r) = d.rect(.Main, slider) else { assert false }
+    d.click(.Main, (r.x + r.w - 4.0).to_i32(), (r.y + r.h / 2.0).to_i32())
+    assert told(mut d) == "0 limit 9216 1024 31" && d.s.out.kept(transfer.CACHE_ROOM) == transfer.Room { files: 9 * GB }
+    // It is told once.
+    d.say(.Storage(at(), .Total(17)))
+    assert told(mut d) == ""
+    d.key(.Main, ui.engine.HOST_KEY_LEFT)
+    assert told(mut d) == "0 limit 8192 1024 31"
+    d.say(.Storage(at(), .Time(15)))
+    assert told(mut d) == "0 limit 8192 1024 0"
+    d.light()
+    d.save(.Main, "storage-light")
+} }
+
+test "clearing waits for the thread and says how much is free" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened(2)
+    defer d.close()
+    counted(mut d, 734_003_200)
+    let _ = told(mut d)
+    assert d.press(.Main, page().child("space").child("cache").child("clear")) && told(mut d) == "0 clear"
+    d.save(.Main, "storage-clearing")
+    // Once is enough, and there is no button for a second time.
+    d.say(.Storage(at(), .Clear))
+    assert told(mut d) == "" && d.middle(.Main, page().child("space").child("cache").child("clear")) is .None
+    // The answer about another account says nothing here.
+    counted(mut d, 0, true, 1)
+    assert notes(d) == "" && d.s.storage.was.is_some()
+    // A picture came back meanwhile.
+    counted(mut d, 10 * MB, true)
+    assert notes(d) == "690.0 MB freed on your device!" && d.s.storage.was is .None && d.s.storage.size == .Some(10 * MB)
+    d.save(.Main, "storage-cleared")
+    // Nothing is there: nothing to clear.
+    counted(mut d, 0)
+    d.say(.Storage(at(), .Clear))
+    assert told(mut d) == "" && d.middle(.Main, page().child("space").child("cache").child("clear")) is .None
+} }
+
+/// The folder that the panel would begin with.
+fn panel(mut d: app.Drive) -> str {
+    let .Some(i) = d.s.out.effects.find_index({ e => e is .AskFolder { .. } }) else { return "no panel" }
+    if move d.s.out.effects.try_remove(i) is .Some(.AskFolder { folder, .. }) { folder } else { "no panel" }
+}
+
+test "the folder for downloads" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened()
+    defer d.close()
+    d.s.out.saving.path = "/home/Downloads/Bloodgram"
+    let row = page().child("files").child("folder")
+    assert d.middle(.Main, row.child("usual")) is .None
+    assert d.press(.Main, row.child("choose")) && panel(mut d) == "/home/Downloads/Bloodgram"
+    // One panel at a time, and who changes their mind keeps what was there.
+    d.say(.Storage(at(), .Folder))
+    assert panel(mut d) == "no panel"
+    d.take(.FolderChosen { path: "" })
+    assert d.s.out.kept(transfer.OWN_FOLDER) == ""
+    d.say(.Storage(at(), .Folder))
+    assert panel(mut d) == "/home/Downloads/Bloodgram"
+    d.take(.FolderChosen { path: "/Volumes/Archive/Invoices and other papers of the year/From chats" })
+    assert d.s.out.kept(transfer.OWN_FOLDER) == "/Volumes/Archive/Invoices and other papers of the year/From chats"
+    // Nobody has asked.
+    d.take(.FolderChosen { path: "/tmp" })
+    assert d.s.out.kept(transfer.OWN_FOLDER).starts_with("/Volumes/")
+    d.save(.Main, "storage-folder")
+    d.say(.Storage(at(), .Folder))
+    assert panel(mut d).starts_with("/Volumes/Archive/")
+    // The usual one is not a choice of its own.
+    d.take(.FolderChosen { path: "/home/Downloads/Bloodgram" })
+    assert d.s.out.kept(transfer.OWN_FOLDER) == ""
+    d.s.out.keep(transfer.OWN_FOLDER, "/a")
+    assert d.press(.Main, row.child("usual")) && d.s.out.kept(transfer.OWN_FOLDER) == ""
+    // Who is asked each time needs no folder.
+    assert d.press(.Main, page().child("files").child("asks")) && d.s.out.kept(transfer.ASKS_PLACE)
+    let _ = d.turn()
+    assert d.middle(.Main, row.child("choose")) is .None
+    d.light()
+    d.save(.Main, "storage-asks")
+} }
+
+test "another account begins anew" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = opened(2)
+    defer d.close()
+    counted(mut d, 500)
+    d.say(.Storage(at(), .Time(0)))
+    d.say(.Storage(at(), .Clear))
+    d.say(.Account { index: 1 })
+    assert d.s.storage.size is .None && d.s.storage.was is .None
+    assert d.s.out.values.get(transfer.CACHE_ROOM, 1) == transfer.Room {} && d.s.out.values.get(transfer.CACHE_ROOM, 0).seconds == 7 * DAY
+} }
+
+test "long words in the narrowest page" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened()
+    defer d.close()
+    let long: [(str, str); 6] = [
+        ("lng_local_storage_title", "Lokaler Zwischenspeicher auf diesem Computer")
+        ("lng_local_storage_clear", "Alles endg\u{fc}ltig leeren")
+        ("lng_local_storage_clearing", "Zwischenspeicher wird geleert...")
+        ("lng_local_storage_size_limit_title", "Maximale Gesamtgr\u{f6}\u{df}e aller zwischengespeicherten Dateien")
+        ("lng_local_storage_media_limit_title", "Mediengr\u{f6}\u{df}enbeschr\u{e4}nkung")
+        ("lng_local_storage_limit_never", "\u{645}\u{637}\u{644}\u{642}\u{64b}\u{627}")
+    ]
+    let id = d.s.pack.id(.Current)
+    assert d.s.pack.apply_difference(.Current, tl.LangPackDifference { lang_code: tl.Str.of(id), from_version: 0, version: 1, strings: [.LangPackString(tl.d.LangPackString { key: tl.Str.of(x.0), value: tl.Str.of(x.1) }) for x in long] })
+    d.say(.Storage(at(), .Time(15)))
+    d.s.out.keep(transfer.OWN_FOLDER, "/Volumes/Archive/${std.text.join(["abcdefghij" for _ in 0..12], "")}/From chats")
+    counted(mut d, 10_737_418_239)
+    let _ = d.r.with_window(.Main) { mut sh => let _ = sh.post_event(ui.engine.EV_RESIZE, 0, 380 * 16, 480 * 16) }
+    let _ = d.turn()
+    d.save(.Main, "storage-worst")
+    d.light()
+    d.save(.Main, "storage-worst-light")
+    assert d.clean(.Main) == ""
+    let .Some(all) = d.rect(.Main, page()) else { assert false }
+    for key in ["total", "videos", "time"] {
+        let .Some(r) = d.rect(.Main, page().child("space").child(key).child("line").child("now")) else { assert false }
+        assert r.w > 0.0 && r.x + r.w <= all.x + all.w
+    }
+    let .Some(r) = d.rect(.Main, page().child("space").child("cache").child("clear")) else { assert false }
+    assert r.x + r.w <= all.x + all.w
+    let .Some(size) = d.rect(.Main, page().child("space").child("cache").child("what").child("size")) else { assert false }
+    assert size.w > 40.0 && size.x + size.w <= r.x
+    let .Some(choose) = d.rect(.Main, page().child("files").child("folder").child("choose")) else { assert false }
+    assert choose.w > 20.0 && choose.x + choose.w <= all.x + all.w
+    d.say(.Storage(at(), .Clear))
+    d.save(.Main, "storage-worst-clearing")
+} }

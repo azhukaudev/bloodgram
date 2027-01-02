@@ -1,0 +1,338 @@
+namespace files
+
+const THERE: data.PeerId = data.PeerId { raw: 2 }
+const MAIN: app.At = app.At {}
+
+fn photo_item(id: i64, w: u32 = 800, h: u32 = 600, is_sticker: bool = false) -> Item { Item { id, path: "/$id.jpg", name: "$id.jpg", size: 1000, kind: .Photo, is_sticker, w, h } }
+fn file_item(id: i64) -> Item { Item { id, path: "/$id.txt", name: "$id.txt", size: 1000 } }
+
+/// Opens the first chat, with these files on the disk.
+fn begun(mut d: app.Drive, disk: Vec<(str, Vec<u8>)>) needs { ui.WindowHost, parts.text.Shaper } {
+    for (path, bytes) in disk { d.files.insert(path.clone(), bytes.clone()) }
+    d.s.out.at = MAIN
+    d.s.out.effects.push(.Show { at: MAIN, peer: THERE })
+    d.say(.Woke)
+    let _ = d.turn()
+}
+fn box_of(d: app.Drive) -> Option<Tray> { match d.s.files.placed(MAIN) { .Some(i) => .Some(d.s.files.trays[i].s.clone()), .None => .None } }
+fn noted(d: app.Drive) -> str { std.text.join([x.note.text.clone() for x in d.s.notes.all], "|") }
+fn waiting(d: app.Drive) -> Vec<data.Message> { match d.s.accounts[0].data.chat(THERE) { .Some(c) => [m.clone() for m in c.messages if m.is_local()], .None => [] } }
+fn colored(w: u64, h: u64, n: u64) -> Vec<u8> needs { native.image.Sys } fails { native.image.Unreadable } {
+    let pixels = Vec.with_capacity<u32>(w * h)
+    for y in 0..h { for x in 0..w { pixels.push(0xff00_0000 | ((x * 200 / w + n * 40) % 256).to_u32() << 16 | ((y * 200 / h + n * 90) % 256).to_u32() << 8 | ((n * 70 + 60) % 256).to_u32()) } }
+    native.image.jpeg_of_words(pixels, w.to_i32(), h.to_i32(), native.image.JpegOptions { quality: 87, progressive: false, dots_x: 2835, dots_y: 2835 })?
+}
+
+/// With its pictures, and nothing moves any more.
+fn shot(mut d: app.Drive, name: str) needs { ui.WindowHost, parts.text.Shaper, native.image.Sys, std.sys.Env } {
+    for _ in 0..2 {
+        let _ = d.turn()
+        let _ = d.pictures()
+    }
+    // `ui` fades by the real clock.
+    let end = d.r.now_ns() + 500_000_000
+    while std.sys.Env.var("REDGRAM_PICTURES").is_some() && d.r.now_ns() < end {
+        d.r.sample_clock()
+        d.r.invalidate_all()
+        let _ = d.turn()
+    }
+    d.save(.Main, name)
+}
+
+test "what goes together" {
+    let items = Vec.new<Item>()
+    for i in 0i64..12 { items.push(photo_item(i)) }
+    items.push(file_item(20))
+    items.push(file_item(21))
+    items.push(photo_item(22))
+    assert ranges(items, Way {}, false) == [(0u64, 10u64, true), (10, 12, true), (12, 14, false), (14, 15, true)]
+    // As files they are of one kind.
+    assert ranges(items, Way { photos: false }, false) == [(0u64, 10u64, false), (10, 15, false)]
+    assert ranges(items, Way { groups: false }, false).len() == 15
+    assert ranges([photo_item(1), photo_item(2)], Way { groups: false }, true) == [(0u64, 2u64, true)]
+    // The server refuses an album with an animated picture, and songs go only with songs.
+    let (song, gif) = (Item { kind: .Song, ..file_item(30) }, Item { kind: .Alone, ..file_item(31) })
+    let mixed: Vec<Item> = [file_item(1), gif.clone(), gif.clone(), file_item(2), photo_item(3), song.clone(), song.clone(), photo_item(4)]
+    assert ranges(mixed, Way {}, false) == [(0u64, 1u64, false), (1, 2, false), (2, 3, false), (3, 4, false), (4, 5, true), (5, 7, false), (7, 8, true)]
+    assert ranges(mixed, Way { photos: false }, false) == [(0u64, 1u64, false), (1, 2, false), (2, 3, false), (3, 5, false), (5, 7, false), (7, 8, false)]
+}
+
+test "the file says its kind" { provide { native.image.Sys, native.media.Sys, std.sys.SystemFs } {
+    // Two pictures, one pixel each, that follow each other.
+    let gif: Vec<u8> = [71u8, 73, 70, 56, 57, 97, 1, 0, 1, 0, 128, 0, 0, 255, 255, 255, 0, 0, 0, 33, 255, 11, 78, 69, 84, 83, 67, 65, 80, 69, 50, 46, 48, 3, 1, 0, 0, 0, 33, 249, 4, 0, 10, 0, 0, 0, 44, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 68, 1, 0, 33, 249, 4, 0, 10, 0, 0, 0, 44, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 68, 1, 0, 59]
+    for (path, bytes, kind) in [("/a.jpg", jpeg(30, 20)?, Kind.Photo), ("/a.gif", gif, .Alone), ("/a.pdf", [1u8], .File), ("/a.MP3", std.sys.Fs.read("pkg/native/proof/fixtures/media/song.mp3")?, .Song), ("/a.flac", [1u8], .File), ("/b.mp4", std.sys.Fs.read("app/files/fixtures/waves.mp4")?, .Film), ("/a.mp4", [1u8], .File), ("/stripe.jpg", jpeg(300, 5)?, .File)] {
+        assert Item.of(path, bytes.len(), bytes, false, in_memory(path, bytes, POSTER))?.kind == kind
+    }
+} }
+
+test "files go from the button to the server" { provide { ui.WindowHost, parts.text.Shaper.Live, native.image.Sys, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    begun(mut d, [("/a.jpg", colored(1600, 1200, 1)?), ("/b.jpg", colored(900, 1200, 2)?), ("/c.jpg", colored(1200, 800, 3)?), ("/Notes of the meeting.pdf", std.bytes.of_str("%PDF-1.4 words"))])
+    d.typed(.Main, "Look at this")
+    d.key(.Main, 0x6f, app.CMD)
+    assert d.choose(["/a.jpg", "/b.jpg", "/c.jpg"])
+    let _ = d.turn()
+    let _ = d.turn()
+    assert d.pictures() == 3
+    shot(mut d, "box-album")
+    let .Some(b) = box_of(d) else { assert false }
+    assert !d.s.open[0].field.field.focus && b.caption.focus
+    assert b.items.len() == 3 && b.caption.text.text == "Look at this" && b.ticks(d.s.accounts[0].data) == [Tick.Groups, .Files, .Large] && b.title(d.s.pack) == "3 images selected"
+    // More of them, with the same key.
+    d.key(.Main, 0x6f, app.CMD)
+    assert d.choose(["/Notes of the meeting.pdf"])
+    let _ = d.turn()
+    shot(mut d, "box-mixed")
+    d.press(.Main, panel().child("ticks").child("large"))
+    d.press(.Main, panel().child("ticks").child("as files"))
+    let _ = d.turn()
+    shot(mut d, "box-files")
+    let .Some(b) = box_of(d) else { assert false }
+    assert !b.way.photos && b.way.large && b.ticks(d.s.accounts[0].data) == [Tick.Groups, .Files, .Remember] && b.title(d.s.pack) == "4 files selected"
+    d.press(.Main, panel().child("ticks").child("as files"))
+    // The keyboard is in the caption again.
+    d.typed(.Main, "!")
+    d.key(.Main, 13)
+    d.make()
+    assert box_of(d) is .None && d.s.accounts[0].data.draft(data.Room.whole(THERE).field()) is .None
+    let all = waiting(d)
+    assert all.len() == 4 && all[0].group() != 0 && all[1].group() == all[0].group() && all[2].group() == all[0].group() && all[3].group() == 0
+    // The words belong to the last group.
+    assert [m.text.text.clone() for m in all] == ["", "", "", "Look at this!"]
+    assert transfer.shape_in(all[0]) == .Some((1600u32, 1200u32))
+    for _ in 0..2 { let _ = d.turn() }
+    shot(mut d, "box-sent")
+    // Next time it is large again. How they go was not to be remembered.
+    assert d.s.out.kept(WAY) == Way { large: true }
+} }
+
+test "the box says what cannot go" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    begun(mut d, [("/a.txt", [1u8]), ("/b.txt", [2u8])])
+    d.say(.Files(MAIN, .Choose))
+    assert d.choose(["/a.txt", "/gone.txt"]) && box_of(d) is .None && noted(d) == "File: gone.txt is empty and can't be sent."
+    // Nobody chose one.
+    d.say(.Files(MAIN, .Choose))
+    assert d.choose([]) && box_of(d) is .None
+    d.say(.Files(MAIN, .Choose))
+    assert d.choose(["/a.txt"])
+    let .Some(b) = box_of(d) else { assert false }
+    assert b.ticks(d.s.accounts[0].data).is_empty() && b.title(d.s.pack) == "Send as a file"
+    d.say(.Files(MAIN, .Caption(.Text { text: "x".repeat(1025) })))
+    d.say(.Files(MAIN, .Send))
+    assert box_of(d).is_some() && noted(d).contains("shorter by 1 character.") && waiting(d).is_empty()
+    // Without files there is no box, and the text is not lost.
+    d.say(.Files(MAIN, .Removed(b.items[0].id)))
+    assert box_of(d) is .None
+} }
+
+test "Escape closes the box and the field has its words" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    begun(mut d, [("/a.txt", [1u8])])
+    d.typed(.Main, "Hello")
+    d.say(.Files(MAIN, .Choose))
+    assert d.choose(["/a.txt"])
+    let _ = d.turn()
+    d.typed(.Main, " there")
+    d.key(.Main, 27)
+    assert box_of(d) is .None && waiting(d).is_empty()
+    d.typed(.Main, "!")
+    assert d.s.accounts[0].data.draft(data.Room.whole(THERE).field()) is .Some(x) && x.text.text == "Hello!"
+} }
+
+test "the way is remembered if the person says so" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    begun(mut d, [("/a.jpg", jpeg(300, 200)?), ("/b.jpg", jpeg(300, 200)?)])
+    d.say(.Files(MAIN, .Choose))
+    assert d.choose(["/a.jpg", "/b.jpg"])
+    for m in [Msg.Grouped, .AsFiles, .Remember, .Hush, .Send] { d.say(.Files(MAIN, m.clone())) }
+    d.make()
+    assert d.s.out.kept(WAY) == Way { groups: false, photos: false }
+    let all = waiting(d)
+    assert all.len() == 2 && all.all({ m => m.group() == 0 && m.part() == .File })
+    d.say(.Files(MAIN, .Choose))
+    assert d.choose(["/a.jpg"])
+    let .Some(b) = box_of(d) else { assert false }
+    // Alone it has nothing to be grouped with, and that is not forgotten.
+    assert !b.way.photos && b.ticks(d.s.accounts[0].data) == [Tick.Files] && b.title(d.s.pack) == "Send an image"
+    for m in [Msg.AsFiles, .Remember, .Send] { d.say(.Files(MAIN, m.clone())) }
+    assert d.s.out.kept(WAY) == Way { groups: false }
+} }
+
+test "names of any length" { provide { ui.WindowHost, parts.text.Shaper.Live, native.image.Sys, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    d.s.out.keep(app.LOOK, app.Look { is_light: true })
+    let long = "/${"A name without any space ".repeat(1)}${"verylongword".repeat(12)}.zip"
+    begun(mut d, [("/x", [1u8]), (long.clone(), [1u8]), ("/تقرير الاجتماع.docx", [1u8]), ("/🎉.txt", [1u8]), ("/tall.jpg", colored(300, 3000, 4)?), ("/dot.jpg", colored(8, 8, 5)?), ("/w.jpg", colored(3000, 300, 6)?)])
+    d.say(.Files(MAIN, .Choose))
+    assert d.choose(["/x", long, "/تقرير الاجتماع.docx", "/🎉.txt", "/tall.jpg", "/dot.jpg", "/w.jpg"])
+    let _ = d.turn()
+    shot(mut d, "box-names")
+    d.say(.Files(MAIN, .Closed))
+    d.say(.Files(MAIN, .Choose))
+    assert d.choose(["/dot.jpg"])
+    let _ = d.turn()
+    shot(mut d, "box-dot")
+} }
+
+/// A group that forbids these to us.
+fn team(mut d: app.Drive, id: i64, forbids: u32, is_slow: bool = false) -> data.PeerId {
+    d.s.accounts[0].data.add_people([], [.Channel(tl.d.Channel {
+        flags: tl.d.Channel.MEGAGROUP | if is_slow { tl.d.Channel.SLOWMODE_ENABLED } else { 0 }, id, access_hash: .Some(id * 7), title: tl.Str.of("Team"), photo: .ChatPhotoEmpty, date: 1
+        default_banned_rights: tl.Opt.of(tl.ChatBannedRights { flags: forbids, until_date: 0 })
+    })])
+    data.PeerId.channel(id)
+}
+
+test "a group says what may go there" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = app.Drive.with_chats(1)
+    defer d.close()
+    let (photos, papers, stickers) = (tl.ChatBannedRights.SEND_PHOTOS, tl.ChatBannedRights.SEND_DOCS, tl.ChatBannedRights.SEND_STICKERS)
+    let (a, b, c, slow) = (team(mut d, 700, photos), team(mut d, 701, papers), team(mut d, 702, photos | papers | stickers), team(mut d, 703, 0, true))
+    let s = d.s.accounts[0].data
+    let (yes, no): (Option<bool>, Option<bool>) = (.Some(true), .Some(false))
+    let (shot, paper, webp) = (photo_item(1), file_item(2), photo_item(3, 300, 300, true))
+    // As a file it may go.
+    assert ban(s, data.Room.whole(a), [shot.clone()], yes) is .Some(.No(.Photo, .ForAll)) && ban(s, data.Room.whole(a), [shot.clone()], no) is .None && ban(s, data.Room.whole(a), [shot.clone()], .None) is .None
+    assert ban(s, data.Room.whole(b), [shot.clone()], yes) is .None && ban(s, data.Room.whole(b), [shot.clone()], no) is .Some(.No(.File, .ForAll)) && ban(s, data.Room.whole(b), [shot.clone()], .None) is .None
+    assert ban(s, data.Room.whole(b), [shot.clone(), paper.clone()], yes) is .Some(.No(.File, .ForAll)) && ban(s, data.Room.whole(b), [webp.clone()], no) is .None
+    assert ban(s, data.Room.whole(c), [shot.clone()], .None) is .Some(.No(.Photo, .ForAll)) && ban(s, data.Room.whole(c), [webp.clone()], no) is .Some(.No(.Sticker, .ForAll))
+    // One message at a time: an album is one, and stickers are none.
+    assert ban(s, data.Room.whole(slow), [shot.clone(), paper.clone()], .None) is .None && ban(s, data.Room.whole(slow), [shot.clone(), webp.clone()], no) is .Some(.Slow) && ban(s, data.Room.whole(slow), [shot.clone(), webp.clone()], yes) is .None
+    let (song, gif) = (Item { kind: .Song, ..file_item(4) }, Item { kind: .Alone, ..file_item(5) })
+    assert ban(s, data.Room.whole(slow), [song.clone(), song.clone()], yes) is .None && ban(s, data.Room.whole(slow), [song.clone(), paper.clone()], yes) is .Some(.Slow) && ban(s, data.Room.whole(slow), [shot.clone(), song.clone()], no) is .Some(.Slow)
+    assert ban(s, data.Room.whole(slow), [gif.clone()], yes) is .None && ban(s, data.Room.whole(slow), [gif.clone(), gif.clone()], yes) is .Some(.Slow) && ban(s, data.Room.whole(slow), [paper.clone(), gif.clone()], no) is .Some(.Slow)
+    // Each asks for its own right, and an animated picture for none.
+    let quiet = team(mut d, 704, tl.ChatBannedRights.SEND_AUDIOS)
+    let s = d.s.accounts[0].data
+    assert ban(s, data.Room.whole(quiet), [song.clone()], no) is .Some(.No(.Music, .ForAll)) && ban(s, data.Room.whole(b), [song.clone()], no) is .None && ban(s, data.Room.whole(c), [gif.clone()], no) is .None && ban(s, data.Room.whole(quiet), [paper.clone(), gif.clone()], no) is .None
+    let many = [photo_item(i) for i in 0i64..11]
+    assert ban(s, data.Room.whole(slow), many, yes) is .Some(.Slow) && ban(s, data.Room.whole(a), many, no) is .None
+} }
+
+test "the box opens the way that is allowed" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = app.Drive.with_chats(1)
+    defer d.close()
+    let everything = tl.ChatBannedRights.SEND_PHOTOS | tl.ChatBannedRights.SEND_DOCS | tl.ChatBannedRights.SEND_STICKERS | tl.ChatBannedRights.SEND_GIFS | tl.ChatBannedRights.SEND_VIDEOS | tl.ChatBannedRights.SEND_AUDIOS
+    let (a, c) = (team(mut d, 700, tl.ChatBannedRights.SEND_PHOTOS), team(mut d, 702, everything))
+    d.files.insert("/a.jpg", jpeg(300, 200)?)
+    d.s.out.at = MAIN
+    d.s.out.effects.push(.Show { at: MAIN, peer: c })
+    d.say(.Woke)
+    d.say(.Files(MAIN, .Choose))
+    assert !d.choose(["/a.jpg"]) && noted(d) == "Sending files isn't allowed in this group."
+    d.s.out.at = MAIN
+    d.s.out.effects.push(.Show { at: MAIN, peer: a })
+    d.say(.Woke)
+    d.say(.Files(MAIN, .Choose))
+    assert d.choose(["/a.jpg"])
+    let .Some(b) = box_of(d) else { assert false }
+    assert !b.way.photos && b.ticks(d.s.accounts[0].data) == [Tick.Files]
+    d.say(.Files(MAIN, .AsFiles))
+    assert noted(d).contains("Sending photos isn't allowed in this group.") && !(match box_of(d) { .Some(b) => b.way.photos, .None => true })
+} }
+
+test "the person may go elsewhere before the files are there" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    begun(mut d, [("/a.jpg", jpeg(300, 200)?)])
+    d.say(.Files(MAIN, .Choose))
+    d.s.out.effects.retain({ e => !(e is .OpenFiles { .. }) })
+    d.take(.Chosen { at: MAIN, paths: ["/a.jpg"] })
+    d.s.out.at = MAIN
+    d.s.out.effects.push(.Show { at: MAIN, peer: data.PeerId { raw: 3 } })
+    d.say(.Woke)
+    d.make()
+    assert noted(d) == ""
+    assert box_of(d) is .None
+    // With an open box the chat goes, and the box with it.
+    d.say(.Files(MAIN, .Choose))
+    assert d.choose(["/a.jpg"]) && box_of(d).is_some()
+    d.s.out.at = MAIN
+    d.s.out.effects.push(.Shut { at: MAIN })
+    d.say(.Woke)
+    assert box_of(d) is .None
+} }
+
+fn panels(d: app.Drive) -> u64 { [true for e in d.s.out.effects if e is .OpenFiles { .. }].len() }
+fn looks(d: app.Drive) -> u64 { [true for e in d.s.out.effects if e is .Files(.Look { .. })].len() }
+test "one panel for files at a time, and it answers the chat that asked" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    begun(mut d, [])
+    let there = app.At { window: 1 }
+    d.s.out.effects.push(.Open { account: 0, peer: data.PeerId { raw: 3 } })
+    d.say(.Woke)
+    assert d.s.files.asker() is .None
+    d.say(.Files(MAIN, .Choose))
+    assert panels(d) == 1 && d.s.files.asker() == .Some(MAIN)
+    // The window with the panel comes to the front instead.
+    d.s.out.effects.retain({ e => !(e is .Front { .. }) })
+    d.say(.Files(there, .Choose))
+    assert panels(d) == 1 && d.s.out.effects.any({ e => e is .Front { win: .Main, activate: false } })
+    // The person changed their mind.
+    d.s.out.effects.clear()
+    d.take(.Chosen { at: MAIN, paths: [] })
+    assert looks(d) == 0 && d.s.files.asker() is .None
+    d.say(.Files(there, .Choose))
+    assert panels(d) == 1 && d.s.files.asker() == .Some(there)
+    d.take(.Chosen { at: there, paths: ["/a.jpg", "/b.jpg"] })
+    assert looks(d) == 1 && d.s.files.asker() is .None
+    // No panel came: the next try asks again.
+    d.say(.Files(MAIN, .Choose))
+    d.s.files.unasked()
+    d.s.out.effects.clear()
+    d.say(.Files(MAIN, .Choose))
+    assert panels(d) == 1
+    // Another chat stands there when the files come.
+    d.s.out.at = MAIN
+    d.s.out.effects.push(.Show { at: MAIN, peer: data.PeerId { raw: 3 } })
+    d.say(.Woke)
+    d.take(.Chosen { at: MAIN, paths: ["/a.jpg"] })
+    assert looks(d) == 0 && d.s.files.asker() is .None
+    // The account is gone, and the panel is not.
+    d.say(.Files(MAIN, .Choose))
+    d.s.files.forget(0)
+    assert d.s.files.asker() == .Some(MAIN)
+    d.take(.Chosen { at: MAIN, paths: ["/a.jpg"] })
+    assert looks(d) == 0 && d.s.files.asker() is .None
+} }
+
+test "a thousand files" { provide { ui.WindowHost, parts.text.Shaper.Live, native.image.Sys } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    let paths = ["/file $i.txt" for i in 0..1000u64]
+    begun(mut d, [(p.clone(), [1u8]) for p in paths])
+    d.say(.Files(MAIN, .Choose))
+    assert d.choose(paths)
+    let _ = d.turn()
+    d.wheel(.Main, 450, 200, 100_000)
+    let _ = d.turn()
+    let .Some(b) = box_of(d) else { assert false }
+    let (first, end) = b.seen()
+    assert end == 1000 && first > 990 && b.top() == b.most()
+    // What stands at the end goes, and the rest moves down.
+    for i in 900..1000u64 { d.say(.Files(MAIN, .Removed(b.items[i].id))) }
+    let _ = d.turn()
+    let .Some(b) = box_of(d) else { assert false }
+    assert b.seen().1 == 900
+    d.wheel(.Main, 450, 200, -100)
+    let _ = d.turn()
+    let .Some(b) = box_of(d) else { assert false }
+    assert b.top() == b.most() - 100.0
+    let from = d.r.now_ns()
+    for _ in 0..20 {
+        d.r.sample_clock()
+        d.r.invalidate_all()
+        let _ = d.turn()
+    }
+    d.r.sample_clock()
+    let ms = (d.r.now_ns() - from) / 20_000_000
+    // 2 on an M-series Mac. 87 when all of them were drawn.
+    assert ms < 30
+} }

@@ -1,0 +1,133 @@
+namespace files
+
+/// Of an `Inside`, as `fixtures/inside.cpp` writes it.
+fn bit(is_on: bool) -> str { if is_on { "1" } else { "0" } }
+fn told(x: Inside, size: u64) -> str {
+    match x {
+        .Film(f) => "film ${f.ms} ${f.w}x${f.h} sound ${bit(f.has_sound)} streams ${bit(f.can_stream)} gif ${bit(f.is_gif(size) && f.is_h264)} song -1 0x0 [] []",
+        .Song(s) => {
+            let (w, h) = match s.cover { .Some(c) => (c.w, c.h), .None => (0i32, 0i32) }
+            "film -1 0x0 sound 0 streams 0 gif 0 song ${s.ms} ${w}x$h [${s.title}] [${s.performer}]"
+        },
+        .Voice(v) => "voice ${v.ms} ${std.enc.hex_str(v.wave)}",
+        .Nothing => "nothing",
+    }
+}
+
+test "songs and films say the same as in the original" { provide { std.sys.SystemFs, native.media.Sys, native.image.Sys } {
+    let n: u64 = 0
+    for line in std.sys.Fs.read_text("app/files/fixtures/inside.txt")?.lines() {
+        let at = line.find(" ")?
+        let path = line[0..at].clone()
+        let name = name_of(path)
+        let bytes = std.sys.Fs.read(path)?
+        let x = inside_file(path, bytes.len(), name, type_of(name, bytes), POSTER)
+        std.test.assert_eq(path, "$path ${told(x, bytes.len())}", line)
+        // The same without a disk, and with a small picture.
+        let y = in_memory(path, bytes, 40)
+        if x is .Song(_) { assert y is .Song(b) && b.cover.is_some() == (path.ends_with("song.mp3")) } else {
+            assert x is .Film(a) && y is .Film(b) && b.can_stream == a.can_stream && b.w == a.w && std.num.max(b.still.w, b.still.h) == 40 && native.image.measure(b.still.bytes)?.width.to_i32() == b.still.w
+        }
+        n += 1
+    }
+    assert n == 10
+} }
+
+test "the first picture of a film is the right way up" { provide { std.sys.SystemFs, native.media.Sys, native.image.Sys } {
+    let all = std.sys.Fs.read("pkg/native/media/fixtures/corners.mp4")?
+    let .Film(f) = in_memory("corners.mp4", all, POSTER) else { assert false }
+    let p = native.image.read(f.still.bytes)?
+    assert p.width.to_i32() == f.w && p.height.to_i32() == f.h
+    // It is no picture of one colour.
+    let colors = Set.new<u32>()
+    for i in 0..p.rgba.len() / 4 { let _ = colors.insert(p.rgba[i * 4].to_u32() / 64 << 16 | p.rgba[i * 4 + 1].to_u32() / 64 << 8 | p.rgba[i * 4 + 2].to_u32() / 64) }
+    assert colors.len() >= 3
+} }
+
+test "what is broken or has a wrong name is a file" { provide { std.sys.SystemFs, native.media.Sys, native.image.Sys } {
+    let film = std.sys.Fs.read("app/files/fixtures/waves.mp4")?
+    let song = std.sys.Fs.read("pkg/native/proof/fixtures/media/song.mp3")?
+    let cases: Vec<(str, Vec<u8>)> = [
+        ("a.txt", film.clone()), ("a.mkv", film.clone()), ("a.mp4", []), ("a.mp4", [1u8, 2, 3]), ("a.mp4", film.slice(0, 40)), ("a.mp4", song.clone()), ("a.mp3", [1u8]), ("a.mp3", std.bytes.of_str("ID3 words"))
+        // A song with a film in it is none.
+        ("a.m4a", film.clone())
+    ]
+    for (name, bytes) in cases { std.test.assert_eq(name, told(in_memory(name, bytes, POSTER), bytes.len()), "nothing") }
+    assert told(inside_file("/gone/a.mp4", 5, "a.mp4", "video/mp4", POSTER), 5) == "nothing"
+    // The end of a film is cut off, and it has a beginning.
+    assert in_memory("a.MOV", film.slice(0, film.len() - 3000), POSTER) is .Film(f) && f.w == 640
+} }
+
+/// A file of such parts, so long and with these names.
+fn says(parts: Vec<(u64, str)>) -> bool {
+    let b = std.bytes.Bytes.new()
+    for (n, name) in parts {
+        b.push_u32_be(n.to_u32())
+        b.push_str(name)
+        for _ in 8..n { b.push_byte(0) }
+    }
+    let all = std.bytes.Bytes.into_vec(move b)
+    streams(all.len(), { at, n => all.slice(at, at + n) })
+}
+test "a film streams if what it holds stands at its beginning" {
+    assert says([(16, "ftyp"), (20, "moov"), (30, "mdat")]) && says([(16, "ftyp"), (30, "mdat"), (20, "moov")])
+    assert !says([(16, "ftyp"), (30, "mdat")]) && !says([]) && !says([(16, "ftyp")])
+    // The part before the last one begins too late.
+    assert says([(EARLY - 1, "free"), (9, "free"), (20, "moov")]) && !says([(EARLY, "free"), (9, "free"), (20, "moov")])
+    // Lengths that lie: shorter than the head, and past the end.
+    let lies: Vec<Vec<u8>> = [[0u8, 0, 0, 4, 102, 114, 101, 101, 0, 0, 0, 8, 109, 111, 111, 118], [255u8, 255, 255, 255, 102, 114, 101, 101, 0, 0, 0, 8, 109, 111, 111, 118], [0u8, 0, 0, 1, 102, 114, 101, 101, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 8, 109, 111, 111, 118], [0u8, 0, 0, 1, 102, 114, 101]]
+    for x in lies { assert !streams(x.len(), { at, n => x.slice(at, at + n) }) }
+    let long: Vec<u8> = [0u8, 0, 0, 1, 102, 114, 101, 101, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 8, 109, 111, 111, 118]
+    assert streams(long.len(), { at, n => long.slice(at, at + n) })
+}
+
+fn of_film(bytes: Vec<u8>, name: str, is_photo: bool, is_album: bool, ttl: i32 = 0, is_hidden: bool = false) -> Made needs { native.image.Sys, native.media.Sys } fails { Refused } {
+    Order { id: 5, path: "/x/$name", is_photo, is_album, ttl, is_hidden, date: 77 }.made(bytes.len(), bytes.slice(0, START), in_memory(name, bytes, THUMB))?
+}
+fn tags(f: tl.d.Document) -> str { tags_of(f.attributes) }
+fn tags_of(attributes: Vec<tl.DocumentAttribute>) -> str {
+    let all = Vec.new<str>()
+    for a in attributes { all.push(match a {
+        .DocumentAttributeFilename(x) => x.file_name.text.clone(),
+        .DocumentAttributeVideo(x) => "video ${x.flags} ${(x.duration * 1000.0).to_i64()} ${x.w}x${x.h}",
+        .DocumentAttributeAudio(x) => "song ${x.flags} ${x.duration} ${match x.title { .Some(t) => t.text.clone(), .None => "-" }}, ${match x.performer { .Some(t) => t.text.clone(), .None => "-" }}",
+        .DocumentAttributeAnimated => "gif",
+        _ => "other",
+    }) }
+    std.text.join(all, "|")
+}
+
+test "a film goes as a video, a GIF or a file" { provide { std.sys.SystemFs, native.media.Sys, native.image.Sys } {
+    let (waves, air, webm) = (std.sys.Fs.read("app/files/fixtures/waves.mp4")?, std.sys.Fs.read("app/files/fixtures/air.mp4")?, std.sys.Fs.read("app/files/fixtures/clip.webm")?)
+    // Name, as a video, in an album, what it says, and whether a thumbnail goes with it.
+    let cases: Vec<(str, Vec<u8>, bool, bool, str, bool)> = [
+        ("a.mp4", waves.clone(), true, false, "a.mp4|video 2 3000 640x360", false), ("a.mp4", waves.clone(), true, true, "a.mp4|video 2 3000 640x360", false), ("a.mov", waves.clone(), true, false, "a.mov|video 2 3000 640x360", true)
+        ("a.mp4", air.clone(), true, false, "a.mp4|video 2 2000 360x480|gif", false), ("a.mp4", air.clone(), true, true, "a.mp4|video 10 2000 360x480", false)
+        // The server makes no GIF of another kind.
+        ("a.webm", webm.clone(), true, false, "a.webm|video 8 1000 320x180", true)
+        ("a.mp4", waves.clone(), false, false, "a.mp4", false), ("a.webm", webm.clone(), false, true, "a.webm", true)
+    ]
+    for (name, bytes, is_photo, is_album, says, has_thumb) in cases {
+        let m = of_film(bytes, name, is_photo, is_album)?
+        let .Some(f) = document(m) else { assert false }
+        std.test.assert_eq("$name $is_photo $is_album", tags(f), says)
+        assert m.is_forced == !is_photo && f.thumbs is .Some(t) && t.len() == 1 && t[0] is .PhotoCachedSize(x) && std.num.max(x.w, x.h) == 320
+        assert m.parcel is .Disk { thumb, .. } && thumb.is_some() == has_thumb
+    }
+    let m = of_film(waves, "a.mp4", true, false, 10, true)?
+    assert m.media is .MessageMediaDocument(x) && x.ttl_seconds == .Some(10) && x.is_spoiler()
+    let m = of_film(waves, "a.mp4", false, false, 10, true)?
+    assert m.media is .MessageMediaDocument(x) && x.ttl_seconds is .None && !x.is_spoiler()
+} }
+
+test "a song goes with its title and its cover" { provide { std.sys.SystemFs, native.media.Sys, native.image.Sys } {
+    let song = std.sys.Fs.read("pkg/native/proof/fixtures/media/song.mp3")?
+    for is_photo in [true, false] {
+        let m = of_film(song, "a.mp3", is_photo, false)?
+        let .Some(f) = document(m) else { assert false }
+        assert tags(f) == "a.mp3|song 0 1 Title Ёж 𝄞, Artist" && f.mime_type.text == "audio/mpeg" && !m.is_forced
+        assert m.parcel is .Disk { thumb, .. } && thumb is .Some(t) && native.image.measure(t.bytes)?.width == 320
+    }
+    let .Some(f) = document(of_film(std.sys.Fs.read("pkg/native/proof/fixtures/media/voice.ogg")?, "a.ogg", true, false)?) else { assert false }
+    assert tags(f) == "a.ogg|song 0 1 , " && f.thumbs is .None
+} }

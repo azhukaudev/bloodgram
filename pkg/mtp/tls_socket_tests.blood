@@ -1,0 +1,126 @@
+/// fixtures/tls.txt holds what the original's TlsSocket does with the same server and random bytes, see fixtures/tls.cpp.
+namespace mtp
+
+test "tls: fixed servers" { provide { std.sys.SystemFs, native.crypto.Sys } { assert replay_tls("tls.txt")? == 31 } }
+
+test "tls: random servers" { provide { std.sys.SystemFs, native.crypto.Sys } { assert replay_tls("tls_random.txt")? > 0 } }
+
+/// The kinds of the extensions, in the order of a hello that the original made.
+fn extension_order(hello: [u8]) -> Vec<u64> {
+    let r = Vec.new<u64>()
+    // The first is random and not a part of the shuffle.
+    let at: u64 = 118
+    while at + 9 <= hello.len() {
+        r.push(hello[at].to_u64() * 256 + hello[at + 1].to_u64())
+        at += 4 + hello[at + 2].to_u64() * 256 + hello[at + 3].to_u64()
+    }
+    r
+}
+
+/// The original shuffles with its own numbers, so the port gets the order from the recording.
+fn hello_like(t: TlsSocket, wanted: [u8], u: UnixTime) -> Option<Vec<u8>>
+    needs { std.sys.Random, std.sys.Clock, native.crypto.Sys, std.test.Asserts } fails { native.crypto.CryptoFailed } {
+    let h = HelloParts.new(t.secret[17..t.secret.len()])?
+    if !wanted.is_empty() {
+        let sorted = Vec.new<Vec<u8>>()
+        for kind in extension_order(wanted) {
+            for x in h.extensions { if x[0].to_u64() * 256 + x[1].to_u64() == kind { sorted.push(x.clone()) } }
+        }
+        assert sorted.len() == h.extensions.len()
+        h.extensions = move sorted
+    }
+    h.join(t.secret[1..17], u.http_now())
+}
+
+fn replay_tls(file: str) -> u64
+    needs { std.sys.Fs, native.crypto.Sys, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, native.crypto.CryptoFailed } {
+    let lines = connect_lines(file)?
+    let cases: u64 = 0
+    let at: u64 = 0
+    while at < lines.len() {
+        assert lines[at][0] == "case"
+        cases += 1
+        let end = at + 1
+        while end < lines.len() && lines[end][0] != "case" { end += 1 }
+        replay_tls_case("$file:${at + 1}", lines[at..end])?
+        at = end
+    }
+    cases
+}
+
+fn replay_tls_case(label: str, lines: [Vec<str>])
+    needs { native.crypto.Sys, std.test.Asserts } fails { std.Malformed, std.Overflow, native.crypto.CryptoFailed } {
+    let clock = Shared.new_mutex(Moment { unixtime: std.num.parse_i64(lines[0][3])?, ticks: 24_000_000_000 })
+    defer { Shared.release_mutex(move clock) }
+    let draws = script(number(lines[0][4])?, [])
+    defer { Shared.release_mutex(move draws) }
+    provide { ScriptClock(clock.share()), Replay(draws.share()) } {
+        let u = UnixTime.new(random_part())
+        defer { UnixTime.release(move u) }
+        let t = TlsSocket.new(hex(lines[0][2])?)
+        let limit: u64 = 65536
+        let got = Vec.new<str>()
+        let wanted = Vec.new<str>()
+        // What an event prints stands in front of the hello, and behind everything else.
+        for i in 1..lines.len() {
+            let f = lines[i].clone()
+            if f[0] == "hello" {
+                let hello = hello_like(t, hex(f[2])?, u)?
+                // A socket that broke before stays broken.
+                let d = if t.state == .Connecting { t.say_hello(hello) } else { [] }
+                let used = Shared.with_mutex(draws, { mut s => s.count })
+                say_tls_events(mut t, limit, mut got)
+                got.push(if f[1] == "0" { "hello 0 -" } else { "hello $used ${show(d)}" })
+            }
+            if f[0] != ">" {
+                wanted.push(std.text.join(f, " "))
+                continue
+            }
+            match f[1] {
+                "in" => {
+                    limit = number(f[2])?
+                    t.feed(hex(f[3])?)
+                },
+                "write" => {
+                    let seed = number(f[4])?.to_u32()
+                    let wire = t.wrap(TcpWrite { prefix: generate(number(f[2])?, seed), data: generate(number(f[3])?, seed.wrapping_add(1)) })
+                    got.push("wire ${wire.len()} ${show(wire[0..std.num.min(16, wire.len())])} ${sha(wire)}")
+                },
+                _ => t.failed(),
+            }
+            say_tls_events(mut t, limit, mut got)
+        }
+        same(label, std.text.join(got, "\n"), std.text.join(wanted, "\n"))
+    }
+}
+
+fn say_tls_events(mut t: TlsSocket, limit: u64, mut got: Vec<str>) {
+    while t.next_event() is .Some(e) {
+        match e {
+            .Connected => got.push("connected"),
+            .Readable => loop {
+                got.push("read ${show(t.read(limit))}")
+                if !t.is_connected() || !t.has_bytes() { break }
+            },
+            .Failed { sync_time } => {
+                if sync_time { got.push("sync") }
+                got.push("error")
+            },
+        }
+    }
+}
+
+/// They are not sealed, so anybody on the way can send them.
+test "tls: records without data do not pile up" {
+    provide { native.crypto.Sys } {
+        let t = TlsSocket.new(generate(30, 1))
+        t.state = .Connected
+        for _ in 0..5000 { t.feed([0x17, 3, 3, 0, 0]) }
+        assert t.incoming.len() <= 10
+        assert t.next_event().is_none()
+        t.feed([0x17, 3, 3, 0, 2, 8, 9])
+        assert t.next_event() is .Some(.Readable)
+        assert t.read(100) == [8, 9]
+    }
+}

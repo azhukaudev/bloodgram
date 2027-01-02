@@ -1,0 +1,122 @@
+/// Small square pictures of what a message shows, for a line about that message: `ReplyPreview`. They know nothing of loading or
+/// playing, and what is covered in its message is only a blur here.
+namespace transfer
+
+/// What `small` shows of a message: `Media::hasReplyPreview`, `getReplyPreview`. A photo stands for the video that has it as its cover.
+@derive(Copy) struct Preview { file: i64, is_photo: bool, is_covered: bool, w: u32, h: u32, is_round: bool = false }
+
+/// The photo that a message shows, or the cover of its video. A file goes before a photo.
+fn photo_shown(m: data.Message) -> Option<tl.d.Photo> {
+    match m.media() {
+        .Some(.MessageMediaPhoto(x)) => match x.photo() { .Some(.Photo(p)) => .Some(p.clone()), _ => .None },
+        .Some(.MessageMediaDocument(x)) => match x.video_cover() { .Some(.Photo(p)) => .Some(p.clone()), _ => .None },
+        .Some(.MessageMediaWebPage(x)) => match x.webpage {
+            .WebPage(w) if !w.document.is_some() => match w.photo.get() { .Some(.Photo(p)) => .Some(p.clone()), _ => .None },
+            _ => .None,
+        },
+        .Some(.MessageMediaGame(x)) if !x.game.document.is_some() => match x.game.photo { .Photo(p) => .Some(p.clone()), _ => .None },
+        _ => .None,
+    }
+}
+fn file_shown(m: data.Message) -> Option<tl.d.Document> {
+    match m.media() {
+        .Some(.MessageMediaDocument(x)) => match x.document.get() { .Some(.Document(f)) => .Some(f.clone()), _ => .None },
+        .Some(.MessageMediaWebPage(x)) => match x.webpage {
+            .WebPage(w) => match w.document.get() { .Some(.Document(f)) => .Some(f.clone()), _ => .None },
+            _ => .None,
+        },
+        .Some(.MessageMediaGame(x)) => match x.game.document.get() { .Some(.Document(f)) => .Some(f.clone()), _ => .None },
+        _ => .None,
+    }
+}
+/// `hasSpoilerForPreview`
+pub fn is_covered(m: data.Message) -> bool {
+    match m.media() {
+        .Some(.MessageMediaPhoto(x)) => x.is_spoiler() || x.ttl_seconds.is_some(),
+        .Some(.MessageMediaDocument(x)) => x.is_spoiler() || x.ttl_seconds.is_some(),
+        _ => false,
+    }
+}
+
+/// What an answer to another chat brings along of the message that nobody here can see: `HistoryMessageReplyFields::externalMedia`.
+/// It is found again by the number of the answer.
+pub fn brought(m: data.Message) -> Option<data.Message> {
+    let .Some(more) = m.more.get() else { return .None }
+    let .Some(.MessageReplyHeader(h)) = more.reply_to.get() else { return .None }
+    if h.reply_media.get() is .None { return .None }
+    .Some(data.Message { id: m.id, date: m.date, from: m.from, flags: 0, text: parts.text.Rich {}, more: tl.Opt.of(data.More { media: h.reply_media.clone() }) })
+}
+/// The message with this picture, or what it brought along.
+priv fn holder(d: data.Store, peer: data.PeerId, message: i64, file: i64) -> Option<data.Message> {
+    let m = d.message(peer, message)?
+    if brought(m) is .Some(b) { if small_in(b) is .Some(x) { if x.file == file { return .Some(b.clone()) } } }
+    .Some(m.to_owned())
+}
+
+/// `SmallLevels`, `ThumbnailLevels`: `PhotoData::validSizeIndex` takes the next larger one.
+fn small_size(p: tl.d.Photo) -> Option<Shape> { if best(p, SMALL) is .Some(s) { .Some(s) } else if best(p, "m") is .Some(s) { .Some(s) } else { large(p) } }
+
+priv fn small_in(m: data.Message) -> Option<Preview> {
+    let is_covered = is_covered(m)
+    if photo_shown(m) is .Some(p) {
+        let .Some(s) = small_size(p) else { return .None }
+        return .Some(Preview { file: p.id, is_photo: true, is_covered, w: s.w, h: s.h })
+    }
+    let .Some(f) = file_shown(m) else { return .None }
+    let .Some(s) = thumb_of(f) else { return .None }
+    let is_round = f.attributes.any({ a => match a { .DocumentAttributeVideo(v) => v.is_round_message(), _ => false } })
+    .Some(Preview { file: f.id, is_photo: false, is_covered, w: s.w, h: s.h, is_round })
+}
+/// Whether a line about this message has a picture. `small` draws it.
+pub fn has_small(m: data.Message) -> bool { small_in(m).is_some() }
+
+/// `ReplyPreview::image`. Of what is covered nothing sharp loads, unless there is no blur without it.
+fn State.small_sources(s: State, d: data.Store, peer: data.PeerId, message: i64, file: i64, auto: Auto) -> Vec<Source> {
+    match holder(d, peer, message, file) { .Some(m) => s.small_files_of(d, peer, m, auto), .None => [] }
+}
+fn State.small_files_of(s: State, d: data.Store, peer: data.PeerId, m: data.Message, auto: Auto) -> Vec<Source> {
+    let all = Vec.new<Source>()
+    if photo_shown(m) is .Some(p) {
+        let tiny = stripped(p.sizes)
+        if tiny is .Some(bytes) {
+            all.push(Source { stage: .Tiny, from: .Bytes(bytes.clone()) })
+            if is_covered(m) { return all }
+        }
+        let (.Some(x), .Some(whole)) = (small_size(p), large(p)) else { return all }
+        // `autoLoadThumbnailAllowed`
+        let is_auto = tiny.is_none() || x.at != whole.at || auto.takes(d.about(peer), whole.size)
+        all.push(Source { stage: .Whole, from: file_of(p, x, s.fresh.get_cloned(p.id) ?? p.file_reference.clone()), is_auto })
+        return all
+    }
+    let .Some(f) = file_shown(m) else { return all }
+    s.add_thumb(f, is_covered(m), mut all)
+    all
+}
+
+/// A square of `side` points, cut from the middle.
+pub fn small(a: app.State, at: app.At, peer: data.PeerId, m: data.Message, key: str, side: f32, mut v: ui.View<app.Msg>, mut seen: app.Seen, mark: parts.pictures.Mark = .None, corner: f32 = SMALL_CORNER) {
+    let .Some(x) = small_in(m) else { return }
+    square(x, at, .Small { peer, message: m.id, file: x.file, is_photo: x.is_photo, is_covered: x.is_covered }, key, side, mut v, mut seen, mark, corner)
+}
+/// The same for the page behind a link that is written in the chat `peer`: `DrawWebPageDataPreview`.
+pub fn small_page(at: app.At, peer: data.PeerId, w: tl.d.WebPage, key: str, side: f32, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let .Some(x) = small_in(on_page(w)) else { return }
+    square(x, at, .Page { peer, page: w.id, file: x.file, is_photo: x.is_photo }, key, side, mut v, mut seen)
+}
+pub fn page_has_small(w: tl.d.WebPage) -> bool { small_in(on_page(w)).is_some() }
+/// As if a message had it.
+fn on_page(w: tl.d.WebPage) -> data.Message {
+    let media = tl.MessageMedia.MessageMediaWebPage(tl.d.MessageMediaWebPage { webpage: .WebPage(w.clone()) })
+    data.Message { id: 0, date: 0, from: data.PeerId.user(0), flags: 0, text: parts.text.plain(""), more: tl.Opt.of(data.More { media: tl.Opt.of(media) }) }
+}
+
+fn square(x: Preview, at: app.At, what: What, key: str, side: f32, mut v: ui.View<app.Msg>, mut seen: app.Seen, mark: parts.pictures.Mark = .None, corner: f32 = SMALL_CORNER) {
+    let size = ui.Size { w: side, h: side }
+    v.stack(key, ui.Box.fixed(side, side)) { mut v =>
+        let shown = seen.picture(v, Picture { account: at.account, what, side: parts.pictures.side_for(x.w, x.h, size, 1.0) })
+        let r = if x.is_round { side / 2.0 } else { corner }
+        parts.pictures.photo(mut v, "photo", size, ui.CornerRadii.new(r, r, r, r), shown, mark)
+        v.decorative()
+    }
+}
+const SMALL_CORNER: f32 = 4.0

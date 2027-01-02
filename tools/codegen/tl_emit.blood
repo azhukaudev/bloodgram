@@ -1,0 +1,498 @@
+namespace gen.tl
+
+pub struct Group {
+    pub name: str
+    pub ctors: Vec<u64>
+}
+
+pub struct Schema {
+    pub ctors: Vec<Ctor>
+    pub groups: Vec<Group>
+    pub by_type: Map<str, u64>
+    /// Constructor name to the group of its result.
+    pub by_ctor: Map<str, u64>
+    /// Whether the values of a group are plain bytes. A type that contains itself never is.
+    pub copies: Vec<bool>
+    /// Whether a value of a group can have another one of the same group in it.
+    pub nests: Vec<bool>
+}
+
+pub fn Schema.build(move ctors: Vec<Ctor>) -> Schema {
+    let groups: Vec<Group> = []
+    let by_type: Map<str, u64> = Map.new()
+    let by_ctor: Map<str, u64> = Map.new()
+    for i in 0..ctors.len() {
+        if ctors[i].is_fn { continue }
+        let .Named(rt) = ctors[i].result else { continue }
+        let at = by_type.lookup(rt) ?? groups.len()
+        if at == groups.len() {
+            groups.push(Group { name: rt.clone(), ctors: [] })
+            by_type.insert(rt.clone(), at)
+        }
+        groups[at].ctors.push(i)
+        by_ctor.insert(ctors[i].tl.clone(), at)
+    }
+    let count = groups.len()
+    let s = Schema { ctors, groups, by_type, by_ctor, copies: Vec.filled(count, false), nests: [] }
+    let again = true
+    while again {
+        again = false
+        for g in 0..s.groups.len() {
+            if s.copies[g] || !all_copy(s, s.groups[g]) { continue }
+            s.copies[g] = true
+            again = true
+        }
+    }
+    s.nests = [holds(s, g, g) for g in 0..count]
+    s
+}
+
+/// Whether `inner` can be somewhere in `outer`.
+priv fn holds(s: Schema, outer: u64, inner: u64) -> bool {
+    let (seen, left): (Vec<bool>, Vec<u64>) = (Vec.filled(s.groups.len(), false), [outer])
+    while !left.is_empty() {
+        let g = left[left.len() - 1]
+        left.truncate(left.len() - 1)
+        for c in s.groups[g].ctors { for p in s.ctors[c].params {
+            let .Some(to) = group_in(s, p.ty) else { continue }
+            if to == inner { return true }
+            if !seen[to] {
+                seen[to] = true
+                left.push(to)
+            }
+        } }
+    }
+    false
+}
+priv fn group_in(s: Schema, t: Ty) -> Option<u64> {
+    match t {
+        .Named(n) => s.by_type.lookup(n)
+        .Bare(n) => s.by_ctor.lookup(n)
+        .Vec(x) | .BareVec(x) => group_in(s, x)
+        _ => .None
+    }
+}
+
+priv fn all_copy(s: Schema, g: Group) -> bool {
+    for c in g.ctors { if !ctor_copies(s, s.ctors[c]) { return false } }
+    true
+}
+
+priv fn ctor_copies(s: Schema, c: Ctor) -> bool {
+    for p in c.params { if in_cell(s, p) || !ty_copies(s, p.ty) { return false } }
+    !c.generic
+}
+
+priv fn ty_copies(s: Schema, t: Ty) -> bool {
+    let name = match t {
+        .Named(n) => s.by_type.lookup(n)
+        .Bare(n) => s.by_ctor.lookup(n)
+        .True => return true
+        _ => return is_scalar(t)
+    }
+    let .Some(g) = name else { return false }
+    s.copies[g]
+}
+
+priv fn derive(yes: bool) -> str { if yes { "@derive(Copy) " } else { "" } }
+
+priv fn is_single(s: Schema, name: str) -> bool {
+    match s.by_type.lookup(name) {
+        .Some(g) => s.groups[g].ctors.len() == 1
+        .None => false
+    }
+}
+
+pub fn type_path(name: str) -> str {
+    let (ns, n) = gen.split_ns(name)
+    if ns.is_empty() { "tl.${gen.camel(n)}" } else { "tl.$ns.${gen.camel(n)}" }
+}
+
+priv fn space_of(root: str, name: str) -> str {
+    let (ns, _) = gen.split_ns(name)
+    if ns.is_empty() { root.clone() } else { "$root.$ns" }
+}
+
+priv fn leaf(name: str) -> str {
+    let (_, n) = gen.split_ns(name)
+    gen.camel(n)
+}
+
+pub fn data_path(name: str) -> str { "${space_of("tl.d", name)}.${leaf(name)}" }
+
+priv fn is_scalar(t: Ty) -> bool {
+    match t {
+        .Int | .Long | .Double | .Bool | .I128 | .I256 => true
+        _ => false
+    }
+}
+
+pub fn ty_name(s: Schema, t: Ty) -> str {
+    match t {
+        .Int => "i32"
+        .Long => "i64"
+        .Double => "f64"
+        .Bool => "bool"
+        .Str => "tl.Str"
+        .Bytes => "Vec<u8>"
+        .I128 => "tl.Int128"
+        .I256 => "tl.Int256"
+        .True => "tl.True"
+        .Vec(e) | .BareVec(e) => "Vec<${ty_name(s, e)}>"
+        .Named(n) => type_path(n)
+        .Bare(n) => type_path(s.groups[s.by_ctor.lookup(n) ?? 0].name)
+        .Query => "Q"
+        .Any => "R"
+    }
+}
+
+/// A type whose every constructor is at most two plain numbers: cheap to keep inline.
+priv fn is_small(s: Schema, t: Ty) -> bool {
+    let .Named(n) = t else { return true }
+    let .Some(g) = s.by_type.lookup(n) else { return false }
+    for ci in s.groups[g].ctors {
+        let c = s.ctors[ci]
+        if c.flags || c.params.len() > 2 { return false }
+        for p in c.params {
+            if !is_scalar(p.ty) { return false }
+        }
+    }
+    true
+}
+
+priv fn in_cell(s: Schema, p: Param) -> bool { p.bit >= 0 && !is_small(s, p.ty) }
+
+priv fn read_expr(s: Schema, t: Ty) -> str {
+    match t {
+        .Int => "r.i32()?"
+        .Long => "r.i64()?"
+        .Double => "r.f64()?"
+        .Bool => "r.bool()?"
+        .Bytes => "r.bytes()?"
+        .Vec(e) => if e is .Bytes { "tl.read_vec_bytes(mut r)?" } else { "tl.read_vec<${ty_name(s, e)}>(mut r)?" }
+        .BareVec(e) => if e is .Bare(_) {
+            "tl.read_bare_vec_bare<${ty_name(s, e)}>(mut r)?"
+        } else {
+            "tl.read_bare_vec<${ty_name(s, e)}>(mut r)?"
+        }
+        _ => "${ty_name(s, t)}.read(mut r)?"
+    }
+}
+
+priv fn write_stmt(s: Schema, t: Ty, v: str) -> str {
+    match t {
+        .Int => "w.i32($v)"
+        .Long => "w.i64($v)"
+        .Double => "w.f64($v)"
+        .Bool => "w.bool($v)"
+        .Bytes => "w.bytes($v)"
+        .Vec(e) => if e is .Bytes { "tl.write_vec_bytes($v, mut w)" } else { "tl.write_vec($v, mut w)" }
+        .BareVec(e) => if e is .Bare(_) { "tl.write_bare_vec_bare($v, mut w)" } else { "tl.write_bare_vec($v, mut w)" }
+        _ => "$v.write(mut w)"
+    }
+}
+
+priv fn mask(bit: i64) -> str { "0x${gen.hex(1u64 << bit.to_u64())}" }
+
+priv fn hex_id(id: u32) -> str { "0x${gen.hex(id.to_u64())}" }
+
+priv fn word_ty(c: Ctor) -> str { if c.wide { "u64" } else { "u32" } }
+
+/// `struct`, `read_body` and `write_body` for the fields of one constructor.
+priv fn emit_data(mut f: gen.Writer, s: Schema, c: Ctor, name: str) {
+    let q = if c.generic { "<Q>" } else { "" }
+    if c.params.len() == 0 && !c.flags {
+        f.line("${derive(!c.generic)}pub struct $name$q {}")
+        f.line("")
+        f.line("pub fn $name.read_body(mut _r: tl.In) -> $name fails { tl.Bad } { $name {} }")
+        f.line("pub fn $name.write_body(_x: $name, mut _w: tl.Out) {}")
+        f.line("")
+        return
+    }
+    f.line("${derive(ctor_copies(s, c))}pub struct $name$q {")
+    if c.flags { f.line("    pub flags: ${word_ty(c)} = 0") }
+    for p in c.params {
+        if p.ty is .True { continue }
+        let t = ty_name(s, p.ty)
+        let id = gen.ident(p.name)
+        if p.bit < 0 {
+            f.line("    pub $id: $t")
+        } else if in_cell(s, p) {
+            f.line("    pub $id: tl.Opt<$t> = .None")
+        } else {
+            f.line("    pub $id: Option<$t> = .None")
+        }
+    }
+    f.line("}")
+    f.line("")
+    let known: u64 = 0
+    for p in c.params {
+        if p.bit < 0 { continue }
+        let m = mask(p.bit)
+        if p.ty is .True {
+            f.line("pub const $name.${std.text.ascii_upper_str(p.name)}: ${word_ty(c)} = $m")
+            f.line("@inline pub fn $name.is_${p.name}$q(x: $name$q) -> bool { x.flags & $m != 0 }")
+        } else {
+            known |= 1u64 << p.bit.to_u64()
+            if !(p.ty is .Query) {
+                let t = ty_name(s, p.ty)
+                let id = gen.ident(p.name)
+                let body = if is_scalar(p.ty) { "x.$id" } else if in_cell(s, p) { "x.$id.get()" } else { "match x.$id { .Some(v) => .Some(v), .None => .None }" }
+                f.line("@inline pub fn $name.$id$q(x: $name$q) -> Option<${if is_scalar(p.ty) { "" } else { "view " }}$t> { $body }")
+            }
+        }
+    }
+    let bounds = if c.generic { "<Q: tl.Object>" } else { "" }
+    f.line("")
+    f.line("pub fn $name.read_body$bounds(mut r: tl.In) -> $name$q fails { tl.Bad } {")
+    let n: u64 = 0
+    let built: str = if c.flags { "flags" } else { "" }
+    for pi in 0..c.params.len() {
+        let p = c.params[pi]
+        if c.flags && c.flags_at == pi { f.line("    let flags = r.${word_ty(c)}()?") }
+        if p.ty is .True { continue }
+        let e = read_expr(s, p.ty)
+        if p.bit < 0 {
+            f.line("    let f$n = $e")
+        } else if in_cell(s, p) {
+            f.line("    let f$n: tl.Opt<${ty_name(s, p.ty)}> = if flags & ${mask(p.bit)} != 0 { tl.Opt.of($e) } else { .None }")
+        } else {
+            f.line("    let f$n: Option<${ty_name(s, p.ty)}> = if flags & ${mask(p.bit)} != 0 { .Some($e) } else { .None }")
+        }
+        if !built.is_empty() { built.push(", ") }
+        built.push(gen.ident(p.name))
+        built.push(": f$n")
+        n += 1
+    }
+    if c.flags && c.flags_at == c.params.len() { f.line("    let flags = r.${word_ty(c)}()?") }
+    f.line("    $name { $built }")
+    f.line("}")
+    f.line("")
+    f.line("pub fn $name.write_body$bounds(x: $name$q, mut w: tl.Out) {")
+    let word: str = if known == 0 { "x.flags" } else { "flags" }
+    if c.flags && known != 0 {
+        f.line("    let flags = x.flags & ~0x${gen.hex(known)}${word_ty(c)}")
+        for p in c.params {
+            if p.bit < 0 || p.ty is .True { continue }
+            let id = gen.ident(p.name)
+            f.line(if in_cell(s, p) {
+                "    if x.$id.is_some() { flags |= ${mask(p.bit)} }"
+            } else {
+                "    if x.$id is .Some(_) { flags |= ${mask(p.bit)} }"
+            })
+        }
+    }
+    for pi in 0..c.params.len() {
+        let p = c.params[pi]
+        if c.flags && c.flags_at == pi { f.line("    w.${word_ty(c)}($word)") }
+        if p.ty is .True { continue }
+        let id = gen.ident(p.name)
+        if p.ty is .Query {
+            f.line("    x.$id.write(mut w)")
+        } else if p.bit < 0 {
+            f.line("    ${write_stmt(s, p.ty, "x.$id")}")
+        } else if in_cell(s, p) {
+            f.line("    if x.$id.get() is .Some(v) { ${write_stmt(s, p.ty, "v")} }")
+        } else {
+            f.line("    if x.$id is .Some(v) { ${write_stmt(s, p.ty, "v")} }")
+        }
+    }
+    if c.flags && c.flags_at == c.params.len() { f.line("    w.${word_ty(c)}($word)") }
+    f.line("}")
+    f.line("")
+}
+
+/// `any_id`: the original does not look at the id of a request, or of a type whose only constructor is empty.
+priv fn emit_object(mut f: gen.Writer, name: str, id: u32, any_id: bool, generic: bool = false) {
+    let q = if generic { "<Q>" } else { "" }
+    f.line("pub const $name.ID: u32 = ${hex_id(id)}")
+    f.line("")
+    f.line("impl${if generic { "<Q: tl.Object>" } else { "" }} tl.Object for $name$q {")
+    f.line("    fn read(mut r: tl.In) -> $name$q fails { tl.Bad } {")
+    f.line(if any_id { "        let _ = r.u32()?" } else { "        r.expect(${hex_id(id)})?" })
+    f.line("        $name.read_body$q(mut r)?")
+    f.line("    }")
+    f.line("    fn write(x: $name$q, mut w: tl.Out) {")
+    f.line("        w.u32(${hex_id(id)})")
+    f.line("        x.write_body(mut w)")
+    f.line("    }")
+    f.line("}")
+    f.line("")
+}
+
+priv fn emit_bare(mut f: gen.Writer, name: str) {
+    f.line("impl tl.Bare for $name {")
+    f.line("    fn read_bare(mut r: tl.In) -> $name fails { tl.Bad } { $name.read_body(mut r)? }")
+    f.line("    fn write_bare(x: $name, mut w: tl.Out) { x.write_body(mut w) }")
+    f.line("}")
+    f.line("")
+}
+
+priv fn same_ty(s: Schema, a: Ty, b: Ty) -> bool { ty_name(s, a) == ty_name(s, b) }
+
+/// Accessors on the enum for a field every constructor has: what `match([](const auto &data) { .. })` reads.
+priv fn emit_common(mut f: gen.Writer, s: Schema, g: Group, name: str) {
+    let first = s.ctors[g.ctors[0]]
+    for p in first.params {
+        if p.ty is .True { continue }
+        let every = true
+        let cond = p.bit >= 0
+        for ci in g.ctors[1..] {
+            let hit = false
+            for o in s.ctors[ci].params {
+                if o.name == p.name && same_ty(s, o.ty, p.ty) && (o.bit >= 0) == cond { hit = true }
+            }
+            if !hit { every = false }
+        }
+        if !every { continue }
+        let t = ty_name(s, p.ty)
+        let ret = if is_scalar(p.ty) { t.clone() } else { "view $t" }
+        if cond { ret = "Option<$ret>" }
+        f.line("pub fn $name.${gen.ident(p.name)}(x: $name) -> $ret {")
+        f.line("    match x {")
+        for ci in g.ctors {
+            let v = leaf(s.ctors[ci].tl)
+            let get = "d.${gen.ident(p.name)}"
+            if in_cell(s, p) {
+                f.line("        .$v(d) => match $get { .Some(v, _) => .Some(v), .None => .None }")
+            } else if cond && !is_scalar(p.ty) {
+                f.line("        .$v(d) => match $get { .Some(v) => .Some(v), .None => .None }")
+            } else {
+                f.line("        .$v(d) => $get")
+            }
+        }
+        f.line("    }")
+        f.line("}")
+        f.line("")
+    }
+}
+
+priv fn emit_enum(mut f: gen.Writer, s: Schema, g: Group, name: str) {
+    f.line("${derive(all_copy(s, g))}pub enum $name {")
+    for ci in g.ctors {
+        let c = s.ctors[ci]
+        if c.params.len() == 0 && !c.flags {
+            f.line("    ${leaf(c.tl)}")
+        } else {
+            f.line("    ${leaf(c.tl)}(${data_path(c.tl)})")
+        }
+    }
+    f.line("}")
+    f.line("")
+    f.line("impl tl.Object for $name {")
+    f.line("    fn read(mut r: tl.In) -> $name fails { tl.Bad } {")
+    if s.nests[s.by_type.lookup(g.name) ?? 0] {
+        f.line("        r.enter()?")
+        f.line("        defer r.leave()")
+    }
+    f.line("        match r.u32()? {")
+    for ci in g.ctors {
+        let c = s.ctors[ci]
+        let v = leaf(c.tl)
+        if c.params.len() == 0 && !c.flags {
+            f.line("            ${hex_id(c.id)} => .$v")
+        } else {
+            f.line("            ${hex_id(c.id)} => .$v(${data_path(c.tl)}.read_body(mut r)?)")
+        }
+    }
+    f.line("            id => fail tl.Bad { at: r.pos(), id }")
+    f.line("        }")
+    f.line("    }")
+    f.line("    fn write(x: $name, mut w: tl.Out) {")
+    f.line("        match x {")
+    for ci in g.ctors {
+        let c = s.ctors[ci]
+        let v = leaf(c.tl)
+        if c.params.len() == 0 && !c.flags {
+            f.line("            .$v => w.u32(${hex_id(c.id)})")
+        } else {
+            f.line("            .$v(d) => {")
+            f.line("                w.u32(${hex_id(c.id)})")
+            f.line("                d.write_body(mut w)")
+            f.line("            }")
+        }
+    }
+    f.line("        }")
+    f.line("    }")
+    f.line("}")
+    f.line("")
+}
+
+const DIR: str = "pkg/tl/gen"
+
+/// The scheme itself, for `tl.dump`. Two words of flags are one field with `##`.
+priv fn emit_lines(s: Schema, mut out: Vec<gen.File>) {
+    let rows: Vec<(u32, str, str)> = [
+        (0xf35c6d01, "rpc_result", "req_msg_id:long result:Object"),
+        (0x73f1f8dc, "msg_container", "messages:vector<core_message>"),
+        (0xffffffff, "core_message", "msg_id:long seq_no:int bytes:int body:Object"),
+    ]
+    for c in s.ctors {
+        let fields = if c.wide { c.text.replace("flags:#", "flags:##").replace(" flags2:#", "") } else { c.text.clone() }
+        rows.push((c.id, c.tl.replace(".", "_"), move fields))
+    }
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    let w = gen.Writer.single(DIR, "lines", "namespace tl")
+    w.line("/// The scheme, sorted by id.")
+    w.line("const LINES: [Line; ${rows.len()}] = [")
+    for (id, name, fields) in rows { w.line("    Line { id: ${hex_id(id)}, name: \"$name\", fields: \"$fields\" },") }
+    w.line("]")
+    w.finish(mut out)
+}
+
+pub fn emit(s: Schema) -> Vec<gen.File> {
+    let types = gen.Writer.new(DIR, "types", "")
+    let data = gen.Writer.new(DIR, "data", "")
+    let rpc = gen.Writer.new(DIR, "rpc", "")
+    for g in s.groups {
+        if g.name == "Bool" || g.name == "Vector t" { continue }
+        let name = leaf(g.name)
+        types.line("namespace ${space_of("tl", g.name)}\n")
+        let c = s.ctors[g.ctors[0]]
+        if g.ctors.len() == 1 {
+            emit_data(mut types, s, c, name)
+            emit_object(mut types, name, c.id, c.params.len() == 0 && !c.flags)
+            emit_bare(mut types, name)
+        } else {
+            emit_enum(mut types, s, g, name)
+            emit_common(mut types, s, g, name)
+            for ci in g.ctors {
+                let d = s.ctors[ci]
+                if d.params.len() == 0 && !d.flags { continue }
+                data.line("namespace ${space_of("tl.d", d.tl)}\n")
+                emit_data(mut data, s, d, leaf(d.tl))
+                data.cut()
+            }
+        }
+        types.cut()
+    }
+    for c in s.ctors {
+        if !c.is_fn { continue }
+        let name = leaf(c.tl)
+        rpc.line("namespace ${space_of("tl.rpc", c.tl)}\n")
+        emit_data(mut rpc, s, c, name)
+        emit_object(mut rpc, name, c.id, true, c.generic)
+        let of = if c.generic { "<R, Q: tl.Rpc<R> + tl.Object> tl.Rpc<R> for $name<Q>" } else { " tl.Rpc<${ty_name(s, c.result)}> for $name" }
+        rpc.line("impl$of {")
+        rpc.line("    fn write_call(x: $name${if c.generic { "<Q>" } else { "" }}, mut w: tl.Out) { tl.Object.write(x, mut w) }")
+        rpc.line("}\n")
+        rpc.cut()
+    }
+    let out: Vec<gen.File> = []
+    emit_lines(s, mut out)
+    types.finish(mut out)
+    data.finish(mut out)
+    rpc.finish(mut out)
+    out
+}
+
+pub fn run(src: str) -> gen.Output needs { std.sys.Fs } fails { gen.Bad, std.sys.IoError, std.Malformed } {
+    let ctors: Vec<Ctor> = []
+    let dropped: Vec<str> = []
+    for name in ["mtproto", "api"] {
+        parse(std.sys.Fs.read_text("$src/SourceFiles/mtproto/scheme/$name.tl")?, mut ctors, mut dropped)?
+    }
+    let count = ctors.len()
+    let schema = Schema.build(move ctors)
+    gen.Output { dirs: [DIR], files: emit(schema), note: "$count definitions, ${schema.groups.len()} types, ${dropped.len()} lines dropped for a wrong id" }
+}

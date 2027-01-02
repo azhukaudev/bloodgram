@@ -1,0 +1,65 @@
+/// mtproto/details/mtproto_dc_key_binder.cpp: ties a temporary key to the lasting one.
+namespace mtp
+
+@derive(Copy, Eq)
+pub enum DcKeyBindState { Success, Failed, DefinitelyDestroyed, BadTemporaryKey }
+
+/// `EncryptBindAuthKeyInner`: a message under the lasting key, sealed the way of MTProto 1.
+priv fn encrypt_bind_inner(persistent: AuthKey, msg_id: u64, inner: tl.BindAuthKeyInner) -> Vec<u8>
+    needs { std.sys.Clock, std.sys.Random, native.crypto.Sys } fails { native.crypto.CryptoFailed } {
+    let w = tl.Out.new()
+    inner.write(mut w)
+    let r = Request.new(w.b.view_of().to_vec())
+    r.add_padding(true)
+    // Any session and salt will do.
+    let plain = random_bytes(16)
+    push_message(mut plain, msg_id, 0, r.body)
+    let hash = native.crypto.sha1(plain)
+    let msg_key = hash[4..20]
+    plain.push_bytes(r.padding)
+    let aes = persistent.prepare_aes_oldmtp(msg_key, true)
+    let d = Vec.with_capacity<u8>(24 + plain.len())
+    d.push_u64_le(persistent.key_id)
+    d.push_bytes(msg_key)
+    d.push_bytes(plain)
+    native.crypto.ige_encrypt(aes.key, aes.iv, mut d.items.slice_mut(24, d.len()))?
+    d
+}
+
+/// The message id is set: it is also inside the sealed part.
+fn bind_request(persistent: AuthKey, temporary: AuthKey, session_id: u64, u: UnixTime) -> Request
+    needs { std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys } fails { native.crypto.CryptoFailed } {
+    let nonce = std.bytes.load_i64_le(random_bytes(8), 0)
+    let msg_id = u.msg_id()
+    let encrypted = encrypt_bind_inner(persistent, msg_id, tl.BindAuthKeyInner {
+        nonce, temp_auth_key_id: temporary.key_id.to_i64(), perm_auth_key_id: persistent.key_id.to_i64(),
+        temp_session_id: session_id.to_i64(), expires_at: temporary.expires_at,
+    })?
+    let r = Request.new(call_bytes(tl.rpc.auth.BindTempAuthKey {
+        perm_auth_key_id: persistent.key_id.to_i64(), nonce, expires_at: temporary.expires_at, encrypted_message: move encrypted,
+    }))
+    r.msg_id = msg_id
+    r
+}
+
+const ID_RPC_ERROR: u32 = 0x2144ca19
+const ID_BOOL_TRUE: u32 = 0x997275b5
+
+fn bind_answer(response: [u8]) -> DcKeyBindState {
+    if body_id(response) == ID_BOOL_TRUE { return .Success }
+    if body_id(response) != ID_RPC_ERROR { return .Failed }
+    let .Some(e) = read_all<tl.RpcError>(response) else { return .Failed }
+    if e.error_code != 400 { return .Failed }
+    let text = tl.Str.bytes(e.error_message)
+    if text == std.bytes.of_str("ENCRYPTED_MESSAGE_INVALID") { return .DefinitelyDestroyed }
+    if text == std.bytes.of_str("EXPIRES_AT_INVALID") { return .BadTemporaryKey }
+    .Failed
+}
+
+/// `IsDestroyedTemporaryKeyError`
+fn is_destroyed_temporary_key_error(response: [u8]) -> bool {
+    match read_all<tl.RpcError>(response) {
+        .Some(e) => e.error_code == 401 && tl.Str.bytes(e.error_message) == std.bytes.of_str("AUTH_KEY_PERM_EMPTY"),
+        .None => false,
+    }
+}

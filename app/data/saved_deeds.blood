@@ -1,0 +1,64 @@
+/// What a person does with one chat of the saved messages: `Filler::fillSavedSublistActions`.
+namespace data
+
+/// `savedSublistsPinnedDefault`, `savedSublistsPinnedPremium`
+pub fn Store.saved_pin_limit(d: Store, is_premium: bool) -> u64 {
+    std.num.max(if is_premium { d.config.int("saved_dialogs_pinned_limit_premium", 100) } else { d.config.int("saved_dialogs_pinned_limit_default", 5) }, 0).to_u64()
+}
+/// Those that the list shows, from the top.
+pub fn Store.pinned_saved(d: Store) -> Vec<PeerId> {
+    let n = d.saved.order.len()
+    [d.saved.order[n - 1 - i].1 for i in 0..n if d.saved_chat(d.saved.order[n - 1 - i].1) is .Some(c) && c.pin != 0]
+}
+/// `TogglePinnedThread`. False: there are as many as there can be.
+pub fn Store.pin_saved_chat(mut d: Store, who: PeerId, is_on: bool, mut out: app.Out) -> bool {
+    let .Some(k) = d.saved.places.lookup(who) else { return true }
+    let n: u64 = 0
+    for c in d.saved.chats { if c.pin != 0 { n += 1 } }
+    if is_on && d.saved.chats[k].pin == 0 && n >= d.saved_pin_limit(d.about(d.me).is_premium) { return false }
+    d.pin_saved_first(k, is_on)
+    let ticket = out.ask(tl.rpc.messages.ToggleSavedDialogPin { flags: if is_on { tl.rpc.messages.ToggleSavedDialogPin.PINNED } else { 0 }, peer: d.dialog(who) }) { f => .Data(.Entry(.Heard(f))) }
+    d.owe(ticket, out)
+    true
+}
+/// `ApiWrap::savePinnedOrder`. Whoever is left out here loses the pin at the server, so one that is about to go is named, too: it may stay.
+pub fn Store.order_saved(mut d: Store, move order: Vec<PeerId>, mut out: app.Out) {
+    for c in d.saved.chats { if c.pin != 0 && !order.contains(c.who) { order.push(c.who) } }
+    for i in 0..order.len() { if d.saved.places.lookup(order[i]) is .Some(k) { d.pin_saved(k, i.to_u32() + 1) } }
+    let ticket = out.ask(tl.rpc.messages.ReorderPinnedSavedDialogs { flags: tl.rpc.messages.ReorderPinnedSavedDialogs.FORCE, order: [d.dialog(who) for who in order] }) { f => .Data(.Entry(.Heard(f))) }
+    d.owe(ticket, out)
+}
+
+/// `setPendingRemoval`
+fn Store.hide_saved(mut d: Store, who: PeerId, is_on: bool) {
+    let .Some(k) = d.saved.places.lookup(who) else { return }
+    d.saved.chats[k].is_going = is_on
+    d.sort_saved(k)
+}
+/// `Api::DeleteThread`
+fn Store.send_saved_gone(mut d: Store, who: PeerId, till: i64, mut out: app.Out) {
+    let ticket = out.ask(tl.rpc.messages.DeleteSavedHistory { peer: d.input(who), max_id: till.to_i32() }) { f => .Data(.Saved(.Deleted(f, who, till))) }
+    d.owe(ticket, out)
+}
+fn Store.deleted_saved(mut d: Store, who: PeerId, till: i64, f: net.For<tl.messages.AffectedHistory>, a: net.Answer, mut out: app.Out) {
+    let .Some(x) = move (try a.read(f)).ok() else { return d.hide_saved(who, false) }
+    d.arrived(ACCOUNT, x.pts, x.pts_count, .Count, mut out)
+    // The server does it in parts.
+    if x.offset > 0 { return d.send_saved_gone(who, till, mut out) }
+    let .Some(k) = d.saved.places.lookup(who) else { return }
+    let stays = till != 0 && (d.saved.chats[k].top ?? 0) > till
+    // `destroyMessagesBySublist`
+    let all: Vec<i64> = match d.chats.get(d.me) { .Some(c) => [m.id for m in c.messages if m.is_regular() && (!stays || m.id <= till) && m.saved_from(d.me) == who], .None => [] }
+    for id in all {
+        let _ = d.owners.remove(id.to_i32())
+        d.drop_message(d.me, id)
+    }
+    if !stays {
+        // `applySublistDeleted`
+        d.saved.unsure.retain({ p => p != who })
+        d.saved.chats[k].top = .Some(0)
+        d.saved.chats[k].pin = 0
+        d.saved.chats[k].was_pinned = false
+    }
+    d.hide_saved(who, false)
+}

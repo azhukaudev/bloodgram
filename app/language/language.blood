@@ -1,0 +1,195 @@
+/// The language of the interface: lang/lang_cloud_manager.cpp. It is one for the whole program, and its texts are `State.pack` of
+/// `app`. The requests go through the account that is active.
+/// The original asks and starts again when somebody is signed in. Here nothing keeps its words, so the switch is done at once.
+/// Still to come: the languages used last.
+namespace language
+
+pub struct State {
+    /// The language of the system as the server sees it. Empty when it is English.
+    suggested: str = ""
+    /// "Continue in English" in that language. Empty until the server has said it.
+    offer: str = ""
+    asked: Asked = Asked {}
+    list: List = List {}
+    /// The language that the person chose, until the server has told more about it.
+    wanted: str = ""
+}
+/// The tickets of what has no answer, or 0.
+@derive(Copy) struct Asked { own: u64 = 0, base: u64 = 0, offer: u64 = 0, wanted: u64 = 0, list: u64 = 0 }
+
+pub enum Msg {
+    /// `switchToLanguage`
+    Chosen { id: str }
+    /// `updateLangPack`
+    Changed(tl.LangPackDifference)
+    /// `updateLangPackTooLong`: too much has changed in this language to send it along.
+    TooLong { id: str }
+    /// The list of languages.
+    Opened
+    List(intro.PickerMsg)
+    /// Asks for the list again.
+    Again
+    Slow
+    Closed
+}
+pub enum Then {
+    Texts(net.For<tl.LangPackDifference>, lng.Part)
+    Offer(net.For<Vec<tl.LangPackString>>, str)
+    Wanted(net.For<tl.LangPackLanguage>)
+    All(net.For<Vec<tl.LangPackLanguage>>)
+}
+
+/// `Pack.save`, so that the language is there without a connection. Empty until the server has sent texts.
+const TEXTS: disk.Kept<str> = disk.Kept { name: "language", of: .Program, first: "" }
+/// `DefaultLanguageId`
+const ENGLISH: str = "en"
+
+/// The language of the last time, before anything goes to the server: `readLangPack`.
+pub fn load(mut p: lng.Pack, values: disk.Values) {
+    let text = values.get(TEXTS, 0)
+    if !text.is_empty() { let _ = p.load(text) }
+}
+
+pub fn on(mut s: State, mut p: lng.Pack, is_alone: bool, move msg: Msg, mut out: app.Out) {
+    match move msg {
+        .Chosen { id } => {
+            if id == p.id() { return out.note(lng.language_already.now(p).to_owned()) }
+            s.wanted = move id
+            s.ask_wanted(mut out)
+        },
+        .Changed(d) => s.apply(mut p, d, mut out),
+        .TooLong { id } => if !id.is_empty() { s.ask_texts(p, if id == p.id() { .Current } else { .Base }, mut out) },
+        .Opened => {
+            s.list = List { is_open: true, is_alone, all: move std.mem.take(mut s.list.all) }
+            s.list.find(p)
+            s.ask_list(mut out)
+            give_keys(s, mut out)
+        },
+        .List(m) => if m is .Chosen(i) { s.choose(mut p, is_alone, i, mut out) } else if s.list.at.heard(m, s.list.lines.len()) { s.list.find(p) },
+        .Again => {
+            s.ask_list(mut out)
+            // The button that had the keyboard goes away.
+            give_keys(s, mut out)
+        },
+        .Slow => s.list.is_slow = s.asked.list != 0,
+        .Closed => s.close(),
+    }
+}
+
+/// `configLoadDone`. `is_alone` is for when nobody is signed in to any account.
+pub fn config(mut s: State, p: lng.Pack, is_alone: bool, c: tl.Config, mut out: app.Out) {
+    let id = match c.suggested_lang_code { .Some(x) => x.shown(), .None => "" }
+    if id == ENGLISH { id = "" }
+    if id != s.suggested {
+        s.offer = ""
+        s.suggested = move id
+    }
+    s.ask_offer(p, is_alone, mut out)
+    // `setCurrentVersions`
+    if (c.lang_pack_version ?? 0) > p.version() && s.asked.own == 0 { s.ask_texts(p, .Current, mut out) }
+    if (c.base_lang_pack_version ?? 0) > p.version(.Base) && s.asked.base == 0 { s.ask_texts(p, .Base, mut out) }
+}
+
+/// Another account is the active one. What has no answer is asked again there: `resendRequests`.
+pub fn entered(mut s: State, p: lng.Pack, is_alone: bool, mut out: app.Out) {
+    let was = s.asked
+    if was.base != 0 { s.ask_texts(p, .Base, mut out) }
+    if was.own != 0 { s.ask_texts(p, .Current, mut out) }
+    if was.wanted != 0 { s.ask_wanted(mut out) }
+    if was.list != 0 { s.ask_list(mut out) }
+    if is_alone != s.list.is_alone { s.close() }
+    out.cancel(was.offer)
+    s.asked.offer = 0
+    s.ask_offer(p, is_alone, mut out)
+}
+
+/// The server does not know the language of `initConnection`: `resetToDefault`. When that is English, nothing else would help.
+pub fn unknown(mut s: State, mut p: lng.Pack, mut out: app.Out) {
+    if p.cloud_code() != ENGLISH { s.switch_to(mut p, lng.Language.english(), mut out) }
+}
+
+pub fn got(mut s: State, mut p: lng.Pack, is_alone: bool, then: Then, a: net.Answer, mut out: app.Out) {
+    match then {
+        .Texts(f, part) => {
+            if part == .Current { s.asked.own = 0 } else { s.asked.base = 0 }
+            if move (try a.read(f)).ok() is .Some(d) { s.apply(mut p, d, mut out) }
+        },
+        .Offer(f, id) => {
+            s.asked.offer = 0
+            // The server suggests another one by now.
+            if id != s.suggested { return s.ask_offer(p, is_alone, mut out) }
+            let .Some(texts) = move (try a.read(f)).ok() else { return }
+            for x in lng.parse_strings(texts) { if x.key == lng.switch_to_this { s.offer = x.text.clone() } }
+        },
+        .Wanted(f) => {
+            s.asked.wanted = 0
+            let r = try a.read(f)
+            match move r {
+                .Ok(l) => {
+                    s.switch_to(mut p, lng.Language.of(l), mut out)
+                    s.ask_offer(p, is_alone, mut out)
+                },
+                .Err(e) => if e.what == "LANG_CODE_NOT_SUPPORTED" { out.note(lng.language_not_found.now(p).to_owned()) },
+            }
+        },
+        .All(f) => {
+            s.asked.list = 0
+            s.list.is_slow = false
+            let all: Vec<lng.Language> = match move (try a.read(f)).ok() { .Some(x) => [lng.Language.of(l) for l in x], .None => [] }
+            if all.is_empty() { s.list.has_failed = true } else if all != s.list.all {
+                s.list.all = move all
+                s.list.renew(p)
+            }
+        },
+    }
+}
+
+/// `applyLangPackDifference`
+fn State.apply(mut s: State, mut p: lng.Pack, d: tl.LangPackDifference, mut out: app.Out) {
+    if p.is_custom() { return }
+    let .Some(part) = p.part_of(d.lang_code.shown()) else { return }
+    if p.version(part) < d.from_version { return s.ask_texts(p, part, mut out) }
+    if d.strings.is_empty() { return }
+    let _ = p.apply_difference(part, d)
+    out.keep(TEXTS, p.save())
+}
+
+/// `performSwitch`: English texts until those of the server are here.
+fn State.switch_to(mut s: State, mut p: lng.Pack, move l: lng.Language, mut out: app.Out) {
+    if l.id != p.id() || l.base_id != p.id(.Base) {
+        p.switch_to(move l)
+        out.effects.push(.Speak { account: out.at.account, code: p.cloud_code(), pack: p.cloud_name() })
+    }
+    s.ask_texts(p, .Current, mut out)
+    s.ask_texts(p, .Base, mut out)
+}
+
+/// `requestLangPackDifference`
+fn State.ask_texts(mut s: State, p: lng.Pack, part: lng.Part, mut out: app.Out) {
+    out.cancel(if part == .Current { s.asked.own } else { s.asked.base })
+    let code = p.cloud_code(part)
+    let ticket: u64 = if p.is_custom() || code.is_empty() { 0 }
+        else if p.version(part) > 0 { out.ask(tl.rpc.langpack.GetDifference { lang_pack: tl.Str.of(lng.CLOUD_PACK), lang_code: tl.Str.of(code), from_version: p.version(part) }) { f => .Language(.Texts(f, part)) } }
+        else { out.ask(tl.rpc.langpack.GetLangPack { lang_pack: tl.Str.of(lng.CLOUD_PACK), lang_code: tl.Str.of(code) }) { f => .Language(.Texts(f, part)) } }
+    if part == .Current { s.asked.own = ticket } else { s.asked.base = ticket }
+}
+
+/// `sendSwitchingToLanguageRequest`
+fn State.ask_wanted(mut s: State, mut out: app.Out) {
+    out.cancel(s.asked.wanted)
+    s.asked.wanted = out.ask(tl.rpc.langpack.GetLanguage { lang_pack: tl.Str.of(lng.CLOUD_PACK), lang_code: tl.Str.of(s.wanted) }) { f => .Language(.Wanted(f)) }
+}
+
+/// `Widget::createLanguageLink`
+fn State.ask_offer(mut s: State, p: lng.Pack, is_alone: bool, mut out: app.Out) {
+    if !is_alone || s.suggested.is_empty() || !s.offer.is_empty() || s.asked.offer != 0 || p.id() != ENGLISH { return }
+    let id = s.suggested.clone()
+    let q = tl.rpc.langpack.GetStrings { lang_pack: tl.Str.of(lng.CLOUD_PACK), lang_code: tl.Str.of(id), keys: [tl.Str.of(lng.switch_to_this.name())] }
+    s.asked.offer = out.ask(q) { f => .Language(.Offer(f, id.clone())) }
+}
+
+/// The other language that the first page offers, written in that language, and its id. Nothing while its own texts are on their way.
+pub fn State.other(s: State, p: lng.Pack) -> Option<(str, str)> {
+    if p.id() != ENGLISH { return if p.version() == 0 && s.asked.own != 0 { .None } else { .Some((lng.switch_to_this.original(), ENGLISH.clone())) } }
+    if s.offer.is_empty() { .None } else { .Some((s.offer.clone(), s.suggested.clone())) }
+}

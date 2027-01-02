@@ -1,0 +1,144 @@
+/// A new contact by the phone number.
+namespace contacts
+
+fn form(d: app.Drive) -> view Adding from { d } {
+    let assert .Some(x) = d.s.contacts.adding
+    x
+}
+fn tell(mut d: app.Drive, move m: Msg) needs { parts.text.Shaper } { d.say(.Contacts(HERE, move m)) }
+/// Fills in the form as somebody who types would.
+fn fill(mut d: app.Drive, first: str, last: str, phone: str) needs { parts.text.Shaper } {
+    let x = form(d).to_owned()
+    x.first = filled(first)
+    x.last = filled(last)
+    x.phone = filled(write(phone, phone.len(), d.s.countries).text)
+    d.s.contacts.adding = .Some(move x)
+    d.say(.Woke)
+}
+fn imported(q: tl.rpc.contacts.ImportContacts, users: Vec<tl.User>) -> tl.contacts.ImportedContacts {
+    let x = q.contacts[0]
+    let all: Vec<tl.ImportedContact> = []
+    if !users.is_empty() { all.push(tl.ImportedContact { user_id: 41, client_id: x.client_id }) }
+    tl.contacts.ImportedContacts { imported: all, popular_invites: [], retry_contacts: [], users: users.clone() }
+}
+
+test "a number is written as in its country" { provide { parts.text.Shaper.Fixed } {
+    let c = lng.Countries.built_in()
+    let cases: Vec<(str, u64, str, u64)> = [("", 0, "+", 1), ("+", 1, "+", 1), ("49", 2, "+49", 3), ("+4917", 5, "+49 17", 6), ("+1 2025550147", 13, "+1 202 555 0147", 15), ("abc", 3, "+", 1)]
+    for (typed, at, text, to) in cases {
+        let w = write(typed, at, c)
+        std.test.assert_eq(typed, "${w.text}|${w.at}", "$text|$to")
+    }
+    for x in ["+1 202 555 0147", "333", "42", "4242", "42 123", "421234"] { assert is_phone(x) }
+    for x in ["", "+49 17", "334", "421", "42 12 345"] { assert !is_phone(x) }
+} }
+
+test "whatever is typed, only its digits stay" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let c = lng.Countries.built_in()
+    let r = std.rand.seeded(seed)
+    for _ in 0..300 {
+        let text = ""
+        for _ in 0..r.below(20) { text.push(["0", "1", "4", "9", "7", " ", "-", "(", ")", "+", "x", "é"][r.below(12)]) }
+        let at = r.below(text.len() + 1)
+        while !text.is_char_boundary(at) { at -= 1 }
+        let w = write(text, at, c)
+        assert intro.digits_of(w.text) == intro.digits_of(text) && w.text.starts_with("+")
+        assert w.at <= w.text.len() && w.text.is_char_boundary(w.at)
+    }
+} }
+
+test "somebody new opens as a chat" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(2)
+    d.say(.Contacts(HERE, .Open))
+    tell(mut d, .Add {})
+    // Without a name or a number nothing goes out.
+    tell(mut d, .Save)
+    assert form(d).wrong == .Some(.First) && d.asked<tl.rpc.contacts.ImportContacts>() is .None
+    fill(mut d, "", " Smith ", "+49 17")
+    tell(mut d, .Save)
+    assert form(d).wrong == .Some(.Phone) && d.asked<tl.rpc.contacts.ImportContacts>() is .None
+    fill(mut d, "", " Smith ", "+1 202 555 0147")
+    tell(mut d, .Save)
+    tell(mut d, .Save)
+    let n: u64 = 0
+    for x in d.calls() { if app.call_of<tl.rpc.contacts.ImportContacts>(x) is .Some(_) { n += 1 } }
+    assert n == 1
+    assert d.answer { q: tl.rpc.contacts.ImportContacts =>
+        let x = q.contacts[0]
+        // The only name is the first one.
+        assert q.contacts.len() == 1 && x.flags == 0 && x.client_id != 0 && x.phone.shown() == "+1 202 555 0147" && x.first_name.shown() == "Smith" && x.last_name.shown() == ""
+        imported(q, [friend(41, "Smith")])
+    }
+    assert d.s.contacts.adding is .None && d.s.choose.placed(HERE) is .None
+    assert d.s.open[0].s.peer == data.PeerId.user(41) && d.s.data(HERE).about(data.PeerId.user(41)).is_contact
+} }
+
+test "who is not on Telegram can be followed by somebody else" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(2)
+    defer d.close()
+    tell(mut d, .Add { first: "Ann", last: "Lee", phone: "12025550147" })
+    assert form(d).is_ready && form(d).is_fixed && form(d).phone.value == "+1 202 555 0147"
+    let _ = d.turn()
+    d.save(.Main, "add-known")
+    // From the last name Enter saves: the number stands already.
+    tell(mut d, .Entered(.Last))
+    assert d.answer { q: tl.rpc.contacts.ImportContacts => imported(q, []) }
+    assert form(d).is_absent && form(d).sent == "Ann"
+    let _ = d.turn()
+    d.save(.Main, "add-absent")
+    assert d.press(.Main, panel().child("buttons").child("again"))
+    assert !form(d).is_absent && !form(d).is_fixed && form(d).first.value == "" && form(d).phone.value == ""
+    tell(mut d, .Closed)
+    assert d.s.contacts.adding is .None && d.s.open.is_empty()
+} }
+
+test "an error lets one try again" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    tell(mut d, .Add {})
+    fill(mut d, "Ann", "", "+1 202 555 0147")
+    tell(mut d, .Save)
+    assert d.refuse<tl.rpc.contacts.ImportContacts>(400, "CONTACT_NAME_EMPTY")
+    assert form(d).ticket == 0 && form(d).first.value == "Ann" && d.s.notes.all.len() == 1
+    tell(mut d, .Save)
+    // Who closes it is not led anywhere, but the person is known now.
+    tell(mut d, .Closed)
+    assert d.answer { q: tl.rpc.contacts.ImportContacts => imported(q, [friend(41, "Ann")]) }
+    assert d.s.open.is_empty() && d.s.data(HERE).about(data.PeerId.user(41)).is_contact
+} }
+
+test "with the mouse and keys, from the list of contacts" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(2)
+    defer d.close()
+    d.s.accounts[0].data.add_people([.User(tl.d.User { flags: tl.d.User.SELF, id: 9, first_name: .Some(tl.Str.of("Me")), phone: .Some(tl.Str.of("4917012345678")) })], [])
+    d.say(.Contacts(HERE, .Open))
+    let _ = d.turn()
+    d.save(.Main, "list-with-add")
+    assert d.press(.Main, choose.panel().child("buttons").child("add"))
+    for _ in 0..3 { let _ = d.turn() }
+    d.typed(.Main, "Ann")
+    d.key(.Main, 13)
+    d.typed(.Main, "Lee")
+    d.key(.Main, 13)
+    d.save(.Main, "add")
+    d.typed(.Main, "170")
+    assert form(d).first.value == "Ann" && form(d).last.value == "Lee" && intro.digits_of(form(d).phone.value) == "49170"
+    d.key(.Main, 13)
+    assert form(d).wrong == .Some(.Phone)
+    d.light()
+    let _ = d.turn()
+    d.save(.Main, "add-wrong-light")
+    d.key(.Main, 27)
+    // The list is there again, and takes what is typed.
+    assert d.s.contacts.adding is .None && d.s.choose.boxes.len() == 1
+    d.typed(.Main, "pe")
+    assert d.s.choose.boxes[0].s.query == "pe"
+} }
+
+test "who has no chats is asked for a contact" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(0)
+    defer d.close()
+    let _ = d.turn()
+    d.save(.Main, "no-chats")
+    assert d.press(.Main, app.root().child("side").child("empty").child("add"))
+    assert d.s.contacts.adding is .Some(_)
+} }

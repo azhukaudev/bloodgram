@@ -1,0 +1,184 @@
+/// One answer of an HTTP/1 server: bytes in, a status and a body out.
+namespace mtp
+
+const HTTP_HEAD_LIMIT: u64 = 256 * 1024
+/// No packet is longer, see `PACKET_SIZE_MAX`.
+const HTTP_BODY_LIMIT: u64 = 0x04000000
+
+struct HttpHeader { name: str, value: Vec<u8> }
+
+@derive(Copy, Eq)
+enum ReplyStep { More, Done, Bad }
+
+@derive(Copy)
+enum BodySize { Known { left: u64 }, Chunked, UntilClosed }
+
+/// What the sender of a chunked body says next.
+@derive(Copy, Eq)
+enum ChunkStep { Size, Data { left: u64 }, DataEnd, Trailer }
+
+struct HttpReply {
+    incoming: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// 0 until the head is there.
+    status: i32 = 0
+    headers: Vec<HttpHeader> = []
+    /// The connection can take another request after this answer.
+    keeps: bool = false
+    body: Vec<u8> = []
+    size: BodySize = .UntilClosed
+    chunk: ChunkStep = .Size
+}
+
+fn has_text(d: [u8], what: str) -> bool {
+    let n = what.len()
+    if d.len() < n { return false }
+    for i in 0..d.len() - n + 1 { if std.bytes.eq_ignore_ascii_case(d, i, i + n, what) { return true } }
+    false
+}
+
+fn HttpReply.header(r: HttpReply, name: str) -> Option<view HttpHeader> from { r } {
+    match r.headers.find_index({ h => h.name == name }) { .Some(i) => r.headers.get_view(i), .None => .None }
+}
+
+fn HttpReply.header_has(r: HttpReply, name: str, what: str) -> bool { r.headers.view_of().any({ h => h.name == name && has_text(h.value, what) }) }
+
+/// `is_closed`: nothing more will come.
+fn HttpReply.feed(mut r: HttpReply, d: [u8], is_closed: bool) -> ReplyStep {
+    r.incoming.push_bytes(d)
+    while r.status == 0 {
+        let step = r.read_head()
+        if step == .More { return if is_closed || r.incoming.len() > HTTP_HEAD_LIMIT { .Bad } else { .More } }
+        if step == .Bad { return .Bad }
+        // Something like "100 Continue" comes before the answer itself.
+        if r.status >= 100 && r.status < 200 { r.status = 0 }
+    }
+    let step: ReplyStep = match r.size {
+        .Known { left } => {
+            let n = std.num.min(left, r.incoming.len())
+            r.take(n)
+            r.size = .Known { left: left - n }
+            if left == n { .Done } else { .More }
+        },
+        .UntilClosed => {
+            r.take(r.incoming.len())
+            if is_closed { .Done } else { .More }
+        },
+        .Chunked => r.read_chunks(),
+    }
+    if r.body.len() > HTTP_BODY_LIMIT || (step == .More && is_closed) { .Bad } else { step }
+}
+
+fn HttpReply.take(mut r: HttpReply, n: u64) {
+    r.body.push_bytes(r.incoming.view_of()[0..n])
+    r.incoming.consume(n)
+}
+
+/// Takes a line without its end.
+fn HttpReply.line(mut r: HttpReply) -> Option<Vec<u8>> {
+    let .Some(end) = std.bytes.find_byte_opt(r.incoming.view_of(), '\n') else { return .None }
+    let line = std.bytes.trim_ascii_end(r.incoming.view_of()[0..end]).to_vec()
+    r.incoming.consume(end + 1)
+    .Some(move line)
+}
+
+fn HttpReply.read_head(mut r: HttpReply) -> ReplyStep {
+    let d = r.incoming.view_of()
+    // Lines may end without a carriage return.
+    let end: Option<u64> = .None
+    for i in 0..d.len() {
+        if d[i] == '\n' && ((i + 1 < d.len() && d[i + 1] == '\n') || (i + 2 < d.len() && d[i + 1] == '\r' && d[i + 2] == '\n')) { end = .Some(i); break }
+    }
+    if end.is_none() { return .More }
+    let first = r.line() ?? []
+    // "HTTP/1.1 200 OK". Telegram's test data centre says "HTTP/1.0  200 OK", and Qt does not understand it.
+    if first.len() < 12 || !std.bytes.eq_ignore_ascii_case(first, 0, 7, "http/1.") || first[8] != ' ' { return .Bad }
+    let from: u64 = 9
+    while from < first.len() && first[from] == ' ' { from += 1 }
+    let code = first[from..first.len()]
+    if code.len() < 3 || !code[0..3].all({ c => is_digit(c) }) || (code.len() > 3 && code[3] != ' ') { return .Bad }
+    r.status = 0
+    for c in code[0..3] { r.status = r.status * 10 + (c - '0').to_i32() }
+    if r.status < 100 { return .Bad }
+    r.headers = []
+    while r.line() is .Some(line) {
+        if line.is_empty() { break }
+        if is_space(line[0]) {
+            // The value goes on.
+            if r.headers.is_empty() { return .Bad }
+            let last = r.headers.len() - 1
+            r.headers[last].value.push(' ')
+            r.headers[last].value.push_bytes(std.bytes.trim_ascii(line))
+            continue
+        }
+        let .Some(colon) = std.bytes.find_byte_opt(line, ':') else { return .Bad }
+        let .Some(name) = (try std.text.from_utf8_slice(line[0..colon])).ok() else { return .Bad }
+        r.headers.push(HttpHeader { name: std.text.ascii_lower_str(name), value: std.bytes.trim_ascii(line[colon + 1..line.len()]).to_vec() })
+    }
+    let closes = r.header_has("connection", "close") || r.header_has("proxy-connection", "close")
+    let keeps = r.header_has("connection", "keep-alive") || r.header_has("proxy-connection", "keep-alive")
+    r.keeps = !closes && (first[7] == '1' || keeps)
+    if r.status == 204 || r.status == 304 {
+        r.size = .Known { left: 0 }
+    } else if r.header_has("transfer-encoding", "chunked") {
+        r.size = .Chunked
+    } else if r.header("content-length") is .Some(h) {
+        let .Some(left) = http_number(h.value, 10) else { return .Bad }
+        r.size = .Known { left }
+    } else {
+        r.size = .UntilClosed
+        r.keeps = false
+    }
+    .Done
+}
+
+/// Nothing if this is no number, or a longer one than any body.
+fn http_number(d: [u8], base: u64) -> Option<u64> {
+    if d.is_empty() || d.len() > 12 { return .None }
+    let r: u64 = 0
+    for c in d {
+        if !is_hex_digit(c) || hex_value(c).to_u64() >= base { return .None }
+        r = r * base + hex_value(c).to_u64()
+    }
+    .Some(r)
+}
+
+fn HttpReply.read_chunks(mut r: HttpReply) -> ReplyStep {
+    loop {
+        if r.body.len() > HTTP_BODY_LIMIT { return .Bad }
+        match r.chunk {
+            .Size => {
+                let .Some(line) = r.line() else { return if r.incoming.len() > HTTP_HEAD_LIMIT { .Bad } else { .More } }
+                let end = std.bytes.find_byte_opt(line, ';') ?? line.len()
+                let .Some(left) = http_number(std.bytes.trim_ascii(line[0..end]), 16) else { return .Bad }
+                r.chunk = if left == 0 { .Trailer } else { .Data { left } }
+            },
+            .Data { left } => {
+                let n = std.num.min(left, r.incoming.len())
+                r.take(n)
+                r.chunk = if left == n { .DataEnd } else { .Data { left: left - n } }
+                if left > n { return .More }
+            },
+            .DataEnd => {
+                let .Some(line) = r.line() else { return .More }
+                if !line.is_empty() { return .Bad }
+                r.chunk = .Size
+            },
+            .Trailer => {
+                let .Some(line) = r.line() else { return if r.incoming.len() > HTTP_HEAD_LIMIT { .Bad } else { .More } }
+                if line.is_empty() { return .Done }
+            },
+        }
+    }
+}
+
+/// The body as it was before the server packed it. Nothing if it is broken.
+fn HttpReply.unpacked(r: HttpReply) -> Option<Vec<u8>> {
+    if r.body.is_empty() { return .Some([]) }
+    if r.header_has("content-encoding", "gzip") { return (try std.compress.gzip.decompress(r.body, HTTP_BODY_LIMIT)).ok() }
+    if r.header_has("content-encoding", "deflate") {
+        if r.body.len() < 6 { return .None }
+        let options = std.compress.deflate.Options { max_out: HTTP_BODY_LIMIT, max_blocks: std.u64.MAX }
+        return (try std.compress.deflate.inflate(r.body[2..r.body.len() - 4], options)).ok()
+    }
+    .Some(r.body.clone())
+}

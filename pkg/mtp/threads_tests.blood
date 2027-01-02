@@ -1,0 +1,631 @@
+/// Real threads, sockets and clocks against the server of server_tests.blood.
+namespace mtp
+
+/// A thread can use only a layer without a state, so the number of the sessions is that of a box with a mark in it.
+layer Bell: MainThread {
+    fn notify(sessions: u64) { let _ = mark(sessions, true) }
+}
+
+/// The system knows one name, and nobody listens at its first address.
+layer Names: std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        if host == "proxy.example" { ["::1", "127.0.0.1"] } else { fail .NotFound { host: host.clone() } }
+    }
+}
+
+/// A system without a proxy.
+layer Straight: SystemProxies {
+    fn find(_q: SystemQuery) -> SystemAnswer { .Direct }
+}
+
+/// A system whose proxy depends on the address: `KIND.HIGH.LOW.1`, with the port of the proxy in the middle. A layer that a
+/// thread reaches has no state.
+layer Told: SystemProxies {
+    fn find(q: SystemQuery) -> SystemAnswer {
+        let n: Vec<u32> = [((try std.num.parse_u64(x)).ok() ?? 0).to_u32() for x in q.host.split(".")]
+        if q.is_http != (q.port == 80) || n[0] == UNKNOWN { return .Unknown }
+        if n[0] == 127 { return .Direct }
+        .Through(ProxyData { kind: if n[0] < 12 { .Socks5 } else { .Http }, host: std.bytes.of_str(if n[0] % 2 == 0 { "127.0.0.1" } else { "proxy.example" }), port: n[1] * 256 + n[2] })
+    }
+}
+const UNKNOWN: u32 = 99
+
+/// Sets the mark and returns what it was.
+fn mark(bell: u64, on: bool) -> bool {
+    loop { if std.hot.try_with_box_mut<bool, bool>(bell, { mut m => std.mem.replace(mut m, on) }) is .Some(was) { return was } }
+}
+
+/// What the instance was told.
+struct Heard { answers: std.Map<i32, Vec<u8>> = std.Map.new<i32, Vec<u8>>(), updates: u64 = 0, keys: u64 = 0, states: Vec<str> = [], transport: str = "", resets: u64 = 0, asked: Vec<(u64, str)> = [], canceled: u64 = 0, resolved: Vec<str> = [], good: Vec<str> = [], expires: Vec<i32> = [], checked: Vec<(u64, CheckResult)> = [] }
+
+fn Heard.take(mut h: Heard, e: Event) {
+    match e {
+        .Received { responses, .. } => for r in responses { if r.request_id != 0 { h.answers.insert(r.request_id, r.body.clone()) } else { h.updates += 1 } },
+        .PersistentKeyChanged { key, .. } => if key.is_some() { h.keys += 1 },
+        .StateChanged { dc, state, transport, .. } => {
+            h.states.push("$dc $state")
+            if dc == 2 { h.transport = transport.clone() }
+        },
+        .SessionReset { .. } => h.resets += 1,
+        .Web { op } => match op { .Start { id, request } => h.asked.push((id, request.url.clone())), .Cancel { .. } => h.canceled += 1 },
+        .ProxyResolved { host, ips, .. } => for ip in ips { h.resolved.push("${text_of(host)} ${text_of(ip)}") },
+        .GoodProxyDomain { host, ip } => h.good.push("${text_of(host)} ${text_of(ip)}"),
+        .Config { config } => h.expires.push(config.expires),
+        .ProxyChecked { id, result } => h.checked.push((id, result)),
+        _ => {},
+    }
+}
+
+fn no_lines() -> AppInfo {
+    AppInfo { api_id: 17349, device_model: std.bytes.of_str("Some Mac"), system_version: std.bytes.of_str("macOS"), app_version: std.bytes.of_str("0.0.1") }
+}
+
+/// Without a proxy there is no HTTP: it always goes to port 80.
+fn how_through(proxy: ProxyData, use_http: bool = false) -> SessionOptions {
+    let o = SessionOptions.of(std.bytes.of_str("en"), std.bytes.of_str("en"), std.bytes.of_str("tdesktop"), proxy, false)
+    if proxy.kind == .None { o.use_http = use_http }
+    o
+}
+
+/// A program with one account, its server, and the page of a proxy of type "Web".
+linear struct Life { host: Host, relay: Relay, s: Sessions, time: UnixTime, bell: u64, h: Heard }
+
+fn Life.start(cores: u64) -> Life
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys }
+    fails { std.sys.IoError, native.crypto.CryptoFailed } {
+    Life.start_with(cores, Rules {}, .None, { _port => how_through(ProxyData {}) })?
+}
+
+/// `far_away`: where the data centres are said to be. Behind a proxy nobody goes there. For `Told` it has the word `PORT`.
+fn Life.start_with(cores: u64, move rules: Rules, far_away: Option<str>, how: (u32) -> SessionOptions) -> Life
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys }
+    fails { std.sys.IoError, native.crypto.CryptoFailed } {
+    let options = DcOptions.new()
+    options.keys.push(RsaPublicKey.from_pem(SERVER_PEM)?)
+    let at_home = if rules.is_v6 { "::1" } else { "127.0.0.1" }
+    let host = Host.start(move rules)?
+    let port: i32 = if far_away.is_some() { 443 } else { host.port.to_i32() }
+    let ip = (far_away.clone() ?? at_home).replace("PORT", "${host.port / 256}.${host.port % 256}")
+    // One server plays all data centres.
+    for dc in 1..6 { let _ = options.add(dc.to_i32(), Endpoint { flags: if is_ipv6(std.bytes.of_str(ip)) { 1 } else { 0 }, ip: ip.clone(), port, secret: [] }) }
+    let bell = std.hot.box_new_shared<bool>(false)
+    let time = UnixTime.new(5)
+    let net = Net.new(move options, no_lines())
+    // On a busy machine the usual second is not always enough, and a new try makes more connections than a test expects.
+    net.set_timeout_hint(1, 8000)
+    let s = Sessions.new(move net, how(host.port.to_u32()), time, cores, bell)
+    let relay = Relay.new(host.port)
+    Life { host: move host, relay: move relay, s: move s, time: move time, bell, h: Heard {} }
+}
+
+/// Ends all, and tells what the server saw.
+fn Life.end(move l: Life) -> Seen
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies, std.test.Asserts } {
+    let Life { host, relay, s, time, bell, .. } = move l
+    Sessions.close(move s)
+    // Nobody else closes the streams of these threads.
+    relay.w.forget_account(bell)
+    if relay.w.streams.len() != 0 { std.test.fail_msg("${relay.w.streams.len()} streams stay") }
+    if !relay.faults.is_empty() { std.test.fail_msg(std.text.join(relay.faults, ", ")) }
+    Relay.release(move relay)
+    UnixTime.release(move time)
+    std.hot.box_drop<bool>(bell)
+    let (why, seen) = Host.end(move host)
+    if !why.is_empty() { std.test.fail_msg(why) }
+    seen
+}
+
+/// Takes events only when the bell rang.
+fn Life.turn(mut l: Life) needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    if l.s.next_timer() != 0 && l.s.next_timer() <= now() { l.s.run_timers() }
+    if mark(l.bell, false) {
+        while l.s.next_event() is .Some(e) {
+            match move e { .Stream { name, what } => l.relay.w.ask(name, move what), other => l.h.take(other) }
+        }
+    }
+    for (name, news) in l.relay.run() { l.s.stream_news(name, news.clone()) }
+    std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+}
+
+/// Lets everything run until `is_done`.
+fn Life.until(mut l: Life, what: str, is_done: (Heard) -> bool)
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies, std.test.Asserts } {
+    let end = now() + 20000
+    loop {
+        l.turn()
+        if is_done(l.h) { return }
+        if now() >= end { return std.test.fail_msg("still no $what: ${l.h.answers.len()} answers, states ${std.text.join(l.h.states, ", ")}") }
+    }
+}
+
+/// Until `n` answers are there.
+fn Life.wait(mut l: Life, n: u64)
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies, std.test.Asserts } {
+    l.until("answer $n", { h => h.answers.len() >= n })
+}
+
+/// The session, the connection and the last number of an answer.
+fn Life.answer(l: Life, id: i32) -> (u64, u32, u32) needs { std.test.Asserts } {
+    let a = l.h.answers.lookup(id) ?? []
+    if a.len() != 20 || std.bytes.load_u32_le(a, 0) != 0x0b000000 {
+        std.test.fail_msg("answer $id is ${show(a)}")
+        return (0, 0, 0)
+    }
+    (std.bytes.load_u64_le(a, 4), std.bytes.load_u32_le(a, 12), std.bytes.load_u32_le(a, 16))
+}
+
+fn ask(id: i32, what: u32, last: u32, more: u64 = 0) -> Request needs { std.sys.Clock } {
+    let body = Vec.new<u8>()
+    body.push_u32_le(0x0a000000 + what)
+    for _ in 0..more { body.push_u32_le(0x01020304) }
+    body.push_u32_le(last)
+    let r = Request.new(move body)
+    r.request_id = id
+    r.needs_layer = true
+    r
+}
+
+test "threads: a session makes its key and gets an answer" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        let l = Life.start(4)?
+        l.s.send(2, ask(1, ECHO, 77), 0)
+        l.wait(1)
+        let (_, connection, last) = l.answer(1)
+        assert connection == 1 && last == 77
+        assert l.h.keys == 1
+        let seen = Life.end(move l)
+        assert seen.keys == 2 && seen.binds == 1 && seen.connections == 1
+    }
+}
+
+test "threads: many sessions share a few threads" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        // Two threads for files.
+        let l = Life.start(2)?
+        let dcs = Vec.new<i32>()
+        for dc in 1..6 {
+            dcs.push(dc.to_i32())
+            dcs.push(shift_dc_id(dc.to_i32(), CONFIG_DC_SHIFT))
+            for i in 0..3 {
+                dcs.push(download_dc_id(dc.to_i32(), i.to_i32()))
+                dcs.push(upload_dc_id(dc.to_i32(), i.to_i32()))
+            }
+        }
+        for i in 0..dcs.len() { for k in 0..3 { l.s.send(dcs[i], ask((1 + i * 3 + k).to_i32(), ECHO, (i * 3 + k).to_u32()), 0) } }
+        l.wait(dcs.len() * 3)
+        let sessions = std.Set.new<u64>()
+        for i in 0..dcs.len() {
+            let (session, _, _) = l.answer((1 + i * 3).to_i32())
+            let _ = sessions.insert(session)
+            for k in 0..3 {
+                let (same_session, _, last) = l.answer((1 + i * 3 + k).to_i32())
+                assert same_session == session && last.to_u64() == i * 3 + k
+            }
+        }
+        assert sessions.len() == dcs.len()
+        assert l.s.running.len_linear() == 4
+        // One lasting key for each data centre, however many sessions start together.
+        assert l.h.keys == 5
+        let seen = Life.end(move l)
+        assert seen.keys == 10 && seen.binds == 5
+    }
+}
+
+test "threads: a broken connection, a lost key, a new salt and an update" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        let l = Life.start(4)?
+        l.s.send(2, ask(1, ECHO, 1), 0)
+        l.wait(1)
+        l.s.send(2, ask(2, HANG_UP, 2), 0)
+        l.wait(2)
+        let (first, a, _) = l.answer(1)
+        let (second, b, _) = l.answer(2)
+        // The session goes on over the next connection.
+        assert first == second && a == 1 && b == 2
+        l.s.send(2, ask(3, NEXT_SALT, 3), 0)
+        l.wait(3)
+        l.s.send(2, ask(4, UPDATE, 4), 0)
+        l.wait(4)
+        assert l.h.updates == 1
+        l.s.send(2, ask(5, LOSE_KEY, 5), 0)
+        l.wait(5)
+        // Only the temporary key is made again.
+        assert l.h.keys == 1
+        let seen = Life.end(move l)
+        assert seen.keys == 3 && seen.binds == 2 && seen.connections == 3 && seen.salts > 0
+    }
+}
+
+test "threads: big requests go out in pieces" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        let l = Life.start(4)?
+        for i in 1..17 { l.s.send(upload_dc_id(2, (i % 2).to_i32()), ask(i.to_i32(), ECHO, i.to_u32(), 128 * 1024), 0) }
+        l.wait(16)
+        for i in 1..17 {
+            let (_, _, last) = l.answer(i.to_i32())
+            assert last.to_u64() == i
+        }
+        let seen = Life.end(move l)
+        assert seen.keys == 2 && seen.connections == 2
+    }
+}
+
+test "threads: stop, kill, restart and a server that is not there" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        let l = Life.start(4)?
+        l.s.send(2, ask(1, ECHO, 1), 0)
+        l.wait(1)
+        // The next request starts a stopped session again.
+        l.s.change { mut o, mut h => o.stop(2, mut h) }
+        l.s.send(2, ask(2, ECHO, 2), 0)
+        l.wait(2)
+        l.s.change { mut o, mut h => o.restart_all(mut h) }
+        l.s.send(2, ask(3, ECHO, 3), 0)
+        l.wait(3)
+        // A killed session and the one after it live side by side for a while.
+        let download = download_dc_id(2, 0)
+        l.s.send(download, ask(4, ECHO, 4), 0)
+        l.s.change { mut o, mut h => o.kill(download, mut h) }
+        l.s.send(download, ask(5, ECHO, 5), 0)
+        l.wait(4)
+        assert l.h.answers.lookup(4).is_none()
+        // Nobody listens at this address, and the last one is no address.
+        l.s.change { mut _o, mut h =>
+            let _ = h.net.options.add(7, Endpoint { flags: 0, ip: "127.0.0.1", port: 1, secret: [] })
+            let _ = h.net.options.add(7, Endpoint { flags: 0, ip: "127.0.0.300", port: 1, secret: [] })
+        }
+        l.s.send(7, ask(6, ECHO, 6), 0)
+        l.until("a pause", { h => h.states.contains("7 -3") })
+        let _ = Life.end(move l)
+    }
+}
+
+test "threads: settings from the server" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        let l = Life.start_with(4, Rules { settings: settings(std.i32.MAX) }, .None, { _port => how_through(ProxyData {}) })?
+        l.s.change { mut o, mut h =>
+            o.main_dc = 1
+            o.request_config(mut h)
+        }
+        l.s.send(1, ask(1, ECHO, 1), 0)
+        l.wait(1)
+        l.until("settings", { h => h.expires == [std.i32.MAX] })
+        assert l.s.office.configs.requests.is_empty() && l.h.answers.len() == 1
+        assert Shared.with_mutex(l.s.hub, { mut h => h.net.options.endpoints_at(2)[0].ip.clone() }) == "10.0.9.2"
+        assert Life.end(move l).asked_settings == 2
+    }
+}
+
+const FAR_AWAY: str = "149.154.167.40"
+
+/// A program behind the proxy that `rules` describe.
+fn Life.behind(kind: ProxyType, move rules: Rules, password: [u8], use_tcp: bool = true, host: str = "127.0.0.1") -> Life
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys }
+    fails { std.sys.IoError, native.crypto.CryptoFailed } {
+    let user = rules.user.clone()
+    Life.start_with(4, move rules, .Some(FAR_AWAY), { port =>
+        let how = how_through(ProxyData { kind, host: std.bytes.of_str(host), port: if kind == .Web { 443 } else { port }, user: user.clone(), password: password.to_vec() })
+        if !use_tcp { how.use_tcp = false }
+        how
+    })?
+}
+
+/// A talk that needs all of a connection: keys, many requests at once, big ones, an update and a new salt.
+fn Life.talk(mut l: Life)
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies, std.test.Asserts } {
+    for i in 1..11 { l.s.send(2, ask(i.to_i32(), ECHO, i.to_u32(), if i > 8 { 64 * 1024 } else { i }), 0) }
+    l.wait(10)
+    l.s.send(2, ask(11, NEXT_SALT, 11), 0)
+    l.wait(11)
+    l.s.send(2, ask(12, UPDATE, 12), 0)
+    l.wait(12)
+    l.s.send(2, ask(13, LOSE_KEY, 13), 0)
+    l.wait(13)
+    for i in 1..14 {
+        let (_, _, last) = l.answer(i.to_i32())
+        if last.to_u64() != i { std.test.fail_msg("answer $i has $last") }
+    }
+    if l.h.updates != 1 || l.h.keys != 1 { std.test.fail_msg("${l.h.updates} updates, ${l.h.keys} keys") }
+}
+
+test "threads: through a SOCKS5 proxy" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        for with_password in [false, true] {
+            let rules = Rules { door: .Socks5, user: if with_password { std.bytes.of_str("someone") } else { [] }, password: if with_password { std.bytes.of_str("secret") } else { [] } }
+            let password = rules.password.clone()
+            let l = Life.behind(.Socks5, move rules, password)?
+            l.talk()
+            let seen = Life.end(move l)
+            // A link that lost against a better one may close before it gets through.
+            assert seen.tunnels + seen.left_early == seen.connections && seen.refused == 0
+            assert seen.targets.contains("$FAR_AWAY:443") && seen.targets.contains("$FAR_AWAY:80")
+        }
+    }
+}
+
+test "threads: a link that loses leaves the proxy early" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        let l = Life.behind(.Socks5, Rules { door: .Socks5, holds_second: true }, [])?
+        l.talk()
+        let seen = Life.end(move l)
+        assert seen.left_early > 0 && seen.tunnels + seen.left_early == seen.connections && seen.refused == 0
+    }
+}
+
+test "threads: HTTP through a SOCKS5 proxy" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        let l = Life.behind(.Socks5, Rules { door: .Socks5 }, [], false)?
+        l.talk()
+        assert l.h.transport == "HTTP/IPv4"
+        let seen = Life.end(move l)
+        assert seen.posts > 0 && seen.targets.view_of().all({ t => t == "$FAR_AWAY:80" })
+    }
+}
+
+test "threads: through an HTTP proxy" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        for with_password in [false, true] {
+            let rules = Rules { door: .Http, user: if with_password { std.bytes.of_str("someone") } else { [] }, password: if with_password { std.bytes.of_str("secret") } else { [] } }
+            let password = rules.password.clone()
+            let l = Life.behind(.Http, move rules, password)?
+            l.talk()
+            let seen = Life.end(move l)
+            assert seen.posts > 0 && seen.targets.view_of().all({ t => t == "$FAR_AWAY:80" })
+            assert (seen.refused > 0) == with_password
+            // It reads the requests itself.
+            assert seen.tunnels == 0
+        }
+    }
+}
+
+test "threads: through an MTProto proxy with each kind of secret" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        let key = "000102030405060708090a0b0c0d0e0f"
+        for (password, hidden) in [(key.clone(), false), ("dd$key", false), ("ee${key}6578616d706c652e636f6d", true)] {
+            let l = Life.behind(.Mtproto, Rules { secret: hex(password)? }, std.bytes.of_str(password))?
+            l.talk()
+            assert l.h.transport == "TCP/IPv4"
+            let seen = Life.end(move l)
+            assert seen.posts == 0 && seen.refused == 0
+            assert if hidden { seen.hidden > 0 && seen.hidden + seen.left_early == seen.connections } else { seen.hidden == 0 }
+        }
+    }
+}
+
+test "threads: a proxy that says no" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        let user = std.bytes.of_str("someone")
+        let right = std.bytes.of_str("secret")
+        for kind in [ProxyType.Socks5, ProxyType.Http] {
+            let l = Life.behind(kind, Rules { door: if kind == .Http { .Http } else { .Socks5 }, user: user.clone(), password: right.clone() }, std.bytes.of_str("wrong"))?
+            l.s.send(2, ask(1, ECHO, 1), 0)
+            l.until("a pause", { h => h.states.view_of().any({ x => x.starts_with("2 -") }) })
+            assert l.h.answers.is_empty()
+            let seen = Life.end(move l)
+            assert seen.refused > 0 && seen.keys == 0
+        }
+        // A hello that is refused may mean a wrong clock.
+        let password = "ee000102030405060708090a0b0c0d0e0f6578616d706c652e636f6d"
+        let l = Life.behind(.Mtproto, Rules { secret: hex(password)?, breaks_hello: true }, std.bytes.of_str(password))?
+        l.s.send(2, ask(1, ECHO, 1), 0)
+        l.until("a question for the time", { h => !h.asked.is_empty() })
+        let _ = Life.end(move l)
+    }
+}
+
+test "threads: over IPv6" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        let l = Life.start_with(4, Rules { is_v6: true }, .None, { _port =>
+            let how = how_through(ProxyData {})
+            how.use_ipv6 = true
+            how.use_http = false
+            how
+        })?
+        l.talk()
+        assert l.h.transport == "TCP/IPv6"
+        let _ = Life.end(move l)
+    }
+}
+
+/// Answers all questions for addresses that came until now.
+fn Life.tell(mut l: Life, body: str, v6: str = "")
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys, MainThread, SystemProxies } {
+    for (id, url) in std.mem.replace(mut l.h.asked, Vec.new<(u64, str)>()) {
+        l.s.web_answer(id, WebAnswer { ok: true, body: std.bytes.of_str(if url.contains("&type=1&") { body } else { v6 }) })
+    }
+}
+
+test "threads: the system finds a proxy with a name" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        for kind in [ProxyType.Socks5, ProxyType.Http] {
+            let l = Life.behind(kind, Rules { door: if kind == .Http { .Http } else { .Socks5 } }, [], true, "proxy.example")?
+            l.talk()
+            // Only a connection that tries addresses by itself asks for them.
+            assert l.h.asked.is_empty() == (kind == .Http)
+            assert l.h.good.is_empty()
+            let _ = Life.end(move l)
+        }
+    }
+}
+
+test "threads: the proxy that the system names" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Told } {
+        for first in [10u32, 11, 12, 13] {
+            let l = Life.start_with(4, Rules { door: if first < 12 { .Socks5 } else { .Http } }, .Some("$first.PORT.1"), { _port => how_through(ProxyData { is_system: true }, true) })?
+            let to = "$first.${l.host.port / 256}.${l.host.port % 256}.1"
+            l.talk()
+            // The web is asked only for proxies of the list.
+            assert l.h.asked.is_empty()
+            let seen = Life.end(move l)
+            assert seen.refused == 0 && seen.tunnels > 0
+            assert seen.targets.contains("$to:443") && seen.targets.contains("$to:80")
+        }
+        // Directly, and then the connections go nowhere else.
+        let l = Life.start_with(4, Rules {}, .None, { _port => how_through(ProxyData { is_system: true }) })?
+        l.talk()
+        let seen = Life.end(move l)
+        assert seen.targets.is_empty() && seen.connections > 0
+    }
+}
+
+test "threads: a system that does not know its proxy" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Told } {
+        let l = Life.start_with(4, Rules { door: .Socks5 }, .Some("$UNKNOWN.PORT.1"), { _port => how_through(ProxyData { is_system: true }) })?
+        l.s.send(2, ask(1, ECHO, 1), 0)
+        l.until("a try that failed", { h => h.states.view_of().any({ s => s.starts_with("2 -") }) })
+        // "Directly" would be a guess.
+        assert Shared.with_mutex(l.host.seen, { mut x => x.connections }) == 0 && l.h.answers.len() == 0
+        let port = l.host.port.to_u32()
+        l.s.change { mut o, mut h =>
+            o.use_options(how_through(ProxyData { kind: .Socks5, host: std.bytes.of_str("127.0.0.1"), port }), mut h)
+            o.restart_all(mut h)
+        }
+        l.wait(1)
+        let _ = Life.end(move l)
+    }
+}
+
+test "threads: a proxy whose name only the web knows" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        let secret = "ee000102030405060708090a0b0c0d0e0f6578616d706c652e636f6d"
+        let l = Life.behind(.Mtproto, Rules { secret: hex(secret)? }, std.bytes.of_str(secret), true, "hidden.example")?
+        // Nobody answers at the first address, and that takes four seconds.
+        l.s.send(2, ask(20, ECHO, 20), 0)
+        l.until("a question for a name", { h => h.asked.len() >= 2 })
+        l.tell("{\"Answer\":[{\"data\":\"127.0.0.9\",\"TTL\":60},{\"data\":\"127.0.0.1\",\"TTL\":60}]}")
+        l.wait(1)
+        l.until("a good address", { h => !h.good.is_empty() })
+        assert l.h.resolved == ["hidden.example 127.0.0.9", "hidden.example 127.0.0.1"]
+        assert l.h.good == ["hidden.example 127.0.0.1"]
+        assert l.s.office.options.proxy.resolved_ips.map({ x => text_of(x) }) == ["127.0.0.1", "127.0.0.9"]
+        let _ = l.h.answers.remove(20)
+        // The next connection knows the way.
+        l.s.change { mut o, mut h => o.restart_all(mut h) }
+        l.talk()
+        assert l.h.good.view_of().all({ x => x == "hidden.example 127.0.0.1" })
+        assert l.h.transport == "TCP/IPv4"
+        let _ = Life.end(move l)
+    }
+}
+
+test "threads: the name of a proxy leads to IPv6" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        let secret = "000102030405060708090a0b0c0d0e0f"
+        let l = Life.behind(.Mtproto, Rules { secret: hex(secret)?, is_v6: true }, std.bytes.of_str(secret), true, "hidden.example")?
+        l.s.send(2, ask(20, ECHO, 20), 0)
+        l.until("a question for a name", { h => h.asked.len() >= 2 })
+        // Nobody answers at the first one. The original does not look at IPv6 without it.
+        l.tell("{\"Answer\":[{\"data\":\"127.0.0.1\",\"TTL\":60}]}", "{\"Answer\":[{\"data\":\"::1\",\"TTL\":60}]}")
+        l.wait(1)
+        assert l.h.transport == "TCP/IPv6"
+        let _ = Life.end(move l)
+    }
+}
+
+test "threads: through a page of the web" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        for password in ["000102030405060708090a0b0c0d0e0f", "dd000102030405060708090a0b0c0d0e0f"] {
+            let l = Life.behind(.Web, Rules { secret: hex(password)? }, std.bytes.of_str(password), true, "web.example")?
+            let proxy = l.s.office.options.proxy.clone()
+            // The first connections come before the page is ready.
+            l.s.send(2, ask(20, ECHO, 20), 0)
+            l.relay.w.use_proxy(proxy)
+            l.wait(1)
+            let _ = l.h.answers.remove(20)
+            l.talk()
+            assert l.relay.pages == 1 && l.relay.w.state_of(proxy) == .Connected
+            // All connections break with the page, and the next page brings new ones.
+            let opened = l.relay.opened
+            let page = l.relay.page
+            l.relay.w.failed(page)
+            l.relay.hang_up()
+            l.s.send(2, ask(21, ECHO, 21), 0)
+            l.wait(14)
+            assert l.relay.pages == 2 && l.relay.opened > opened && l.relay.granted > 0
+            assert l.relay.states == [.Connecting, .Connecting, .Connected, .Connecting, .Connected]
+            let _ = Life.end(move l)
+        }
+    }
+}
+
+test "threads: through the person's browser" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        let password = "000102030405060708090a0b0c0d0e0f"
+        let l = Life.behind(.Web, Rules { secret: hex(password)? }, std.bytes.of_str(password), true, "web.example")?
+        let proxy = l.s.office.options.proxy.clone()
+        let _ = l.relay.w.toggle_pages()
+        l.relay.w.use_proxy(proxy)
+        l.s.send(2, ask(20, ECHO, 20), 0)
+        l.turn()
+        assert l.relay.w.state_of(proxy) == .NeedsBrowser
+        l.relay.w.open_browser(proxy)
+        l.wait(1)
+        let _ = l.h.answers.remove(20)
+        l.talk()
+        assert l.relay.w.state_of(proxy) == .Connected && l.relay.tabs == 1
+        // The person closes the tab, and opens another one.
+        l.relay.close_tab()
+        l.relay.hang_up()
+        let end = now() + 20000
+        while l.relay.w.state_of(proxy) != .NeedsBrowser && now() < end { l.turn() }
+        assert l.relay.w.state_of(proxy) == .NeedsBrowser
+        l.s.send(2, ask(21, ECHO, 21), 0)
+        l.relay.w.open_browser(proxy)
+        l.wait(14)
+        assert l.relay.w.state_of(proxy) == .Connected && l.relay.tabs == 2 && l.relay.pages == 0
+        let _ = Life.end(move l)
+    }
+}
+
+test "threads: a proxy that nobody knows, and one of type web without its page" {
+    provide { std.sys.Threads.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Mach, MacUptime, native.crypto.Sys, Names, Bell, Straight } {
+        let l = Life.behind(.Socks5, Rules { door: .Socks5 }, [], true, "nobody.example")?
+        l.s.send(2, ask(1, ECHO, 1), 0)
+        l.until("a question for a name", { h => !h.asked.is_empty() })
+        let end = now() + 20000
+        while !l.h.states.view_of().any({ x => x.starts_with("2 -") }) && now() < end {
+            l.turn()
+            l.tell("")
+        }
+        assert l.h.states.view_of().any({ x => x.starts_with("2 -") }) && l.h.answers.is_empty()
+        let _ = Life.end(move l)
+        let web = Life.behind(.Web, Rules {}, std.bytes.of_str("000102030405060708090a0b0c0d0e0f"), true, "web.example")?
+        web.s.send(2, ask(1, ECHO, 1), 0)
+        web.until("a pause", { h => h.states.view_of().any({ x => x.starts_with("2 -") }) })
+        let _ = Life.end(move web)
+    }
+}
+
+test "threads: a line that never catches up keeps only what is left to send" {
+    provide { std.sys.Net.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        let w = Wire {
+            id: 1, worker: 1, link: 1, fd: .Some(move fd), tunnel: .None, tls: .None, tcp: .None, lane: 0, out: std.bytes.Bytes.new(), sent: 0, others: [], is_open: true, asks_to_write: false,
+        }
+        defer { Wire.close(move w) }
+        let peer = std.sys.Net.accept(listener)?
+        defer { std.sys.Net.close_quiet(move peer) }
+        if w.fd is .Some(own) { std.sys.Net.set_nonblocking(own, true)? }
+        std.sys.Net.set_nonblocking(peer, true)?
+        // Each round adds as much as the other side takes, and 8 MB wait all the time.
+        let (put, took, most) = (0u64, 0u64, 0u64)
+        let scratch = std.bytes.Bytes.new()
+        while took < 64_000_000 {
+            while put - took < 8_000_000 {
+                let part = Vec.with_capacity<u8>(100_000)
+                for i in 0..100_000 { part.push(((put + i) % 251).to_u8()) }
+                w.out.push_bytes(part)
+                put += 100_000
+            }
+            assert w.write()
+            most = std.num.max(most, w.out.len())
+            scratch.clear()
+            let _ = std.sys.Net.recv_upto(peer, mut scratch, 1_000_000) catch { std.sys.IoError { kind: .WouldBlock, .. } => 0, _ => ? }
+            for i in 0..scratch.len() { if scratch.view_of()[i] != ((took + i) % 251).to_u8() { std.test.fail_msg("byte ${took + i} is wrong") } }
+            took += scratch.len()
+        }
+        assert most < 20_000_000
+    }
+}

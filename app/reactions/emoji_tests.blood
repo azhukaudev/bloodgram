@@ -1,0 +1,126 @@
+namespace reactions
+
+const FILES: str = "pkg/parts/pictures/fixtures"
+
+fn emoji_doc(id: i64, size: u64, set: i64 = 0, is_ink: bool = false, reference: u8 = 1) -> tl.Document {
+    let x = tl.d.DocumentAttributeCustomEmoji { flags: if is_ink { tl.d.DocumentAttributeCustomEmoji.TEXT_COLOR } else { 0 }, alt: tl.Str.of("🙂"), stickerset: if set == 0 { .InputStickerSetEmpty } else { .InputStickerSetID(tl.d.InputStickerSetID { id: set, access_hash: 3 }) } }
+    .Document(tl.d.Document { id, access_hash: 1, file_reference: [reference], date: 1, dc_id: 2, mime_type: tl.Str.of("application/x-tgsticker"), size: size.to_i64(), attributes: [.DocumentAttributeCustomEmoji(x)] })
+}
+/// A reaction with this emoji, ours or not.
+fn custom_of(id: i64, is_mine: bool) -> tl.MessageReactions { tl.MessageReactions { results: [tl.ReactionCount { reaction: .ReactionCustomEmoji(tl.d.ReactionCustomEmoji { document_id: id }), count: 3, chosen_order: if is_mine { .Some(0) } else { .None } }] } }
+/// The server says what the emoji are.
+fn describe(mut d: app.Drive, all: Vec<tl.Document>) needs { parts.text.Shaper } { assert d.answer { _q: tl.rpc.messages.GetCustomEmojiDocuments => all.clone() } }
+/// One turn of the program, a frame of a fast screen later.
+fn go_on(mut d: app.Drive, mut g: app.Animator) needs { ui.WindowHost, native.rust.Sys, native.media.Sys, native.image.Sys, parts.text.Shaper } {
+    d.s.out.now += 8_333_333
+    d.move_pictures(mut g)
+    let _ = g.turn(mut d.r, mut d.s, mut d.seen)
+    let _ = d.pictures()
+    let _ = d.turn()
+}
+/// The frame of each emoji on the screen, as the number of its picture. 0: none yet.
+fn frames(d: app.Drive) -> Vec<ui.ImageId> { [match d.seen[0].1.moving.get_view(m) { .Some(x) => x.image, .None => ui.ImageId.none() } for m in d.seen[0].1.movers] }
+/// Threads make the frames, so it takes as long as it takes.
+fn until(mut d: app.Drive, mut g: app.Animator, is_done: (app.Drive) -> bool) -> bool needs { ui.WindowHost, native.rust.Sys, native.media.Sys, native.image.Sys, parts.text.Shaper } {
+    let end = std.perf.now_ns() + 10_000_000_000
+    while !is_done(d) {
+        if std.perf.now_ns() > end { return false }
+        go_on(mut d, mut g)
+    }
+    true
+}
+/// Whether a new frame comes within half a second of the program.
+fn moves(mut d: app.Drive, mut g: app.Animator) -> bool needs { ui.WindowHost, native.rust.Sys, native.media.Sys, native.image.Sys, parts.text.Shaper } {
+    for _ in 0..3 { let _ = d.turn() }
+    let was = app.pixels(mut d.r, .Main)
+    for _ in 0..60 {
+        let end = std.perf.now_ns() + 1_000_000
+        while std.perf.now_ns() < end {}
+        d.s.out.now += 8_333_333
+        let _ = g.turn(mut d.r, mut d.s, mut d.seen)
+        if app.has_work(mut d.r) || app.pixels(mut d.r, .Main) != was { return true }
+    }
+    false
+}
+fn all_here(d: app.Drive) -> bool { !d.seen[0].1.movers.is_empty() && !frames(d).contains(ui.ImageId.none()) }
+
+test "a custom emoji on a reaction comes from the server and moves while somebody can look at it" { provide { ui.WindowHost, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, native.rust.Sys, native.media.Sys, native.image.Sys, parts.text.Shaper.Live } {
+    let (pin, still) = (std.sys.Fs.read("$FILES/pin.tgs")?, std.sys.Fs.read("$FILES/tiny.jpg")?)
+    let g = app.Animator.open()
+    let d = talk([said(1, 1, "one", .Some(custom_of(5, false))), said(2, 2, "two", .Some(custom_of(5, true))), said(3, 1, "three", .Some(custom_of(6, false)))])
+    d.kept.insert("0 file 2 6", (still.clone(), true))
+    describe(mut d, [emoji_doc(5, pin.len()), emoji_doc(6, still.len())])
+    for _ in 0..4 { go_on(mut d, mut g) }
+    // Two messages show the same one: one file, one animation. The other one lies in the cache and does not move.
+    assert d.answer { _q: tl.rpc.upload.GetFile => tl.upload.File.File(tl.d.upload.File { r#type: .FilePng, mtime: 0, bytes: pin.clone() }) }
+    assert d.asked<tl.rpc.upload.GetFile>().is_none() && d.seen[0].1.movers.len() == 2
+    assert until(mut d, mut g, { d => frames(d).any({ x => x != ui.ImageId.none() }) })
+    for _ in 0..4 { go_on(mut d, mut g) }
+    assert d.seen[0].1.moving.len() == 1
+    assert d.s.accounts[0].transfer.failed.is_empty()
+    assert d.seen[0].1.movers.all({ m => d.seen[0].1.moving.contains(m) || !d.seen[0].1.pictures.lacks(m.p, .Whole) })
+    assert moves(mut d, mut g)
+    // The person wants no motion, and then stands in another program.
+    d.s.out.is_calm = true
+    assert !moves(mut d, mut g) && g.turn(mut d.r, mut d.s, mut d.seen) == 0
+    d.s.out.is_calm = false
+    d.seen[0].1.plays = false
+    assert g.turn(mut d.r, mut d.s, mut d.seen) == 0
+    let _ = d.turn()
+    assert moves(mut d, mut g)
+    d.close()
+    g.close()
+} }
+
+test "an emoji without a colour of its own takes that of the number" { provide { ui.WindowHost, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, native.rust.Sys, native.media.Sys, native.image.Sys, parts.text.Shaper.Live } {
+    let pin = std.sys.Fs.read("$FILES/pin.tgs")?
+    let g = app.Animator.open()
+    let d = talk([said(1, 1, "one", .Some(custom_of(5, false))), said(2, 2, "two", .Some(custom_of(5, true)))])
+    d.kept.insert("0 file 2 5", (pin.clone(), true))
+    describe(mut d, [emoji_doc(5, pin.len(), 0, true)])
+    assert until(mut d, mut g, all_here)
+    let inks = [m.ink for m in d.seen[0].1.movers]
+    assert inks.len() == 2 && inks.contains(0x1ffffff) && !inks.contains(0)
+    d.light()
+    assert until(mut d, mut g, { d => all_here(d) && [m.ink for m in d.seen[0].1.movers] != inks })
+    assert d.asked<tl.rpc.upload.GetFile>().is_none()
+    d.close()
+    g.close()
+} }
+
+test "the set of an emoji brings a new reference, once for all that wait" { provide { ui.WindowHost, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, native.rust.Sys, native.media.Sys, native.image.Sys, parts.text.Shaper.Live } {
+    let pin = std.sys.Fs.read("$FILES/pin.tgs")?
+    let g = app.Animator.open()
+    let d = talk([said(1, 1, "one", .Some(custom_of(5, false))), said(2, 2, "two", .Some(custom_of(6, false))), said(3, 2, "three", .Some(custom_of(7, false)))])
+    describe(mut d, [emoji_doc(5, pin.len(), 40), emoji_doc(6, pin.len(), 40), emoji_doc(7, pin.len())])
+    for _ in 0..3 { go_on(mut d, mut g) }
+    for _ in 0..3 { assert d.refuse<tl.rpc.upload.GetFile>(400, "FILE_REFERENCE_EXPIRED") }
+    // One without a set has nobody to ask.
+    assert d.s.accounts[0].transfer.failed.len() == 1
+    let set = tl.StickerSet { id: 40, access_hash: 3, title: tl.Str.of("Set"), short_name: tl.Str.of("set"), count: 2, hash: 1 }
+    assert d.answer { q: tl.rpc.messages.GetStickerSet =>
+        assert q.hash == 0 && q.stickerset is .InputStickerSetID(x) && x.id == 40
+        tl.messages.StickerSet.StickerSet(tl.d.messages.StickerSet { set: set.clone(), packs: [], keywords: [], documents: [emoji_doc(5, pin.len(), 40, false, 2), emoji_doc(6, pin.len(), 40, false, 2)] })
+    }
+    assert d.asked<tl.rpc.messages.GetStickerSet>().is_none()
+    for _ in 0..2 { assert d.answer { q: tl.rpc.upload.GetFile =>
+        assert q.location is .InputDocumentFileLocation(x) && x.file_reference == [2u8]
+        tl.upload.File.File(tl.d.upload.File { r#type: .FilePng, mtime: 0, bytes: pin.clone() })
+    } }
+    assert until(mut d, mut g, { d => [x for x in frames(d) if x != ui.ImageId.none()].len() == 2 })
+    d.close()
+    g.close()
+} }
+
+test "what is no emoji is not asked for again" { provide { ui.WindowHost, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, native.rust.Sys, native.media.Sys, native.image.Sys, parts.text.Shaper.Live } {
+    let g = app.Animator.open()
+    let d = talk([said(1, 1, "one", .Some(custom_of(5, false)))])
+    let bad: Vec<u8> = [0x1f, 0x8b, 1, 2, 3, 4]
+    d.kept.insert("0 file 2 5", (move bad, true))
+    describe(mut d, [emoji_doc(5, 6)])
+    assert until(mut d, mut g, { d => !d.s.accounts[0].transfer.failed.is_empty() })
+    for _ in 0..5 { go_on(mut d, mut g) }
+    assert d.asked<tl.rpc.upload.GetFile>().is_none() && frames(d) == [ui.ImageId.none()]
+    d.close()
+    g.close()
+} }

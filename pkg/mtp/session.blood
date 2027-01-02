@@ -1,0 +1,163 @@
+/// mtproto/session.cpp: the side of a session that lives on the main thread.
+namespace mtp
+
+pub struct Session {
+    pub dc: i32
+    /// The worker that takes the jobs of this session, or 0.
+    pub worker: u64 = 0
+    pub is_killed: bool = false
+    needs_to_receive: bool = false
+    /// When the last call of `send_anything` was, and how long it could wait.
+    send_call: i64 = 0
+    wait: i64 = 0
+    ping: bool = false
+    sender: Timer = Timer {}
+}
+
+/// `Session::refreshOptions`. `proxy` has the type `None` while it is switched off.
+pub fn SessionOptions.of(system_lang_code: [u8], cloud_lang_code: [u8], lang_pack_name: [u8], proxy: ProxyData, try_ipv6: bool) -> SessionOptions {
+    SessionOptions {
+        system_lang_code: system_lang_code.to_vec(), cloud_lang_code: cloud_lang_code.to_vec(), lang_pack_name: lang_pack_name.to_vec(),
+        proxy: proxy.clone(), use_ipv4: true, use_ipv6: try_ipv6, use_http: !proxy.is_mtproto(), use_tcp: proxy.kind != .Http,
+    }
+}
+
+fn Session.post(s: Session, mut n: Net, move job: Job) {
+    if s.worker != 0 { n.posts.push(.Work { dc: s.dc, worker: s.worker, job: move job }) }
+}
+
+/// Returns the new worker. It belongs on the session's thread.
+pub fn Session.start(mut s: Session, id: u64, d: SessionData, mut n: Net) -> Worker requires id != 0 {
+    s.worker = id
+    Worker.new(id, d, mut n)
+}
+
+/// The options changed, or somebody wants a new connection.
+pub fn Session.restart(s: Session, move options: SessionOptions, mut d: SessionData, mut n: Net) {
+    if s.is_killed { return }
+    d.options = move options
+    s.post(mut n, .Restart { generation: d.generation })
+}
+
+/// `initConnection` has to go out again.
+pub fn Session.prepare_re_init(_s: Session, move options: SessionOptions, mut d: SessionData) {
+    d.generation += 1
+    d.options = move options
+}
+
+/// Requests stay. The next one starts a new worker.
+pub fn Session.stop(mut s: Session, mut n: Net) {
+    if s.is_killed { return }
+    s.post(mut n, .Finish)
+    s.worker = 0
+}
+
+pub fn Session.kill(mut s: Session, mut d: SessionData, mut n: Net) {
+    s.stop(mut n)
+    s.is_killed = true
+    d.alive = false
+    s.sender.cancel()
+    n.posts.push(.DestroySessions)
+}
+
+/// `Session::~Session`. The worker of a killed session cannot give back the right to make a key, so this does.
+pub fn Session.close(_s: Session, mut d: SessionData, mut n: Net) {
+    if d.creation != .None {
+        n.dcenters.values[n.dc(d.dcenter)].release_key_creation_on_fail(d.creation)
+        d.creation = .None
+    }
+    n.posts.push(.TemporaryKeyChanged { dc: d.dcenter })
+}
+
+/// The key of data centre `dc` changed. `dcenter` is the id of the session's `Dcenter`.
+pub fn Session.key_changed(s: Session, dc: i32, d: SessionData, mut n: Net) { if dc == s.dc || dc == d.dcenter { s.post(mut n, .UpdateKey) } }
+
+pub fn Session.options_changed(s: Session, dc: i32, mut n: Net) { if bare_dc_id(s.dc) == dc { s.post(mut n, .OptionsChanged) } }
+
+pub fn Session.cdn_config_changed(s: Session, mut n: Net) { if n.options.dc_type(s.dc) == .Cdn { s.post(mut n, .CdnConfigChanged) } }
+
+/// The system says that the network may have changed.
+pub fn Session.check_connection(s: Session, mut n: Net) { s.post(mut n, .CheckConnection) }
+
+/// Returns true if the session has no worker: the caller starts one with `Session.start` and calls again.
+pub fn Session.send_anything(mut s: Session, can_wait: i64, mut n: Net) -> bool needs { std.sys.Clock } {
+    if s.is_killed { return false }
+    let at = now()
+    if s.send_call != 0 {
+        s.wait = if at > s.send_call + s.wait { 0 } else { std.num.min(s.send_call + s.wait - at, can_wait) }
+    } else {
+        s.wait = can_wait
+    }
+    if s.wait != 0 {
+        s.send_call = at
+        s.sender.once(s.wait)
+        return false
+    }
+    s.sender.cancel()
+    s.send_call = 0
+    s.resume_and_send(mut n)
+}
+
+/// Returns true if a worker has to be started first, see `send_anything`.
+pub fn Session.resume_and_send(mut s: Session, mut n: Net) -> bool {
+    if s.is_killed { return false }
+    if s.worker == 0 { return true }
+    s.post(mut n, if std.mem.replace(mut s.ping, false) { .SendPing } else { .TryToSend })
+    false
+}
+
+pub fn Session.send_ping(mut s: Session, mut n: Net) -> bool needs { std.sys.Clock } {
+    s.ping = true
+    s.send_anything(0, mut n)
+}
+
+/// When `run_timer` has something to do, or 0.
+pub fn Session.next_timer(s: Session) -> i64 { s.sender.next }
+
+pub fn Session.run_timer(mut s: Session, mut n: Net) -> bool {
+    s.sender.cancel()
+    s.resume_and_send(mut n)
+}
+
+/// Adds a request. With a negative `can_wait` it goes out with the next one.
+pub fn Session.send_prepared(s: Session, move r: Request, can_wait: i64, mut d: SessionData, mut n: Net) {
+    let x = move r
+    x.msg_id = 0
+    x.seq_no = 0
+    let _ = d.to_send.insert(dc_key(x.request_id), move x)
+    if can_wait >= 0 { n.posts.push(.SendAnything { dc: s.dc, can_wait }) }
+}
+
+pub fn Session.cancel(_s: Session, request_id: i32, mut d: SessionData) {
+    let _ = d.to_send.take(dc_key(request_id))
+    let i: u64 = 0
+    while i < d.have_sent.len() {
+        if d.have_sent.values[i].request_id == request_id { let _ = d.have_sent.take_at(i) } else { i += 1 }
+    }
+}
+
+/// Answers and updates for the main thread. Nothing while the app is paused; `unpaused` tells then to ask again.
+pub fn Session.take_received(mut s: Session, is_paused: bool, mut d: SessionData) -> Vec<Response> {
+    if s.is_killed { return [] }
+    if is_paused {
+        s.needs_to_receive = true
+        return []
+    }
+    std.mem.replace(mut d.received, Vec.new<Response>())
+}
+
+pub fn Session.unpaused(mut s: Session, mut n: Net) { if std.mem.replace(mut s.needs_to_receive, false) { n.posts.push(.TryToReceive { dc: s.dc }) } }
+
+@derive(Copy, Eq)
+pub enum RequestState { Sent, Sending, Connecting, Waiting { ms: i32 } }
+
+pub fn Session.request_state(s: Session, request_id: i32, d: SessionData) -> RequestState needs { std.sys.Clock } {
+    if s.worker == 0 { return .Sent }
+    let state = d.current_state(s.worker)
+    if state < 0 { return .Waiting { ms: state } }
+    if state != CONNECTED { return .Connecting }
+    if request_id != 0 && d.to_send.contains(dc_key(request_id)) { .Sending } else { .Sent }
+}
+
+/// `Session::getState`: only a session with a worker is connected or waiting.
+pub fn Session.state(s: Session, d: SessionData) -> i32 needs { std.sys.Clock } { if s.worker == 0 { DISCONNECTED } else { d.current_state(s.worker) } }

@@ -1,0 +1,182 @@
+namespace data
+
+fn begun(text: str, date: i32) -> tl.DraftMessage { .DraftMessage(tl.d.DraftMessage { message: tl.Str.of(text), date }) }
+fn drafted(id: i64, x: tl.DraftMessage, topic: Option<i32> = .None) -> tl.Update { .UpdateDraftMessage(tl.d.UpdateDraftMessage { peer: app.fake.peer(id), top_msg_id: topic, draft: x.clone() }) }
+fn text(d: app.Drive, id: i64) -> str { match d.s.accounts[0].data.cloud_draft(Room.whole(PeerId.user(id))) { .Some(x) => x.message.shown(), .None => "-" } }
+fn first(d: app.Drive) -> u64 { let o = d.s.accounts[0].data.order; o[o.len() - 1].peer.raw }
+
+test "a draft brings its chat up, and its end takes it back" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(5)
+    let late = 1_700_002_500
+    assert first(d) == 1
+    hear(mut d, drafted(4, begun("Dear", late)))
+    assert text(d, 4) == "Dear" && first(d) == 4
+    // An older one does not bring a chat down.
+    hear(mut d, drafted(1, begun("k", 5)))
+    assert text(d, 1) == "k" && first(d) == 4
+    hear(mut d, drafted(4, .DraftMessageEmpty(tl.d.DraftMessageEmpty {})))
+    assert text(d, 4) == "-" && first(d) == 1
+    // Only spaces are nothing, but an answer without words is something.
+    hear(mut d, drafted(4, begun(" \n", late)))
+    assert text(d, 4) == "-" && first(d) == 1
+    let answer = tl.InputReplyTo.InputReplyToMessage(tl.d.InputReplyToMessage { reply_to_msg_id: 7 })
+    hear(mut d, drafted(4, .DraftMessage(tl.d.DraftMessage { message: tl.Str.of(""), reply_to: tl.Opt.of(answer), date: late })))
+    assert text(d, 4) == "" && first(d) == 4
+    // One in a topic is not of the chat, and we know nobody with the number 99.
+    hear(mut d, drafted(2, begun("x", late), .Some(3)))
+    hear(mut d, drafted(99, begun("x", late)))
+    assert text(d, 2) == "-" && d.s.accounts[0].data.chat(PeerId.user(99)) is .None
+} }
+
+const HERE: PeerId = PeerId { raw: 2 }
+fn draft(text: str) -> Draft { Draft { text: parts.text.plain(text) } }
+fn here(d: app.Drive) -> str { match d.s.accounts[0].data.draft(Room.whole(HERE).field()) { .Some(x) => x.text.text.clone(), .None => "-" } }
+fn with_draft(mut d: app.Drive, f: |mut Store, mut app.Out| -> ()) {
+    d.s.out.at = app.At {}
+    f(mut d.s.accounts[0].data, mut d.s.out)
+}
+fn write(mut d: app.Drive, text: str) { with_draft(mut d) { mut s, mut out => s.set_draft(Room.whole(HERE).field(), draft(text), mut out) } }
+fn leave(mut d: app.Drive) { with_draft(mut d) { mut s, mut out => s.save_draft(Room.whole(HERE), mut out) } }
+/// How often the field was told to look again.
+fn draft_told(mut d: app.Drive) -> u64 { (d.s.accounts[0].data.take_news()).filter({ n => match n { .Draft { field } => field == Room.whole(HERE).field(), _ => false } }).len() }
+
+test "a draft goes to the server when the person rests, or a second after leaving" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(5)
+    write(mut d, "De")
+    d.wait(14_000)
+    write(mut d, "Dear ")
+    d.wait(15_999)
+    assert d.asked<tl.rpc.messages.SaveDraft>() is .None && here(d) == "Dear " && text(d, 2) == "-"
+    d.wait(1)
+    assert text(d, 2) == "Dear " && first(d) == 2
+    assert d.answer { q: tl.rpc.messages.SaveDraft =>
+        // With its space, as the field has it.
+        assert q.message.shown() == "Dear " && q.flags == 0 && q.reply_to.get() is .None && q.entities is .None
+        assert q.peer is .InputPeerUser(u) && u.user_id == 2
+        true
+    }
+    // Nothing is new, so nobody hears of it.
+    leave(mut d)
+    d.wait(60_000)
+    assert d.asked<tl.rpc.messages.SaveDraft>() is .None
+    // While one is on its way, the next one waits for the answer.
+    write(mut d, "Dear A")
+    leave(mut d)
+    d.wait(1000)
+    write(mut d, "Dear Ann")
+    leave(mut d)
+    d.wait(5000)
+    assert d.answer { q: tl.rpc.messages.SaveDraft => assert q.message.shown() == "Dear A"; true }
+    assert d.asked<tl.rpc.messages.SaveDraft>() is .None
+    d.wait(1000)
+    assert d.answer { q: tl.rpc.messages.SaveDraft => assert q.message.shown() == "Dear Ann"; true }
+    // An empty field ends it.
+    write(mut d, " ")
+    leave(mut d)
+    d.wait(1000)
+    assert d.answer { q: tl.rpc.messages.SaveDraft => assert q.message.shown() == ""; true }
+    assert here(d) == "-" && text(d, 2) == "-" && first(d) == 1
+} }
+
+test "what another device writes stands in the field" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(5)
+    let _ = draft_told(mut d)
+    let late = d.s.out.date + 100
+    hear(mut d, drafted(2, begun("Hi", late)))
+    assert here(d) == "Hi"
+    let .Some(x) = d.s.accounts[0].data.draft(Room.whole(HERE).field()) else { return }
+    assert x.from == 2 && x.to == 2
+    // The same once more leaves alone what was written here since.
+    write(mut d, "Hi Bob")
+    hear(mut d, drafted(2, begun("Hi", late)))
+    assert here(d) == "Hi Bob"
+    // It was sent there.
+    hear(mut d, drafted(2, .DraftMessageEmpty(tl.d.DraftMessageEmpty { date: .Some(late + 1) })))
+    assert here(d) == "-"
+    // Nothing was there, so nothing has ended.
+    write(mut d, "New")
+    hear(mut d, drafted(2, .DraftMessageEmpty(tl.d.DraftMessageEmpty { date: .Some(late + 2) })))
+    assert here(d) == "New"
+    // Until the server has ours, and two seconds later, it says nothing new.
+    leave(mut d)
+    d.wait(1000)
+    hear(mut d, drafted(2, begun("Old", late)))
+    assert d.answer { _q: tl.rpc.messages.SaveDraft => true }
+    hear(mut d, drafted(2, begun("Old", d.s.out.date + 1)))
+    assert here(d) == "New" && text(d, 2) == "New"
+    hear(mut d, drafted(2, begun("Newer", d.s.out.date + 2)))
+    assert here(d) == "Newer"
+    // Sent from here.
+    with_draft(mut d) { mut s, mut out => s.clear_draft(Room.whole(HERE), mut out) }
+    hear(mut d, drafted(2, begun("Newer", d.s.out.date + 1)))
+    d.wait(60_000)
+    assert here(d) == "-" && text(d, 2) == "-" && d.asked<tl.rpc.messages.SaveDraft>() is .None
+} }
+
+/// The program ends and starts again. The disk has what was written here.
+fn restart(mut d: app.Drive) {
+    d.s.accounts[0].data.drafts.clear()
+    with_draft(mut d) { mut s, mut out => s.load_drafts(out) }
+}
+
+test "whoever wrote last is right, also after a restart" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(5)
+    let was = d.s.out.date
+    hear(mut d, drafted(2, begun("Hi", was)))
+    d.s.out.date = was + 100
+    write(mut d, "Hi Bob")
+    restart(mut d)
+    d.s.accounts[0].data.chats.items[d.s.accounts[0].data.chats.find(HERE) ?? 0].entry.draft = .None
+    // The list of chats comes with what the server had before.
+    hear(mut d, drafted(2, begun("Hi", was)))
+    assert here(d) == "Hi Bob" && text(d, 2) == "Hi"
+    // The phone had sent the old one before this was written.
+    hear(mut d, drafted(2, .DraftMessageEmpty(tl.d.DraftMessageEmpty { date: .Some(was + 99) })))
+    assert here(d) == "Hi Bob"
+    // The caret makes it no newer.
+    d.s.out.date = was + 300
+    with_draft(mut d) { mut s, mut out => s.set_draft(Room.whole(HERE).field(), Draft { from: 1, to: 1, ..draft("Hi Bob") }, mut out) }
+    hear(mut d, drafted(2, begun("From the phone", was + 200)))
+    assert here(d) == "From the phone"
+    // So does an end there, later than all.
+    write(mut d, "Me again")
+    hear(mut d, drafted(2, .DraftMessageEmpty(tl.d.DraftMessageEmpty { date: .Some(was + 400) })))
+    assert here(d) == "-"
+} }
+
+test "a refused draft stays here" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(5)
+    write(mut d, "x")
+    leave(mut d)
+    d.wait(1000)
+    assert d.refuse<tl.rpc.messages.SaveDraft>(400, "PEER_ID_INVALID")
+    assert here(d) == "x" && text(d, 2) == "-"
+} }
+
+test "styles, an answer and a quote go there and come back, also from the disk" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(5)
+    let bold = parts.text.Mark { from: 0, to: 5, kind: .Bold }
+    let name = parts.text.Mark { from: 6, to: 9, kind: .MentionName { user: 3 } }
+    let quote = parts.text.Rich { text: "a word", marks: [parts.text.Mark { from: 2, to: 6, kind: .Italic }] }
+    let x = Draft { text: parts.text.Rich { text: "Hello Ann 😀", marks: [bold, name] }, from: 1, to: 3, link: Link { is_removed: true }, reply: .Some(ReplyTo { peer: PeerId.user(1), id: 1001, quote: move quote, offset: 4 }) }
+    with_draft(mut d) { mut s, mut out => s.set_draft(Room.whole(HERE).field(), x.clone(), mut out) }
+    leave(mut d)
+    d.wait(1000)
+    assert d.answer { q: tl.rpc.messages.SaveDraft =>
+        assert q.is_no_webpage()
+        let .Some(es) = q.entities else { assert false; return true }
+        assert es.len() == 2 && es[0] is .MessageEntityBold(_)
+        assert es[1] is .InputMessageEntityMentionName(m) && m.offset == 6 && m.length == 3 && m.user_id is .InputUser(u) && u.user_id == 3
+        assert q.reply_to.get() is .Some(r) && r is .InputReplyToMessage(m) && m.reply_to_msg_id == 1001 && m.quote_offset == .Some(4) && m.reply_to_peer_id.is_some()
+        true
+    }
+    // The server has all of it.
+    leave(mut d)
+    d.wait(60_000)
+    assert d.asked<tl.rpc.messages.SaveDraft>() is .None
+    // The program starts again.
+    d.s.accounts[0].data.drafts.clear()
+    with_draft(mut d) { mut s, mut out => s.load_drafts(out) }
+    let .Some(y) = d.s.accounts[0].data.draft(Room.whole(HERE).field()) else { assert false; return }
+    assert y.says(x) && y.from == 1 && y.to == 3
+} }

@@ -1,0 +1,272 @@
+/// The sockets of the small server on 127.0.0.1, see `web_browser.blood`. They have a thread of their own, which starts with
+/// the first link and sleeps in one wait.
+namespace mtp
+
+/// So much may lie here unread before the clients have to wait for the main thread.
+const MAX_LOCAL_UNREAD: u64 = 4_194_304
+
+struct LocalDesk {
+    asks: Vec<LocalAsk> = []
+    news: Vec<LocalNews> = []
+    /// The bytes in `news`.
+    unread: u64 = 0
+    main_called: bool = false
+    is_closing: bool = false
+}
+
+linear struct LocalThread { thread: std.sys.Thread<()>, waker: std.sys.Waker }
+
+/// What the main thread holds. When `MainThread.notify` was called with its number, it takes the news until none is left.
+pub linear struct LocalServer {
+    number: u64
+    desk: Shared<Mutex<LocalDesk>>
+    /// The thread, once it is needed.
+    running: Vec<LocalThread>
+    /// The last comes first.
+    turn: Vec<LocalNews>
+}
+
+linear struct LocalSocket {
+    client: u64
+    fd: std.os.Fd
+    out: std.bytes.Bytes
+    sent: u64
+    reads: bool
+    writes: bool
+}
+
+linear struct LocalCrew {
+    number: u64
+    desk: Shared<Mutex<LocalDesk>>
+    poller: std.sys.Poller
+    listener: Option<std.os.Fd>
+    listener_token: u64
+    sockets: Vec<LocalSocket>
+    /// The number of a client is its token, and the listeners count along.
+    last_token: u64
+}
+
+/// `number` is for `MainThread`.
+pub fn LocalServer.new(number: u64) -> LocalServer { LocalServer { number, desk: Shared.new_mutex(LocalDesk {}), running: Vec.new_linear<LocalThread>(), turn: [] } }
+
+/// What `WebProxyOp.Local` says.
+pub fn LocalServer.ask(mut s: LocalServer, move what: LocalAsk) needs { std.sys.Threads, std.sys.Net, std.sys.Poll, MainThread } {
+    if s.running.len_linear() == 0 {
+        // Nobody can want anything else before the first server.
+        let .Listen { server } = what else { return }
+        if !s.start() {
+            Shared.with_mutex(s.desk, { mut d => d.news.push(.NotListening { server }) })
+            return MainThread.notify(s.number)
+        }
+    }
+    let kept: Option<LocalAsk> = .Some(move what)
+    Shared.with_mutex(s.desk, { mut d => if std.mem.take(mut kept) is .Some(x) { d.asks.push(move x) } })
+    s.running[0].waker.wake()
+}
+
+fn LocalServer.start(mut s: LocalServer) -> bool needs { std.sys.Threads, std.sys.Net, std.sys.Poll, MainThread } {
+    let .Some(poller) = move (try std.sys.Poll.open()).ok() else { return false }
+    let .Some(waker) = move (try poller.waker(std.sys.Token { raw: WAKE })).ok() else {
+        let _ = try std.sys.Poll.close(mut poller)
+        return false
+    }
+    let crew = LocalCrew { number: s.number, desk: s.desk.share(), poller: move poller, listener: .None, listener_token: 0, sockets: Vec.new_linear<LocalSocket>(), last_token: 0 }
+    match move std.sys.Thread.spawn(move crew, std.sys.Thread.Options { name: .Some("MTP Local Server") }, { move c =>
+        c.run()
+        LocalCrew.release(move c)
+    }) {
+        .Ok(thread) => {
+            s.running.push_linear(LocalThread { thread: move thread, waker: move waker })
+            true
+        },
+        .Err(e) => {
+            LocalCrew.release(move e.arg)
+            std.sys.Waker.release(move waker)
+            false
+        },
+    }
+}
+
+/// For `WebProxy.local`, in the order it happened.
+pub fn LocalServer.next_news(mut s: LocalServer) -> Option<LocalNews> {
+    if s.turn.is_empty() {
+        let was_full = false
+        s.turn = Shared.with_mutex(s.desk, { mut d =>
+            d.main_called = false
+            was_full = d.unread >= MAX_LOCAL_UNREAD
+            d.unread = 0
+            std.mem.replace(mut d.news, Vec.new<LocalNews>())
+        })
+        s.turn.reverse()
+        if was_full { s.running[0].waker.wake() }
+    }
+    s.turn.try_pop()
+}
+
+/// After `WebProxy.close`. All sockets close.
+pub fn LocalServer.close(move s: LocalServer) needs { std.sys.Threads } {
+    let LocalServer { desk, running, .. } = move s
+    Shared.with_mutex(desk, { mut d => d.is_closing = true })
+    Vec.drain_with(move running, { move x =>
+        let LocalThread { thread, waker } = move x
+        waker.wake()
+        std.sys.Thread.join(move thread)
+        std.sys.Waker.release(move waker)
+    })
+    Shared.release_mutex(move desk)
+}
+
+fn LocalSocket.close(move x: LocalSocket) needs { std.sys.Net } {
+    let LocalSocket { fd, .. } = move x
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn LocalCrew.release(move c: LocalCrew) needs { std.sys.Net, std.sys.Poll } {
+    let LocalCrew { desk, poller, listener, sockets, .. } = move c
+    match move listener { .Some(fd) => std.sys.Net.close_quiet(move fd), .None => {} }
+    Vec.drain_with(move sockets, { move x => LocalSocket.close(move x) })
+    let _ = try std.sys.Poll.close(mut poller)
+    Shared.release_mutex(move desk)
+}
+
+fn LocalCrew.run(mut c: LocalCrew) needs { std.sys.Net, std.sys.Poll, MainThread } {
+    let ready = Vec.with_capacity<std.sys.PollEvent>(16)
+    let scratch = std.bytes.Bytes.with_capacity(LOCAL_READ_SIZE)
+    loop {
+        let (asks, is_closing) = Shared.with_mutex(c.desk, { mut d => (std.mem.replace(mut d.asks, Vec.new<LocalAsk>()), d.is_closing) })
+        if is_closing { return }
+        for x in move asks { c.do_ask(move x) }
+        c.write_all()
+        let waited = try std.sys.Poll.wait(mut c.poller, mut ready, .None)
+        assert waited.is_ok()
+        for e in ready {
+            if e.token.raw == WAKE { continue }
+            if e.token.raw == c.listener_token { c.accept() } else if e.readable || e.hangup || e.error { c.read(e.token.raw, mut scratch) }
+        }
+    }
+}
+
+fn LocalCrew.tell(c: LocalCrew, move news: LocalNews) needs { MainThread } {
+    let size = match news { .Came { data, .. } => data.len(), _ => 0 }
+    let kept: Option<LocalNews> = .Some(move news)
+    let calls = Shared.with_mutex(c.desk, { mut d =>
+        if std.mem.take(mut kept) is .Some(x) { d.news.push(move x) }
+        d.unread += size
+        !std.mem.replace(mut d.main_called, true)
+    })
+    if calls { MainThread.notify(c.number) }
+}
+
+fn LocalCrew.socket(c: LocalCrew, client: u64) -> Option<u64> { c.sockets.find_index({ x => x.client == client }) }
+
+fn LocalCrew.do_ask(mut c: LocalCrew, move x: LocalAsk) needs { std.sys.Net, std.sys.Poll, MainThread } {
+    match move x {
+        .Listen { server } => {
+            c.stop_listening()
+            let port = (try c.listen()).ok()
+            c.tell(match port { .Some(p) => .Listening { server, port: p }, .None => .NotListening { server } })
+        },
+        .StopListening => c.stop_listening(),
+        .Write { client, data } => if c.socket(client) is .Some(i) { c.sockets[i].out.push_bytes(data) },
+        .Drop { client } => c.drop(client),
+    }
+}
+
+fn LocalCrew.listen(mut c: LocalCrew) -> u16 needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut c.poller, fd.borrow(), std.sys.Token { raw: c.last_token + 1 }, std.sys.Interest.of(.Readable))?
+        std.sys.Net.local_port(fd)?
+    }
+    c.last_token += 1
+    c.listener_token = c.last_token
+    match move std.mem.replace(mut c.listener, .Some(move fd)) { .Some(old) => std.sys.Net.close_quiet(move old), .None => {} }
+    match port {
+        .Ok(p) => p,
+        .Err(e) => {
+            c.stop_listening()
+            fail e
+        },
+    }
+}
+
+fn LocalCrew.stop_listening(mut c: LocalCrew) needs { std.sys.Net, std.sys.Poll } {
+    match move std.mem.take(mut c.listener) {
+        .Some(fd) => {
+            let _ = try std.sys.Poll.deregister_fd(mut c.poller, fd.borrow())
+            std.sys.Net.close_quiet(move fd)
+        },
+        .None => {},
+    }
+    c.listener_token = 0
+}
+
+fn LocalCrew.accept(mut c: LocalCrew) needs { std.sys.Net, std.sys.Poll, MainThread } {
+    loop {
+        let .Some(listener) = c.listener else { return }
+        let .Some(fd) = move (try std.sys.Net.accept_nonblocking(listener)).ok() else { return }
+        c.last_token += 1
+        let ok = try std.sys.Poll.register_fd(mut c.poller, fd.borrow(), std.sys.Token { raw: c.last_token }, std.sys.Interest.of(.Readable))
+        if ok.is_err() { std.sys.Net.close_quiet(move fd); continue }
+        c.sockets.push_linear(LocalSocket { client: c.last_token, fd: move fd, out: std.bytes.Bytes.new(), sent: 0, reads: true, writes: false })
+        c.tell(.Joined { client: c.last_token })
+    }
+}
+
+fn LocalCrew.drop(mut c: LocalCrew, client: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(i) = c.socket(client) else { return }
+    let _ = try std.sys.Poll.deregister_fd(mut c.poller, c.sockets[i].fd.borrow())
+    if c.sockets.try_remove(i) is .Some(x) { LocalSocket.close(move x) }
+}
+
+fn LocalCrew.lose(mut c: LocalCrew, client: u64) needs { std.sys.Net, std.sys.Poll, MainThread } {
+    c.drop(client)
+    c.tell(.Left { client })
+}
+
+fn LocalCrew.read(mut c: LocalCrew, client: u64, mut scratch: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, MainThread } {
+    let .Some(i) = c.socket(client) else { return }
+    scratch.clear()
+    let is_gone = try {
+        std.sys.Net.recv_upto(c.sockets[i].fd, mut scratch, LOCAL_READ_SIZE)? == 0
+    } catch { std.sys.IoError { kind, .. } => kind != .WouldBlock }
+    if is_gone { return c.lose(client) }
+    if !scratch.is_empty() { c.tell(.Came { client, data: scratch.view_of().to_vec() }) }
+}
+
+/// Gives the system what it takes, and says for what to wait.
+fn LocalCrew.write_all(mut c: LocalCrew) needs { std.sys.Net, std.sys.Poll, MainThread } {
+    let reads = Shared.with_mutex(c.desk, { mut d => d.unread < MAX_LOCAL_UNREAD })
+    let lost = Vec.new<u64>()
+    for i in 0..c.sockets.len_linear() {
+        let client = c.sockets[i].client
+        let before = c.sockets[i].sent
+        let ok = c.sockets[i].write()
+        let took = c.sockets[i].sent - before
+        if took > 0 { c.tell(.Written { client, bytes: took }) }
+        if !ok { lost.push(client); continue }
+        // A busy browser can always have something left, so this does not wait for the end.
+        forget_sent(mut c.sockets[i].out, mut c.sockets[i].sent)
+        let writes = !c.sockets[i].out.is_empty()
+        if reads == c.sockets[i].reads && writes == c.sockets[i].writes { continue }
+        c.sockets[i].reads = reads
+        c.sockets[i].writes = writes
+        let interest = if reads { std.sys.Interest.of(.Readable) } else { std.sys.Interest.empty() }
+        if writes { interest = interest.with(.Writable) }
+        let ok = try std.sys.Poll.modify_fd(mut c.poller, c.sockets[i].fd.borrow(), std.sys.Token { raw: client }, interest)
+        assert ok.is_ok()
+    }
+    for client in lost { c.lose(client) }
+}
+
+/// False if the connection is broken.
+fn LocalSocket.write(mut x: LocalSocket) -> bool needs { std.sys.Net } {
+    while x.sent < x.out.len() {
+        x.sent += std.sys.Net.send_from(x.fd, x.out, x.sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return true,
+            std.sys.IoError { .. } => return false,
+        }
+    }
+    true
+}

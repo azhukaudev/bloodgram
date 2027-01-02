@@ -1,0 +1,182 @@
+namespace data
+
+const ME: PeerId = PeerId { raw: 9 }
+const BOB: PeerId = PeerId { raw: 2 }
+const CAT: PeerId = PeerId { raw: 3 }
+
+/// Something that was saved from there. Without `is_told` the server leaves it to us to find out from where.
+fn kept_note(id: i32, from: PeerId, is_told: bool = true) -> tl.Message {
+    let fwd: tl.Opt<tl.MessageFwdHeader> = .None
+    if from == HIDDEN_AUTHOR { fwd = tl.Opt.of(tl.MessageFwdHeader { from_name: .Some(tl.Str.of("Zoe")), date: NOW_1 }) } else if from != ME {
+        fwd = tl.Opt.of(tl.MessageFwdHeader { from_id: .Some(whose(from)), saved_from_peer: .Some(whose(from)), saved_from_msg_id: .Some(1), date: NOW_1 })
+    }
+    let told: Option<tl.Peer> = if is_told { .Some(whose(from)) } else { .None }
+    .Message(tl.d.Message { id, from_id: .Some(whose(ME)), peer_id: whose(ME), date: NOW_1 + id, message: tl.Str.of("Message $id"), fwd_from: move fwd, saved_peer_id: told })
+}
+/// `count` is how many the server has; as many as there are rows means that these are all.
+fn kept_list(rows: Vec<(PeerId, i32)>, count: i32) -> tl.messages.SavedDialogs {
+    let dialogs: Vec<tl.SavedDialog> = [.SavedDialog(tl.d.SavedDialog { peer: whose(x.0), top_message: x.1 }) for x in rows]
+    let messages: Vec<tl.Message> = [kept_note(x.1, x.0) for x in rows]
+    let chats: Vec<tl.Chat> = [app.fake.group(50, "Town")]
+    if rows.len().to_i32() == count { .SavedDialogs(tl.d.messages.SavedDialogs { dialogs, messages, chats, users: [] }) } else { .SavedDialogsSlice(tl.d.messages.SavedDialogsSlice { count, dialogs, messages, chats, users: [] }) }
+}
+fn kept_page(ids: Vec<i32>, from: PeerId) -> tl.messages.Messages { .Messages(tl.d.messages.Messages { messages: [kept_note(id, from) for id in ids], topics: [], chats: [], users: [] }) }
+/// From the first row on.
+fn kept_rows(d: app.Drive) -> Vec<PeerId> {
+    let s = d.s.accounts[0].data
+    let all: Vec<PeerId> = []
+    for i in 0..s.part_count(ME) { if s.part_at(ME, i) is .With(who) { all.push(who) } }
+    all
+}
+fn more_kept(mut d: app.Drive) { d.s.accounts[0].data.more_saved(mut d.s.out) }
+/// Three people, and nothing asked yet.
+fn keeper() -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(3)
+    d.s.accounts[0].data.me = ME
+    d.s.accounts[0].data.add_people([app.fake.me(9, "Me")], [])
+    d
+}
+/// "Ann" is pinned. Then come one's own notes, somebody without a name, the group and "Bob".
+fn kept_all() -> app.Drive needs { parts.text.Shaper } {
+    let d = keeper()
+    more_kept(mut d)
+    assert d.answer { _q: tl.rpc.messages.GetPinnedSavedDialogs => kept_list([(ANN, 1101)], 1) }
+    assert d.answer { _q: tl.rpc.messages.GetSavedDialogs => kept_list([(ME, 1110), (HIDDEN_AUTHOR, 1108), (TOWN, 1105), (BOB, 1103)], 4) }
+    d
+}
+/// The row of the chat with oneself is asked for as well, once something new is in it.
+fn asks_kept(d: app.Drive) -> bool { d.asked<tl.rpc.messages.GetPinnedSavedDialogs>() is .Some(_) || d.asked<tl.rpc.messages.GetSavedDialogs>() is .Some(_) || d.asked<tl.rpc.messages.GetSavedHistory>() is .Some(_) }
+fn tell_kept(mut d: app.Drive, u: tl.Update) needs { parts.text.Shaper } { d.take(.Updates { account: 0, updates: packet([u.clone()]) }) }
+fn keep_now(mut d: app.Drive, id: i32, from: PeerId, pts: i32) needs { parts.text.Shaper } { tell_kept(mut d, .UpdateNewMessage(tl.d.UpdateNewMessage { message: kept_note(id, from, false), pts, pts_count: 1 })) }
+fn throw_away(mut d: app.Drive, id: i32, pts: i32) needs { parts.text.Shaper } { tell_kept(mut d, .UpdateDeleteMessages(tl.d.UpdateDeleteMessages { messages: [id], pts, pts_count: 1 })) }
+fn as_dialog(who: PeerId) -> tl.DialogPeer { .DialogPeer(tl.d.DialogPeer { peer: whose(who) }) }
+
+fn new_notes(d: app.Drive) -> i32 { match d.s.accounts[0].data.chat(ME) { .Some(c) => c.unread, .None => -1 } }
+test "what the person writes to themselves on another device is read, and a reminder is not" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(9)
+    d.s.accounts[0].data.me = ME
+    assert new_notes(d) == 0
+    keep_now(mut d, 1101, ME, 2)
+    assert new_notes(d) == 0 && d.s.accounts[0].data.message(ME, 1101) is .Some(_)
+    let reminder = match kept_note(1102, ME, false) { .Message(m) => tl.Message.Message(tl.d.Message { flags: m.flags | tl.d.Message.FROM_SCHEDULED, ..m.clone() }), x => x.clone() }
+    tell_kept(mut d, .UpdateNewMessage(tl.d.UpdateNewMessage { message: move reminder, pts: 3, pts_count: 1 }))
+    assert new_notes(d) == 1
+} }
+
+test "the person's own words are read also when a page had them before the update" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(9)
+    d.s.accounts[0].data.me = ME
+    // Only the newest one is here, and between it and what was read there may be others.
+    let i = d.s.accounts[0].data.ensure(ME)
+    d.s.accounts[0].data.chats.items[i].known = []
+    let .Some(m) = move Message.of(kept_note(1102, ME, false)) else { assert false }
+    d.s.accounts[0].data.chats.items[i].add(Range { from: 1102, till: END }, [move m])
+    for id in [1102i32, 1101, 1102] { d.s.accounts[0].data.add_newest(kept_note(id, ME, false), true) }
+    assert d.s.accounts[0].data.chats.items[i].is_known
+    std.test.assert_eq("new", new_notes(d), 0)
+} }
+
+test "the chats of the saved messages come page by page, the pinned ones by themselves" { provide { parts.text.Shaper.Fixed } {
+    let d = keeper()
+    assert d.waits() == 0
+    more_kept(mut d)
+    more_kept(mut d)
+    assert d.waits() == 2
+    assert d.answer { q: tl.rpc.messages.GetSavedDialogs =>
+        assert q.flags == tl.rpc.messages.GetSavedDialogs.EXCLUDE_PINNED && q.offset_date == 0 && q.offset_id == 0 && q.offset_peer is .InputPeerEmpty && q.limit == 20 && q.hash == 0
+        kept_list([(ME, 1110), (HIDDEN_AUTHOR, 1108), (TOWN, 1105)], 5)
+    }
+    assert d.answer { _q: tl.rpc.messages.GetPinnedSavedDialogs => kept_list([(ANN, 1101)], 1) }
+    assert kept_rows(d) == [ANN, ME, HIDDEN_AUTHOR, TOWN] && !d.s.accounts[0].data.has_all_parts(ME)
+    more_kept(mut d)
+    assert d.waits() == 1
+    assert d.answer { q: tl.rpc.messages.GetSavedDialogs =>
+        assert q.flags == tl.rpc.messages.GetSavedDialogs.EXCLUDE_PINNED && q.offset_date == NOW_1 + 1105 && q.offset_id == 1105 && q.limit == 100
+        assert q.offset_peer is .InputPeerChannel(p) && p.channel_id == 50
+        kept_list([(BOB, 1103)], 1)
+    }
+    assert kept_rows(d) == [ANN, ME, HIDDEN_AUTHOR, TOWN, BOB] && d.s.accounts[0].data.has_all_parts(ME)
+    more_kept(mut d)
+    assert d.waits() == 0
+} }
+
+test "a server that answers the same page again is asked no more" { provide { parts.text.Shaper.Fixed } {
+    let d = keeper()
+    for _ in 0..2 {
+        more_kept(mut d)
+        assert d.answer { _q: tl.rpc.messages.GetSavedDialogs => kept_list([(ME, 1110)], 5) }
+    }
+    assert d.s.accounts[0].data.has_all_parts(ME) && kept_rows(d) == [ME]
+} }
+
+test "an account without them" { provide { parts.text.Shaper.Fixed } {
+    let d = keeper()
+    more_kept(mut d)
+    assert d.refuse<tl.rpc.messages.GetPinnedSavedDialogs>(400, "SAVED_DIALOGS_UNSUPPORTED") && d.refuse<tl.rpc.messages.GetSavedDialogs>(400, "SAVED_DIALOGS_UNSUPPORTED")
+    assert !d.s.accounts[0].data.has_saved_chats()
+    more_kept(mut d)
+    assert d.waits() == 0
+} }
+
+test "a message that is saved goes to its chat, also when the server does not name it" { provide { parts.text.Shaper.Fixed } {
+    let d = kept_all()
+    keep_now(mut d, 1120, BOB, 2)
+    keep_now(mut d, 1121, HIDDEN_AUTHOR, 3)
+    assert kept_rows(d) == [ANN, HIDDEN_AUTHOR, BOB, ME, TOWN] && !asks_kept(d)
+    // The first one from there: it may be pinned on another device.
+    keep_now(mut d, 1122, CAT, 4)
+    assert kept_rows(d) == [ANN, CAT, HIDDEN_AUTHOR, BOB, ME, TOWN]
+    assert d.answer { _q: tl.rpc.messages.GetPinnedSavedDialogs => kept_list([(ANN, 1101), (CAT, 1122)], 2) }
+    assert kept_rows(d) == [ANN, CAT, HIDDEN_AUTHOR, BOB, ME, TOWN] && d.s.accounts[0].data.saved_chat(CAT) is .Some(c) && c.pin == 2
+    // What another chat says is no news here.
+    tell_kept(mut d, .UpdateNewMessage(tl.d.UpdateNewMessage { message: app.fake.message(2, 1123, "Hi"), pts: 5, pts_count: 1 }))
+    assert kept_rows(d) == [ANN, CAT, HIDDEN_AUTHOR, BOB, ME, TOWN] && !asks_kept(d)
+} }
+
+test "without its newest message a chat takes the one before, and without any it goes" { provide { parts.text.Shaper.Fixed } {
+    let d = kept_all()
+    keep_now(mut d, 1120, BOB, 2)
+    assert kept_rows(d)[1] == BOB
+    throw_away(mut d, 1120, 3)
+    // Nobody knows the one before for sure.
+    assert d.answer { q: tl.rpc.messages.GetSavedHistory =>
+        assert q.peer is .InputPeerUser(p) && p.user_id == 2 && q.parent_peer is .None && q.offset_id == 0
+        kept_page([1103], BOB)
+    }
+    assert kept_rows(d) == [ANN, ME, HIDDEN_AUTHOR, TOWN, BOB] && !asks_kept(d)
+    // Now all of it is known.
+    throw_away(mut d, 1103, 4)
+    assert kept_rows(d) == [ANN, ME, HIDDEN_AUTHOR, TOWN] && !asks_kept(d)
+    // Several at once, of which the list has only the newest.
+    keep_now(mut d, 1124, CAT, 5)
+    assert d.answer { _q: tl.rpc.messages.GetPinnedSavedDialogs => kept_list([(ANN, 1101)], 1) }
+    keep_now(mut d, 1125, CAT, 6)
+    d.s.accounts[0].data.look_room(Room { peer: ME, part: .With(CAT) }, END, mut d.s.out)
+    assert d.answer { _q: tl.rpc.messages.GetSavedHistory => kept_page([1125, 1124, 1122], CAT) }
+    tell_kept(mut d, .UpdateDeleteMessages(tl.d.UpdateDeleteMessages { messages: [1124, 1125], pts: 8, pts_count: 2 }))
+    assert kept_rows(d) == [ANN, CAT, ME, HIDDEN_AUTHOR, TOWN] && d.s.accounts[0].data.saved_chat(CAT) is .Some(c) && c.top == .Some(1122) && !asks_kept(d)
+    throw_away(mut d, 1122, 9)
+    assert kept_rows(d) == [ANN, ME, HIDDEN_AUTHOR, TOWN]
+    // A pinned one comes back to its place.
+    throw_away(mut d, 1101, 10)
+    assert d.answer { _q: tl.rpc.messages.GetSavedHistory => kept_page([], ANN) }
+    assert kept_rows(d) == [ME, HIDDEN_AUTHOR, TOWN]
+    keep_now(mut d, 1130, ANN, 11)
+    keep_now(mut d, 1131, ME, 12)
+    assert kept_rows(d) == [ANN, ME, HIDDEN_AUTHOR, TOWN]
+} }
+
+test "another device pins and sorts them" { provide { parts.text.Shaper.Fixed } {
+    let d = kept_all()
+    tell_kept(mut d, .UpdateSavedDialogPinned(tl.d.UpdateSavedDialogPinned { flags: tl.d.UpdateSavedDialogPinned.PINNED, peer: as_dialog(TOWN) }))
+    assert kept_rows(d) == [TOWN, ANN, ME, HIDDEN_AUTHOR, BOB]
+    tell_kept(mut d, .UpdatePinnedSavedDialogs(tl.d.UpdatePinnedSavedDialogs { order: .Some([as_dialog(ANN), as_dialog(BOB), as_dialog(TOWN)]) }))
+    assert kept_rows(d) == [ANN, BOB, TOWN, ME, HIDDEN_AUTHOR] && d.waits() == 0
+    tell_kept(mut d, .UpdateSavedDialogPinned(tl.d.UpdateSavedDialogPinned { peer: as_dialog(ANN) }))
+    assert kept_rows(d) == [BOB, TOWN, ME, HIDDEN_AUTHOR, ANN]
+    // One that is not here, or no order at all: ask.
+    tell_kept(mut d, .UpdatePinnedSavedDialogs(tl.d.UpdatePinnedSavedDialogs { order: .Some([as_dialog(CAT)]) }))
+    tell_kept(mut d, .UpdatePinnedSavedDialogs(tl.d.UpdatePinnedSavedDialogs {}))
+    assert d.waits() == 1 && d.answer { _q: tl.rpc.messages.GetPinnedSavedDialogs => kept_list([(CAT, 1090)], 1) }
+    assert kept_rows(d) == [CAT, ME, HIDDEN_AUTHOR, TOWN, BOB, ANN]
+} }

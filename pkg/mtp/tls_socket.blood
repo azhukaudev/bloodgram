@@ -1,0 +1,278 @@
+/// mtproto/details/mtproto_tls_socket.cpp without the socket: a proxy whose secret starts with 0xEE and names a site
+/// gets and gives bytes that look like a visit of that site.
+namespace mtp
+
+const CLIENT_HELLO_LIMIT: u64 = 2048
+/// Where the digest stands in a hello of either side.
+const HELLO_DIGEST_AT: u64 = 11
+const MAX_SERVER_HELLO: u64 = 65536
+const CLIENT_PART_SIZE: u64 = 2878
+const RECORD_HEADER: u64 = 5
+
+@derive(Copy, Eq)
+enum TlsState { Connecting, WaitingHello, Connected, Broken }
+
+@derive(Copy, Eq)
+pub enum TlsEvent {
+    Connected
+    /// `read` has something to give.
+    Readable
+    /// The connection is of no use any more. `sync_time`: the server may have refused a wrong time, so ask for the right one.
+    Failed { sync_time: bool }
+}
+
+pub struct TlsSocket {
+    priv secret: Vec<u8>
+    priv state: TlsState = .Connecting
+    /// While the hello is awaited, the digest that we sent stands in front.
+    priv incoming: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv hello_size: u64 = 0
+    /// The part of `incoming` that belongs to the record at its start.
+    priv good_from: u64 = 0
+    priv good_left: u64 = 0
+    priv events: Vec<TlsEvent> = []
+}
+
+pub fn is_tls_secret(secret: [u8]) -> bool { secret.len() >= 21 && secret[0] == 0xee }
+
+pub fn TlsSocket.new(secret: [u8]) -> TlsSocket requires secret.len >= 21 { TlsSocket { secret: secret.to_vec() } }
+
+pub fn TlsSocket.next_event(mut t: TlsSocket) -> Option<TlsEvent> { t.events.try_remove(0) }
+
+/// The socket is open. What it returns goes out first.
+pub fn TlsSocket.socket_connected(mut t: TlsSocket, u: UnixTime) -> Vec<u8>
+    needs { std.sys.Random, std.sys.Clock, native.crypto.Sys } fails { native.crypto.CryptoFailed } {
+    let h = HelloParts.new(t.secret[17..t.secret.len()])?
+    // `ranges::shuffle`
+    for i in 1..h.extensions.len() { h.extensions.swap(i, random_index((i + 1).to_u32()).to_u64()) }
+    t.say_hello(h.join(t.secret[1..17], u.http_now()))
+}
+
+fn TlsSocket.say_hello(mut t: TlsSocket, hello: Option<Vec<u8>>) -> Vec<u8> {
+    let .Some(d) = hello else {
+        t.state = .Broken
+        t.events.push(.Failed { sync_time: false })
+        return []
+    }
+    t.state = .WaitingHello
+    t.incoming.push_bytes(d[HELLO_DIGEST_AT..HELLO_DIGEST_AT + 32])
+    d.clone()
+}
+
+/// The socket broke.
+pub fn TlsSocket.failed(mut t: TlsSocket) {
+    t.events.push(.Failed { sync_time: t.state != .Connected })
+    t.state = .Broken
+}
+
+/// Bytes from the socket.
+pub fn TlsSocket.feed(mut t: TlsSocket, d: [u8]) needs { native.crypto.Sys } {
+    if t.state is .Connecting | .Broken { return }
+    t.incoming.push_bytes(d)
+    if t.state == .WaitingHello {
+        if !t.read_hello() { t.failed() }
+        return
+    }
+    if !t.check_next_packet() { t.failed() } else if t.has_bytes() { t.events.push(.Readable) }
+}
+
+/// Three records: the hello of the server, a change of the cipher, and random data. False if they are bad.
+fn TlsSocket.read_hello(mut t: TlsSocket) -> bool needs { native.crypto.Sys } {
+    let ready = t.incoming.len() - 32
+    if t.hello_size == 0 { t.hello_size = 5 }
+    if ready < t.hello_size { return true }
+    let part12 = 5 + t.part_length(32 + 3)
+    let part123 = part12 + 11
+    if part123 > MAX_SERVER_HELLO { return false }
+    if t.hello_size == 5 {
+        if !t.has_at(32, [0x16, 0x03, 0x03]) { return false }
+        t.hello_size = part123
+        if ready < part123 { return true }
+    }
+    let full = part123 + t.part_length(32 + part123 - 2)
+    if full > MAX_SERVER_HELLO { return false }
+    if t.hello_size == part123 {
+        if !t.has_at(32 + part12, [0x14, 0x03, 0x03, 0x00, 0x01, 0x01, 0x17, 0x03, 0x03]) { return false }
+        t.hello_size = full
+        if ready < full { return true }
+    }
+    if full < HELLO_DIGEST_AT + 32 { return false }
+    let hello = t.incoming.view_of()[0..32 + full].to_vec()
+    let digest = hello[32 + HELLO_DIGEST_AT..64 + HELLO_DIGEST_AT].to_vec()
+    for i in 0..32 { hello[32 + HELLO_DIGEST_AT + i] = 0 }
+    if native.crypto.hmac_sha256(t.secret[1..17], hello).to_vec() != digest { return false }
+    t.incoming.consume(32 + full)
+    t.state = .Connected
+    t.events.push(.Connected)
+    // The data after the hello waits for the next bytes, and only a bad header is seen at once.
+    if !t.incoming.is_empty() && !t.check_next_packet() { t.failed() }
+    true
+}
+
+fn TlsSocket.part_length(t: TlsSocket, at: u64) -> u64 { t.incoming.view_of()[at].to_u64() * 256 + t.incoming.view_of()[at + 1].to_u64() }
+
+fn TlsSocket.has_at(t: TlsSocket, at: u64, what: [u8]) -> bool { t.incoming.view_of()[at..at + what.len()] == what }
+
+/// Finds the next record that is not empty. False if there is something else.
+fn TlsSocket.check_next_packet(mut t: TlsSocket) -> bool {
+    let at: u64 = 0
+    while t.good_left == 0 {
+        if t.incoming.len() <= at + RECORD_HEADER {
+            // Empty records are not kept: nobody signs them, and there can be any number.
+            t.incoming.consume(at)
+            return true
+        }
+        if !t.has_at(at, [0x17, 0x03, 0x03]) { return false }
+        let length = t.part_length(at + 3)
+        if length == 0 { at += RECORD_HEADER; continue }
+        t.incoming.consume(at)
+        t.good_from = RECORD_HEADER
+        t.good_left = length
+    }
+    true
+}
+
+pub fn TlsSocket.is_connected(t: TlsSocket) -> bool { t.state == .Connected }
+
+pub fn TlsSocket.has_bytes(t: TlsSocket) -> bool { t.good_left > 0 && t.good_from < t.incoming.len() }
+
+/// At most `limit` bytes without the headers. A bad header behind them breaks the connection.
+pub fn TlsSocket.read(mut t: TlsSocket, limit: u64) -> Vec<u8> {
+    let r = Vec.new<u8>()
+    while t.good_left > 0 {
+        let size = std.num.min(std.num.min(t.good_left, t.incoming.len() - t.good_from), limit - r.len())
+        if size == 0 { break }
+        r.push_bytes(t.incoming.view_of()[t.good_from..t.good_from + size])
+        t.good_left -= size
+        t.good_from += size
+        if t.good_left > 0 { break }
+        t.incoming.consume(t.good_from)
+        t.good_from = 0
+        if !t.check_next_packet() {
+            t.state = .Broken
+            t.failed()
+            break
+        }
+    }
+    r
+}
+
+/// Puts data into records. The very first also gets a change of the cipher in front.
+pub fn TlsSocket.wrap(t: TlsSocket, w: TcpWrite) -> Vec<u8> {
+    let r = Vec.with_capacity<u8>(w.prefix.len() + w.data.len() + 32)
+    if t.state != .Connected { return r }
+    if !w.prefix.is_empty() { r.push_bytes([0x14, 0x03, 0x03, 0x00, 0x01, 0x01]) }
+    let at: u64 = 0
+    while at < w.data.len() {
+        let prefix = if at == 0 { w.prefix.len() } else { 0 }
+        let size = std.num.min(CLIENT_PART_SIZE - prefix, w.data.len() - at)
+        r.push_bytes([0x17, 0x03, 0x03])
+        r.push_u16_be((prefix + size).to_u16())
+        if at == 0 { r.push_bytes(w.prefix) }
+        r.push_bytes(w.data[at..at + size])
+        at += size
+    }
+    r
+}
+
+/// What `PrepareClientHelloRules` says, with everything that is random already drawn, in the original's order.
+struct HelloParts { greases: Vec<u8>, session: Vec<u8>, extensions: Vec<Vec<u8>> }
+
+fn from_hex_text(hex: str) -> Vec<u8> { std.enc.hex_decode_vec(hex) catch { std.Malformed { .. } => Vec.new<u8>() } }
+
+/// The key of nobody.
+fn random_public_key() -> Vec<u8> needs { std.sys.Random, native.crypto.Sys } fails { native.crypto.CryptoFailed } {
+    let secret = [0u8; 32]
+    let d = random_bytes(32)
+    for i in 0..32 { secret[i] = d[i] }
+    native.crypto.x25519_public(secret)?.to_vec()
+}
+
+/// Looks like a key of ML-KEM-768: 768 numbers below 3329 with 12 bits each, and 32 random bytes.
+fn random_kem_key() -> Vec<u8> needs { std.sys.Random } {
+    let d = random_bytes(384 * 8 + 32)
+    let r = Vec.with_capacity<u8>(384 * 3 + 32)
+    for i in 0..384 {
+        let a = std.bytes.load_u32_le(d, i * 8) % 3329
+        let b = std.bytes.load_u32_le(d, i * 8 + 4) % 3329
+        r.push((a & 255).to_u8())
+        r.push(((a >> 8) + ((b & 15) << 4)).to_u8())
+        r.push((b >> 4).to_u8())
+    }
+    r.push_bytes(random_bytes(32))
+    r
+}
+
+fn HelloParts.new(domain: [u8]) -> HelloParts needs { std.sys.Random, native.crypto.Sys } fails { native.crypto.CryptoFailed } {
+    let g = random_bytes(8).map({ x => (x & 0xf0) + 0x0a })
+    for i in 0..4 { if g[i * 2] == g[i * 2 + 1] { g[i * 2 + 1] = g[i * 2 + 1] ^ 0x10 } }
+    let h = HelloParts { greases: g.clone(), session: random_bytes(32), extensions: [] }
+    let site = from_hex_text("0000")
+    site.push_u16_be(((domain.len() + 5) & 0xffff).to_u16())
+    site.push_u16_be(((domain.len() + 3) & 0xffff).to_u16())
+    site.push(0)
+    site.push_u16_be((domain.len() & 0xffff).to_u16())
+    site.push_bytes(domain)
+    h.extensions.push(move site)
+    h.extensions.push(from_hex_text("000500050100000000"))
+    h.extensions.push(concat([from_hex_text("000a000c000a"), [g[4], g[4]], from_hex_text("11ec001d00170018")]))
+    h.extensions.push(from_hex_text("000b00020100"))
+    h.extensions.push(from_hex_text("000d0018001609040905090604030804040105030805050108060601"))
+    h.extensions.push(from_hex_text("0010000e000c02683208687474702f312e31"))
+    h.extensions.push(from_hex_text("00120000"))
+    h.extensions.push(from_hex_text("00170000"))
+    h.extensions.push(from_hex_text("001b0003020002"))
+    h.extensions.push(from_hex_text("00230000"))
+    h.extensions.push(concat([from_hex_text("002b000706"), [g[6], g[6]], from_hex_text("03040303")]))
+    h.extensions.push(from_hex_text("002d00020101"))
+    let keys = concat([from_hex_text("003304ef04ed"), [g[4], g[4]], from_hex_text("00010011ec04c0")])
+    keys.push_bytes(random_kem_key())
+    keys.push_bytes(random_public_key()?)
+    keys.push_bytes(from_hex_text("001d0020"))
+    keys.push_bytes(random_public_key()?)
+    h.extensions.push(move keys)
+    h.extensions.push(from_hex_text("44cd00050003026832"))
+    let one = random_bytes(1)
+    let key = random_public_key()?
+    let lengths: [u64; 4] = [144, 176, 208, 240]
+    let secret = random_bytes(lengths[random_index(4).to_u64()])
+    let hidden = from_hex_text("fe0d")
+    hidden.push_u16_be((42 + secret.len()).to_u16())
+    hidden.push_bytes(from_hex_text("0000010001"))
+    hidden.push(one[0])
+    hidden.push_bytes(from_hex_text("0020"))
+    hidden.push_bytes(key)
+    hidden.push_u16_be(secret.len().to_u16())
+    hidden.push_bytes(secret)
+    h.extensions.push(move hidden)
+    h.extensions.push(from_hex_text("ff01000100"))
+    h
+}
+
+/// The whole record, or nothing if the name of the site is too long. It always has more than 513 bytes, so the padding
+/// that the original can add never comes.
+fn HelloParts.join(h: HelloParts, key: [u8], http_now: i32) -> Option<Vec<u8>> needs { native.crypto.Sys } {
+    let list = concat([[h.greases[2], h.greases[2]], [0, 0]])
+    for x in h.extensions { list.push_bytes(x) }
+    list.push_bytes([h.greases[3], h.greases[3], 0, 1, 0])
+    let ciphers = from_hex_text("130113021303c02bc02fc02cc030cca9cca8c013c014009c009d002f00350100")
+    let r = from_hex_text("160301")
+    let inner = 2 + 32 + 1 + 32 + 2 + 2 + ciphers.len() + 2 + list.len()
+    if inner + 9 > CLIENT_HELLO_LIMIT { return .None }
+    r.push_u16_be((inner + 4).to_u16())
+    r.push_bytes([0x01, 0x00])
+    r.push_u16_be(inner.to_u16())
+    r.push_bytes([0x03, 0x03])
+    for _ in 0..32 { r.push(0) }
+    r.push(0x20)
+    r.push_bytes(h.session)
+    r.push_bytes([0x00, 0x20, h.greases[0], h.greases[0]])
+    r.push_bytes(ciphers)
+    r.push_u16_be(list.len().to_u16())
+    r.push_bytes(list)
+    let digest = native.crypto.hmac_sha256(key, r)
+    for i in 0..32 { r[HELLO_DIGEST_AT + i] = digest[i] }
+    let last = HELLO_DIGEST_AT + 28
+    std.bytes.store_u32_le(mut r.items, last, std.bytes.load_u32_le(r, last) ^ http_now.to_u32())
+    .Some(move r)
+}

@@ -1,0 +1,251 @@
+namespace intro
+
+const TOKEN: str = "\u{1}\u{2}?>not a real token, 32 bytes.."
+
+/// Good for 30 seconds.
+fn token(d: app.Drive, text: str = TOKEN) -> tl.auth.LoginToken { .LoginToken(tl.d.auth.LoginToken { expires: d.s.out.date + 30, token: std.bytes.of_str(text) }) }
+fn give(mut d: app.Drive, text: str = TOKEN) -> bool needs { parts.text.Shaper } {
+    let x = token(d, text)
+    d.answer { _q: tl.rpc.auth.ExportLoginToken => x.clone() }
+}
+/// On the page, with a code.
+fn with_qr(others: u64 = 0) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.signed_out(others)
+    if others == 0 { d.say(.Intro(at(), .Next)) }
+    assert d.s.intro.step() == .Qr && give(mut d)
+    d
+}
+fn scanned() -> tl.Updates { .UpdateShort(tl.d.UpdateShort { update: .UpdateLoginToken, date: 5 }) }
+fn count<Q: tl.Object>(d: app.Drive) -> u64 { if d.asked<Q>().is_some() { 1 } else { 0 } }
+
+test "a person signs in by scanning" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.signed_out()
+    d.say(.Intro(at(), .Next))
+    // `cancelNearestDcRequest`
+    assert d.s.intro.step() == .Qr && d.asked<tl.rpc.help.GetNearestDc>().is_none()
+    d.wait(299)
+    assert !d.s.intro.is_slow
+    d.wait(1)
+    assert d.s.intro.is_slow
+    assert match d.asked<tl.rpc.auth.ExportLoginToken>() { .Some((_, q)) => q.api_id == net.API_ID && q.api_hash.text == net.API_HASH && q.except_ids.is_empty(), .None => false }
+    assert give(mut d) && !d.s.intro.is_slow
+    // With the letters of `Base64UrlEncoding`, and the padding.
+    assert d.s.intro.qr.code == parts.qr.encode("tg://login?token=AQI_Pm5vdCBhIHJlYWwgdG9rZW4sIDMyIGJ5dGVzLi4=", .Quartile) && d.s.intro.qr.code.is_some()
+    // Renewed when it runs out. The old one stays until the new one is there.
+    d.wait(29_999)
+    assert d.asked<tl.rpc.auth.ExportLoginToken>().is_none()
+    d.wait(1)
+    let old = d.s.intro.qr.code.clone()
+    assert old.is_some() && give(mut d, "another") && d.s.intro.qr.code != old
+    // Scanned: the next answer lets the person in.
+    d.take(.Updates { account: 0, updates: scanned() })
+    assert d.answer { _q: tl.rpc.auth.ExportLoginToken => tl.auth.LoginToken.LoginTokenSuccess(tl.d.auth.LoginTokenSuccess { authorization: signed(20001) }) }
+    assert d.s.intro.user.is_some() && d.s.intro.qr.code.is_none()
+    // Nothing takes that away.
+    for m in [Msg.Next, .Back, .QrAgain, .ToQr] { d.say(.Intro(at(), m.clone())) }
+    d.wait(60_000)
+    assert d.s.intro.step() == .Qr && d.asked<tl.rpc.auth.ExportLoginToken>().is_none()
+    assert d.answer { _q: tl.rpc.messages.GetDialogFilters => tl.messages.DialogFilters { filters: [] } }
+    assert d.s.out.effects.find_index({ e => match e { .SignedIn { account, user } => account == 0 && user is .User(u) && u.id == 20001, _ => false } }).is_some()
+} }
+
+test "the account lives in another data centre" { provide { parts.text.Shaper.Fixed } {
+    let d = with_qr()
+    d.take(.Updates { account: 0, updates: scanned() })
+    d.s.out.effects.retain({ e => e is .Ask(_) })
+    assert d.answer { _q: tl.rpc.auth.ExportLoginToken => tl.auth.LoginToken.LoginTokenMigrateTo(tl.d.auth.LoginTokenMigrateTo { dc_id: 4, token: [7, 8] }) }
+    // First the move, then the request, which goes to the main data centre.
+    let home = d.s.out.effects.find_index({ e => match e { .Home { account, dc, is_forced } => account == 0 && dc == 4 && is_forced, _ => false } })
+    let ask = d.s.out.effects.find_index({ e => match e { .Ask(a) => a.ticket == d.s.intro.qr.asked, _ => false } })
+    assert match (home, ask) { (.Some(h), .Some(a)) => h < a, _ => false }
+    // Scanned once more in between: only after this answer.
+    d.take(.Updates { account: 0, updates: scanned() })
+    assert d.asked<tl.rpc.auth.ExportLoginToken>().is_none()
+    let x = token(d)
+    assert d.answer { q: tl.rpc.auth.ImportLoginToken =>
+        assert q.token == [7u8, 8]
+        x.clone()
+    }
+    assert d.answer { _q: tl.rpc.auth.ExportLoginToken => tl.auth.LoginToken.LoginTokenSuccess(tl.d.auth.LoginTokenSuccess { authorization: signed(20001) }) }
+    assert d.s.intro.user.is_some()
+} }
+
+test "a scanned code may still need the password" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+    let p = prime()?
+    let good = about(p, 71, 0, "the name of the cat")
+    let d = with_qr()
+    defer d.close()
+    d.take(.Updates { account: 0, updates: scanned() })
+    assert d.refuse<tl.rpc.auth.ExportLoginToken>(401, "SESSION_PASSWORD_NEEDED")
+    assert d.answer { _q: tl.rpc.account.GetPassword => good.clone() }
+    // The password takes the place of the code.
+    assert d.s.intro.step() == .Password && d.s.intro.steps.len() == 2
+    d.wait(60_000)
+    assert d.asked<tl.rpc.auth.ExportLoginToken>().is_none()
+    // The account is deleted: another person may scan now.
+    d.s.intro.password.can_reset = true
+    say(mut d, .Reset)
+    d.say(.Intro(at(), .Yes))
+    assert d.refuse<tl.rpc.account.DeleteAccount>(420, "2FA_CONFIRM_WAIT_604000")
+    d.save(.Main, "intro-qr-reset-in")
+    d.say(.Intro(at(), .Closed))
+    say(mut d, .Reset)
+    d.say(.Intro(at(), .Yes))
+    assert d.answer { _q: tl.rpc.account.DeleteAccount => true }
+    assert d.s.intro.steps == [Step.Start, .Qr] && give(mut d)
+    // A password that is not there, and one that this program cannot prove.
+    let none = good.clone()
+    none.current_algo = .None
+    none.srp_id = .None
+    none.srp_B = .None
+    let odd = good.clone()
+    odd.current_algo = tl.Opt.of(.PasswordKdfAlgoUnknown)
+    for (x, is_odd) in [(none, false), (odd, true)] {
+        d.take(.Updates { account: 0, updates: scanned() })
+        assert d.refuse<tl.rpc.auth.ExportLoginToken>(401, "SESSION_PASSWORD_NEEDED")
+        assert d.answer { _q: tl.rpc.account.GetPassword => x.clone() }
+        assert d.s.intro.qr.has_failed && d.s.intro.wrong.is_some() != is_odd && (d.s.intro.question == .Some(.Old)) == is_odd
+        d.say(.Intro(at(), .Closed))
+        d.save(.Main, if is_odd { "intro-qr-old" } else { "intro-qr-failed" })
+        d.say(.Intro(at(), .QrAgain))
+        assert d.s.intro.wrong.is_none() && give(mut d)
+    }
+} }
+
+test "an error stops the code until the person asks again" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_qr()
+    defer d.close()
+    d.wait(30_000)
+    assert d.refuse<tl.rpc.auth.ExportLoginToken>(400, "API_ID_INVALID")
+    // The old code has run out, so nobody shall scan it.
+    assert d.s.intro.qr.code.is_none() && d.s.intro.wrong == .Some(.Server("API_ID_INVALID"))
+    d.wait(60_000)
+    assert d.asked<tl.rpc.auth.ExportLoginToken>().is_none()
+    d.say(.Intro(at(), .QrAgain))
+    d.say(.Intro(at(), .QrAgain))
+    // Scanned while the request was on its way: an error does not count then.
+    d.take(.Updates { account: 0, updates: scanned() })
+    assert d.refuse<tl.rpc.auth.ExportLoginToken>(400, "AUTH_TOKEN_EXPIRED") && d.s.intro.wrong.is_none()
+    assert give(mut d) && d.asked<tl.rpc.auth.ExportLoginToken>().is_none()
+    // A token that no code can hold, and a user who is not the one here.
+    d.wait(30_000)
+    assert give(mut d, "x".repeat(3000)) && d.s.intro.qr.has_failed
+    d.say(.Intro(at(), .QrAgain))
+    assert d.answer { _q: tl.rpc.auth.ExportLoginToken => tl.auth.LoginToken.LoginTokenSuccess(tl.d.auth.LoginTokenSuccess { authorization: .Authorization(tl.d.auth.Authorization { user: app.fake.user(5, "Bob") }) }) }
+    assert d.s.intro.qr.has_failed && d.s.intro.user.is_none() && d.s.intro.wrong.is_some()
+} }
+
+test "the code and the number lead to each other" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_qr()
+    defer d.close()
+    d.wait(30_000)
+    let .Some((ticket, _)) = d.asked<tl.rpc.auth.ExportLoginToken>() else { assert false }
+    d.key(.Main, 13)
+    assert d.s.intro.step() == .Phone && d.asked<tl.rpc.auth.ExportLoginToken>().is_none() && d.s.intro.qr.code.is_none()
+    assert d.s.out.effects.find_index({ e => match e { .Cancel { ticket: t, .. } => t == ticket, _ => false } }).is_some()
+    // On this page a scan says nothing.
+    d.take(.Updates { account: 0, updates: scanned() })
+    d.wait(60_000)
+    assert d.asked<tl.rpc.auth.ExportLoginToken>().is_none()
+    d.save(.Main, "intro-phone-qr")
+    for _ in 0..3 {
+        d.say(.Intro(at(), .ToQr))
+        assert d.s.intro.steps == [Step.Start, .Qr] && give(mut d)
+        d.say(.Intro(at(), .Next))
+        assert d.s.intro.steps == [Step.Start, .Qr, .Phone]
+    }
+    // Back to the first page, and nothing goes on behind it.
+    d.say(.Intro(at(), .Back))
+    d.say(.Intro(at(), .Back))
+    d.wait(60_000)
+    assert d.s.intro.step() == .Start && d.asked<tl.rpc.auth.ExportLoginToken>().is_none()
+} }
+
+test "one more account begins with the code, in the country of the one before" { provide { parts.text.Shaper.Fixed } {
+    let s = app.State.new(2)
+    s.accounts.push(app.Account {})
+    s.accounts[0].phone = "4100"
+    s.accounts[1].phone = "4900"
+    s.pack.locale.country = "FR"
+    s.active = 1
+    let d = app.Drive.of(move s)
+    d.say(.Account { index: 2 })
+    // `EnterPoint::Qr` does not ask for the nearest data centre.
+    assert d.s.intro.steps == [Step.Qr] && d.asked<tl.rpc.help.GetNearestDc>().is_none() && d.asked<tl.rpc.auth.ExportLoginToken>().is_some()
+    std.test.assert_eq("the one that was active", d.s.intro.phone.country, "DE")
+    // Going to the other account stops it.
+    d.say(.Account { index: 0 })
+    d.wait(60_000)
+    assert d.asked<tl.rpc.auth.ExportLoginToken>().is_none()
+    d.say(.Account { index: 2 })
+    std.test.assert_eq("and now the other", d.s.intro.phone.country, "CH")
+    // Without an account it is the country of the settings, or the first one of the original.
+    for (home, want) in [("FR", "FR"), ("XX", "US"), ("", "US")] {
+        let s = app.State.new(0)
+        s.accounts.push(app.Account {})
+        s.pack.locale.country = home.clone()
+        let e = app.Drive.of(move s)
+        std.test.assert_eq(home, e.s.intro.phone.country, want)
+        assert e.s.intro.steps == [Step.Start] && e.asked<tl.rpc.help.GetNearestDc>().is_some()
+    }
+} }
+
+test "addresses and settings of the server count before somebody has signed in" { provide { parts.text.Shaper.Fixed } {
+    let d = with_qr()
+    let more = [tl.DcOption { id: 3, ip_address: tl.Str.of("10.0.0.3"), port: 443 }]
+    d.take(.Updates { account: d.s.active, updates: .Updates(tl.d.Updates { updates: [.UpdateDcOptions(tl.d.UpdateDcOptions { dc_options: more.to_vec() }), .UpdateConfig], users: [], chats: [], date: 1, seq: 0 }) })
+    let seen = [match e { .Addresses { list, .. } => list[0].id, .Settings { .. } => 1, _ => 0 } for e in d.s.out.effects if e is .Addresses { .. } | .Settings { .. }]
+    assert seen == [3, 1]
+} }
+
+/// Anything in any order: never two requests at once, none away from the page, and always a way on.
+test "the code survives any order of events" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let r = std.rand.seeded(seed)
+    let d = with_qr(r.below(2))
+    let a = d.s.active
+    let at = app.At { account: a }
+    for _ in 0..200 {
+        match r.below(12) {
+            0 => d.say(.Intro(at, .Next)),
+            // From the first page it would leave for the other account.
+            1 => if d.s.intro.steps.len() > 1 { d.say(.Intro(at, .Back)) },
+            2 => d.say(.Intro(at, .ToQr)),
+            3 => d.say(.Intro(at, .QrAgain)),
+            4 | 5 => d.take(.Updates { account: a, updates: if r.below(2) == 0 { scanned() } else { .Updates(tl.d.Updates { updates: [.UpdateConfig, .UpdateLoginToken], users: [], chats: [], date: 1, seq: 0 }) } }),
+            6 => d.wait(r.below(40_000)),
+            7 => { let _ = d.refuse<tl.rpc.auth.ExportLoginToken>(400, "ODD") },
+            8 => { let _ = d.answer { _q: tl.rpc.auth.ExportLoginToken => tl.auth.LoginToken.LoginTokenMigrateTo(tl.d.auth.LoginTokenMigrateTo { dc_id: 3, token: [1] }) } },
+            9 => {
+                let x = token(d)
+                let _ = d.answer { _q: tl.rpc.auth.ImportLoginToken => x.clone() }
+            },
+            _ => { let _ = give(mut d) },
+        }
+        let q = d.s.intro.qr
+        let running = count<tl.rpc.auth.ExportLoginToken>(d) + count<tl.rpc.auth.ImportLoginToken>(d)
+        let has_timer = d.s.out.timers.find_index({ t => t.name == "qr" }).is_some()
+        if d.s.intro.step() == .Qr {
+            assert running == (if q.asked != 0 { 1 } else { 0 })
+            // It is on its way, it will be renewed, or a button asks for it.
+            assert (if running == 1 { 1u64 } else { 0 }) + (if has_timer { 1u64 } else { 0 }) + (if q.has_failed { 1u64 } else { 0 }) == 1
+        } else { assert running == 0 && !has_timer && q.code.is_none() }
+        assert d.s.intro.steps.len() >= 1 && d.s.intro.steps.len() <= 3
+    }
+} }
+
+test "how the code looks: dark, light, while it is on its way, and in the smallest window" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_qr()
+    defer d.close()
+    d.save(.Main, "intro-qr")
+    d.light()
+    d.save(.Main, "intro-qr-light")
+    let e = with_qr()
+    defer e.close()
+    e.say(.Shell(.Sized { win: .Main, w: 380.0, h: 480.0 }))
+    e.save(.Main, "intro-qr-small")
+    let f = app.Drive.signed_out()
+    defer f.close()
+    f.say(.Intro(at(), .Next))
+    f.wait(300)
+    f.save(.Main, "intro-qr-slow")
+} }

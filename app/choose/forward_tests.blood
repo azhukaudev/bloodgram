@@ -1,0 +1,468 @@
+/// From the choice of a chat to the messages in it.
+namespace choose
+
+const TO: data.PeerId = data.PeerId { raw: 2 }
+fn from_one() -> data.PeerId { data.PeerId.user(1) }
+fn store(d: app.Drive) -> view data.Store from { d } { d.s.accounts[0].data }
+/// Asks where messages of chat 1 go.
+fn forward(mut d: app.Drive, ids: Vec<i64>) needs { parts.text.Shaper } {
+    d.s.out.at = HOME
+    d.s.out.forward(from_one(), ids)
+    d.say(.Woke)
+}
+fn came(mut d: app.Drive, id: i32, pts: i32, who: i64 = 1, text: str = "More") needs { parts.text.Shaper } {
+    let author = tl.MessageFwdHeader { from_id: .Some(app.fake.peer(who)), date: 5 }
+    let m = tl.d.Message { id, from_id: .Some(app.fake.peer(1)), peer_id: app.fake.peer(1), date: 1_700_000_000 + id, message: tl.Str.of(text), fwd_from: if who == 1 { .None } else { tl.Opt.of(author) } }
+    d.take(.Updates { account: 0, updates: .Updates(tl.d.Updates { updates: [.UpdateNewMessage(tl.d.UpdateNewMessage { message: .Message(move m), pts, pts_count: 1 })], users: [], chats: [], date: 0, seq: 0 }) })
+}
+/// What the line above the field says.
+fn bar(d: app.Drive) -> str { match d.s.open[0].field.bar { .Some(b) => "${b.key.title}: ${b.key.text.text}", .None => "" } }
+fn type_in(mut d: app.Drive, text: str) needs { parts.text.Shaper } { d.say(.Compose(HOME, .Field(.Text { text: text.clone() }))) }
+
+test "the messages wait above the field and go behind the text" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    came(mut d, 1001, 2)
+    forward(mut d, [1000, 1001])
+    assert rows(d) == "Saved Messages|Person 1|Person 2|Person 3"
+    say(mut d, .Pressed(person(2)))
+    assert !is_open(d) && d.s.open[0].s.peer == TO && bar(d) == "Person 1: 2 forwarded messages"
+    assert d.asked<tl.rpc.messages.ForwardMessages>() is .None
+    type_in(mut d, "Look")
+    d.say(.Compose(HOME, .Send))
+    let sent = [(a.ticket, a.after) for e in d.s.out.effects if e is .Ask(a) && [std.bytes.load_u32_le(a.call, 0)] == [tl.rpc.messages.ForwardMessages.ID]]
+    assert d.asked<tl.rpc.messages.SendMessage>() is .Some((first, q)) && q.message.shown() == "Look" && sent.len() == 1 && sent[0].1 == first
+    assert bar(d) == "" && d.s.open[0].field.field.text.text == ""
+    assert store(d).chat(TO) is .Some(c) && [m.text.text.clone() for m in c.messages if m.is_local()] == ["Look", "Hello from 1", "More"]
+} }
+
+test "without a text they go alone, and only once" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    forward(mut d, [1000])
+    say(mut d, .Pressed(person(2)))
+    assert bar(d) == "Person 1: Hello from 1"
+    d.say(.Compose(HOME, .Send))
+    assert d.answer { q: tl.rpc.messages.ForwardMessages =>
+        assert q.id == [1000]
+        tl.Updates.Updates(tl.d.Updates { updates: [.UpdateMessageID(tl.d.UpdateMessageID { id: 1500, random_id: q.random_id[0] })], users: [], chats: [], date: 0, seq: 0 })
+    }
+    d.say(.Compose(HOME, .Send))
+    assert d.asked<tl.rpc.messages.ForwardMessages>() is .None && d.asked<tl.rpc.messages.SendMessage>() is .None
+} }
+
+test "to Saved Messages at once, without leaving the chat" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    d.say(.Chatlist(HOME, .Chosen(data.PeerId.user(3))))
+    forward(mut d, [1000])
+    say(mut d, .Pressed(.Chat(store(d).me)))
+    assert !is_open(d) && d.s.open[0].s.peer == data.PeerId.user(3) && note(d) == "Message forwarded to Saved Messages."
+    assert d.asked<tl.rpc.messages.ForwardMessages>() is .Some((_, q)) && q.to_peer is .InputPeerSelf
+    d.say(.Note(.Pressed { id: d.s.notes.all[0].id }))
+    assert d.s.open[0].s.peer == store(d).me
+} }
+
+test "the cross takes only the forward away, and the answer behind it is seen again" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    d.say(.Chatlist(HOME, .Chosen(TO)))
+    d.say(.Compose(HOME, .Reply { to: data.ReplyTo { peer: TO, id: 999 } }))
+    type_in(mut d, "Hm")
+    assert bar(d) == "Person 2: Hello from 2"
+    forward(mut d, [1000])
+    say(mut d, .Pressed(person(2)))
+    assert bar(d) == "Person 1: Hello from 1" && d.s.open[0].field.field.text.text == "Hm"
+    d.say(.Compose(HOME, .Cancel))
+    assert bar(d) == "Person 2: Hello from 2" && d.s.open[0].field.field.text.text == "Hm" && store(d).forwarding(data.Room.whole(TO)) is .None
+} }
+
+test "it waits for the person in its chat, and what is deleted is not sent" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    came(mut d, 1001, 2)
+    forward(mut d, [1000, 1001])
+    say(mut d, .Pressed(person(2)))
+    d.say(.Chatlist(HOME, .Chosen(data.PeerId.user(3))))
+    assert bar(d) == ""
+    d.say(.Chatlist(HOME, .Chosen(TO)))
+    assert bar(d) == "Person 1: 2 forwarded messages"
+    let gone = tl.d.UpdateDeleteMessages { messages: [1001], pts: 3, pts_count: 1 }
+    d.take(.Updates { account: 0, updates: .Updates(tl.d.Updates { updates: [.UpdateDeleteMessages(gone)], users: [], chats: [], date: 0, seq: 0 }) })
+    assert bar(d) == "Person 1: Hello from 1"
+    let gone = tl.d.UpdateDeleteMessages { messages: [1000], pts: 4, pts_count: 1 }
+    d.take(.Updates { account: 0, updates: .Updates(tl.d.Updates { updates: [.UpdateDeleteMessages(gone)], users: [], chats: [], date: 0, seq: 0 }) })
+    assert bar(d) == ""
+    d.say(.Compose(HOME, .Send))
+    assert d.asked<tl.rpc.messages.ForwardMessages>() is .None
+} }
+
+test "from whom they are" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(5)
+    came(mut d, 1001, 2, 3)
+    came(mut d, 1002, 3, 4)
+    forward(mut d, [1000, 1001])
+    say(mut d, .Pressed(person(2)))
+    assert bar(d) == "Person 1 and Person 3: 2 forwarded messages"
+    forward(mut d, [1000, 1001, 1002])
+    say(mut d, .Pressed(person(2)))
+    assert bar(d) == "Person 1 and 2 others: 3 forwarded messages"
+    d.s.accounts[0].data.set_forwarding(data.Room.whole(TO), .Some(data.Forward { from: from_one(), ids: [1000], how: .Nameless }))
+    d.say(.Woke)
+    assert bar(d) == "Sender names removed: Hello from 1"
+} }
+
+test "a chat that takes nothing says so" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    d.s.accounts[0].data.add_people([], [.Channel(channel(514, "Forum", tl.d.Channel.MEGAGROUP | tl.d.Channel.FORUM))])
+    d.s.out.at = HOME
+    d.s.out.choose(Ask { goal: .Forward { from: from_one(), ids: [1000], how: .Named }, only: .Some([data.PeerId.channel(514)]) })
+    d.say(.Woke)
+    say(mut d, .Pressed(.Chat(data.PeerId.channel(514))))
+    assert is_open(d) && note(d) == "Sorry, no way to forward here :("
+} }
+
+test "forwarding with the mouse and keys, and what it looks like" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(30)
+    defer d.close()
+    d.click(.Main, 150, app.TOP + 70)
+    let _ = d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 1, 1000) }
+    forward(mut d, [1000])
+    d.save(.Main, "forward-choose")
+    assert d.press(.Main, panel().child("rows").child("c2").child("row"))
+    let _ = d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 2, 999) }
+    assert bar(d) != ""
+    d.save(.Main, "forward-bar")
+    // Escape is for the forward, also with words in the field.
+    d.typed(.Main, "Hm")
+    d.key(.Main, 27)
+    assert bar(d) == "" && d.s.open[0].field.field.text.text == "Hm"
+    d.light()
+    d.s.accounts[0].data.add_people([someone(1, "Ein-sehr-langer-Name-ohne-Leerzeichen-der-in-keine-Zeile-passt-und-noch-weiter-geht"), someone(83, "محمد عبد الله")], [])
+    came(mut d, 1001, 2, 83, "x")
+    forward(mut d, [1000, 1001])
+    assert d.press(.Main, panel().child("rows").child("c2").child("row"))
+    d.save(.Main, "forward-bar-worst-light")
+    d.key(.Main, 13)
+    assert bar(d) == "" && d.asked<tl.rpc.messages.ForwardMessages>().is_some()
+    d.save(.Main, "forward-sent-light")
+    forward(mut d, [1000])
+    assert d.press(.Main, panel().child("rows").child("c${store(d).me.raw}").child("row"))
+    d.save(.Main, "forward-saved-light")
+} }
+
+/// A picture with words in chat 1.
+fn picture(mut d: app.Drive, id: i32, pts: i32, flags: u64 = 0) needs { parts.text.Shaper } {
+    let m = tl.d.Message { flags, id, from_id: .Some(app.fake.peer(1)), peer_id: app.fake.peer(1), date: 1_700_000_000 + id, message: tl.Str.of("Sunset"), media: tl.Opt.of(app.fake.photo()) }
+    d.take(.Updates { account: 0, updates: .Updates(tl.d.Updates { updates: [.UpdateNewMessage(tl.d.UpdateNewMessage { message: .Message(move m), pts, pts_count: 1 })], users: [], chats: [], date: 0, seq: 0 }) })
+}
+fn comment(mut d: app.Drive, text: str) needs { parts.text.Shaper } { say(mut d, .Comment(.Text { text: text.clone() })) }
+
+test "several chats at once, each with the comment before it" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(4)
+    d.say(.Chatlist(HOME, .Chosen(data.PeerId.user(4))))
+    // What was begun in that chat stays there.
+    d.s.out.at = HOME
+    d.s.accounts[0].data.set_draft(data.Room.whole(TO).field(), data.Draft { text: parts.text.plain("begun") }, mut d.s.out)
+    forward(mut d, [1000])
+    say(mut d, .Marked(person(2)))
+    say(mut d, .Pressed(person(3)))
+    assert is_open(d) && chosen(d) == "Person 2|Person 3"
+    comment(mut d, "**Look**")
+    say(mut d, .Comment(.Key { key: .Enter, mods: ui.Mods {} }))
+    assert !is_open(d) && d.s.open[0].s.peer == data.PeerId.user(4) && note(d) == "Message forwarded to Person 2 and Person 3."
+    for id in [2i64, 3] {
+        let first: u64 = 0
+        if d.asked<tl.rpc.messages.SendMessage>() is .Some((ticket, q)) {
+            first = ticket
+            assert q.message.shown() == "Look" && !q.is_clear_draft() && q.peer is .InputPeerUser(u) && u.user_id == id
+        }
+        assert first != 0
+        assert d.answer { _q: tl.rpc.messages.SendMessage => tl.Updates.UpdateShortSentMessage(tl.d.UpdateShortSentMessage { id: 1500 + id.to_i32(), pts: id.to_i32(), pts_count: 1, date: 5 }) }
+        assert d.answer { q: tl.rpc.messages.ForwardMessages =>
+            assert q.id == [1000] && q.is_with_my_score() && !q.is_drop_author() && q.to_peer is .InputPeerUser(u) && u.user_id == id
+            tl.Updates.Updates(tl.d.Updates { updates: [.UpdateMessageID(tl.d.UpdateMessageID { id: 1600 + id.to_i32(), random_id: q.random_id[0] })], users: [], chats: [], date: 0, seq: 0 })
+        }
+    }
+    assert store(d).draft(data.Room.whole(TO).field()) is .Some(x) && x.text.text == "begun" && store(d).forwarding(data.Room.whole(TO)) is .None
+} }
+
+test "a message that is deleted while the window asks for a chat" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    forward(mut d, [1000])
+    say(mut d, .Many)
+    let _ = d.turn()
+    d.take(.Updates { account: 0, updates: .Updates(tl.d.Updates { updates: [.UpdateDeleteMessages(tl.d.UpdateDeleteMessages { messages: [1000], pts: 2, pts_count: 1 })], users: [], chats: [], date: 0, seq: 0 }) })
+    let _ = d.turn()
+    assert is_open(d)
+    say(mut d, .Pressed(person(2)))
+    say(mut d, .Done)
+    let _ = d.turn()
+    assert d.asked<tl.rpc.messages.ForwardMessages>() is .None
+    std.test.assert_eq("said", note(d), lng.forward_cant.now(d.s.pack).to_owned())
+} }
+
+test "nothing marked sends nothing, and an address goes to one chat only" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    forward(mut d, [1000])
+    say(mut d, .Many)
+    say(mut d, .Done)
+    assert is_open(d)
+    say(mut d, .Pressed(person(2)))
+    say(mut d, .Pressed(person(2)))
+    say(mut d, .Entered { has_cmd: true })
+    assert is_open(d) && d.asked<tl.rpc.messages.ForwardMessages>() is .None
+    open(mut d, share())
+    say(mut d, .Many)
+    say(mut d, .Marked(person(2)))
+    assert is_open(d) && !d.s.choose.boxes[0].s.ask.many && chosen(d) == ""
+} }
+
+test "names and captions stay behind" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    picture(mut d, 1001, 2)
+    assert store(d).hides(from_one(), [1000]) == data.Hides { names: true } && store(d).hides(from_one(), [1000, 1001]) == data.Hides { names: true, captions: true }
+    forward(mut d, [1001])
+    say(mut d, .Marked(person(2)))
+    say(mut d, .Hide(.Bare))
+    say(mut d, .Done)
+    assert d.asked<tl.rpc.messages.ForwardMessages>() is .Some((_, q)) && q.is_drop_author() && q.is_drop_media_captions() && d.asked<tl.rpc.messages.SendMessage>() is .None
+    // The line above the field goes from one way to the next.
+    forward(mut d, [1001])
+    say(mut d, .Pressed(person(3)))
+    let named = bar(d)
+    d.say(.Compose(HOME, .Turn))
+    assert named == "Person 1: Photo, Sunset" && bar(d) == "Sender names removed: Photo, Sunset"
+    d.say(.Compose(HOME, .Turn))
+    assert bar(d) == "Sender names removed: Photo"
+    d.say(.Compose(HOME, .Turn))
+    assert bar(d) == named
+    forward(mut d, [1000])
+    say(mut d, .Pressed(person(3)))
+    d.say(.Compose(HOME, .Turn))
+    d.say(.Compose(HOME, .Turn))
+    assert bar(d) == "Person 1: Hello from 1"
+} }
+
+test "what several chats look like" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(30)
+    defer d.close()
+    d.click(.Main, 150, app.TOP + 70)
+    let _ = d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 1, 1000) }
+    picture(mut d, 1001, 2)
+    forward(mut d, [1000, 1001])
+    assert d.press(.Main, panel().child("buttons").child("many"))
+    assert d.press(.Main, panel().child("rows").child("c2").child("row"))
+    assert d.press(.Main, panel().child("rows").child("c3").child("row"))
+    assert d.press(.Main, panel().child("names").child("action"))
+    assert d.s.choose.boxes[0].s.how == .Nameless
+    d.save(.Main, "forward-many")
+    // The mouse finds the field, and the keyboard goes there.
+    assert d.press(.Main, comment_id())
+    d.typed(.Main, "Look at this")
+    assert d.s.choose.boxes[0].s.comment.text.text == "Look at this" && d.s.choose.boxes[0].s.query == ""
+    // One place has the keyboard: a click on a row gives it to the search.
+    assert d.press(.Main, panel().child("rows").child("c4").child("row"))
+    assert !d.s.choose.boxes[0].s.comment.focus
+    d.typed(.Main, "x")
+    assert !d.s.choose.boxes[0].s.comment.focus && d.s.choose.boxes[0].s.query == "x"
+    d.key(.Main, 127)
+    d.light()
+    d.s.accounts[0].data.add_people([someone(3, "Ein-sehr-langer-Name-ohne-Leerzeichen-der-in-keine-Zeile-passt"), someone(4, "محمد عبد الله")], [])
+    for id in 5i64..=12 { say(mut d, .Pressed(person(id))) }
+    for _ in 0..12 { comment(mut d, " and a comment that is long") }
+    d.save(.Main, "forward-many-worst-light")
+    assert d.clean(.Main) == ""
+    assert d.press(.Main, panel().child("buttons").child("done"))
+    assert !is_open(d)
+    d.save(.Main, "forward-many-sent-light")
+} }
+
+test "Cmd+Enter sends to the marked chats" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(5)
+    defer d.close()
+    forward(mut d, [1000])
+    say(mut d, .Marked(person(2)))
+    say(mut d, .Marked(person(3)))
+    d.key(.Main, 13, app.CMD)
+    assert !is_open(d) && d.asked<tl.rpc.messages.ForwardMessages>() is .Some(_)
+} }
+
+test "the button over the selected messages" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(5)
+    defer d.close()
+    d.click(.Main, 150, app.TOP + 70)
+    let _ = d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 1, 1000) }
+    for id in [999i64, 1000] { d.say(.Chat(HOME, .Touch(.Select { id, is_part: false }))) }
+    let _ = d.turn()
+    let button = app.root().child("chat").child("head").child("forward")
+    assert d.press(.Main, button) && is_open(d)
+    // Whoever closes the list goes on with the selection.
+    d.key(.Main, 27)
+    assert !is_open(d) && d.s.open[0].s.has_picked(999)
+    assert d.press(.Main, button)
+    say(mut d, .Pressed(person(2)))
+    assert store(d).forwarding(data.Room.whole(data.PeerId.user(2))) is .Some(x) && x.ids == [999, 1000]
+    // Not while one of them is protected.
+    d.say(.Chatlist(HOME, .Chosen(from_one())))
+    picture(mut d, 1001, 2, tl.d.Message.NOFORWARDS)
+    for id in [1000i64, 1001] { d.say(.Chat(HOME, .Touch(.Select { id, is_part: false }))) }
+    let _ = d.turn()
+    assert d.s.open[0].s.has_picked(1001) && !d.press(.Main, button)
+} }
+
+fn has_menu(d: app.Drive) -> bool { d.s.open[0].field.menu is .Some(_) }
+
+test "a click on the waiting line changes how and to whom" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(5)
+    defer d.close()
+    picture(mut d, 1001, 2)
+    forward(mut d, [1000, 1001])
+    say(mut d, .Pressed(person(2)))
+    let line = app.root().child("chat").child("bar").child("to")
+    assert d.press(.Main, line) && has_menu(d)
+    d.save(.Main, "forward-options")
+    // The first row hides the names, and the menu says so the next time.
+    d.key(.Main, ui.engine.HOST_KEY_DOWN)
+    d.key(.Main, 13)
+    assert !has_menu(d) && store(d).forwarding(data.Room.whole(data.PeerId.user(2))) is .Some(x) && x.how == .Nameless
+    d.typed(.Main, "Hm")
+    assert d.s.open[0].field.field.text.text == "Hm"
+    // Escape closes the menu and keeps the messages.
+    assert d.press(.Main, line)
+    d.light()
+    d.save(.Main, "forward-options-light")
+    d.key(.Main, 27)
+    assert !has_menu(d) && store(d).forwarding(data.Room.whole(data.PeerId.user(2))) is .Some(_)
+    // Without captions, and then to somebody else: it stays so.
+    d.say(.Compose(HOME, .Jump))
+    d.say(.Compose(HOME, .Picked(1)))
+    assert store(d).forwarding(data.Room.whole(data.PeerId.user(2))) is .Some(y) && y.how == .Bare
+    d.say(.Compose(HOME, .Jump))
+    d.say(.Compose(HOME, .Picked(3)))
+    assert is_open(d) && store(d).forwarding(data.Room.whole(data.PeerId.user(2))) is .None
+    say(mut d, .Pressed(person(3)))
+    assert store(d).forwarding(data.Room.whole(data.PeerId.user(3))) is .Some(z) && z.how == .Bare && z.ids == [1000, 1001]
+    // The last row takes them away. What was typed in the other chat is still there.
+    d.say(.Compose(HOME, .Jump))
+    d.say(.Compose(HOME, .Picked(4)))
+    assert store(d).forwarding(data.Room.whole(data.PeerId.user(3))) is .None && !has_menu(d)
+    d.say(.Chatlist(HOME, .Chosen(data.PeerId.user(2))))
+    assert d.s.open[0].field.field.text.text == "Hm"
+} }
+
+/// A group where these flags of `chatBannedRights` are off for everybody.
+fn team(mut d: app.Drive, id: i64, title: str, off: u32) -> data.PeerId {
+    d.s.accounts[0].data.add_people([], [.Channel(tl.d.Channel { flags: tl.d.Channel.MEGAGROUP, id, access_hash: .Some(id * 7), title: tl.Str.of(title), photo: .ChatPhotoEmpty, date: 1, default_banned_rights: tl.Opt.of(tl.ChatBannedRights { flags: off, until_date: 0 }) })])
+    data.PeerId.channel(id)
+}
+fn ask(mut d: app.Drive, ids: Vec<i64>, only: Vec<data.PeerId>) needs { parts.text.Shaper } {
+    d.s.out.at = HOME
+    d.s.out.choose(Ask { goal: .Forward { from: from_one(), ids: ids.clone(), how: .Named }, only: .Some(only.clone()) })
+    d.say(.Woke)
+}
+
+test "a group says what it does not take" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(4)
+    defer d.close()
+    picture(mut d, 1001, 2)
+    let (words, pictures) = (team(mut d, 700, "Only words", tl.ChatBannedRights.SEND_PHOTOS), team(mut d, 701, "Only pictures", tl.ChatBannedRights.SEND_PLAIN))
+    ask(mut d, [1001], [words, pictures, data.PeerId.user(2)])
+    d.save(.Main, "forward-refused")
+    say(mut d, .Pressed(.Chat(words)))
+    assert is_open(d) && note(d) == "Sending photos isn't allowed in this group."
+    d.light()
+    d.save(.Main, "forward-refused-light")
+    // No text goes there, but the picture waits like everywhere until the person sends it.
+    say(mut d, .Pressed(.Chat(pictures)))
+    assert !is_open(d) && store(d).forwarding(data.Room.whole(pictures)) is .Some(_) && d.asked<tl.rpc.messages.ForwardMessages>() is .None
+    d.say(.Compose(HOME, .Send))
+    assert d.asked<tl.rpc.messages.ForwardMessages>() is .Some((_, q)) && q.id == [1001]
+    // A comment does not go there, and then nothing goes anywhere.
+    ask(mut d, [1001], [words, pictures, data.PeerId.user(2)])
+    say(mut d, .Marked(.Chat(pictures)))
+    say(mut d, .Marked(person(2)))
+    comment(mut d, "Look")
+    say(mut d, .Done)
+    assert is_open(d) && note(d).starts_with("Only pictures: ") && d.asked<tl.rpc.messages.SendMessage>() is .None
+    say(mut d, .Pressed(.Chat(pictures)))
+    say(mut d, .Done)
+    assert !is_open(d) && d.asked<tl.rpc.messages.SendMessage>() is .Some(_)
+} }
+
+test "the rules can change while messages wait" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    picture(mut d, 1001, 2)
+    let group = team(mut d, 700, "Team", 0)
+    ask(mut d, [1001], [group])
+    say(mut d, .Pressed(.Chat(group)))
+    assert d.s.open[0].s.peer == group && bar(d) != ""
+    let _ = team(mut d, 700, "Team", tl.ChatBannedRights.SEND_PHOTOS)
+    type_in(mut d, "Look")
+    d.say(.Compose(HOME, .Send))
+    assert note(d) == "Sending photos isn't allowed in this group." && d.asked<tl.rpc.messages.SendMessage>() is .None && d.s.open[0].field.field.text.text == "Look"
+} }
+
+test "without a sound, from the menu of the button" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(5)
+    defer d.close()
+    forward(mut d, [1000])
+    say(mut d, .Pressed(person(2)))
+    d.typed(.Main, "Hm")
+    d.click(.Main, 868, 572, 0x1_0000)
+    assert has_menu(d)
+    d.save(.Main, "send-ways")
+    // Escape closes it, and the keyboard is in the field again.
+    d.key(.Main, 27)
+    d.typed(.Main, "m")
+    assert !has_menu(d) && d.s.open[0].field.field.text.text == "Hmm" && store(d).forwarding(data.Room.whole(TO)) is .Some(_)
+    d.light()
+    d.click(.Main, 868, 572, 0x1_0000)
+    d.save(.Main, "send-ways-light")
+    d.key(.Main, ui.engine.HOST_KEY_DOWN)
+    d.key(.Main, 13)
+    assert d.asked<tl.rpc.messages.SendMessage>() is .Some((_, q)) && q.flags == tl.rpc.messages.SendMessage.SILENT | tl.rpc.messages.SendMessage.CLEAR_DRAFT
+    assert d.asked<tl.rpc.messages.ForwardMessages>() is .Some((_, f)) && f.flags == tl.rpc.messages.ForwardMessages.SILENT
+    let assert .Some(c) = store(d).chat(TO)
+    assert c.messages.all({ m => !m.is_local() || m.flags & tl.d.Message.SILENT.to_u32() != 0 }) && c.messages.count({ m => m.is_local() }) == 2
+    assert !has_menu(d) && d.s.open[0].field.field.text.text.is_empty()
+    // An empty field sends nothing. Nobody hears what one writes to oneself, so there it can only wait.
+    d.click(.Main, 868, 572, 0x1_0000)
+    assert !has_menu(d)
+    d.say(.Chatlist(HOME, .Chosen(store(d).me)))
+    d.typed(.Main, "Note")
+    d.click(.Main, 868, 572, 0x1_0000)
+    assert d.s.open[0].field.menu is .Some(m) && m.all == [.Later]
+} }
+
+test "where silence is the rule the bell is off already, and rings for those who press it" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = app.Drive.with_chats(5)
+    defer d.close()
+    d.s.out.keep(data.SILENCE, true)
+    for is_pressed in [false, true] {
+        forward(mut d, [1000])
+        say(mut d, .Marked(person(2)))
+        comment(mut d, "Look")
+        assert d.s.choose.boxes[0].s.quiet
+        if is_pressed { assert d.press(.Main, panel().child("buttons").child("quiet").child("action")) }
+        assert d.press(.Main, panel().child("buttons").child("done"))
+        let assert .Some((said, q)) = move d.asked<tl.rpc.messages.SendMessage>()
+        let assert .Some((sent, f)) = move d.asked<tl.rpc.messages.ForwardMessages>()
+        assert (q.flags & tl.rpc.messages.SendMessage.SILENT == 0) == is_pressed && (f.flags & tl.rpc.messages.ForwardMessages.SILENT == 0) == is_pressed
+        d.done(said)
+        d.done(sent)
+    }
+} }
+
+test "without a sound to several chats" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(5)
+    defer d.close()
+    forward(mut d, [1000])
+    say(mut d, .Marked(person(2)))
+    comment(mut d, "Look")
+    let bell = panel().child("buttons").child("quiet").child("action")
+    assert d.press(.Main, bell)
+    d.save(.Main, "forward-quiet")
+    d.light()
+    d.save(.Main, "forward-quiet-light")
+    assert d.press(.Main, bell) && !d.s.choose.boxes[0].s.quiet && d.press(.Main, bell)
+    assert d.press(.Main, panel().child("buttons").child("done"))
+    assert d.asked<tl.rpc.messages.SendMessage>() is .Some((_, q)) && q.flags == tl.rpc.messages.SendMessage.SILENT
+    assert d.asked<tl.rpc.messages.ForwardMessages>() is .Some((_, f)) && f.flags == tl.rpc.messages.ForwardMessages.SILENT | tl.rpc.messages.ForwardMessages.WITH_MY_SCORE
+} }

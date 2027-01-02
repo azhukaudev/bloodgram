@@ -1,0 +1,164 @@
+/// A pack of stickers in a box: what is in it, and a button that adds or removes it: `StickerSetBox`. A click on a sticker of a chat
+/// opens it, and so does a link.
+/// Still to come: packs of emoji and of masks, the menu of a sticker, passing the link on, archiving, making and changing packs.
+namespace packs
+
+/// There is one in the program, at one place.
+pub struct State { box: Option<Look> = .None }
+struct Look {
+    at: app.At
+    /// The request that is on its way, or 0.
+    ticket: u64
+    /// The server has said which one it is.
+    id: Option<i64> = .None
+    /// So many are in it.
+    count: u64 = 0
+    scroll: f32 = 0.0
+}
+
+pub enum Msg {
+    Opened(tl.InputStickerSet)
+    Closed
+    Add
+    Remove
+    /// The link of it goes to the clipboard.
+    Copy
+    /// Into the chat that is open there.
+    Send(i64)
+    Rolled { by: f32 }
+}
+pub enum Then { Came(net.For<tl.messages.StickerSet>) }
+
+/// `kStickersPerRow`
+const ACROSS: u64 = 5
+const CELL: f32 = 72.0
+const FACE: f32 = 60.0
+/// Half of a line says that there are more.
+const LINES: f32 = 4.5
+
+pub fn on(mut s: State, mut d: data.Store, pack: lng.Pack, move msg: Msg, mut out: app.Out) {
+    match move msg {
+        .Opened(x) => {
+            s.close(mut out)
+            // The original asks each time, for the pack may have changed.
+            let id: Option<i64> = match x { .InputStickerSetID(y) if d.pack(y.id) is .Some(p) && !p.all.is_empty() => .Some(y.id), _ => .None }
+            let ticket = out.ask(tl.rpc.messages.GetStickerSet { stickerset: move x, hash: 0 }) { f => .Packs(.Came(f)) }
+            s.box = .Some(Look { at: out.at, ticket, id, count: count(d, id) })
+            out.focus(out.at.win(), buttons().child("cancel"))
+        },
+        .Closed => s.close(mut out),
+        .Add => if s.id() is .Some(id) {
+            d.add_pack(id, mut out)
+            s.close(mut out)
+        },
+        .Remove => if s.id() is .Some(id) {
+            d.drop_pack(id, pack, mut out)
+            s.close(mut out)
+        },
+        .Copy => if s.id() is .Some(id) { if d.pack(id) is .Some(p) {
+            out.effects.push(.Copy { at: out.at, what: mac.Copied { text: "https://t.me/addstickers/${p.about.short_name.shown()}" } })
+            out.note(lng.stickers_copied.now(pack))
+        } },
+        .Send(id) => if d.sticker(id) is .Some(f) {
+            out.effects.push(.Say(.Compose(out.at, .Known { file: move f, way: .FromPack })))
+            s.close(mut out)
+        },
+        .Rolled { by } => if s.box is .Some(x) { s.box = .Some(Look { scroll: std.num.clamp(x.scroll + by, 0.0f32, most(x.count)), ..x }) },
+    }
+}
+pub fn got(mut s: State, mut d: data.Store, pack: lng.Pack, then: Then, a: net.Answer, mut out: app.Out) {
+    let .Came(f) = then
+    let .Some(x) = s.box else { return }
+    if x.ticket != f.id { return }
+    if move (try a.read(f)).ok() is .Some(.StickerSet(y)) {
+        // What we cannot show yet is said in a word.
+        if y.set.is_emojis() || y.set.is_masks() {
+            s.box = .None
+            return links.refuse(pack, mut out)
+        }
+        d.know_pack(y, mut out)
+        let id: Option<i64> = .Some(y.set.id)
+        s.box = .Some(Look { ticket: 0, id, count: count(d, id), ..x })
+        return
+    }
+    s.box = .None
+    out.note(lng.stickers_not_found.now(pack))
+}
+fn count(d: data.Store, id: Option<i64>) -> u64 {
+    if id is .Some(i) { if d.pack(i) is .Some(p) { return p.all.len() } }
+    0
+}
+fn State.id(s: State) -> Option<i64> { match s.box { .Some(x) => x.id, .None => .None } }
+fn State.close(mut s: State, mut out: app.Out) {
+    let .Some(x) = s.box else { return }
+    out.cancel(x.ticket)
+    s.box = .None
+    let here = std.mem.replace(mut out.at, x.at)
+    out.effects.push(.Say(.Compose(x.at, .Focus)))
+    out.at = here
+}
+/// The place is gone, or its account.
+pub fn State.leave(mut s: State, at: app.At) { if s.box is .Some(x) && x.at == at { s.box = .None } }
+pub fn State.forget(mut s: State, account: u64) { if s.box is .Some(x) && x.at.account == account { s.box = .None } }
+
+fn lines(n: u64) -> u64 { (n + ACROSS - 1) / ACROSS }
+fn tall(n: u64) -> f32 { std.num.min(lines(n).to_f32(), LINES) * CELL }
+fn most(n: u64) -> f32 { lines(n).to_f32() * CELL - tall(n) }
+
+fn buttons() -> ui.Id { ui.Id.root().child("window").child("pack").child("center").child("middle").child("panel").child("buttons") }
+
+pub fn draw(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let .Some(x) = s.box else { return }
+    if x.at != at { return }
+    let (d, p, kit): (view data.Store, view lng.Pack, ui.tokens.Theme) = (a.data(at), a.pack, a.look.kit())
+    let pack: Option<view data.Pack> = match x.id { .Some(id) => d.pack(id), .None => .None }
+    let title = match pack { .Some(y) => y.about.title.shown(), .None => lng.contacts_loading.now(p).to_owned() }
+    ui.kit.dialog(mut v, "pack", true, title, kit, .Packs(at, .Closed)) { mut v =>
+        let .Some(y) = pack else {
+            return v.row("waits", ui.Box { h: .Fixed(CELL * 2.0), align: .Center, justify: .Center }) { mut v => ui.kit.spinner(mut v, "sign", 20.0, a.look.colors().muted) }
+        }
+        let has_field = a.placed(at).is_some()
+        let h = tall(y.all.len())
+        let first = (x.scroll / CELL).to_u64()
+        let end = std.num.min(lines(y.all.len()), ((x.scroll + h) / CELL).to_u64() + 1)
+        let hover = v.style(ui.Style { radius: 8.0, hover_bg: if has_field { .Some(a.look.colors().border) } else { .None } })
+        v.list("all", ui.Box { h: .Fixed(h) }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * CELL - x.scroll, sticky: .None, count: lines(y.all.len()) }) { mut v =>
+            seen.within(v)
+            for l in first..end { v.row_ix(l, ui.Box { h: .Fixed(CELL), justify: .Center }) { mut v =>
+                for i in l * ACROSS..std.num.min((l + 1) * ACROSS, y.all.len()) {
+                    let f = y.all[i]
+                    let id = f.id
+                    v.row_ix(i, ui.Box { w: .Fixed(CELL), h: .Fixed(CELL), align: .Center, justify: .Center, style: hover }) { mut v =>
+                        if has_field { v.on_click(.Packs(at, .Send(id))) }
+                        v.describe_label(word_of(f))
+                        one(a, at, f, "it", FACE, mut v, mut seen)
+                    }
+                }
+            } }
+        }
+        v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind { .Wheel { dy, .. } => .Send(.Packs(at, .Rolled { by: dy })), _ => .Pass } }
+        let has_link = !y.about.short_name.shown().is_empty()
+        let right: Vec<str> = [lng.close.now(p).to_owned()]
+        if !d.has_pack(y.about.id) { if !y.all.is_empty() { right.push(lng.stickers_add_pack.now(p).to_owned()) } }
+        else if has_link { right.push(lng.stickers_remove_pack_button.now(p).to_owned()) }
+        app.answers(if has_link { [lng.context_copy_link.now(p).to_owned()] } else { [] }, right, mut v, { mut v =>
+            if has_link { ui.kit.button(mut v, "copy", lng.context_copy_link.now(p), ui.kit.ButtonStyle { kind: .Ghost }, kit, .Packs(at, .Copy)) }
+        }) { mut v =>
+            ui.kit.button(mut v, "cancel", lng.close.now(p), ui.kit.ButtonStyle {}, kit, .Packs(at, .Closed))
+            // `official`: the server does not let it go.
+            if !d.has_pack(y.about.id) { if !y.all.is_empty() { ui.kit.button(mut v, "add", lng.stickers_add_pack.now(p), ui.kit.ButtonStyle { kind: .Primary }, kit, .Packs(at, .Add)) } }
+            else if has_link { ui.kit.button(mut v, "remove", lng.stickers_remove_pack_button.now(p), ui.kit.ButtonStyle { kind: .Danger }, kit, .Packs(at, .Remove)) }
+        }
+    }
+}
+/// The emoji that it stands for.
+pub fn word_of(f: tl.d.Document) -> str {
+    for a in f.attributes { if a is .DocumentAttributeSticker(x) { return x.alt.shown() } }
+    ""
+}
+/// A sticker of the store in a box of `side`, for the packs and the panel.
+pub fn one(a: app.State, at: app.At, f: tl.d.Document, key: str, side: f32, mut v: ui.View<app.Msg>, mut seen: app.Seen, is_still: bool = false) {
+    let .Some(x) = transfer.sticker_of(f) else { return }
+    let size = parts.pictures.fit(x.w, x.h, ui.Size { w: side, h: side }, 1.0)
+    transfer.sticker(a, at, a.data(at).me, 0, x, key, size, mut v, mut seen, is_still)
+}

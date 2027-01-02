@@ -1,0 +1,433 @@
+/// Recording a voice message in the place of the field: `VoiceRecordBar` of the original. A person holds the button, or locks it and lets go. The
+/// sound is with the thread of `recorder.blood`; here is what they see of it, and what happens to it.
+///
+/// Still to come: to cut the ends, a message that plays once, video messages, dictation.
+namespace voice
+
+pub struct State {
+    /// There is one microphone, so there is one recording in the whole program.
+    now: Option<Session> = .None
+    /// What there is of it, once it stood still.
+    take: Option<Take> = .None
+    listens: Option<Listening> = .None
+    last: u64 = 0
+    /// The pointer went down on the button, and the click that follows is the same press.
+    is_pressed: bool = false
+    asks: Option<Question> = .None
+}
+
+@derive(Copy, Eq, Show) enum Step {
+    /// The button is down, perhaps only for a click.
+    Pressed
+    /// macOS says whether it may.
+    Asking
+    Running
+    /// The recorder makes the file.
+    Ending
+    Held
+}
+struct Session {
+    id: u64
+    pub at: app.At
+    /// Where it goes.
+    field: data.Field
+    step: Step = .Pressed
+    /// It goes on without the button.
+    is_locked: bool = false
+    /// The button is still down.
+    is_down: bool = true
+    /// The pointer is where letting go sends it.
+    is_inside: bool = true
+    /// How near the pointer is to the lock, from 0 to 1.
+    lift: f32 = 0.0
+    samples: u64 = 0
+    /// The newest is the last one.
+    levels: Vec<f32> = []
+    can_go_on: bool = true
+    /// It goes out like this as soon as the file is there.
+    wish: Option<data.Manner> = .None
+    /// The box for the time is open for it.
+    waits: bool = false
+    menu: Option<Menu> = .None
+}
+struct Menu { all: Vec<compose.Choice>, state: ui.kit.MenuState = ui.kit.MenuState { open: true } }
+
+/// Before a recording is lost.
+struct Question { at: app.At, then: Then }
+/// What the person wanted.
+pub enum Then {
+    Nothing
+    Show { at: app.At, peer: data.PeerId, spot: app.Spot, way: app.Way }
+    Shut { at: app.At }
+    Back { at: app.At }
+    Account { index: u64 }
+    /// `State.show_there`
+    There { account: u64, peer: data.PeerId, spot: app.Spot }
+    /// The program ends, or the account signs out: `app/ending.blood`.
+    Quit
+    SignOut { account: u64 }
+}
+
+pub enum Msg {
+    Pressed
+    /// `lift`: 1 is at the lock.
+    Moved { lift: f32, is_inside: bool }
+    Released
+    /// The window lost the pointer.
+    Lost
+    /// After `Released`, or from the keyboard: then it begins locked.
+    Clicked
+    /// Cmd+R: it begins locked.
+    Begin
+    /// It was no click. The number of the recording.
+    Due(u64)
+    Cancel
+    Pause
+    GoOn
+    /// Plays what there is, or stands still.
+    Listen
+    /// The waveform is held at this part of it, from 0 to 1.
+    Slid { to: f32 }
+    SlideEnds
+    SlideLost
+    Send
+    /// The box for a time has one.
+    Later(data.Manner)
+    /// Asks before what is recorded is thrown away.
+    Leave
+    Sure
+    Stay
+    Ways
+    Reached { is_down: bool }
+    Picked(u64)
+    Away
+    /// The page of System Settings with the microphone.
+    Settings
+}
+
+/// `st::universalDuration`
+const CLICK: u64 = 120
+/// So many bars are kept.
+const KEPT: u64 = 120
+
+pub fn State.is_recording(s: State) -> bool { s.now is .Some(x) && (x.step == .Running || x.step == .Ending) }
+/// A recording has the place of this field.
+pub fn State.is_in(s: State, at: app.At, field: data.Field) -> bool { s.now is .Some(x) && x.at == at && x.field == field && x.step != .Pressed && x.step != .Asking }
+/// The button is held.
+pub fn State.is_down(s: State) -> bool { s.now is .Some(x) && x.is_down }
+/// Something would be lost there.
+pub fn State.holds(s: State, at: app.At) -> bool { s.now is .Some(x) && x.at == at && (x.step == .Running || x.step == .Held) }
+fn State.stands(s: State) -> bool { s.now is .Some(x) && x.step == .Held }
+/// Something would be lost with the program, or with this account.
+pub fn State.holds_any(s: State, account: Option<u64>) -> bool { s.now is .Some(x) && (x.step == .Running || x.step == .Ending || x.step == .Held) && (account ?? x.at.account) == x.at.account }
+pub fn State.waits_for_time(s: State, at: app.At) -> bool { s.now is .Some(x) && x.at == at && x.waits }
+pub fn State.room(s: State) -> Option<data.Room> { match s.now { .Some(x) => .Some(x.field.room), .None => .None } }
+
+/// `field`: the one that is seen there.
+pub fn on(mut s: State, mut d: data.Store, field: Option<data.Field>, pack: lng.Pack, move m: Msg, mut out: app.Out) {
+    match move m {
+        .Pressed => {
+            s.is_pressed = true
+            s.begin(d, field, pack, false, mut out)
+        },
+        .Clicked => if !std.mem.replace(mut s.is_pressed, false) { s.begin(d, field, pack, true, mut out) },
+        .Begin => s.begin(d, field, pack, true, mut out),
+        .Moved { lift, is_inside } => if s.now is .Some(_) { s.change { mut x =>
+            if x.is_locked || !x.is_down { return }
+            x.lift = std.num.clamp(lift, 0.0, 1.0)
+            x.is_inside = is_inside
+            if x.step == .Running && x.lift >= 1.0 { x.is_locked = true }
+        } },
+        .Released => s.let_go(mut d, pack, false, mut out),
+        .Lost => s.let_go(mut d, pack, true, mut out),
+        .Due(id) => if s.now.clone() is .Some(x) && x.id == id && x.step == .Pressed { s.ask(mut out) },
+        .Cancel => s.drop(mut d, mut out),
+        .Pause => if s.now.clone() is .Some(x) && x.step == .Running { s.pause(mut out) },
+        .GoOn => if s.now.clone() is .Some(x) && x.step == .Held && x.can_go_on {
+            s.stop_listening(mut out)
+            s.change { mut x => x.step = .Running }
+            s.call(.GoOn, mut out)
+        },
+        .Listen => if s.stands() { s.listen(mut out) },
+        .Slid { to } => if s.stands() { s.slide(to, mut out) },
+        .SlideEnds => s.slide_ends(false, mut out),
+        .SlideLost => s.slide_ends(true, mut out),
+        .Send => s.send(mut d, pack, data.Manner {}, mut out),
+        .Later(manner) => {
+            s.change { mut x => x.waits = false }
+            s.send(mut d, pack, manner, mut out)
+        },
+        .Leave => if s.now.clone() is .Some(x) { s.question(x.at, .Nothing, mut out) },
+        .Sure | .Stay => {},
+        .Ways => if s.now.clone() is .Some(x) && x.field.desk == .Chat {
+            let all = compose.ways(d, x.field.room, out.kept(data.SILENCE))
+            s.change { mut x => x.menu = .Some(Menu { all: all.clone() }) }
+            out.focus(out.at.win(), app.menu_id())
+        },
+        .Reached { is_down } => if s.now.clone() is .Some(x) && x.menu is .Some(was) {
+            let m = was
+            let list = compose.entries(d, pack, x.field.room, m.all)
+            let _ = if is_down { m.state.move_next(list) } else { m.state.move_prev(list) }
+            s.change { mut x => x.menu = .Some(m.clone()) }
+        },
+        .Picked(i) => if s.now.clone() is .Some(x) && x.menu is .Some(m) {
+            s.change { mut x => x.menu = .None }
+            match m.all.get_cloned(i) {
+                .Some(.Quiet) => s.send(mut d, pack, data.Manner { quiet: .Some(true) }, mut out),
+                .Some(.Loud) => s.send(mut d, pack, data.Manner { quiet: .Some(false) }, mut out),
+                .Some(.WhenOnline) => s.send(mut d, pack, data.Manner { at: data.UNTIL_ONLINE }, mut out),
+                .Some(.Later) => s.ask_time(mut out),
+                _ => {},
+            }
+        },
+        .Away => s.change { mut x => x.menu = .None },
+        .Settings => out.effects.push(.OpenMicrophoneSettings),
+    }
+}
+/// `is_lost`: not by the person.
+fn State.let_go(mut s: State, mut d: data.Store, pack: lng.Pack, is_lost: bool, mut out: app.Out) {
+    let .Some(x) = s.now.clone() else { return }
+    if !x.is_inside { s.is_pressed = false }
+    if !x.is_down { return }
+    s.change { mut x => x.is_down = false }
+    if x.is_locked { return }
+    match x.step {
+        .Pressed => {
+            s.drop(mut d, mut out)
+            if !is_lost { out.note(lng.record_hold_tip.now(pack)) }
+        },
+        // The question of macOS lies over the window.
+        .Asking => s.drop(mut d, mut out),
+        .Running => if x.is_inside && !is_lost { s.send(mut d, pack, data.Manner {}, mut out) } else { s.drop(mut d, mut out) },
+        .Ending | .Held => {},
+    }
+}
+fn State.change(mut s: State, f: |mut Session| -> ()) {
+    let .Some(was) = std.mem.take(mut s.now) else { return }
+    let x = was
+    f(mut x)
+    s.now = .Some(x)
+}
+fn State.call(s: State, move c: Call, mut out: app.Out) { if s.now is .Some(x) { out.effects.push(.Voice { id: x.id, call: move c }) } }
+
+/// `startRefused`, and then the button counts as held when it was no click.
+fn State.begin(mut s: State, d: data.Store, field: Option<data.Field>, pack: lng.Pack, is_locked: bool, mut out: app.Out) {
+    let .Some(field) = field else { return }
+    if s.now.clone() is .Some(x) {
+        // What waits in another chat would be lost.
+        if x.at != out.at || x.field != field { s.question(out.at, .Nothing, mut out) }
+        return
+    }
+    if refused(d, pack, field, true, mut out) { return }
+    s.last += 1
+    s.now = .Some(Session { id: s.last, at: out.at, field, is_locked, is_down: !is_locked })
+    if is_locked { s.ask(mut out) } else { out.later("voice", CLICK, .Voice(out.at, .Due(s.last))) }
+}
+/// `RecordError`, `showSlowmodeError`. The original lets a person record for somebody who takes no voice messages, and says so only at the end.
+fn refused(d: data.Store, pack: lng.Pack, field: data.Field, is_now: bool, mut out: app.Out) -> bool {
+    let room = field.room
+    if d.refusal_in(room, .Voice) is .Some(why) {
+        out.note(choose.why(.No(.Voice, why), d, pack, room.peer))
+        return true
+    }
+    if field.desk == .Chat && is_now { if d.pause(room.peer, out.date) is .Some(b) {
+        out.note(choose.why(b, d, pack, room.peer))
+        return true
+    } }
+    false
+}
+fn State.ask(mut s: State, mut out: app.Out) {
+    s.change { mut x => x.step = .Asking }
+    out.effects.push(.AskMicrophone)
+}
+/// After `Effect.AskMicrophone`. `was_asked`: macOS has put the question on the screen.
+pub fn State.allowed(mut s: State, is_allowed: bool, was_asked: bool, pack: lng.Pack, mut out: app.Out) {
+    let .Some(x) = s.now.clone() else { return }
+    if x.step != .Asking { return }
+    out.at = x.at
+    if !is_allowed {
+        s.now = .None
+        // The text of the original speaks of calls, too.
+        out.note_with(app.Note { text: "${app.NAME} needs the microphone to record voice messages.", ms: 8000, button: .Some((lng.menu_settings.now(pack).to_owned(), app.Msg.Voice(x.at, .Settings))) })
+        return
+    }
+    // Nobody holds a button while they answer, and nothing listens by itself after the yes. The next press records.
+    if was_asked { return s.now = .None }
+    s.change { mut x => x.step = .Running }
+    s.call(.Start, mut out)
+}
+
+fn State.pause(mut s: State, mut out: app.Out) {
+    s.change { mut x =>
+        x.is_locked = true
+        x.step = .Ending
+    }
+    s.call(.Pause, mut out)
+}
+/// `ScheduledWidget::sendVoice`: a box asks when. It can be closed again, so the recording only stands still.
+fn State.ask_time(mut s: State, mut out: app.Out) {
+    let .Some(x) = s.now.clone() else { return }
+    if x.step == .Running { s.pause(mut out) }
+    s.change { mut x => x.waits = true }
+    out.schedule(x.field.room.peer)
+}
+/// `stop(true)`, `requestToSendWithOptions`
+fn State.send(mut s: State, mut d: data.Store, pack: lng.Pack, asked: data.Manner, mut out: app.Out) {
+    let .Some(x) = s.now.clone() else { return }
+    let manner = asked
+    // Before it runs there is nothing, and what has its wish is on the way.
+    if x.step == .Pressed || x.step == .Asking || (x.step == .Ending && x.wish.is_some()) { return }
+    // `setPauseInsteadSend`: nothing is lost if it cannot go now.
+    if refused(d, pack, x.field, manner.at == 0, mut out) { return if x.step == .Running { s.pause(mut out) } }
+    if x.field.desk == .Plans && manner.at == 0 { return s.ask_time(mut out) }
+    let peer = x.field.room.peer
+    if d.is_unpaid(peer, manner) {
+        let .Some(paid) = d.pay([(peer, 1)], .Voice(x.at, .Later(manner)), mut out) else { return if x.step == .Running { s.pause(mut out) } }
+        manner = paid.manner(peer, manner)
+    }
+    // It is standing still just now. The price that was accepted goes with the wish: the yes is good for one time.
+    if x.step == .Ending { return s.change { mut x => x.wish = .Some(manner) } }
+    if x.step == .Running {
+        s.change { mut x =>
+            x.step = .Ending
+            x.wish = .Some(manner)
+        }
+        return s.call(.Finish, mut out)
+    }
+    if s.take.clone() is .Some(t) { s.go(mut d, pack, move t, manner, mut out) }
+}
+/// `sendVoiceMessage`. It goes the way of a sound file that is sent as a voice message.
+fn State.go(mut s: State, mut d: data.Store, pack: lng.Pack, move take: Take, manner: data.Manner, mut out: app.Out) {
+    let .Some(x) = s.now.clone() else { return }
+    let room = x.field.room
+    if take.ms < 1000 { return s.too_short(mut d, pack, mut out) }
+    let draft = match d.draft(x.field) { .Some(b) => b.to_owned(), .None => data.Draft {} }
+    // A bot that asks for an answer gets one.
+    let reply = if draft.reply.is_none() && x.field.desk == .Chat { d.asked_answer(room) } else { draft.reply.clone() }
+    let voice = files.Voice { ms: take.ms, wave: files.packed(take.bars) }
+    let order = files.Order {
+        id: out.random(), path: transfer.file_name("", "audio", transfer.stamp(out), ".ogg"), data: move take.bytes, date: out.date, has_premium: d.about(d.me).is_premium
+        is_voice: true, voice: .Some(move voice)
+    }
+    s.drop(mut d, mut out)
+    let _ = data.send_files(mut d, room, [[data.Attached { order }]], reply, mut out, data.Manner { send_as: d.names(room), ..manner })
+    if draft.reply.is_some() { d.set_draft(x.field, data.Draft { reply: .None, ..draft }, mut out) }
+    out.effects.push(.Say(.Chat(out.at, if manner.at == 0 { .Bottom } else { .Plans { id: d.newest_plan(room.peer) } })))
+}
+/// There is nothing to hear in less than a second.
+fn State.too_short(mut s: State, mut d: data.Store, pack: lng.Pack, mut out: app.Out) {
+    s.drop(mut d, mut out)
+    out.note(lng.record_hold_tip.now(pack))
+}
+/// It is gone, and the field is back.
+fn State.drop(mut s: State, mut d: data.Store, mut out: app.Out) {
+    let .Some(x) = std.mem.take(mut s.now) else { return }
+    s.stop_listening(mut out)
+    s.asks = .None
+    s.take = .None
+    out.effects.push(.Voice { id: x.id, call: .Drop })
+    let here = std.mem.replace(mut out.at, x.at)
+    out.never("voice")
+    if x.field.desk == .Chat { d.we_stop(x.field.room, .RecordVoice, mut out) }
+    out.effects.push(.Say(.Compose(x.at, .Focus)))
+    out.at = here
+}
+
+/// What the recorder says. `d` is of the account of the recording.
+pub fn State.told(mut s: State, mut d: data.Store, id: u64, move what: Told, pack: lng.Pack, mut out: app.Out) {
+    let .Some(x) = s.now.clone() else { return }
+    if x.id != id { return }
+    out.at = x.at
+    match move what {
+        .Level { samples, level } => {
+            s.change { mut x =>
+                x.samples = samples
+                if x.levels.len() >= KEPT { let _ = x.levels.try_remove(0) }
+                x.levels.push(std.f32.sqrt(level.to_f32() / 32768.0))
+            }
+            if x.field.desk == .Chat && x.step == .Running { d.we_do(x.field.room, .RecordVoice, mut out) }
+        },
+        .Held { take, why } => {
+            if why is .Lost { out.note(lng.record_audio_problem.now(pack)) }
+            if why is .Lost && take.ms < 1000 { return s.drop(mut d, mut out) }
+            let (was_locked, is_inside, samples) = (x.is_locked, x.is_inside, (take.ms * RATE.to_i64() / 1000).to_u64())
+            s.take = .Some(move take)
+            s.change { mut x =>
+                x.samples = samples
+                x.can_go_on = !(why is .Full)
+                x.is_locked = true
+                x.step = .Held
+            }
+            if x.field.desk == .Chat { d.we_stop(x.field.room, .RecordVoice, mut out) }
+            // The person holds the button for 100 minutes, or wanted to send it just now.
+            if why is .Full && !was_locked { return if is_inside { s.send(mut d, pack, data.Manner {}, mut out) } else { s.drop(mut d, mut out) } }
+            if x.wish is .Some(manner) {
+                s.change { mut x => x.wish = .None }
+                s.send(mut d, pack, manner, mut out)
+            }
+        },
+        .Done(.None) => s.too_short(mut d, pack, mut out),
+        .Done(.Some(t)) => {
+            let manner = x.wish ?? data.Manner {}
+            if !d.is_unpaid(x.field.room.peer, manner) { return s.go(mut d, pack, move t, manner, mut out) }
+            // The price went up meanwhile. The file has its end, so it does not go on.
+            s.take = .Some(move t)
+            s.change { mut x =>
+                x.step = .Held
+                x.is_locked = true
+                x.can_go_on = false
+                x.wish = .None
+            }
+            if x.field.desk == .Chat { d.we_stop(x.field.room, .RecordVoice, mut out) }
+            s.send(mut d, pack, manner, mut out)
+        },
+        .Failed { is_over } => {
+            out.note(lng.record_audio_problem.now(pack))
+            // What was there when it stood still last can go out all the same.
+            if s.take.is_none() { return s.drop(mut d, mut out) }
+            s.change { mut x =>
+                x.step = .Held
+                x.wish = .None
+                x.can_go_on = !is_over
+            }
+        },
+    }
+}
+
+/// `field`: what is seen at the place of the recording now. `is_open`: its chat is there, seen or not, and one can write in it. `is_loud`:
+/// a message plays, and it began later.
+pub fn State.follow(mut s: State, mut d: data.Store, field: Option<data.Field>, is_open: bool, is_loud: bool, mut out: app.Out) {
+    let .Some(x) = s.now.clone() else { return }
+    if !is_open { return s.drop(mut d, mut out) }
+    if is_loud { s.rest(mut out) }
+    if field is .Some(f) && f == x.field { return }
+    // Something lies over it, and nobody sees that it records.
+    s.rest(mut out)
+    if x.step == .Running { s.pause(mut out) } else if x.step == .Pressed || x.step == .Asking { s.drop(mut d, mut out) }
+}
+/// A new topic has its number.
+pub fn State.heard(mut s: State, account: u64, n: data.News) {
+    if n is .TopicMade { peer, was, id } { s.change { mut x => if x.at.account == account && x.field.room == (data.Room { peer, part: .Topic(was) }) { x.field.room.part = .Topic(id) } } }
+}
+
+// -- The question before it is lost
+
+pub fn State.question(mut s: State, at: app.At, move then: Then, mut out: app.Out) {
+    s.asks = .Some(Question { at, then: move then })
+    out.focus(at.win(), question_id())
+}
+fn State.signs_out(s: State) -> bool { s.asks is .Some(q) && q.then is .SignOut { .. } }
+/// The answer. Gives what the person wanted if the recording may go.
+pub fn State.answered(mut s: State, mut d: data.Store, is_sure: bool, mut out: app.Out) -> Option<Then> {
+    let q = (move std.mem.take(mut s.asks))?
+    if !is_sure {
+        out.at = q.at
+        return .None
+    }
+    s.drop(mut d, mut out)
+    .Some(q.then)
+}
+/// Where the recording is, and its account.
+pub fn State.place(s: State) -> Option<app.At> { match s.now { .Some(x) => .Some(x.at), .None => .None } }
+pub fn State.account(s: State) -> Option<u64> { match s.now { .Some(x) => .Some(x.at.account), .None => .None } }
+fn question_id() -> ui.Id { ui.Id.root().child("window").child("lose voice").child("center").child("middle").child("panel").child("buttons").child("cancel") }

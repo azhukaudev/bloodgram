@@ -1,0 +1,196 @@
+namespace intro
+
+const PATTERN: str = "a***@e***.org"
+
+fn setup() -> tl.auth.SentCodeType { .SentCodeTypeSetUpEmailRequired(tl.d.auth.SentCodeTypeSetUpEmailRequired {}) }
+/// The server wants an e-mail before it sends a code to +999 66 20001.
+fn with_email(others: u64 = 0) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.signed_out(others)
+    to_phone(mut d)
+    d.s.intro.phone.code.set("999")
+    d.s.intro.phone.number.set("6620001")
+    d.say(.Intro(app.At { account: others }, .Next))
+    assert d.answer { _q: tl.rpc.auth.SendCode => app.fake.sent_code(setup()) }
+    assert d.s.intro.step() == .Email
+    d
+}
+fn say_email(mut d: app.Drive, text: str) needs { parts.text.Shaper } {
+    let at = app.At { account: d.s.active }
+    d.s.intro.email = ui.TextField {}
+    d.say(.Intro(at, .Email(typed(text))))
+    d.say(.Intro(at, .Next))
+}
+fn mail_sent(length: i32 = 6) -> tl.account.SentEmailCode { tl.account.SentEmailCode { email_pattern: tl.Str.of(PATTERN), length } }
+fn is_ours(p: tl.EmailVerifyPurpose) -> bool { match p { .EmailVerifyPurposeLoginSetup(x) => x.phone_number.text == "9996620001" && x.phone_code_hash.text == "hash", _ => false } }
+/// With the code from the e-mail on its way to the server.
+fn proving(mut d: app.Drive) needs { parts.text.Shaper } {
+    say_email(mut d, "a@example.org")
+    assert d.answer { _q: tl.rpc.account.SendVerifyEmailCode => mail_sent() }
+    say_code(mut d, "123456")
+    assert d.asked<tl.rpc.account.VerifyEmail>().is_some()
+}
+
+test "a person sets an e-mail for codes with the keyboard alone" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_email()
+    defer d.close()
+    d.key(.Main, 13)
+    assert d.s.intro.asked == 0
+    d.typed(.Main, " a@example.org")
+    d.save(.Main, "intro-email")
+    d.key(.Main, 13)
+    d.key(.Main, 13)
+    d.typed(.Main, "x")
+    assert d.answer { q: tl.rpc.account.SendVerifyEmailCode =>
+        assert is_ours(q.purpose) && q.email.text == "a@example.org"
+        mail_sent()
+    }
+    assert d.asked<tl.rpc.account.SendVerifyEmailCode>().is_none() && d.s.intro.step() == .Code && d.s.intro.code.length == 6
+    d.save(.Main, "intro-email-code")
+    d.typed(.Main, "123456")
+    assert d.asked<tl.rpc.auth.SignIn>().is_none()
+    assert d.answer { q: tl.rpc.account.VerifyEmail =>
+        assert is_ours(q.purpose) && (match q.verification { .EmailVerificationCode(c) => c.code.text == "123456", _ => false })
+        tl.account.EmailVerified.EmailVerifiedLogin(tl.d.account.EmailVerifiedLogin { email: tl.Str.of("a@example.org"), sent_code: .SentCode(tl.d.auth.SentCode { r#type: sms(), phone_code_hash: tl.Str.of("another"), next_type: .Some(.CodeTypeCall), timeout: .Some(9) }) })
+    }
+    // Now the code to sign in with, and the call that comes after it. Behind it is the number.
+    assert d.s.intro.step() == .Code && !d.s.intro.code.is_setup && d.s.intro.code.digits.value.is_empty() && d.s.intro.code.call != .Never
+    assert d.s.intro.steps == [Step.Start, .Qr, .Phone, .Code]
+    d.typed(.Main, "12345")
+    assert d.answer { q: tl.rpc.auth.SignIn =>
+        assert q.phone_code_hash.text == "another" && q.phone_number.text == "9996620001"
+        signed(20001)
+    }
+    assert d.s.intro.user.is_some()
+} }
+
+test "an e-mail that the server does not take" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_email()
+    defer d.close()
+    for (what, want) in [("EMAIL_NOT_ALLOWED", Option<Wrong>.Some(.Phrase(lng.settings_error_email_not_alowed))), ("EMAIL_INVALID", .Some(.Phrase(lng.cloud_password_bad_email))), ("ODD", .Some(.Server("ODD")))] {
+        say_email(mut d, "a@example")
+        assert d.refuse<tl.rpc.account.SendVerifyEmailCode>(400, what)
+        std.test.assert_eq(what, d.s.intro.wrong, want)
+        assert d.s.intro.step() == .Email && d.s.intro.asked == 0
+    }
+    d.save(.Main, "intro-email-wrong")
+    // What is typed next takes the place of all.
+    d.typed(.Main, "b")
+    assert d.s.intro.email.value == "b" && d.s.intro.wrong.is_none()
+    for what in ["PHONE_CODE_EXPIRED", "EMAIL_HASH_EXPIRED"] {
+        let e = with_email()
+        defer e.close()
+        say_email(mut e, "a@example.org")
+        assert e.refuse<tl.rpc.account.SendVerifyEmailCode>(400, what)
+        assert e.s.intro.step() == .Phone && e.s.intro.wrong.is_some()
+    }
+} }
+
+test "back from the code of an e-mail is another e-mail for the same number" { provide { parts.text.Shaper.Fixed } {
+    let d = with_email(1)
+    let at = app.At { account: 1 }
+    proving(mut d)
+    d.say(.Intro(at, .Back))
+    assert d.asked<tl.rpc.account.VerifyEmail>().is_none()
+    assert d.s.intro.step() == .Email && d.s.intro.email.value == "a@example.org" && !d.s.intro.code.is_setup
+    say_email(mut d, "b@example.org")
+    assert match d.asked<tl.rpc.account.SendVerifyEmailCode>() { .Some((_, q)) => is_ours(q.purpose) && q.email.text == "b@example.org", .None => false }
+    d.say(.Intro(at, .Back))
+    assert d.asked<tl.rpc.account.SendVerifyEmailCode>().is_none() && d.s.intro.step() == .Phone && d.s.intro.code.phone.is_empty()
+} }
+
+test "what the server says to the code of an e-mail" { provide { parts.text.Shaper.Fixed, std.sys.SystemFs } {
+    for (code, what, want) in [(400i32, "CODE_INVALID", Option<Wrong>.Some(.Phrase(lng.bad_code))), (400, "PHONE_CODE_INVALID", .Some(.Phrase(lng.bad_code))), (420, "FLOOD_WAIT_60", .Some(.Phrase(lng.flood_error))), (400, "ODD", .Some(.Server("ODD")))] {
+        let d = with_email()
+        proving(mut d)
+        assert d.refuse<tl.rpc.account.VerifyEmail>(code, what)
+        std.test.assert_eq(what, d.s.intro.wrong, want)
+        assert d.s.intro.step() == .Code && d.s.intro.code.is_setup && d.s.intro.code.digits.value.is_empty()
+    }
+    let d = with_email()
+    proving(mut d)
+    assert d.refuse<tl.rpc.account.VerifyEmail>(400, "PHONE_CODE_EXPIRED")
+    assert d.s.intro.steps == [Step.Start, .Qr, .Phone] && d.s.intro.wrong.is_some()
+    // The answer for a signed-in account.
+    let e = with_email()
+    proving(mut e)
+    assert e.answer { _q: tl.rpc.account.VerifyEmail => tl.account.EmailVerified.EmailVerified(tl.d.account.EmailVerified { email: tl.Str.of("a@example.org") }) }
+    assert e.s.intro.step() == .Code && e.s.intro.wrong == .Some(.Server(app.SERVER_ERROR))
+    // In at once, or a new account, or a password: the e-mail is no longer behind the page.
+    let f = with_email()
+    proving(mut f)
+    assert f.answer { _q: tl.rpc.account.VerifyEmail => in_at_once(signed(20001)) }
+    assert f.s.intro.user.is_some()
+    let g = with_email()
+    proving(mut g)
+    assert g.answer { _q: tl.rpc.account.VerifyEmail => in_at_once(sign_up(.None)) }
+    assert g.s.intro.steps == [Step.Start, .Qr, .Phone, .SignUp] && g.s.intro.code.phone == "9996620001"
+    let p = prime()?
+    let h = with_email()
+    proving(mut h)
+    assert h.refuse<tl.rpc.account.VerifyEmail>(401, "SESSION_PASSWORD_NEEDED")
+    assert h.answer { _q: tl.rpc.account.GetPassword => about(p, 71) }
+    assert h.s.intro.steps == [Step.Start, .Qr, .Phone, .Password]
+} }
+fn in_at_once(x: tl.auth.Authorization) -> tl.account.EmailVerified {
+    .EmailVerifiedLogin(tl.d.account.EmailVerifiedLogin { email: tl.Str.of("a@example.org"), sent_code: .SentCodeSuccess(tl.d.auth.SentCodeSuccess { authorization: x.clone() }) })
+}
+
+test "every page behind the number knows the number" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let r = std.rand.seeded(seed)
+    let others = r.below(2)
+    let d = app.Drive.signed_out(others)
+    let at = app.At { account: others }
+    to_phone(mut d)
+    for _ in 0..200 {
+        match r.below(12) {
+            0 | 1 => d.say(.Intro(at, .Next)),
+            2 => d.say(.Intro(at, .Back)),
+            3 => if d.s.intro.step() == .Phone {
+                d.s.intro.phone.code.set("999")
+                d.s.intro.phone.number.set("6620001")
+            },
+            4 => if d.s.intro.step() == .Email { say_email(mut d, "a@example.org") },
+            5 => say_code(mut d, "${100000 + r.below(900000)}"),
+            6 => {
+                let way = if r.below(2) == 0 { setup() } else { sms() }
+                let _ = d.answer { _q: tl.rpc.auth.SendCode => app.fake.sent_code(way, .Some(3)) }
+            },
+            7 => { let _ = d.answer { _q: tl.rpc.account.SendVerifyEmailCode => mail_sent() } },
+            8 => {
+                let x = if r.below(3) == 0 { sign_up(.None) } else { signed(20001) }
+                let sent: tl.auth.SentCode = if r.below(3) == 0 { .SentCodeSuccess(tl.d.auth.SentCodeSuccess { authorization: move x }) } else { app.fake.sent_code(if r.below(4) == 0 { setup() } else { sms() }) }
+                let _ = d.answer { _q: tl.rpc.account.VerifyEmail => tl.account.EmailVerified.EmailVerifiedLogin(tl.d.account.EmailVerifiedLogin { email: tl.Str.of("a@example.org"), sent_code: sent.clone() }) }
+            },
+            9 => {
+                let what = ["ODD", "PHONE_CODE_EXPIRED", "PHONE_CODE_INVALID", "FLOOD_WAIT_5"][r.below(4)]
+                if !d.refuse<tl.rpc.account.VerifyEmail>(400, what) && !d.refuse<tl.rpc.auth.SignIn>(400, what) { let _ = d.refuse<tl.rpc.account.SendVerifyEmailCode>(400, what) }
+            },
+            10 => { let _ = d.answer { _q: tl.rpc.auth.SignIn => sign_up(.None) } },
+            _ => d.wait(r.below(5_000)),
+        }
+        let s = d.s.intro
+        let is_behind = s.step() == .Email || s.step() == .Code || s.step() == .SignUp
+        assert is_behind == !s.code.phone.is_empty() && is_behind == !s.code.hash.text.is_empty()
+        assert s.step() != .Email || (!s.code.is_setup && s.code.call == .Never)
+        // One request at a time, and the page has it.
+        let n = count<tl.rpc.auth.SendCode>(d) + count<tl.rpc.account.SendVerifyEmailCode>(d) + count<tl.rpc.account.VerifyEmail>(d) + count<tl.rpc.auth.SignIn>(d) + count<tl.rpc.auth.SignUp>(d)
+        assert n == (if s.asked != 0 { 1 } else { 0 })
+        // No page twice, and the e-mail and the new account only right behind the number.
+        for i in 0..s.steps.len() { assert (s.steps[i] != .Email && s.steps[i] != .SignUp) || s.steps[i - 1] == .Phone }
+        if s.user.is_some() { return }
+    }
+} }
+
+test "the e-mail in light, and in the smallest window with a long address" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_email()
+    defer d.close()
+    d.light()
+    d.save(.Main, "intro-email-light")
+    let e = with_email()
+    defer e.close()
+    e.say(.Shell(.Sized { win: .Main, w: 380.0, h: 480.0 }))
+    say_email(mut e, "a.very.long.name.that.nobody.would.want.to.type@mail.department.example.org")
+    e.save(.Main, "intro-email-small")
+    assert e.answer { _q: tl.rpc.account.SendVerifyEmailCode => tl.account.SentEmailCode { email_pattern: tl.Str.of("a*********************************************e@mail.department.example.org"), length: 6 } }
+    e.save(.Main, "intro-email-code-small")
+} }

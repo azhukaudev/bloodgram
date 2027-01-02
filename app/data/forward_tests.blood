@@ -1,0 +1,218 @@
+namespace data
+
+/// The chat that the messages come from, and the one they go to.
+const SOURCE: PeerId = PeerId { raw: 1 }
+const TARGET: PeerId = PeerId { raw: 2 }
+
+fn there(d: app.Drive) -> view Store from { d } { d.s.accounts[0].data }
+fn pass(mut d: app.Drive, ids: Vec<i64>, how: How = .Named, to: PeerId = TARGET, from: PeerId = SOURCE) -> bool needs { parts.text.Shaper } {
+    d.s.out.at = app.At {}
+    let is_sent = d.s.accounts[0].data.forward(from, ids, Room.whole(to), how, mut d.s.out)
+    d.say(.Woke)
+    is_sent
+}
+/// The messages of a chat that the server does not have yet.
+fn local(d: app.Drive, peer: PeerId = TARGET) -> Vec<Message> { match there(d).chat(peer) { .Some(c) => [m.clone() for m in c.messages if m.is_local()], .None => [] } }
+fn arrive(mut d: app.Drive, m: tl.d.Message, pts: i32) needs { parts.text.Shaper } {
+    d.take(.Updates { account: 0, updates: packet([.UpdateNewMessage(tl.d.UpdateNewMessage { message: .Message(m.clone()), pts, pts_count: 1 })]) })
+}
+fn wrote(id: i32, text: str) -> tl.d.Message { tl.d.Message { id, from_id: .Some(app.fake.peer(1)), peer_id: app.fake.peer(1), date: 1_700_000_000 + id, message: tl.Str.of(text) } }
+/// Chat 1 has the messages 1000 to 1000 + `more`.
+fn talk(more: i32) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(5)
+    for i in 1..=more { arrive(mut d, wrote(1000 + i, "Message $i"), 1 + i) }
+    d
+}
+
+test "a forwarded message stands in the chat at once and gets its number from the server" { provide { parts.text.Shaper.Fixed } {
+    let d = talk(1)
+    assert pass(mut d, [1001])
+    let all = local(d)
+    assert all.len() == 1 && all[0].text.text == "Message 1" && all[0].is_out() && all[0].from == there(d).me && all[0].date == d.s.out.date
+    assert all[0].fwd() is .Some(x) && x.date == 1_700_001_001 && x.channel_post is .None && x.saved_from_peer is .None
+    assert all[0].fwd() is .Some(x) && x.from_id is .Some(p) && PeerId.of(p) == SOURCE
+    assert there(d).order[there(d).order.len() - 1].peer == TARGET
+    assert d.answer { q: tl.rpc.messages.ForwardMessages =>
+        assert q.flags == 0 && q.id == [1001] && q.random_id.len() == 1 && q.random_id[0] != 0
+        assert q.from_peer is .InputPeerUser(a) && a.user_id == 1 && a.access_hash == 7
+        assert q.to_peer is .InputPeerUser(b) && b.user_id == 2 && b.access_hash == 14
+        packet([named(q.random_id[0], 1500), new("From the server", 1500, 3)])
+    }
+    assert local(d).is_empty() && there(d).message(TARGET, 1500) is .Some(m) && m.text.text == "From the server"
+    assert there(d).sendings.is_empty() && !there(d).owes(d.s.out)
+} }
+
+test "several go in one request from old to new, once each, and an album stays one" { provide { parts.text.Shaper.Fixed } {
+    let d = talk(2)
+    let parts: Vec<i32> = [3, 4]
+    for i in parts { arrive(mut d, tl.d.Message { media: tl.Opt.of(app.fake.photo()), grouped_id: .Some(77), ..wrote(1000 + i, "Part $i") }, 1 + i) }
+    // 900 is not there.
+    assert pass(mut d, [1004, 1001, 900, 1003, 1001, 1002])
+    let all = local(d)
+    assert [m.text.text.clone() for m in all] == ["Message 1", "Message 2", "Part 3", "Part 4"]
+    assert all[0].group() == 0 && all[1].group() == 0 && all[2].group() != 0 && all[2].group() != 77 && all[2].group() == all[3].group()
+    // The same once more is another album.
+    assert pass(mut d, [1003, 1004]) && local(d)[4].group() != all[2].group()
+    // One part alone is none.
+    assert pass(mut d, [1003]) && local(d)[6].group() == 0
+    assert d.answer { q: tl.rpc.messages.ForwardMessages =>
+        assert q.id == [1001, 1002, 1003, 1004]
+        let r = q.random_id.clone()
+        r.sort()
+        assert r.len() == 4 && r[0] != r[1] && r[1] != r[2] && r[2] != r[3]
+        packet([named(q.random_id[k], 1500 + k.to_i32()) for k in 0..4])
+    }
+    assert there(d).message(TARGET, 1502) is .Some(m) && m.text.text == "Part 3" && local(d).len() == 3
+} }
+
+test "without names, and without captions" { provide { parts.text.Shaper.Fixed } {
+    let d = talk(1)
+    arrive(mut d, tl.d.Message { media: tl.Opt.of(app.fake.photo()), ..wrote(1002, "Caption") }, 3)
+    assert pass(mut d, [1001, 1002], .Nameless)
+    let all = local(d)
+    assert all.len() == 2 && all[0].fwd() is .None && all[1].fwd() is .None && all[1].text.text == "Caption" && all[1].media() is .Some(_)
+    assert d.answer { q: tl.rpc.messages.ForwardMessages =>
+        assert q.is_drop_author() && !q.is_drop_media_captions()
+        packet([named(q.random_id[0], 1500), named(q.random_id[1], 1501)])
+    }
+    assert pass(mut d, [1001, 1002], .Bare)
+    let all = local(d)
+    // A text is no caption.
+    assert all.len() == 2 && all[0].text.text == "Message 1" && all[1].text.text == "" && all[1].fwd() is .None
+    assert d.asked<tl.rpc.messages.ForwardMessages>() is .Some((_, q)) && q.is_drop_author() && q.is_drop_media_captions()
+} }
+
+test "dice keep the name" { provide { parts.text.Shaper.Fixed } {
+    let d = talk(1)
+    arrive(mut d, tl.d.Message { media: tl.Opt.of(tl.MessageMedia.MessageMediaDice(tl.d.MessageMediaDice { value: 3, emoticon: tl.Str.of("🎲") })), ..wrote(1002, "") }, 3)
+    assert pass(mut d, [1002], .Nameless)
+    let all = local(d)
+    assert all[0].fwd() is .Some(_)
+    assert d.answer { q: tl.rpc.messages.ForwardMessages =>
+        assert q.flags == 0
+        packet([named(q.random_id[0], 1500)])
+    }
+    assert pass(mut d, [1001, 1002], .Nameless)
+    assert d.asked<tl.rpc.messages.ForwardMessages>() is .Some((_, q)) && q.is_drop_author()
+} }
+
+fn is_message(id: u32) -> bool { id == tl.rpc.messages.SendMessage.ID || id == tl.rpc.messages.ForwardMessages.ID }
+test "a forward waits for the text before it, and the next text for the forward" { provide { parts.text.Shaper.Fixed } {
+    let d = talk(1)
+    assert send(mut d, "Look") && pass(mut d, [1001]) && send(mut d, "Nice?")
+    let all = [(a.ticket, a.after) for e in d.s.out.effects if e is .Ask(a) && is_message(std.bytes.load_u32_le(a.call, 0))]
+    assert all.len() == 3 && all[0].1 == 0 && all[1].1 == all[0].0 && all[2].1 == all[1].0
+    assert [m.text.text.clone() for m in local(d)] == ["Look", "Message 1", "Nice?"]
+} }
+
+test "what cannot be forwarded" { provide { parts.text.Shaper.Fixed } {
+    let d = talk(1)
+    let short = tl.MessageMedia.MessageMediaPhoto(tl.d.MessageMediaPhoto { ttl_seconds: .Some(5) })
+    arrive(mut d, tl.d.Message { flags: tl.d.Message.NOFORWARDS, ..wrote(1002, "secret") }, 3)
+    arrive(mut d, tl.d.Message { media: tl.Opt.of(short), ..wrote(1003, "") }, 4)
+    let note = tl.d.MessageService { id: 1004, peer_id: app.fake.peer(1), date: 5, action: .MessageActionPinMessage }
+    d.take(.Updates { account: 0, updates: packet([.UpdateNewMessage(tl.d.UpdateNewMessage { message: .MessageService(note), pts: 5, pts_count: 1 })]) })
+    assert there(d).message(SOURCE, 1004) is .Some(_)
+    let no: Vec<i64> = [1002, 1003, 1004]
+    for id in no { assert !there(d).can_forward(SOURCE, id) && !pass(mut d, [id]) }
+    assert !pass(mut d, []) && there(d).can_forward(SOURCE, 1001)
+    // One of ours that the server does not have.
+    assert send(mut d, "mine", SOURCE) && !there(d).can_forward(SOURCE, last(d, SOURCE).id)
+    // A group that forbids it, and somebody who takes nothing.
+    d.s.accounts[0].data.add_people([.User(tl.d.User { id: 71, flags: tl.d.User.DELETED })], [app.fake.group(9, "Team", tl.d.Channel.MEGAGROUP | tl.d.Channel.NOFORWARDS)])
+    let m = tl.d.Message { peer_id: .PeerChannel(tl.d.PeerChannel { channel_id: 9 }), ..wrote(7, "x") }
+    d.s.accounts[0].data.add_newest(.Message(move m), false)
+    assert there(d).message(PeerId.channel(9), 7) is .Some(_) && !there(d).can_forward(PeerId.channel(9), 7)
+    assert !pass(mut d, [1001], .Named, PeerId.user(71))
+    assert d.asked<tl.rpc.messages.ForwardMessages>() is .None && local(d).is_empty()
+} }
+
+fn upto(n: i64) -> Vec<i64> { [1000 + i for i in 1..=n] }
+test "no more than the server takes at once" { provide { parts.text.Shaper.Fixed } {
+    let d = talk(101)
+    assert !pass(mut d, upto(101)) && d.asked<tl.rpc.messages.ForwardMessages>() is .None
+    assert pass(mut d, upto(100)) && d.asked<tl.rpc.messages.ForwardMessages>() is .Some((_, q)) && q.id.len() == 100
+} }
+
+test "the first author stays, and Saved Messages remember where it was" { provide { parts.text.Shaper.Fixed } {
+    let d = talk(0)
+    let first = tl.MessageFwdHeader { from_name: .Some(tl.Str.of("Hidden")), date: 12, saved_from_peer: .Some(app.fake.peer(4)), saved_from_msg_id: .Some(3) }
+    arrive(mut d, tl.d.Message { fwd_from: tl.Opt.of(first), ..wrote(1001, "Old") }, 2)
+    assert pass(mut d, [1001])
+    let all = local(d)
+    assert all[0].fwd() is .Some(x) && x.date == 12 && x.from_id is .None && (x.from_name ?? tl.Str.of("")).shown() == "Hidden" && x.saved_from_peer is .None
+    let me = there(d).me
+    assert pass(mut d, [1000, 1001], .Named, me)
+    let mine = local(d, me)
+    assert mine.len() == 2 && !mine[0].is_out() && mine[0].from == me
+    assert mine[0].fwd() is .Some(x) && x.saved_from_msg_id == .Some(1000) && x.saved_from_peer is .Some(p) && PeerId.of(p) == SOURCE
+    // From there it goes on without a name, unless it had one before.
+    assert d.answer { _q: tl.rpc.messages.ForwardMessages => packet([]) }
+    assert d.answer { q: tl.rpc.messages.ForwardMessages => packet([named(q.random_id[0], 1600), named(q.random_id[1], 1601)]) }
+    assert there(d).chat(me) is .Some(c) && c.find(1601).is_some()
+    d.s.accounts[0].data.add_newest(.Message(tl.d.Message { id: 1602, from_id: .Some(app.fake.peer(me.raw.to_i64())), peer_id: app.fake.peer(me.raw.to_i64()), date: 9, message: tl.Str.of("Note") }), false)
+    assert pass(mut d, [1601, 1602], .Named, TARGET, me)
+    let all = local(d)
+    assert all.len() == 2 && all.any({ m => m.text.text == "Note" && m.fwd() is .None }) && all.any({ m => m.text.text == "Old" && m.fwd() is .Some(_) })
+} }
+
+test "a post of a channel" { provide { parts.text.Shaper.Fixed } {
+    let d = talk(1)
+    let owner = tl.d.Channel { flags: tl.d.Channel.BROADCAST | tl.d.Channel.CREATOR, id: 8, access_hash: .Some(56), title: tl.Str.of("News"), photo: .ChatPhotoEmpty, date: 1 }
+    d.s.accounts[0].data.add_people([], [.Channel(owner)])
+    let news = PeerId.channel(8)
+    let post = tl.d.Message { flags: tl.d.Message.POST, id: 5, peer_id: .PeerChannel(tl.d.PeerChannel { channel_id: 8 }), date: 50, message: tl.Str.of("Post"), post_author: .Some(tl.Str.of("Ann")) }
+    d.s.accounts[0].data.add_newest(.Message(move post), false)
+    assert pass(mut d, [5], .Named, TARGET, news)
+    let all = local(d)
+    assert all[0].fwd() is .Some(x) && x.channel_post == .Some(5) && x.from_id is .Some(p) && PeerId.of(p) == news && (x.post_author ?? tl.Str.of("")).shown() == "Ann"
+    assert all[0].more.get() is .Some(x) && x.views == .Some(1)
+    // Into the channel: it speaks for itself.
+    assert pass(mut d, [1001], .Named, news) && local(d, news)[0].from == news && local(d, news)[0].flags & tl.d.Message.POST.to_u32() != 0
+} }
+
+test "refused: they stay with a sign, the person hears of it once, and the field is left alone" { provide { parts.text.Shaper.Fixed } {
+    let d = talk(3)
+    assert pass(mut d, [1001, 1002, 1003])
+    assert d.refuse<tl.rpc.messages.ForwardMessages>(400, "CHAT_FORWARDS_RESTRICTED")
+    let all = local(d)
+    assert all.len() == 3 && all.all({ m => m.has_failed() }) && d.s.notes.all.len() == 1 && why(d) == lng.error_noforwards_user.now(d.s.pack)
+    assert there(d).draft(Room.whole(TARGET).field()) is .None && there(d).sendings.is_empty()
+    assert pass(mut d, [1001]) && d.s.out.effects.find_index({ e => match e { .Ask(a) => std.bytes.load_u32_le(a.call, 0) == tl.rpc.messages.ForwardMessages.ID && a.after == 0, _ => false } }).is_some()
+} }
+
+test "what the server leaves out does not stay" { provide { parts.text.Shaper.Fixed } {
+    let d = talk(3)
+    assert pass(mut d, [1001, 1002, 1003])
+    assert d.answer { q: tl.rpc.messages.ForwardMessages => packet([named(q.random_id[0], 1500), named(q.random_id[2], 1501)]) }
+    assert local(d).is_empty() && there(d).sendings.is_empty() && there(d).message(TARGET, 1501) is .Some(m) && m.text.text == "Message 3"
+} }
+
+fn names(randoms: Vec<i64>, first: i32) -> Vec<tl.Update> { [named(randoms[k], first + k.to_i32()) for k in 0..randoms.len()] }
+test "any choice in any order, with answers in any order" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let r = std.rand.seeded(seed)
+    let d = talk(12)
+    let (sent, next): (Vec<str>, i32) = ([], 1500)
+    for _ in 0..12 {
+        if r.below(3) != 0 {
+            let ids = [1000 + r.below(16).to_i64() for _ in 0..1 + r.below(8)]
+            let real: Vec<i64> = []
+            for id in ids { if id <= 1012 && !real.contains(id) { real.push(id) } }
+            real.sort()
+            assert pass(mut d, ids) == !real.is_empty()
+            for id in real { sent.push(if id == 1000 { "Hello from 1" } else { "Message ${id - 1000}" }) }
+        } else {
+            // The names first or last, or only with the messages of the account.
+            let is_early = r.below(2) == 0
+            if is_early { if d.asked<tl.rpc.messages.ForwardMessages>() is .Some((_, q)) { d.take(.Updates { account: 0, updates: packet(names(q.random_id, next)) }) } }
+            let _ = d.answer { q: tl.rpc.messages.ForwardMessages =>
+                let all = names(q.random_id, next)
+                next += q.id.len().to_i32()
+                packet(all)
+            }
+        }
+        let assert .Some(c) = there(d).chat(TARGET)
+        assert [m.text.text.clone() for m in c.messages if m.id >= 1500] == sent
+        assert there(d).sendings.len() == local(d).len()
+    }
+} }

@@ -1,0 +1,157 @@
+/// The official adverts in a channel: `Data::SponsoredMessages`. The server chooses them, and it also decides who sees none: whoever has
+/// Premium, or reads a channel that has turned them off, gets an empty answer.
+/// Each is a message with a number of its own, so its picture and its emoji load like those of all others. No list of messages has it.
+/// Still to come: adverts in the search, over videos and in chats with bots.
+namespace data
+
+/// Before all numbers of `old_group.blood`.
+const ADVERTS: i64 = 0 - 0x2_0000_0000
+/// `kRequestTimeLimit`: so long the server is not asked again, and what it gave is shown.
+const ADVERTS_LAST: u64 = 300_000 * MS
+const AWAY: str = "adverts"
+
+pub struct Advert {
+    /// Its words and its picture.
+    pub message: Message
+    /// `random_id`: the server knows it by this.
+    pub key: Vec<u8>
+    pub title: str
+    pub url: str
+    pub button: str
+    pub is_recommended: bool = false
+    pub can_report: bool = false
+    /// The picture is the face of who pays, and not a part of what they say.
+    pub is_face: bool = false
+    pub sponsor: str = ""
+    pub more: str = ""
+}
+/// Those of one channel.
+pub struct AdvertList {
+    peer: PeerId
+    /// So many messages lie between two of them. 0: they stand at the end, one after the other.
+    pub every: u64
+    pub all: Vec<Advert>
+}
+struct Adverts {
+    lists: Vec<AdvertList> = []
+    /// When the server has answered, or 0 while it has not.
+    asked: Vec<(PeerId, u64)> = []
+    /// The same for those that a person has seen.
+    seen: Vec<(Vec<u8>, u64)> = []
+    count: i64 = 0
+    was_premium: bool = false
+}
+pub enum AdvertThen {
+    List(net.For<tl.messages.SponsoredMessages>, PeerId)
+    Seen(net.For<bool>, Vec<u8>)
+    Clicked(net.For<bool>)
+}
+
+pub fn is_advert(id: i64) -> bool { id < ADVERTS + 0x1_0000_0000 }
+
+/// `canHaveFor`, without the chats with bots.
+pub fn Store.adverts(d: Store, peer: PeerId) -> Option<view AdvertList> from { d } { d.ads.lists.get_view(d.ads.lists.find_index({ x => x.peer == peer })?) }
+pub fn Store.advert(d: Store, peer: PeerId, id: i64) -> Option<view Advert> from { d } {
+    let list = d.adverts(peer)?
+    list.all.get_view(list.all.find_index({ x => x.message.id == id })?)
+}
+
+/// `SponsoredMessages::request`. It may be called at any time.
+pub fn Store.ask_adverts(mut d: Store, peer: PeerId, mut out: app.Out) {
+    d.end_adverts(mut out)
+    if !peer.is_channel() || d.ads.asked.any({ x => x.0 == peer }) { return }
+    d.ads.asked.push((peer, 0))
+    d.drop_adverts(peer)
+    let _ = out.ask(tl.rpc.messages.GetSponsoredMessages { peer: d.input(peer) }) { f => .Data(.Adverts(.List(f, peer))) }
+}
+fn Store.drop_adverts(mut d: Store, peer: PeerId) {
+    let .Some(i) = d.ads.lists.find_index({ x => x.peer == peer }) else { return }
+    let _ = d.ads.lists.try_remove(i)
+    d.news.push(.Adverts { peer })
+}
+/// `clearOldRequests`
+fn Store.end_adverts(mut d: Store, mut out: app.Out) {
+    let old = [x.0 for x in d.ads.asked if x.1 != 0 && out.now >= x.1 + ADVERTS_LAST]
+    d.ads.asked.retain({ x => !old.contains(x.0) })
+    for peer in old { d.drop_adverts(peer) }
+    let next: u64 = 0
+    for x in d.ads.asked { if x.1 != 0 && (next == 0 || x.1 < next) { next = x.1 } }
+    if next == 0 { out.never(AWAY) } else { out.later(AWAY, (next + ADVERTS_LAST - out.now + MS - 1) / MS, .Data(out.at, .Adverts)) }
+}
+/// Whoever gets Premium sees none from now on: `AmPremiumValue`.
+fn Store.check_adverts(mut d: Store) {
+    let is_premium = d.about(d.me).is_premium
+    if is_premium == d.ads.was_premium { return }
+    d.ads.was_premium = is_premium
+    if !is_premium { return }
+    for peer in [x.peer for x in d.ads.lists] { d.drop_adverts(peer) }
+    d.ads.asked = []
+}
+
+fn Store.got_adverts(mut d: Store, t: AdvertThen, a: net.Answer, mut out: app.Out) {
+    match t {
+        .List(f, peer) => {
+            let .Some(i) = d.ads.asked.find_index({ x => x.0 == peer }) else { return }
+            let .Ok(x) = try a.read(f) else {
+                let _ = d.ads.asked.try_remove(i)
+                return
+            }
+            d.ads.asked[i].1 = out.now
+            d.end_adverts(mut out)
+            let .SponsoredMessages(x) = x else { return }
+            d.add_people(x.users, x.chats)
+            let list = AdvertList { peer, every: std.num.max(x.posts_between ?? 0, 0).to_u64(), all: [] }
+            for m in x.messages {
+                d.ads.count += 1
+                list.all.push(advert_of(m, peer, ADVERTS + d.ads.count))
+            }
+            d.ads.lists.push(move list)
+            d.news.push(.Adverts { peer })
+        },
+        .Seen(f, key) => {
+            let is_told = (try a.read(f)).is_ok()
+            d.ads.seen.retain({ x => x.0 != key })
+            if is_told { d.ads.seen.push((key.clone(), out.now)) }
+        },
+        .Clicked(_) => {},
+    }
+}
+
+/// `SponsoredMessages::parseMessage`
+fn advert_of(x: tl.SponsoredMessage, peer: PeerId, id: i64) -> Advert {
+    let media: tl.Opt<tl.MessageMedia> = match x.media.get() {
+        .Some(m) => if m is .MessageMediaPhoto(_) || (m is .MessageMediaDocument(_)) { x.media.clone() } else { .None },
+        .None => .None,
+    }
+    let is_face = media is .None && x.photo.is_some()
+    if is_face { media = tl.Opt.of(tl.MessageMedia.MessageMediaPhoto(tl.d.MessageMediaPhoto { photo: x.photo.clone() })) }
+    let marks: Vec<tl.MessageEntity> = match x.entities { .Some(all) => all.clone(), .None => [] }
+    Advert {
+        message: Message { id, date: 0, from: peer, flags: tl.d.Message.POST.to_u32(), text: parts.text.received(x.message.shown(), marks), more: tl.Opt.of(More { media: move media }) }
+        key: x.random_id.clone(), title: x.title.shown().clone(), url: x.url.shown().clone(), button: x.button_text.shown().clone()
+        is_recommended: x.is_recommended(), can_report: x.is_can_report(), is_face
+        sponsor: match x.sponsor_info { .Some(t) => t.shown().clone(), .None => "" }, more: match x.additional_info { .Some(t) => t.shown().clone(), .None => "" }
+    }
+}
+
+/// `SponsoredMessages::view`: a person has seen all its words. It may be called at any time.
+pub fn Store.saw_advert(mut d: Store, peer: PeerId, id: i64, mut out: app.Out) {
+    let .Some(x) = d.advert(peer, id) else { return }
+    let key = x.key.clone()
+    d.ads.seen.retain({ x => x.1 == 0 || out.now < x.1 + ADVERTS_LAST })
+    if d.ads.seen.any({ x => x.0 == key }) { return }
+    d.ads.seen.push((key.clone(), 0))
+    let _ = out.ask(tl.rpc.messages.ViewSponsoredMessage { random_id: key.clone() }) { f => .Data(.Adverts(.Seen(f, key.clone()))) }
+}
+/// `SponsoredMessages::clicked`. `on_media`: on a picture that belongs to what it says.
+pub fn Store.clicked_advert(d: Store, peer: PeerId, id: i64, on_media: bool, mut out: app.Out) {
+    let .Some(x) = d.advert(peer, id) else { return }
+    let _ = out.ask(tl.rpc.messages.ClickSponsoredMessage { flags: if on_media { tl.rpc.messages.ClickSponsoredMessage.MEDIA } else { 0 }, random_id: x.key.clone() }) { f => .Data(.Adverts(.Clicked(f))) }
+}
+/// `createReportCallback`, `erase`
+pub fn Store.hide_advert(mut d: Store, peer: PeerId, id: i64) {
+    let .Some(i) = d.ads.lists.find_index({ x => x.peer == peer }) else { return }
+    let .Some(k) = d.ads.lists[i].all.find_index({ x => x.message.id == id }) else { return }
+    let _ = d.ads.lists[i].all.try_remove(k)
+    d.news.push(.Adverts { peer })
+}

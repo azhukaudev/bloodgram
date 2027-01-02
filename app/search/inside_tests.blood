@@ -1,0 +1,210 @@
+namespace search
+
+const F: i32 = 'f'
+/// The chat with person 2 is open, at its end, and has messages up to 1000.
+fn talking() -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(3)
+    d.say(.Chatlist(at(), .Chosen(data.PeerId.user(2))))
+    let _ = d.answer { _q: tl.rpc.users.GetFullUser => app.fake.full(2) }
+    // Only what somebody can see is loaded.
+    d.take(.Seen { win: .Main, active: true, things: [] })
+    assert page(mut d)
+    d
+}
+fn page(mut d: app.Drive) -> bool needs { parts.text.Shaper } { d.answer { q: tl.rpc.messages.GetHistory => app.fake.page(q, 2, 1000) } }
+fn say(mut d: app.Drive, move x: Act) needs { parts.text.Shaper } { d.say(.Search(at(), .Inside(move x))) }
+fn say_open(mut d: app.Drive) needs { parts.text.Shaper } { say(mut d, .Open { room: data.Room.whole(data.PeerId.user(2)) }) }
+fn seek(mut d: app.Drive, text: str) needs { parts.text.Shaper } {
+    say(mut d, .Typed { text: text.clone() })
+    d.wait(DELAY)
+}
+/// Of the request that waits.
+fn wants(d: app.Drive) -> str {
+    let .Some((_, q)) = d.asked<tl.rpc.messages.Search>() else { return "nothing" }
+    "${q.q.shown()} from ${q.offset_id}"
+}
+fn give(mut d: app.Drive, ids: Vec<i32>, count: i32) -> bool needs { parts.text.Shaper } {
+    d.answer { _q: tl.rpc.messages.Search => tl.messages.Messages.MessagesSlice(tl.d.messages.MessagesSlice { count, messages: [app.fake.message(2, id, "an apple") for id in ids], topics: [], chats: [], users: [] }) }
+}
+/// The counter, and the message that the chat has marked.
+fn shows(d: app.Drive) -> str {
+    let .Some(i) = d.s.search.inside_at(at()) else { return "no search" }
+    let s = d.s.search.inside[i].s
+    "${s.at + 1} of ${match s.found.count() { .Some(n) => "$n", .None => "?" }}, ${d.s.open[0].s.marked}"
+}
+
+test "words in the open chat, and the messages one after the other" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = talking()
+    defer d.close()
+    d.save(.Main, "inside_button")
+    d.key(.Main, F, app.CMD)
+    d.typed(.Main, "an")
+    assert !d.s.search.is_begun && wants(d) == "nothing"
+    d.wait(DELAY - 10)
+    assert wants(d) == "nothing"
+    d.wait(10)
+    let .Some((_, q)) = d.asked<tl.rpc.messages.Search>() else { assert false }
+    assert q.q.shown() == "an" && q.offset_id == 0 && q.limit == 50 && q.add_offset == 0 && q.filter is .InputMessagesFilterEmpty && q.peer is .InputPeerUser(x) && x.user_id == 2
+    assert q.from_id is .None && q.top_msg_id is .None && d.asked<tl.rpc.messages.SearchGlobal>().is_none()
+    // The first one is shown at once.
+    assert give(mut d, [990, 970, 300], 71) && shows(d) == "1 of 71, 990"
+    // The chat lights these words.
+    assert d.s.open[0].s.spot.query == "an"
+    d.save(.Main, "inside")
+    // Enter goes on, and one can still type.
+    d.key(.Main, 13)
+    assert shows(d) == "2 of 71, 970"
+    d.key(.Main, 'g', app.CMD)
+    // The last one we know: the next page is on its way, and so is that part of the chat.
+    assert wants(d) == "an from 300" && page(mut d) && page(mut d) && shows(d) == "3 of 71, 300"
+    d.key(.Main, 'g', app.CMD | app.SHIFT)
+    assert shows(d) == "2 of 71, 970"
+    d.key(.Main, 13, app.SHIFT)
+    d.key(.Main, 13, app.SHIFT)
+    assert shows(d) == "1 of 71, 990"
+    d.light()
+    d.save(.Main, "inside_light")
+    d.typed(.Main, "x")
+    d.wait(DELAY)
+    assert wants(d) == "anx from 0" && give(mut d, [], 0) && shows(d) == "1 of 0, 990"
+    d.save(.Main, "inside_none")
+    d.key(.Main, 27)
+    assert shows(d) == "no search" && d.s.open.len() == 1
+    // The field below has the keyboard again.
+    d.typed(.Main, "hi")
+    assert d.s.open[0].field.field.text.text == "hi" && d.s.search.query == ""
+    assert wants(d) == "nothing"
+} }
+
+test "one press of Escape ends the search, the next one closes the chat" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = talking()
+    defer d.close()
+    d.key(.Main, F, app.CMD)
+    d.typed(.Main, "an")
+    // Cmd+F once more leaves the words alone.
+    d.key(.Main, F, app.CMD)
+    d.typed(.Main, "x")
+    assert d.s.search.inside[0].s.query == "anx"
+    // The keyboard is in the field below.
+    d.say(.Compose(at(), .Focus))
+    d.typed(.Main, "h")
+    assert d.s.search.inside[0].s.query == "anx" && d.s.open[0].field.field.text.text == "h"
+    d.key(.Main, 27)
+    assert shows(d) == "no search" && d.s.open.len() == 1
+    d.key(.Main, 27)
+    assert d.s.open.is_empty()
+    // Now Cmd+F is for all chats.
+    d.key(.Main, F, app.CMD)
+    assert d.s.search.is_begun && d.s.search.inside.is_empty()
+} }
+
+test "a step beyond the last page waits for the next one" { provide { parts.text.Shaper.Fixed } {
+    let d = talking()
+    say_open(mut d)
+    seek(mut d, "an")
+    assert give(mut d, [990], 3) && wants(d) == "an from 990" && shows(d) == "1 of 3, 990"
+    say(mut d, .Step { is_newer: false })
+    assert shows(d) == "2 of 3, 990"
+    // Not further than that.
+    say(mut d, .Step { is_newer: false })
+    assert shows(d) == "2 of 3, 990" && give(mut d, [980, 970], 3) && shows(d) == "2 of 3, 980" && wants(d) == "nothing"
+    say(mut d, .Step { is_newer: false })
+    say(mut d, .Step { is_newer: false })
+    assert shows(d) == "3 of 3, 970" && wants(d) == "nothing"
+    // The server has counted more than it gives.
+    seek(mut d, "ap")
+    assert give(mut d, [960], 9)
+    say(mut d, .Step { is_newer: false })
+    assert give(mut d, [], 9) && shows(d) == "1 of 1, 960" && wants(d) == "nothing"
+} }
+
+test "what is known is not asked again, until a message goes" { provide { parts.text.Shaper.Fixed } {
+    let d = talking()
+    say_open(mut d)
+    seek(mut d, "an")
+    assert give(mut d, [990, 980], 2)
+    seek(mut d, "ap")
+    assert give(mut d, [970], 1) && shows(d) == "1 of 1, 970"
+    // Without the timer.
+    say(mut d, .Typed { text: "an" })
+    assert wants(d) == "nothing" && shows(d) == "1 of 2, 990"
+    // The one that is shown is deleted, and the next step goes to the one after it.
+    let gone = tl.d.UpdateDeleteMessages { messages: [990], pts: 2, pts_count: 1 }
+    d.take(.Updates { account: 0, updates: .Updates(tl.d.Updates { updates: [.UpdateDeleteMessages(gone)], users: [], chats: [], date: 0, seq: 0 }) })
+    assert shows(d) == "1 of 1, 990"
+    say(mut d, .Step { is_newer: false })
+    assert shows(d) == "1 of 1, 980"
+    say(mut d, .Typed { text: "ap" })
+    assert wants(d) == "ap from 0"
+    // Others take its place.
+    say(mut d, .Typed { text: "" })
+    assert wants(d) == "nothing" && shows(d) == "1 of ?, 980"
+} }
+
+test "it ends with its chat, and when messages are selected" { provide { parts.text.Shaper.Fixed } {
+    let d = talking()
+    say_open(mut d)
+    seek(mut d, "an")
+    d.say(.Chat(at(), .Touch(.Select { id: 998, is_part: false })))
+    assert shows(d) == "no search" && wants(d) == "nothing"
+    d.say(.Chat(at(), .Touch(.Clear)))
+    say_open(mut d)
+    seek(mut d, "an")
+    assert wants(d) == "an from 0"
+    d.say(.Chatlist(at(), .Chosen(data.PeerId.user(3))))
+    assert shows(d) == "no search" && wants(d) == "nothing"
+    // An error leaves the words, and Enter tries again.
+    say(mut d, .Open { room: data.Room.whole(data.PeerId.user(3)) })
+    seek(mut d, "an")
+    assert d.refuse<tl.rpc.messages.Search>(500, "INTERNAL") && shows(d) == "1 of ?, 0"
+    say(mut d, .Entered { is_newer: false })
+    assert wants(d) == "an from 0" && d.refuse<tl.rpc.messages.Search>(400, "SEARCH_QUERY_EMPTY") && shows(d) == "1 of 0, 0"
+    for _ in 0..3 { d.say(.Woke) }
+} }
+
+test "the head of a small window, with long words and large numbers" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = talking()
+    defer d.close()
+    d.key(.Main, F, app.CMD)
+    seek(mut d, "Donaudampfschifffahrtsgesellschaftskapitänsmütze and all that was said about it")
+    assert give(mut d, [990, 970], 1_234_567)
+    let _ = d.r.with_window(.Main) { mut sh => let _ = sh.post_event(ui.engine.EV_RESIZE, 0, 600 * 16, 480 * 16) }
+    d.save(.Main, "inside_narrow")
+    // All of it can be pressed.
+    let head = app.root().child("chat").child("head")
+    assert d.press(.Main, head.child("older").child("step")) && shows(d) == "2 of 1234567, 970"
+    assert d.press(.Main, head.child("newer").child("step")) && shows(d) == "1 of 1234567, 990"
+    // It comes to rest. Requests stay in the list until a test answers them.
+    d.s.out.effects.clear()
+    for _ in 0..3 { let _ = d.turn() }
+    assert d.s.out.effects.is_empty()
+    // The words still have the keyboard, after a click into the field and beside it.
+    d.typed(.Main, "7")
+    assert d.press(.Main, inside_id())
+    d.typed(.Main, "8")
+    assert d.press(.Main, head.child("count"))
+    d.typed(.Main, "9")
+    let q = d.s.search.inside[0].s.query
+    assert q.contains("7") && q.contains("8") && q.contains("9") && d.s.open[0].field.field.text.text == ""
+    assert d.press(.Main, head.child("leave")) && shows(d) == "no search" && d.s.open.len() == 1
+    assert d.press(.Main, head.child("find")) && shows(d) == "1 of ?, 990"
+} }
+
+test "each window searches in its own chat" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = talking()
+    defer d.close()
+    d.s.out.effects.push(.Open { account: 0, peer: data.PeerId.user(3) })
+    for _ in 0..3 { let _ = d.turn() }
+    let there = d.s.open[1].at
+    assert there.window != 0
+    d.key(there.win(), F, app.CMD)
+    d.typed(there.win(), "an")
+    assert !is_inside(d.s, at()) && is_inside(d.s, there) && !d.s.search.is_begun
+    d.key(.Main, F, app.CMD)
+    d.typed(.Main, "or")
+    assert [x.s.query.clone() for x in d.s.search.inside] == ["an", "or"]
+    d.key(there.win(), 27)
+    assert !is_inside(d.s, there) && is_inside(d.s, at())
+    d.key(there.win(), 27)
+    assert d.s.open.len() == 2
+} }

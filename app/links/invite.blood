@@ -1,0 +1,195 @@
+/// Joining a chat by an invitation (`api/api_chat_invite.cpp`). A click only looks; to join needs a press on the button.
+namespace links
+
+/// What the invitation says, until the person decides.
+struct Invite {
+    hash: str
+    title: str
+    about: str
+    status: str
+    color: u64
+    badge: chatlist.Badge
+    is_channel: bool
+    /// The admins decide.
+    is_request: bool
+    /// Some of the members that we know.
+    people: Vec<data.PeerId>
+    names: Vec<parts.text.Short> = []
+    host: u64 = 0
+    /// Stars for a month. Paying is not there yet, so nobody can join from here.
+    price: Option<i64>
+}
+/// `messages.importChatInvite` is on its way. It goes on when the window is gone, for the account joins all the same.
+struct Join { ticket: u64, hash: str, is_channel: bool }
+
+/// `kJoinErrorDuration`
+const JOIN_NOTE: u64 = 5000
+/// `ConfirmInviteBox` shows no more.
+const PEOPLE: u64 = 4
+
+/// `ApiWrap::checkChatInvite`
+fn State.find_invite(mut s: State, url: str, hash: str, mut out: app.Out) {
+    if s.is_finding(out.at, url) { return }
+    s.drop_find(mut out)
+    let ticket = out.try_ask(tl.rpc.messages.CheckChatInvite { hash: tl.Str.of(hash) }) { f => .Links(.Invite(f, hash.clone())) }
+    s.finds.push(app.Placed { at: out.at, s: Find { ticket, url: url.clone() } })
+}
+
+fn State.got_invite(mut s: State, mut d: data.Store, p: lng.Pack, hash: str, move x: Result<tl.ChatInvite, net.Error>, mut out: app.Out) {
+    s.found(out.at)
+    match move x {
+        .Ok(.ChatInvite(x)) => {
+            let costs = x.subscription_pricing.is_some() && !x.is_can_refulfill_subscription()
+            if costs && x.subscription_form_id.is_none() { return out.note(lng.confirm_phone_link_invalid.now(p)) }
+            s.close(out.at)
+            s.invites.push(app.Placed { at: out.at, s: read_invite(mut d, p, hash, move x, costs) })
+            // The answer can come while the person types: Enter must not join.
+            out.focus(out.at.win(), card().child("buttons").child("cancel"))
+        },
+        .Ok(.ChatInviteAlready(x)) => show_chat(mut d, x.chat, mut out),
+        // For some time everybody may look. That it ends is for the page of invitations.
+        .Ok(.ChatInvitePeek(x)) => show_chat(mut d, x.chat, mut out),
+        .Err(e) => if intro.is_flood(e) { out.note(lng.flood_error.now(p)) } else if e.code == 400 { out.note(lng.group_invite_bad_link.now(p)) },
+    }
+}
+fn show_chat(mut d: data.Store, c: tl.Chat, mut out: app.Out) {
+    d.add_people([], [c.clone()])
+    if data.PeerId.of_chat(c) is .Some(peer) { if d.has_peer(peer) { out.effects.push(.Show { at: out.at, peer, way: .Step }) } }
+}
+
+fn read_invite(mut d: data.Store, p: lng.Pack, hash: str, move x: tl.d.ChatInvite, costs: bool) -> Invite {
+    let known: Vec<tl.User> = []
+    if x.participants is .Some(users) { known = users.clone() }
+    let people: Vec<data.PeerId> = []
+    for u in known { if people.len() < PEOPLE { if u is .User(u) { people.push(data.PeerId.user(u.id)) } } }
+    let count = x.participants_count.to_i64()
+    let is_channel = x.is_channel() && !x.is_megagroup()
+    let status = if !people.is_empty() && known.len().to_i64() < count { lng.GroupInviteMembers { count: lng.Count.decimal(count) }.now(p) }
+        else if count > 0 && is_channel { lng.ChatStatusSubscribers { count: lng.Count.decimal(count) }.now(p) }
+        else if count > 0 { lng.ChatStatusMembers { count: lng.Count.decimal(count) }.now(p) }
+        else if is_channel { lng.channel_status.now(p).to_owned() } else { lng.group_status.now(p).to_owned() }
+    d.add_people(known, [])
+    Invite {
+        hash: hash.clone(), title: data.one_line(.Some(x.title.clone())), about: match x.about { .Some(t) => t.shown().trim(), .None => "" }, status
+        color: if x.color > 0 { x.color.to_u64() } else { 0 }
+        badge: if x.is_verified() { .Verified } else if x.is_scam() { .Scam } else if x.is_fake() { .Fake } else { .None }
+        is_channel, is_request: x.is_request_needed(), people
+        price: if costs { match x.subscription_pricing { .Some(y) => .Some(y.amount), .None => .None } } else { .None }
+    }
+}
+
+fn State.invited(s: State, at: app.At) -> Option<u64> { s.invites.find_index({ x => x.at == at }) }
+fn State.is_joining(s: State, at: app.At, hash: str) -> bool { s.joins.find_index({ x => x.at == at && x.s.hash == hash }).is_some() }
+
+/// `SubmitChatInvite`
+fn State.join(mut s: State, mut out: app.Out) {
+    let .Some(i) = s.invited(out.at) else { return }
+    let x = s.invites[i].s
+    if x.price.is_some() || s.is_joining(out.at, x.hash) { return }
+    let (hash, is_channel) = (x.hash.clone(), x.is_channel)
+    let at = out.at
+    out.at = at.of_account()
+    let ticket = out.ask(tl.rpc.messages.ImportChatInvite { hash: tl.Str.of(hash) }) { f => .Links(.Joined(f)) }
+    out.at = at
+    s.joins.push(app.Placed { at, s: Join { ticket, hash, is_channel } })
+}
+fn State.got_joined(mut s: State, mut d: data.Store, p: lng.Pack, ticket: u64, move x: Result<tl.messages.ChatInviteJoinResult, net.Error>, mut out: app.Out) {
+    let join: Option<app.Placed<Join>> = .None
+    if s.joins.find_index({ x => x.s.ticket == ticket }) is .Some(i) { join = move s.joins.try_remove(i) }
+    if join is .Some(j) {
+        s.invites.retain({ x => x.at != j.at || x.s.hash != j.s.hash })
+        out.at = j.at
+    }
+    let has_place = join.is_some()
+    match move x {
+        .Ok(.ChatInviteJoinResultOk(x)) => {
+            let peer: Option<data.PeerId> = match x.updates {
+                .Updates(u) => if u.chats.is_empty() { .None } else { data.PeerId.of_chat(u.chats[0]) },
+                .UpdatesCombined(u) => if u.chats.is_empty() { .None } else { data.PeerId.of_chat(u.chats[0]) },
+                _ => .None,
+            }
+            d.apply(x.updates, mut out)
+            if peer is .Some(peer) { if has_place && d.has_peer(peer) { out.effects.push(.Show { at: out.at, peer, way: .Step }) } }
+        },
+        // A bot wants to see the person in its web app first (M5).
+        .Ok(.ChatInviteJoinResultWebView(_)) => if has_place { on_phone(p, mut out) },
+        .Err(e) => if has_place { match e.what {
+            "CHANNELS_TOO_MUCH" => {
+                let most = if d.about(d.me).is_premium { d.config.int("channels_limit_premium", 1000) } else { d.config.int("channels_limit_default", 500) }
+                let text = message.fill(lng.ChannelsLimit1 { count: lng.Count.of(most) }.pieces(p), [])
+                text.text.push(" ${lng.channels_limit2_final.now(p)}")
+                s.ask(Ask { then: .None, text: move text }, mut out)
+            },
+            what => {
+                let is_channel = match join { .Some(j) => j.s.is_channel, .None => false }
+                let text = match what {
+                    "INVITE_REQUEST_SENT" => if is_channel { lng.group_request_sent_channel.now(p) } else { lng.group_request_sent.now(p) },
+                    "USERS_TOO_MUCH" => lng.group_invite_no_room.now(p),
+                    _ => lng.group_invite_bad_link.now(p),
+                }
+                out.note_with(app.Note { text: text.to_owned(), ms: JOIN_NOTE })
+            },
+        } },
+    }
+}
+
+const FACE: f32 = 56.0
+const PERSON: f32 = 40.0
+const NAME: f32 = PERSON + 24.0
+
+fn card() -> ui.Id { ui.Id.root().child("window").child("invite").child("center").child("middle").child("panel") }
+
+/// `firstName`, or the whole name.
+fn Invite.settle(mut x: Invite, d: data.Store, host: u64) needs { parts.text.Shaper } {
+    if x.host != host {
+        x.names.clear()
+        x.host = host
+    }
+    while x.names.len() < x.people.len() {
+        let peer = x.people[x.names.len()]
+        let name = d.about(peer).short.clone()
+        if name.is_empty() { name = d.name(peer).to_owned() }
+        x.names.push(parts.text.short(host, parts.text.plain(name), 11.5, NAME))
+    }
+}
+
+fn draw_invite(x: Invite, is_joining: bool, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let p = a.pack
+    let theme = a.look.kit()
+    let t = a.look.colors()
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    ui.kit.dialog(mut v, "invite", true, "", theme, .Links(at, .Closed)) { mut v =>
+        v.row("head", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            parts.pictures.avatar(mut v, "face", FACE, x.title, x.color, .None)
+            v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                v.text_box("title", x.title, .Fill, .Hug, v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }))
+                v.row("line", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                    match x.badge {
+                        .Verified => chatlist.sign(mut v, "badge", "checkmark.seal.fill", a.look.tint(.Link)),
+                        _ => if x.badge.word(p) is .Some(w) { ui.kit.badge(mut v, "badge", w, .Danger, theme) },
+                    }
+                    v.text("status", x.status, muted)
+                }
+            }
+        }
+        if !x.people.is_empty() { v.row("people", ui.Box { gap: 12.0 }) { mut v =>
+            for i in 0..x.people.len() { v.col_ix(i, ui.Box { w: .Fixed(NAME), gap: 4.0, align: .Center }) { mut v =>
+                transfer.face(a, at, x.people[i], "face", PERSON, mut v, mut seen)
+                if i < x.names.len() { x.names[i].draw(mut v, "name", parts.text.Ink { text: t.muted, ..a.look.ink() }) }
+            } }
+        } }
+        if !x.about.is_empty() { v.scroll("about", ui.Box { h: .Hug, max_h: LINES }) { mut v => v.text_box("text", x.about, .Fill, .Hug, ui.StyleId.none()) } }
+        if x.price is .Some(stars) {
+            v.text("price", "${lng.group_invite_subscription_info_subtitle.now(p)}: ${lng.GroupInviteSubscriptionInfoTitleNone { emoji: "\u{2b50}", price: "$stars" }.now(p)}", ui.StyleId.none())
+            v.text_box("cannot", lng.intro_qr_step1.now(p), .Fill, .Hug, muted)
+        } else if x.is_request { v.text_box("request", if x.is_channel { lng.group_request_about_channel.now(p) } else { lng.group_request_about.now(p) }, .Fill, .Hug, muted) }
+        v.row("buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            if x.price.is_some() { ui.kit.button(mut v, "cancel", lng.box_ok.now(p), ui.kit.ButtonStyle { kind: .Primary }, theme, .Links(at, .Closed)) } else {
+                ui.kit.button(mut v, "cancel", lng.cancel.now(p), ui.kit.ButtonStyle {}, theme, .Links(at, .Closed))
+                let word = if x.is_request { lng.group_request_to_join.now(p) } else if x.is_channel { lng.profile_join_channel.now(p) } else { lng.profile_join_group.now(p) }
+                ui.kit.button(mut v, "join", word, ui.kit.ButtonStyle { kind: .Primary, disabled: is_joining }, theme, .Links(at, .Join))
+            }
+        }
+    }
+}

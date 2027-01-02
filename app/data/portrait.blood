@@ -1,0 +1,66 @@
+/// A new photo for a group, a channel or oneself: `PeerPhoto::upload`, `PeerPhoto::ready`.
+/// Still to come: a video or an emoji as the photo, the public photo of oneself, and photos of contacts and bots.
+namespace data
+
+pub enum PortraitThen {
+    /// It is there, and nobody has it yet.
+    Up(net.For<Vec<tl.InputFile>>, PeerId)
+    Set(net.For<tl.Updates>, PeerId)
+    Own(net.For<tl.photos.Photo>)
+}
+
+/// `jpeg`: what `Square.cut` gives. Another one for the same chat that is still going up stops. An error comes as `.Portrait(at, .Failed)`.
+pub fn Store.set_portrait(mut d: Store, peer: PeerId, move jpeg: Vec<u8>, mut out: app.Out) {
+    // `migrateToOrMe`
+    let peer = d.about(peer).moved_to ?? peer
+    if move d.portraits.remove(peer) is .Some(ticket) { out.cancel(ticket) }
+    let ticket = transfer.send(mut out, .Photo { name: "", bytes: move jpeg }) { f => .Data(.Portrait(.Up(f, peer))) }
+    d.portraits.insert(peer, ticket)
+}
+/// The upload of a new photo that is on its way: `PeerPhoto::uploadId`.
+pub fn Store.portrait_of(d: Store, peer: PeerId) -> Option<u64> { d.portraits.lookup(peer) }
+/// `PeerPhoto::cancelUpload`. False if nothing goes up.
+pub fn Store.stop_portrait(mut d: Store, peer: PeerId, mut out: app.Out) -> bool {
+    let .Some(ticket) = d.portraits.remove(peer) else { return false }
+    out.cancel(ticket)
+    true
+}
+fn Store.got_portrait(mut d: Store, t: PortraitThen, a: net.Answer, mut out: app.Out) {
+    match t {
+        .Up(f, peer) => {
+            let _ = d.portraits.remove(peer)
+            match move try a.read(f) {
+                .Ok(files) => if files.is_empty() { portrait_failed(mut out) } else { d.use_portrait(peer, move files[0].clone(), mut out) },
+                .Err(_) => portrait_failed(mut out),
+            }
+        },
+        .Set(f, peer) => {
+            if d.chats.find(peer) is .Some(i) { if d.chats.items[i].last_send == f.id { d.chats.items[i].last_send = 0 } }
+            match move try a.read(f) {
+                .Ok(u) => d.apply(move u, mut out),
+                .Err(_) => portrait_failed(mut out),
+            }
+        },
+        .Own(f) => match move try a.read(f) {
+            .Ok(r) => {
+                d.add_people(r.users, [])
+                d.new_face(r.photo)
+            },
+            .Err(_) => portrait_failed(mut out),
+        },
+    }
+}
+fn portrait_failed(mut out: app.Out) { out.effects.push(.Say(.Portrait(app.At { account: out.at.account }, .Failed))) }
+/// The server has the file, and this is what it is for.
+fn Store.use_portrait(mut d: Store, peer: PeerId, move file: tl.InputFile, mut out: app.Out) {
+    if peer == d.me {
+        let _ = out.ask(tl.rpc.photos.UploadProfilePhoto { file: tl.Opt.of(move file) }) { f => .Data(.Portrait(.Own(f))) }
+        return
+    }
+    // `afterRequest(history->sendRequestId)`
+    let i = d.ensure(peer)
+    let last = d.chats.items[i].last_send
+    let photo = tl.InputChatPhoto.InputChatUploadedPhoto(tl.d.InputChatUploadedPhoto { file: tl.Opt.of(move file) })
+    d.chats.items[i].last_send = if peer.is_channel() { out.ask(tl.rpc.channels.EditPhoto { channel: d.input_channel(peer), photo }, { f => .Data(.Portrait(.Set(f, peer))) }, last) }
+        else { out.ask(tl.rpc.messages.EditChatPhoto { chat_id: peer.bare(), photo }, { f => .Data(.Portrait(.Set(f, peer))) }, last) }
+}

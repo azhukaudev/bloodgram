@@ -1,0 +1,225 @@
+namespace native.rust
+
+@repr(C) @derive(Copy)
+struct LottieInfo { width: u32, height: u32, frames: u32, rate: f32 }
+
+/// `TMarkdownNode`. Indexes are -1 for none. Strings are ranges of `Tree.strings`.
+@repr(C)
+pub struct Node {
+    /// `TMarkdownNodeType` in tmarkdown.h.
+    pub kind: u8
+    pub extension: u8
+    pub list_type: u8
+    pub list_delimiter: u8
+    pub list_tight: u8
+    pub task_checked: u8
+    pub table_header: u8
+    pub heading_level: u8
+    pub parent: i32
+    pub first_child: i32
+    pub last_child: i32
+    pub prev: i32
+    pub next: i32
+    pub start_line: i32
+    pub start_column: i32
+    pub end_line: i32
+    pub end_column: i32
+    pub list_start: i32
+    pub footnote_definition: i32
+    pub literal: Range
+    pub info: Range
+    pub url: Range
+    pub title: Range
+    pub alignments: Range
+}
+
+@repr(C) @derive(Copy)
+pub struct Range { pub offset: u32, pub length: u32 }
+
+@repr(C) @derive(Copy)
+struct MathInfo {
+    status: i32
+    width: i32
+    height: i32
+    depth: i32
+    baseline: f32
+    insets: [i32; 4]
+    missing: u32
+    ops: u32
+    text: u32
+    names: u32
+}
+
+@repr(C) @derive(Copy)
+struct RunInfo { style: i32, pixel_size: i32, family: u32, text: u32 }
+
+/// `TMathOp`. `text_at` counts in `Formula.text` and `family_at` in `Formula.families`.
+@repr(C) @derive(Copy)
+pub struct MathOp {
+    /// `TMathOpKind` in tmath.h.
+    pub kind: i32
+    pub color: u32
+    pub ints: [i32; 2]
+    pub values: [f32; 6]
+    pub text_at: u32
+    pub text_len: u32
+    pub family_at: u32
+    pub family_len: u32
+    pub style: i32
+    pub pixel_size: i32
+}
+
+pub shareable extern service Sys {
+    priv fn c_lottie_new(json: [u8], skin: u32, colors: [u32], mut info: LottieInfo) -> u64 = "rg_lottie_new"
+    priv fn c_lottie_render(id: u64, frame: f32, width: u32, height: u32, mut out: [u32]) -> i32 = "rg_lottie_render"
+    priv fn c_lottie_free(id: u64) = "rg_lottie_free"
+    priv fn c_markdown_parse(data: [u8], options: u32, extensions: u32, memory_limit: u64, mut status: i32, mut nodes: u64, mut strings: u64) -> u64 = "rg_markdown_parse"
+    priv fn c_markdown_take(id: u64, mut nodes: [Node], mut strings: [u8]) -> i32 = "rg_markdown_take"
+    priv fn c_math_new() -> u64 = "rg_math_new"
+    priv fn c_math_know(id: u64, family: [u8], style: i32, pixel_size: i32, text: [u16], x: f32, y: f32, w: f32, h: f32) -> i32 = "rg_math_know"
+    priv fn c_math_layout(id: u64, tex: [u16], width: i32, text_size: f32, line_space: f32, foreground: u32, mut info: MathInfo) -> i32 = "rg_math_layout"
+    priv fn c_math_run(id: u64, index: u64, mut run: RunInfo) -> i32 = "rg_math_run"
+    priv fn c_math_run_text(id: u64, index: u64, mut family: [u8], mut text: [u16]) -> i32 = "rg_math_run_text"
+    priv fn c_math_ops(id: u64, mut ops: [MathOp], mut text: [u16], mut names: [u8]) -> i32 = "rg_math_ops"
+    priv fn c_math_free(id: u64) = "rg_math_free"
+    priv fn c_math_font_file(font: i32, mut out: [u8]) -> i32 = "rg_math_font_file"
+}
+
+/// The JSON is not an animation the renderer accepts.
+@derive(Copy)
+pub struct BadLottie {}
+
+/// `SkinModifier`, in its order.
+@derive(Copy, Eq)
+pub enum Skin { None, Color1, Color2, Color3, Color4, Color5 }
+
+/// One parsed animation: `TLottieInstance`. It lives until `free`. After that, frames come out as errors.
+/// Any thread may render, one frame at a time.
+@derive(Copy)
+pub struct Lottie {
+    priv id: u64
+    pub width: u32
+    pub height: u32
+    pub frames: u32
+    pub rate: f32
+}
+
+/// `colors` holds pairs of 0xRRGGBB: the color in the file, then the one to draw.
+pub fn Lottie.new(json: [u8], skin: Skin, colors: [u32]) -> Lottie needs { Sys } fails { BadLottie } {
+    let info = LottieInfo { width: 0, height: 0, frames: 0, rate: 0.0 }
+    let id = Sys.c_lottie_new(json, skin_code(skin), colors, mut info)
+    if id == 0 { fail BadLottie {} }
+    Lottie { id, width: info.width, height: info.height, frames: info.frames, rate: info.rate }
+}
+
+fn skin_code(skin: Skin) -> u32 {
+    match skin { .None => 0, .Color1 => 1, .Color2 => 2, .Color3 => 3, .Color4 => 4, .Color5 => 5 }
+}
+
+/// Stretches a frame over `width * height` premultiplied 0xAARRGGBB pixels. On false, `out` is not a picture.
+pub fn Lottie.render(l: Lottie, frame: f32, width: u32, height: u32, mut out: [u32]) -> bool needs { Sys } {
+    Sys.c_lottie_render(l.id, frame, width, height, mut out) == 0
+}
+
+pub fn Lottie.free(l: Lottie) needs { Sys } { Sys.c_lottie_free(l.id) }
+
+/// The nodes in preorder, the root first.
+pub struct Tree { pub nodes: Vec<Node>, pub strings: Vec<u8> }
+
+@derive(Copy)
+pub enum BadMarkdown { MemoryLimit, Failed }
+
+/// `tmarkdown_parse` with its option and extension bits.
+pub fn parse_markdown(source: [u8], options: u32, extensions: u32, memory_limit: u64) -> Tree needs { Sys } fails { BadMarkdown } {
+    let status: i32 = 0
+    let nodes: u64 = 0
+    let strings: u64 = 0
+    let id = Sys.c_markdown_parse(source, options, extensions, memory_limit, mut status, mut nodes, mut strings)
+    let none = Range { offset: 0, length: 0 }
+    let empty = Node {
+        kind: 0, extension: 0, list_type: 0, list_delimiter: 0, list_tight: 0, task_checked: 0, table_header: 0,
+        heading_level: 0, parent: 0, first_child: 0, last_child: 0, prev: 0, next: 0, start_line: 0, start_column: 0,
+        end_line: 0, end_column: 0, list_start: 0, footnote_definition: 0, literal: none, info: none, url: none,
+        title: none, alignments: none,
+    }
+    let tree = Tree { nodes: Vec.filled(nodes, move empty), strings: Vec.filled(strings, 0u8) }
+    let copied = Sys.c_markdown_take(id, mut tree.nodes, mut tree.strings)
+    if status == 1 { fail .MemoryLimit }
+    if status != 0 || copied != 0 { fail .Failed }
+    tree
+}
+
+/// A piece of `\text` whose size the layout wants: the bounds `QFontMetricsF::boundingRect` gives.
+pub struct TextRun {
+    pub family: str
+    /// 1 bold, 2 italic.
+    pub style: i32
+    pub pixel_size: i32
+    pub text: Vec<u16>
+}
+
+@derive(Copy)
+pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+pub struct Measured { pub run: TextRun, pub bounds: Rect }
+
+/// A laid out formula and its display list, `TMathFormula`.
+pub struct Formula {
+    pub width: i32
+    pub height: i32
+    pub depth: i32
+    pub baseline: f32
+    /// Left, top, right, bottom.
+    pub insets: [i32; 4]
+    pub ops: Vec<MathOp>
+    pub text: Vec<u16>
+    pub families: Vec<u8>
+}
+
+pub enum MathStep {
+    Done(Formula),
+    /// Measure these, add them to `known` and call again.
+    Measure(Vec<TextRun>),
+    /// Why the formula was refused.
+    Refused(str),
+}
+
+/// `tmath_layout`. The original measures text in a callback. Here the caller gets the runs as a list and calls
+/// again until no size is missing, so the last pass sees the same sizes as the original's only pass.
+pub fn layout_math(tex: [u16], width: i32, text_size: f32, line_space: f32, foreground: u32, known: [Measured]) -> MathStep needs { Sys } {
+    let id = Sys.c_math_new()
+    defer Sys.c_math_free(id)
+    for m in known {
+        let _ = Sys.c_math_know(id, m.run.family, m.run.style, m.run.pixel_size, m.run.text, m.bounds.x, m.bounds.y, m.bounds.w, m.bounds.h)
+    }
+    let info = MathInfo { status: 3, width: 0, height: 0, depth: 0, baseline: 0.0, insets: [0i32; 4], missing: 0, ops: 0, text: 0, names: 0 }
+    if Sys.c_math_layout(id, tex, width, text_size, line_space, foreground, mut info) != 0 { return .Refused("tmath failed") }
+    if info.missing > 0 { return .Measure([missing_run(id, i) for i in 0..info.missing.to_u64()]) }
+    let zero = MathOp { kind: 0, color: 0, ints: [0i32; 2], values: [0.0f32; 6], text_at: 0, text_len: 0, family_at: 0, family_len: 0, style: 0, pixel_size: 0 }
+    let ops = Vec.filled(info.ops.to_u64(), zero)
+    let text = Vec.filled(info.text.to_u64(), 0u16)
+    let names = Vec.filled(info.names.to_u64(), 0u8)
+    if Sys.c_math_ops(id, mut ops, mut text, mut names) != 0 { return .Refused("tmath failed") }
+    if info.status != 0 { return .Refused(std.text.from_utf8(names) ?? "tmath failed") }
+    .Done(Formula {
+        width: info.width, height: info.height, depth: info.depth, baseline: info.baseline, insets: info.insets,
+        ops: move ops, text: move text, families: move names,
+    })
+}
+
+fn missing_run(id: u64, index: u64) -> TextRun needs { Sys } {
+    let info = RunInfo { style: 0, pixel_size: 0, family: 0, text: 0 }
+    let _ = Sys.c_math_run(id, index, mut info)
+    let family = Vec.filled(info.family.to_u64(), 0u8)
+    let text = Vec.filled(info.text.to_u64(), 0u16)
+    let _ = Sys.c_math_run_text(id, index, mut family, mut text)
+    TextRun { family: std.text.from_utf8(family) ?? "", style: info.style, pixel_size: info.pixel_size, text: move text }
+}
+
+/// `tmath_font_file`: the file of a TeX font, such as `fonts/base/cmmi10.ttf`.
+pub fn math_font_file(font: i32) -> Option<str> needs { Sys } {
+    let out: [u8; 256] = [0u8; 256]
+    let len = Sys.c_math_font_file(font, mut out)
+    if len < 0 { return .None }
+    (try std.text.from_utf8_slice(out[0..len.to_u64()])).ok()
+}

@@ -1,0 +1,378 @@
+/// What a person does on a usual day, through everything that the loop does: threads, files, sockets, and a server on this machine.
+/// `Drive` leaves most of that out. What a click does and how it looks, the tests with `Drive` know.
+namespace app
+
+const ANN: data.PeerId = data.PeerId { raw: 2 }
+const HERE: At = At {}
+
+/// Signed in, and the chat with Ann is open in a window that has the keyboard.
+fn Life.begun(folder: str, h: mtp.Host) -> Life needs { Machine, ui.desktop.Host, std.test.Asserts }
+    fails { std.os.Errno, std.sys.IoError, disk.Refused, native.crypto.CryptoFailed } {
+    let l = Life.start("$folder/Bloodgram", h)?
+    l.sign_in("6620001")
+    l.greet()
+    l
+}
+fn Life.greet(mut l: Life) needs { Machine, ui.desktop.Host, std.test.Asserts } {
+    for (face, name) in parts.text.faces() { l.r.font(face, name, 0) }
+    l.until("the list", { s => s.out.waiting.is_empty() })
+    l.s.accounts[0].data.add_people([fake.user(2, "Ada Moss")], [])
+    on(mut l.s, .Chatlist(HERE, .Chosen(ANN)))
+    let _ = l.step()
+    l.post(.Main, ui.engine.EV_FOCUS)
+    l.until("the chat", { s => s.chat_in(.Main).is_some() && s.out.waiting.is_empty() })
+}
+fn Life.post(mut l: Life, w: Win, event: u32, what: i32 = 0) needs { ui.WindowHost } { let _ = l.r.with_window(w) { mut sh => let _ = sh.post_event(event, 0, 0, what) } }
+/// Presses a key, and the program does all that follows.
+fn Life.key(mut l: Life, key: i32, held: u32) needs { Machine, ui.desktop.Host } {
+    let _ = l.r.with_window(.Main) { mut sh => let _ = sh.post_event(ui.engine.EV_KEY, held, key, 0) }
+    for _ in 0..4 { let _ = l.step() }
+}
+/// Ann sends this.
+fn Life.comes(mut l: Life, m: tl.MessageMedia) needs { parts.text.Shaper } {
+    take(mut l.s, .Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateNewMessage(tl.d.UpdateNewMessage { message: transfer.sent_photo(1, m), pts: 2, pts_count: 1 }), date: 1 }) })
+}
+/// The server has one file.
+fn has_file(h: mtp.Host, kind: tl.storage.FileType, bytes: Vec<u8>) { h.town { mut t => t.answers.insert(tl.rpc.upload.GetFile.ID, mtp.boxed(tl.upload.File.File(tl.d.upload.File { r#type: kind, mtime: 1, bytes: bytes.clone() }))) } }
+/// The server takes what is sent.
+fn takes_files(h: mtp.Host) { h.town { mut t => t.answers.insert(tl.rpc.messages.SendMedia.ID, mtp.boxed(tl.Updates.Updates(tl.d.Updates { updates: [], users: [], chats: [], date: 1, seq: 0 }))) } }
+
+/// Steps until the windows are like this.
+fn Life.watch(mut l: Life, what: str, is_done: (Vec<(Win, Seen)>) -> bool) needs { Machine, ui.desktop.Host, std.test.Asserts } {
+    let end = mtp.now() + 20000
+    while !is_done(l.seen) {
+        if mtp.now() > end { return std.test.fail_msg("still no $what") }
+        let _ = l.step()
+    }
+}
+/// Steps until the middle of the window has this brightness.
+fn Life.shines(mut l: Life, what: str, is_done: (i64) -> bool) needs { Machine, ui.desktop.Host, std.test.Asserts } {
+    let end = mtp.now() + 20000
+    let x = l.light()
+    while !is_done(x) {
+        if mtp.now() > end { return std.test.fail_msg("still no $what, but $x") }
+        let _ = l.step()
+        x = l.light()
+    }
+}
+/// A number for all that is on the screen.
+fn Life.screen(mut l: Life) -> u64 needs { Machine } {
+    let sum: u64 = 7
+    let _ = l.r.with_window(.Main) { mut sh =>
+        let z = sh.pixel_size()
+        let all = Vec.filled((z.w * z.h * 4).to_u64(), 0u8)
+        if sh.read_pixels(mut all.items.slice_mut(0, all.len())) > 0 { for x in all { sum = (sum * 31 + x.to_u64()) % 0xffff_fffb } }
+    }
+    sum
+}
+/// This picture is on the screen, with all its pixels.
+fn has_pixels(all: Vec<(Win, Seen)>, w: Win, what: transfer.What) -> bool { all.any({ x => x.0 == w && x.1.shown.any({ p => p.what == what && !x.1.pictures.lacks(p, .Whole) }) }) }
+/// The files in the box of the chat.
+fn in_box(s: State) -> Vec<i64> { match s.files.placed(HERE) { .Some(i) => [x.id for x in s.files.trays[i].s.items], .None => [] } }
+
+const PHOTO: transfer.What = transfer.What.Photo { peer: ANN, message: 1, photo: 5 }
+fn photo_of(bytes: Vec<u8>) -> tl.MessageMedia { transfer.media(transfer.photo_with(5, [transfer.size("y", 400, 300, bytes.len().to_i32())])) }
+
+test "a photo and a file are chosen, shown in the box, and sent" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bloodgram")?
+        let folder = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        std.sys.Fs.write("$folder/a.jpg", files.jpeg(300, 200)?)?
+        std.sys.Fs.write("$folder/b.txt", std.bytes.of_str("Some words"))?
+        takes_files(h)
+        let l = Life.begun(folder, h)?
+        on(mut l.s, .Files(HERE, .Choose))
+        // The panel is a window of macOS: a test opens none.
+        assert l.s.out.effects.any({ e => e is .OpenFiles { .. } })
+        l.s.out.effects.retain({ e => !(e is .OpenFiles { .. }) })
+        take(mut l.s, .Chosen { at: HERE, paths: ["$folder/a.jpg", "$folder/b.txt"] })
+        l.until("box", { s => in_box(s).len() == 2 })
+        let own = transfer.What.Own { file: in_box(l.s)[0] }
+        l.watch("photo in the box", { all => has_pixels(all, .Main, own) })
+        on(mut l.s, .Files(HERE, .Send))
+        l.wait(h, "two messages", { t => t.count(tl.rpc.messages.SendMedia.ID) == 2 })
+        h.town { mut t => assert t.parts.len() == 2 && t.parts.any({ x => x.bytes == std.bytes.of_str("Some words") }) && t.parts.any({ x => native.image.Kind.of(x.bytes) == .Some(.Jpeg) }) }
+        assert in_box(l.s).is_empty()
+        Life.quit(move l)
+    }
+}
+
+test "a photo comes, is opened in the viewer, and is saved" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bloodgram")?
+        let (folder, downloads) = (t.path().clone(), "${t.path()}/Downloads")
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let file = files.jpeg(400, 300)?
+        has_file(h, .FileJpeg, file)
+        let l = Life.begun(folder, h)?
+        l.s.out.saving.path = downloads.clone()
+        l.comes(photo_of(file))
+        l.watch("photo in the chat", { all => has_pixels(all, .Main, PHOTO) })
+        let before = l.light()
+        l.s.out.at = HERE
+        if l.s.accounts[0].data.message(ANN, 1) is .Some(m) { transfer.press(ANN, m, mut l.s.out) }
+        on(mut l.s, .Woke)
+        assert l.s.viewer.is_over(.Main)
+        l.watch("photo in the viewer", { all => all[0].1.layer.is_some() && has_pixels(all, .Main, PHOTO) })
+        // The green of its one colour.
+        l.shines("photo", { x => x != before && (x - 0x80).abs() < 8 })
+        on(mut l.s, .Viewer(.Bar(.Did(.Save))))
+        l.until("word that it is saved", { s => !s.notes.all.is_empty() })
+        let saved = std.sys.Fs.list(downloads) ?? []
+        assert saved.len() == 1 && saved[0].name.ends_with(".jpg") && (std.sys.Fs.read("$downloads/${saved[0].name}") ?? []) == file
+        // The second time it is in the cache.
+        h.town { mut t => assert t.count(tl.rpc.upload.GetFile.ID) == 1 }
+        Life.quit(move l)
+    }
+}
+
+test "a file comes, is loaded, and is shown in Finder" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bloodgram")?
+        let (folder, downloads) = (t.path().clone(), "${t.path()}/Downloads")
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let file = std.bytes.of_str("Two rooms and a garden")
+        has_file(h, .FileUnknown, file)
+        let l = Life.begun(folder, h)?
+        l.s.out.saving.path = downloads.clone()
+        l.comes(transfer.paper_of(70, "application/pdf", [transfer.called("Plan.pdf")], file.len().to_i64()))
+        l.s.out.effects.push(.PressFile { at: HERE, peer: ANN, message: 1, on_button: true })
+        on(mut l.s, .Woke)
+        l.until("file", { s => s.accounts[0].transfer.saved(70) is .There { .. } })
+        assert (std.sys.Fs.read("$downloads/Plan.pdf") ?? []) == file
+        l.s.out.effects.push(.ShowFile { account: 0, peer: ANN, message: 1 })
+        on(mut l.s, .Woke)
+        let end = mtp.now() + 20000
+        while ui.desktop.MemoryDesktopCtrl.revealed_files().is_empty() {
+            assert mtp.now() < end
+            let _ = l.step()
+        }
+        assert ui.desktop.MemoryDesktopCtrl.revealed_files() == ["$downloads/Plan.pdf"]
+        Life.quit(move l)
+    }
+}
+
+test "a sticker comes and moves, until another program is in front" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bloodgram")?
+        let folder = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let file = std.sys.Fs.read("pkg/parts/pictures/fixtures/cocoon.tgs")?
+        has_file(h, .FileUnknown, file)
+        let l = Life.begun(folder, h)?
+        l.comes(.MessageMediaDocument(tl.d.MessageMediaDocument { document: tl.Opt.of(chat.doc_of(32, "application/x-tgsticker", file.len(), [chat.sized(512, 512), chat.marked(0)])) }))
+        l.watch("frame", { all => has_frame(all) })
+        let frames = Vec.new<u64>()
+        let end = mtp.now() + 20000
+        // The field has a caret that comes and goes: two.
+        while frames.len() < 6 {
+            assert mtp.now() < end
+            let _ = l.step()
+            let x = l.screen()
+            if !frames.contains(x) { frames.push(x) }
+        }
+        l.post(.Main, ui.engine.EV_BLUR)
+        for _ in 0..20 { let _ = l.step() }
+        let still = l.screen()
+        for _ in 0..20 { let _ = l.step() }
+        assert has_frame(l.seen) && l.screen() == still
+        Life.quit(move l)
+    }
+}
+fn has_frame(all: Vec<(Win, Seen)>) -> bool {
+    let r = false
+    for (_, x) in all { x.moving.for_each { _m, y => if y.image != ui.ImageId.none() { r = true } } }
+    r
+}
+
+test "a voice message is recorded and sent" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bloodgram")?
+        let folder = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        takes_files(h)
+        let l = Life.begun(folder, h)?
+        // Not the microphone of the person: this one says two seconds of a steady tone, and then nothing.
+        let number = l.w.number()
+        let other = provide { voice.Short } { voice.Recorder.start(number) }
+        let nobody = std.mem.replace(mut l.recorder, move other)
+        nobody.stop()
+        on(mut l.s, .Voice(HERE, .Begin))
+        assert l.s.out.effects.any({ e => e is .AskMicrophone })
+        l.s.out.effects.retain({ e => !(e is .AskMicrophone) })
+        take(mut l.s, .Microphone { is_allowed: true, was_asked: false })
+        l.until("sound", { s => s.voice.is_recording() && s.voice.now is .Some(x) && x.samples > 0 })
+        on(mut l.s, .Voice(HERE, .Send))
+        l.wait(h, "message", { t => t.count(tl.rpc.messages.SendMedia.ID) == 1 })
+        h.town { mut t => assert t.parts.len() == 1 && t.parts[0].bytes.slice(0, 4) == std.bytes.of_str("OggS") }
+        assert !l.s.voice.is_recording() && l.players.awake == .No
+        Life.quit(move l)
+    }
+}
+
+test "a picture that is pasted and a file that is dragged in are in the box" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bloodgram")?
+        let folder = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        std.sys.Fs.write("$folder/a.jpg", files.jpeg(300, 200)?)?
+        let picture = files.jpeg(64, 48)?
+        let l = Life.begun(folder, h)?
+        provide { mac.Clipboard.Own(l.board) } { assert (try mac.copy(mac.Copied { picture })).is_ok() }
+        l.key('v', CMD)
+        l.until("box", { s => in_box(s).len() == 1 })
+        let pasted = transfer.What.Own { file: in_box(l.s)[0] }
+        l.watch("pasted picture", { all => has_pixels(all, .Main, pasted) })
+        let words = mac.Copied { files: ["$folder/a.jpg"] }
+        take(mut l.s, .Dragged { win: .Main, drag: .In { x: 600.0, y: 300.0, words: words.clone() } })
+        for _ in 0..5 { let _ = l.step() }
+        assert l.s.takes_drag(.Main)
+        take(mut l.s, .Dragged { win: .Main, drag: .Drop { x: 600.0, y: 300.0, what: words.clone() } })
+        l.until("second file", { s => in_box(s).len() == 2 })
+        let dropped = transfer.What.Own { file: in_box(l.s)[1] }
+        l.watch("dropped picture", { all => has_pixels(all, .Main, dropped) })
+        Life.quit(move l)
+    }
+}
+
+test "Cmd+C and Cmd+V with a text, and a photo that is copied out of the chat" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bloodgram")?
+        let folder = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let file = files.jpeg(400, 300)?
+        has_file(h, .FileJpeg, file)
+        let l = Life.begun(folder, h)?
+        for c in "Hi 👍 Ann".chars() {
+            let u: u32 = c
+            l.post(.Main, ui.engine.EV_TEXT, u.to_i32())
+            let _ = l.step()
+        }
+        let keys: [i32; 4] = ['a', 'c', 'v', 'v']
+        for key in keys { l.key(key, CMD) }
+        assert l.s.open[0].field.field.text.text == "Hi 👍 AnnHi 👍 Ann"
+        l.comes(photo_of(file))
+        l.watch("photo in the chat", { all => has_pixels(all, .Main, PHOTO) })
+        on(mut l.s, .Transfer(HERE, .Do(.Copy { peer: ANN, message: 1, win: .Main })))
+        // The file comes from a thread.
+        let (board, end) = (l.board.clone(), mtp.now() + 20000)
+        provide { mac.Clipboard.Own(board) } {
+            while mac.pasted().picture != file && mtp.now() < end { let _ = l.step() }
+            assert mac.pasted().picture == file
+        }
+        assert l.s.notes.all.is_empty()
+        l.key('v', CMD)
+        l.until("box", { s => in_box(s).len() == 1 })
+        Life.quit(move l)
+    }
+}
+
+test "a broken picture is not copied, and the person hears of it" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bloodgram")?
+        let folder = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        // The first 45 bytes of a PNG: macOS knows its size and cannot draw it.
+        let broken = std.enc.hex_decode_vec("89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63e0")?
+        let l = Life.begun(folder, h)?
+        for what in [mac.Copied { text: "before" }, mac.Copied { picture: move broken }] {
+            l.s.out.effects.push(.Copy { at: HERE, what: what.clone() })
+            let _ = l.step()
+        }
+        assert [x.note.text.clone() for x in l.s.notes.all] == [lng.bad_photo.now(l.s.pack).to_owned()]
+        provide { mac.Clipboard.Own(l.board) } { assert mac.pasted() == mac.Copied { text: "before" } }
+        // A text for a field that asks for it alone, as the one for the code does.
+        l.s.out.effects.push(.Paste { at: HERE })
+        let _ = l.step()
+        assert !l.s.out.effects.any({ e => e is .Paste { .. } })
+        Life.quit(move l)
+    }
+}
+
+test "what somebody types stands in the field after a restart" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bloodgram")?
+        let folder = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.begun(folder, h)?
+        for c in "Hi Ann".chars() {
+            let u: u32 = c
+            l.post(.Main, ui.engine.EV_TEXT, u.to_i32())
+            let _ = l.step()
+        }
+        assert l.s.open[0].field.field.text.text == "Hi Ann"
+        Life.quit(move l)
+        let l = Life.start("$folder/Bloodgram", h)?
+        l.greet()
+        assert l.s.open[0].field.field.text.text == "Hi Ann"
+        Life.quit(move l)
+    }
+}
+
+test "a chat in a window of its own has its pictures, and goes" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bloodgram")?
+        let folder = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let file = files.jpeg(400, 300)?
+        has_file(h, .FileJpeg, file)
+        let l = Life.begun(folder, h)?
+        l.comes(photo_of(file))
+        l.watch("photo in the chat", { all => has_pixels(all, .Main, PHOTO) })
+        l.s.out.effects.push(.Open { account: 0, peer: ANN })
+        on(mut l.s, .Woke)
+        let w = l.s.open[l.s.open.len() - 1].at.win()
+        assert w != .Main
+        l.watch("photo in the other window", { all => has_pixels(all, w, PHOTO) })
+        on(mut l.s, .Shell(.Closed(w)))
+        l.watch("end of the window", { all => all.len() == 1 })
+        assert has_pixels(l.seen, .Main, PHOTO) && l.r.find_slot(w) is .None
+        h.town { mut t => assert t.count(tl.rpc.upload.GetFile.ID) == 1 }
+        Life.quit(move l)
+    }
+}
+
+test "light colours are on the screen at once, and after a restart" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bloodgram")?
+        let folder = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        // The first page has a white code in the middle, so somebody is signed in.
+        let l = Life.begun(folder, h)?
+        l.shines("dark window", { x => x >= 0 && x < 60 })
+        on(mut l.s, .Look(HERE, .Chosen(.Day)))
+        l.r.invalidate_all()
+        l.shines("light window", { x => x > 200 })
+        Life.quit(move l)
+        let l = Life.start("$folder/Bloodgram", h)?
+        for _ in 0..3 {
+            let _ = l.step()
+            let x = l.light()
+            assert x > 200
+        }
+        Life.quit(move l)
+    }
+}

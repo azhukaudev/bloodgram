@@ -1,0 +1,132 @@
+namespace viewer
+
+fn copied(d: app.Drive) -> Vec<u64> {
+    let all = Vec.new<u64>()
+    for e in d.s.out.effects { if e is .Copy { what, .. } { all.push(what.picture.len()) } }
+    all
+}
+fn notes(d: app.Drive) -> str { std.text.join(["${std.text.show(n.win)} ${n.note.text}" for n in d.s.notes.all], "|") }
+
+test "a photo is saved with the button and copied with Cmd+C" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.Host, native.image.Sys } {
+    let file = transfer.file_of_size(5, 1280, 960, 300_000)?
+    let x = transfer.shelf_of([transfer.sent_photo(7, photo(51)?), transfer.sent_photo(6, photo(50)?), app.fake.message(5, 2, "The start")])?
+    defer x.close()
+    show(mut x.d, 7)
+    // It waits until all of the photo is here, and a second click does not make a second file.
+    assert x.d.press(.Main, head("buttons", "save"))
+    assert x.d.press(.Main, head("buttons", "save"))
+    assert x.carry() == "" && x.seen()? == "no folder"
+    let _ = transfer.feed_all(mut x.d, file)
+    let did = x.carry()
+    assert did.starts_with("create photo_20") && did.ends_with(".jpg, write 0+300000, finish")
+    let seen = x.seen()?
+    assert seen.starts_with("photo_20") && seen.ends_with(".jpg 300000") && !seen.contains(",")
+    assert notes(x.d) == "Win.Main Image was saved to your Downloads folder"
+    transfer.faded(mut x.d)
+    x.d.save(.Main, "viewer-saved")
+    // The list of downloads has files only.
+    assert x.d.s.accounts[0].transfer.saved(51) is .None
+    // The note leads to it.
+    x.d.s.out.effects.clear()
+    x.d.say(.Note(.Pressed { id: x.d.s.notes.all[0].id }))
+    let shown = Vec.new<str>()
+    for e in x.d.s.out.effects { if e is .Reveal { path } { shown.push(path.replace(x.folder, "")) } }
+    assert shown.len() == 1 && shown[0].starts_with("/photo_20") && x.d.s.notes.all.is_empty()
+    // The clipboard gets the bytes that the server sent.
+    x.d.s.out.effects.clear()
+    x.d.key(.Main, 'c', app.CMD)
+    let _ = x.carry()
+    assert copied(x.d) == [300_000] && notes(x.d) == ""
+    x.d.s.out.effects.clear()
+    picks(mut x.d, .Copy)
+    let _ = x.carry()
+    assert copied(x.d) == [300_000]
+    // Nowhere to put it.
+    x.d.s.out.saving.path = ""
+    picks(mut x.d, .Save)
+    let _ = x.d.turn()
+    assert notes(x.d).starts_with("Win.Main ") && x.seen()? == seen
+} }
+
+test "a photo of a chat that keeps its own is neither saved nor copied" { provide { std.sys.Clock.Live, ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv, std.sys.SystemFs, native.image.Sys } {
+    let group = data.PeerId.channel(77)
+    for is_kept in [false, true] {
+        let d = transfer.chat_of([transfer.sent_photo(7, photo(51)?, "", group)], group, tl.d.Channel.MEGAGROUP | (if is_kept { tl.d.Channel.NOFORWARDS } else { 0 }), NEVER)
+        d.s.out.saving.path = "/nowhere"
+        let x = Shown { at: app.At {}, peer: group, what: .Message(7), key: 7 }
+        assert deeds(d.s.accounts[0], x) == if is_kept { [Deed.Go] } else { [Deed.Go, .Forward, .Line, .Save, .SaveAs, .Copy] }
+        // Also when somebody presses the keys.
+        for deed in [Deed.Save, .Copy, .SaveAs] { d.s.viewer.act(mut d.s.accounts, x, deed, mut d.s.out) }
+        assert d.s.accounts[0].transfer.grabs.len() == if is_kept { 0 } else { 2 }
+        assert d.s.accounts[0].transfer.asked.is_some() == !is_kept
+        d.close()
+    }
+} }
+
+test "a photo that cannot be saved says so, and can be tried again" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.Host, native.image.Sys } {
+    let file = transfer.file_of_size(5, 1280, 960, 300_000)?
+    let all: Vec<tl.Message> = [transfer.sent_photo(7, photo(51)?)]
+    let x = transfer.shelf_of(all)?
+    defer x.close()
+    show(mut x.d, 7)
+    assert x.d.press(.Main, head("buttons", "save"))
+    let _ = x.d.turn()
+    // The server wants a newer reference: the message has it.
+    assert x.d.refuse<tl.rpc.upload.GetFile>(400, "FILE_REFERENCE_EXPIRED")
+    while x.d.refuse<tl.rpc.upload.GetFile>(400, "FILE_REFERENCE_EXPIRED") {}
+    let newer: Vec<tl.Message> = [transfer.sent_photo(7, transfer.media(tl.d.Photo { file_reference: [2], ..transfer.usual(51, 300_000)? }))]
+    assert x.d.answer { _q: tl.rpc.messages.GetMessages => transfer.page_of(newer) }
+    while x.d.answer({ _q: tl.rpc.messages.GetMessages => transfer.page_of(newer) }) {}
+    assert x.d.s.accounts[0].transfer.grabs.len() == 1 && notes(x.d) == ""
+    let _ = x.d.turn()
+    assert transfer.want_reference(x.d) == [2u8]
+    // Then it refuses the file.
+    while x.d.refuse<tl.rpc.upload.GetFile>(400, "FILE_ID_INVALID") {}
+    assert x.carry() == "" && x.seen()? == "no folder" && x.d.s.accounts[0].transfer.grabs.is_empty()
+    let failed = notes(x.d)
+    assert failed.starts_with("Win.Main ") && !failed.contains("|") && !failed.contains("was saved")
+    // Now it is the disk: a file lies where the folder should be.
+    x.d.s.notes.all.clear()
+    let folder = x.folder.clone()
+    std.sys.write_text("${x.dir.path()}/taken", "")?
+    x.d.s.out.saving.path = "${x.dir.path()}/taken"
+    picks(mut x.d, .Save)
+    // The cache is asked first.
+    for _ in 0..2 { let _ = x.d.turn() }
+    assert !transfer.feed_all(mut x.d, file).is_empty()
+    let _ = x.carry()
+    assert notes(x.d) == "Win.Main Bloodgram can't save in the folder for downloads." && x.d.s.accounts[0].transfer.grabs.is_empty()
+    x.d.s.notes.all.clear()
+    x.d.s.out.saving.path = folder
+    picks(mut x.d, .Save)
+    for _ in 0..2 { let _ = x.d.turn() }
+    let _ = transfer.feed_all(mut x.d, file)
+    let _ = x.carry()
+    assert x.seen()?.ends_with(".jpg 300000")
+    assert notes(x.d) == "Win.Main Image was saved to your Downloads folder"
+} }
+
+test "Cmd+S asks where a photo goes" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.Host, native.image.Sys } {
+    let file = transfer.file_of_size(5, 1280, 960, 300_000)?
+    let x = transfer.shelf_of([transfer.sent_photo(7, photo(51)?)])?
+    defer x.close()
+    show(mut x.d, 7)
+    std.sys.Fs.make_dir_all(x.folder)?
+    x.d.key(.Main, 's', app.CMD)
+    let asked = transfer.wanted(mut x)
+    assert asked.starts_with("Win.Main '' photo_20") && asked.ends_with(".jpg")
+    x.d.take(.Placed { path: "${x.folder}/mine.jpg" })
+    for _ in 0..2 { let _ = x.d.turn() }
+    let _ = transfer.feed_all(mut x.d, file)
+    assert x.carry() == "create at, write 0+300000, finish" && x.seen()? == "mine.jpg 300000"
+    // Who chose the place needs no note.
+    assert notes(x.d) == "" && x.d.s.accounts[0].transfer.grabs.is_empty()
+    // The menu does the same. This place does not work.
+    picks(mut x.d, .SaveAs)
+    assert transfer.wanted(mut x).starts_with("Win.Main '' photo_20")
+    x.d.take(.Placed { path: "${x.folder}/nowhere/mine.jpg" })
+    for _ in 0..2 { let _ = x.d.turn() }
+    let _ = transfer.feed_all(mut x.d, file)
+    let _ = x.carry()
+    assert notes(x.d) == "Win.Main Bloodgram can't save in this folder." && x.seen()? == "mine.jpg 300000"
+} }

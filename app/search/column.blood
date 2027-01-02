@@ -1,0 +1,379 @@
+/// What a person sees while there is something to look for: own chats, those of the server, and messages.
+namespace search
+
+/// Everything a chat is called, and the words of it.
+struct Names { name: str, username: str, words: Vec<str> }
+/// A row for the width of the column.
+struct Shown { item: Item, row: chatlist.Shown }
+
+const HEADER: f32 = 28.0
+/// Of a header with a link: the link keeps some room around its word.
+const LINKED: ui.Insets = ui.Insets { left: chatlist.PAD, top: 0.0, right: chatlist.PAD - 8.0, bottom: 0.0 }
+/// Rows of the shape that is shown before the first messages come.
+const BLANKS: u64 = 3
+/// So many letters stand in front of a word that was found further on: `kLeftShift`.
+const BEFORE: u64 = 15
+
+fn State.count(s: State) -> u64 { s.own.len() + s.others.len() + s.posts.len() + s.hits.len() }
+/// The chats over the messages.
+fn State.above(s: State) -> u64 { s.own.len() + s.others.len() }
+fn State.item(s: State, i: u64) -> Item {
+    let (own, above, posts) = (s.own.len(), s.above(), s.posts.len())
+    if i < own { return .Own(s.own[i]) }
+    if i < above { return .Other(s.others[i - own]) }
+    let (peer, id) = if i < above + posts { s.posts[i - above] } else { s.hits[i - above - posts] }
+    if i < above + posts { .Post(peer, id) } else { .Message(peer, id) }
+}
+fn State.place(s: State, x: Item) -> Option<u64> {
+    for i in 0..s.count() { if s.item(i) == x { return .Some(i) } }
+    .None
+}
+@derive(Copy, Eq) enum Header { Recent, Global, Few, Posts, Messages, Nothing }
+/// What stands over a row.
+fn State.header(s: State, i: u64) -> Option<Header> {
+    if i == 0 && s.is_recent() { return .Some(.Recent) }
+    if i == s.own.len() && !s.others.is_empty() { return .Some(.Global) }
+    if i == s.above() && !s.posts.is_empty() { return .Some(.Few) }
+    if i == s.above() + s.posts.len() && !s.hits.is_empty() { return .Some(if s.now.is_posts { .Posts } else { .Messages }) }
+    .None
+}
+/// `y`: where it ends in the window.
+fn State.draw_header(s: State, x: Header, y: f32, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    let kit = a.look.kit()
+    let text = match x {
+        .Recent => lng.recent_title.now(a.pack).to_owned(),
+        .Global => lng.search_global_results.now(a.pack).to_owned(),
+        .Messages => lng.SearchFoundResults { count: lng.Count.of(s.now.page.count + if s.post.is_some() { 1 } else { 0 }) }.now(a.pack),
+        .Few => lng.search_tab_public_posts.now(a.pack).to_owned(),
+        .Posts => lng.posts_subtitle.now(a.pack).to_owned(),
+        .Nothing => if s.is_failed { "" } else { lng.search_messages_none.now(a.pack).to_owned() },
+    }
+    v.row("header", ui.Box { h: .Fixed(HEADER), align: .Center, pad: if x == .Global { ui.Insets.xy(chatlist.PAD, 0.0) } else { LINKED } }) { mut v =>
+        v.text("text", text, v.style(ui.Style { color: .Some(a.look.colors().muted), font: ui.Font { size_pt: 11.5, face: ui.FACE_MEDIUM } }))
+        v.space()
+        let link = ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }
+        match x {
+            .Recent => ui.kit.button(mut v, "clear", lng.recent_clear.now(a.pack), link, kit, .Search(at, .Asked(.Recent))),
+            .Global => {},
+            .Few => ui.kit.button(mut v, "more", lng.channels_your_more.now(a.pack), link, kit, .Search(at, .Posts { is_on: true })),
+            .Posts => ui.kit.button(mut v, "mine", lng.search_tab_my_messages.now(a.pack), link, kit, .Search(at, .Posts { is_on: false })),
+            .Messages | .Nothing => {
+                let name = if s.limit == (Limit { has_archive: false }) { lng.search_filter_non_archived } else { s.limit.kind.name() }
+                ui.kit.button(mut v, "limit", name.now(a.pack), link, kit, .Search(at, .Offered { item: .None, x: chatlist.left(a) + a.shell.side_size(a.out).w - chatlist.PAD - app.MENU, y }))
+            },
+        }
+    }
+}
+/// Chats fit, but no messages where we have looked. The original shows no way out of its limit then.
+fn State.is_barren(s: State) -> bool { s.is_limited() && !s.is_recent() && s.is_here() && s.now.ticket == 0 && s.hits.is_empty() && s.count() != 0 }
+/// Where row `i` with its header begins. The end of the last one, too.
+fn State.top(s: State, i: u64) -> f32 {
+    let n = i.to_f32() * chatlist.ROW
+    if i > 0 && s.is_recent() { n += HEADER + s.strip_height() }
+    if i > 0 { n += s.tags_height() }
+    if i > s.own.len() && !s.others.is_empty() { n += HEADER }
+    if i > s.above() && !s.posts.is_empty() { n += HEADER }
+    if i > s.above() + s.posts.len() && !s.hits.is_empty() { n += HEADER }
+    n
+}
+fn State.height(s: State) -> f32 { if s.count() == 0 && s.is_recent() { return s.strip_height() }
+    s.top(s.count()) + (if s.count() == 0 { s.tags_height() } else { 0.0 }) + (if s.is_barren() { HEADER } else { 0.0 }) + if s.is_blank() { BLANKS.to_f32() * chatlist.ROW } else { 0.0 } }
+/// The row there.
+fn State.row_at(s: State, y: f32) -> u64 {
+    let i = (std.num.max(y - HEADER * 3.0 - s.strip_height() - s.tags_height(), 0.0) / chatlist.ROW).to_u64()
+    while i + 1 < s.count() && s.top(i + 1) <= y { i += 1 }
+    i
+}
+/// Messages are on their way, and there is room to say it.
+fn State.is_blank(s: State) -> bool { !s.is_recent() && s.is_slow && s.is_waiting() }
+/// The row that Enter opens without a mark.
+fn State.first(s: State) -> Option<Item> { if s.count() == 0 || (s.own.is_empty() && !s.is_here()) { .None } else { .Some(s.item(0)) } }
+
+fn State.step(mut s: State, step: chatlist.Step, height: f32) {
+    let n = s.count()
+    if n == 0 { return }
+    let i = step.from(match s.marked { .Some(x) => s.place(x), .None => .None }, n, height)
+    s.marked = .Some(s.item(i))
+    // The header above belongs to it.
+    s.scroll = std.num.max(std.num.min(s.scroll, s.top(i)), s.top(i + 1) - height)
+}
+
+/// Finds out what is there, and what the rows say that can be seen. `size` is a little more than the column has.
+pub fn settle(mut s: State, d: data.Store, pack: lng.Pack, host: u64, size: ui.Size, mut out: app.Out) needs { parts.text.Shaper } {
+    let old = std.mem.replace(mut s.shown, [])
+    s.others = []
+    s.posts = []
+    s.hits = []
+    s.post = .None
+    s.settle_strip(d, pack, host)
+    s.settle_tags(host, size, out)
+    if !s.is_shown() {
+        s.own = []
+        s.own_of = ""
+        return
+    }
+    let q = s.query.trim()
+    if s.is_recent() {
+        s.own = [data.PeerId { raw: x.peer } for x in out.kept(RECENT)]
+        s.own_of = ""
+    } else if s.now.is_posts {
+        // `SearchState::filterChatsList`
+        s.own = []
+        s.own_of = ""
+    } else { s.find_own(d, pack) }
+    if s.people.get_view(people_of(q)) is .Some(p) {
+        for x in p.mine { if !s.own.contains(x) { s.own.push(x) } }
+        // Chats of the list are above, if their names fit.
+        for x in p.others { if !s.own.contains(x) && !is_listed(d, x) { s.others.push(x) } }
+    }
+    if s.is_here() && !s.is_recent() {
+        // The original adds it when the messages come.
+        if s.now.ticket == 0 || !s.now.page.hits.is_empty() { s.post = s.linked(d) }
+        if s.post is .Some(x) { s.hits.push(x) }
+        for x in s.other.page.hits { if s.posts.len() < FEW && d.shows(x.0, x.1) { s.posts.push(x) } }
+        for x in s.now.page.hits { if !s.hits.contains(x) && d.shows(x.0, x.1) { s.hits.push(x) } }
+    }
+    let n = s.count()
+    let top = std.num.min(s.scroll, std.num.max(s.height() - size.h, 0.0))
+    // `PreloadHeightsCount`
+    if s.is_here() && !s.is_recent() && s.now.ticket == 0 && !s.is_typing && !s.now.page.is_whole && top + size.h * 4.0 > s.height() { s.ask_page(d, false, mut out) }
+    let near = [x.peer for x in s.friends]
+    if s.is_recent() { for x in s.own { near.push(x) } }
+    for peer in near { if d.online_until(peer, out.date) is .Some(t) { out.ages(t) } }
+    if n == 0 { return }
+    let looked = words(q)
+    for i in s.row_at(top)..std.num.min(s.row_at(top + size.h) + 2, n) {
+        let item = s.item(i)
+        let r = row(d, pack, item, looked, out.date)
+        if old.find_index({ x => x.item == item && x.row.width == size.w && x.row.host == host && x.row.row == r }) is .Some(k) {
+            if move old.try_remove(k) is .Some(x) { s.shown.push(move x) }
+        } else {
+            let peer = item.peer()
+            s.shown.push(Shown { item, row: chatlist.fitted(peer, move r, pack, host, size.w) })
+        }
+    }
+}
+fn is_listed(d: data.Store, peer: data.PeerId) -> bool { match d.chat(peer) { .Some(c) => c.sort != 0, .None => false } }
+
+/// `InnerWidget::refreshFilterResults`: the chats of both lists with these words, in their order. Later news do not change that order.
+fn State.find_own(mut s: State, d: data.Store, pack: lng.Pack) {
+    if s.own_at == d.comings && s.own_of == s.query { return s.own.truncate(s.listed) }
+    s.own_at = d.comings
+    s.own_of = s.query.clone()
+    s.own = []
+    let looked = words(s.query)
+    for peer in d.listed() {
+        s.name(d, pack, peer)
+        if s.names.get_view(peer) is .Some(x) { if !looked.is_empty() && fits(looked, x.words) { s.own.push(peer) } }
+    }
+    s.listed = s.own.len()
+}
+/// `PeerData::fillNames`
+fn State.name(mut s: State, d: data.Store, pack: lng.Pack, peer: data.PeerId) {
+    let username = d.username(peer)
+    if s.names.get_view(peer) is .Some(x) { if x.name == d.name(peer) && x.username == username { return } }
+    let all: Vec<str> = [if d.about(peer).is_deleted { lng.deleted.now(pack).to_owned() } else { d.name(peer).to_owned() }, username.clone()]
+    let special: Option<(str, str)> = if peer == d.me { .Some(("Saved messages", lng.saved_messages.now(pack).to_owned())) } else if peer.is_replies() { .Some(("Replies", lng.replies_messages.now(pack).to_owned())) } else if peer == data.VERIFY_CODES { .Some(("Verification Codes", lng.verification_codes.now(pack).to_owned())) } else { .None }
+    if special is .Some((english, local)) {
+        all.push(english)
+        all.push(local)
+    }
+    let _ = s.names.insert(peer, Names { name: d.name(peer).to_owned(), username, words: index(all) })
+}
+
+fn row(d: data.Store, pack: lng.Pack, x: Item, looked: Vec<str>, now: i32) -> chatlist.Row {
+    match x {
+        .Own(peer) => if is_listed(d, peer) { chatlist.row(d, pack, peer, now) } else { row(d, pack, .Other(peer), looked, now) },
+        .Other(peer) | .Friend(peer) => {
+            let r = chatlist.row(d, pack, peer, now).bare()
+            let name = d.username(peer)
+            if !name.is_empty() { r.last.text = parts.text.plain("@$name") }
+            r
+        },
+        .Post(peer, id) | .Message(peer, id) => {
+            let r = chatlist.row(d, pack, peer, now).bare()
+            let .Some(m) = d.message(peer, id) else { return r }
+            tell(mut r, d, pack, peer, m, looked, now, false)
+            r
+        },
+    }
+}
+/// What a found message says, from a little before the first word that fits.
+fn tell(mut r: chatlist.Row, d: data.Store, pack: lng.Pack, peer: data.PeerId, m: data.Message, looked: Vec<str>, now: i32, hides_sender: bool) {
+    r.time = pack.format_dialogs_date(m.date.to_i64(), now.to_i64())
+    let from: u64 = 0
+    if first_of(m.text.text, looked, 0) is .Some(x) {
+        // Counts letters back from there. Near the beginning nothing is left out.
+        let n: u64 = 0
+        let at = x.0
+        while at > 0 && n < BEFORE + 10 {
+            at = m.text.text.floor_char_boundary(at - 1)
+            n += 1
+            if n == BEFORE { from = at }
+        }
+        if at == 0 { from = 0 }
+    }
+    r.last = chatlist.preview(d, pack, peer, m, chatlist.Options { from, hide_sender: hides_sender, ignore_group: hides_sender })
+    let at: u64 = 0
+    while first_of(r.last.text.text, looked, at) is .Some((lo, hi)) {
+        r.last.text.mark(lo, hi, .Link)
+        at = hi
+    }
+}
+/// The first word from `from` on that begins with one of these: `FindSearchQueryHighlight`.
+fn first_of(text: str, looked: Vec<str>, from: u64) -> Option<(u64, u64)> {
+    let at = from
+    let is_inside = false
+    while at < text.len() {
+        let x = std.text.decode_char(text, at)
+        let is_cut = cuts(x.c)
+        if !is_cut && !is_inside { for w in looked { if match_at(text, at, w) is .Some(end) { return .Some((at, end)) } } }
+        is_inside = !is_cut
+        at += x.len
+    }
+    .None
+}
+/// Where the word ends that begins here, if it does.
+fn match_at(text: str, from: u64, word: str) -> Option<u64> {
+    let (at, k) = (from, 0u64)
+    while k < word.len() {
+        if at >= text.len() { return .None }
+        let x = std.text.decode_char(text, at)
+        for c in std.text.lower(text[at..at + x.len]).chars() { if bare(c) is .Some(b) {
+            if k >= word.len() || std.text.decode_char(word, k).c != b { return .None }
+            k += std.text.from_scalar(b).len()
+        } }
+        at += x.len
+    }
+    .Some(at)
+}
+
+pub fn field(s: State, a: app.State, at: app.At, height: f32, mut v: ui.View<app.Msg>) {
+    // Whoever clicks in the column still means the search.
+    let is_near = v.hover_within(app.root().child("side"))
+    let has_cross = s.is_begun || !s.query.is_empty()
+    // With a chat it is for that one (`HistoryWidget::setupShortcuts`), unless this field has the keyboard.
+    if s.is_begun || a.placed(at) is .None { v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Search(at, .Wanted)) }
+    // `Widget::keyPressEvent`: also when Tab has gone on to something else in the column. A chat beside it has its own.
+    if s.is_shown() && a.placed(at) is .None { v.key(.Escape, ui.Mods {}, .Search(at, .Left)) }
+    let look = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0), radius: 8.0, bg: .Some(if s.is_begun { a.look.colors().surface } else { ui.Color.clear() }) })
+    v.row("field", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 4.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+        v.text_field("search", lng.dlg_filter.now(a.pack), s.field, ui.FieldSpec { h: .Fixed(32.0), style: look }) { move x => .Search(at, .Edited(move x)) }
+        s.listen(at, height, is_near, mut v)
+        if !s.is_shown() { if a.topics.of is .Some(_) { topics.keys(a.topics, at, height, mut v) } else { chatlist.keys(a.chatlist, a.data(at), at, height, mut v) } }
+        if has_cross { ui.kit.icon_button(mut v, "clear", lng.cancel.now(a.pack), "xmark", .Sm, .Ghost, a.look.kit(), .Search(at, .Left)) }
+    }
+}
+fn State.listen(s: State, at: app.At, height: f32, is_near: bool, mut v: ui.View<app.Msg>) {
+    v.on_input_masked(ui.InputMask.focus_change()) { move e => match e.kind {
+        .Focus => .Send(.Search(at, .Focused)),
+        .Blur => if is_near { .Pass } else { .Send(.Search(at, .Blurred)) },
+        _ => .Pass,
+    } }
+    v.on_key(.Escape, ui.Mods {}, .Search(at, .Left))
+    if s.query.is_empty() {
+        v.on_key(.Backspace, ui.Mods {}, .Search(at, .Left))
+        v.on_key(.Tab, ui.Mods {}, .Search(at, .Passed))
+    }
+    if !s.is_shown() { return }
+    for (key, step) in chatlist.STEPS { if step != .Home && step != .End { v.on_key(key, ui.Mods {}, .Search(at, .Stepped { step, height })) } }
+    if !s.friends.is_empty() {
+        v.on_key(.Left, ui.Mods {}, .Search(at, .Aside { is_right: false, height }))
+        v.on_key(.Right, ui.Mods {}, .Search(at, .Aside { is_right: true, height }))
+    }
+    if s.spot(height) is .Some((item, x, y)) { if item.menu(at, s.is_recent(), x, v.height() - height + y) is .Some(m) { v.on_key(.Char { ch: '\\' }, ui.Mods { cmd: true }, move m) } }
+    v.on_key(.Enter, ui.Mods {}, .Search(at, .Entered { has_cmd: false }))
+    v.on_key(.Enter, ui.Mods { cmd: true }, .Search(at, .Entered { has_cmd: true }))
+}
+
+/// Stands where the list of chats is while there is something to look for. `height` is what it has.
+pub fn draw(s: State, a: app.State, at: app.At, height: f32, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let n = s.count()
+    if n == 0 && s.friends.is_empty() && s.tags.all.is_empty() && (s.is_recent() || !s.is_waiting()) { return draw_nothing(s, a, at, mut v) }
+    let t = a.look.colors()
+    let most = std.num.max(s.height() - height, 0.0)
+    let top = std.num.min(s.scroll, most)
+    let first = if n == 0 { 0 } else { s.row_at(top) }
+    let last = if n == 0 { 0 } else { std.num.min(s.row_at(top + height) + 1, n) }
+    let blanks: u64 = if s.is_blank() && last == n { BLANKS } else { 0 }
+    let pad = ui.Insets.xy(chatlist.PAD, 0.0)
+    let plain = v.style(ui.Style { pad, hover_bg: if s.marked is .None && s.tags.lit is .None { .Some(t.surface) } else { .None } })
+    let marked = v.style(ui.Style { pad, bg: .Some(t.surface) })
+    let lies = v.height() - height - top + HEADER
+    let tail: u64 = if s.is_barren() && last == n { 1 } else { 0 }
+    let alone: u64 = if n == 0 && !(s.friends.is_empty() && s.tags.all.is_empty()) { 1 } else { 0 }
+    v.list("found", ui.Box { h: .Fill }, ui.ListAt { first, end: last + blanks + alone + tail, anchor: first, top: s.top(first) - top, sticky: .None, count: n + blanks + alone + tail }) { mut v =>
+        seen.within(v)
+        if alone != 0 { v.col("strip", ui.Box {}) { mut v => if s.friends.is_empty() { s.draw_tags(a, at, mut v) } else { s.draw_strip(a, at, mut v, mut seen) } } }
+        for i in first..last {
+            let item = s.item(i)
+            v.col(item.key(), ui.Box {}) { mut v =>
+                if i == 0 && !s.friends.is_empty() { s.draw_strip(a, at, mut v, mut seen) }
+                if i == 0 { s.draw_tags(a, at, mut v) }
+                if s.header(i) is .Some(x) { s.draw_header(x, lies + s.top(i) + (if i == 0 { s.tags_height() } else { 0.0 }), a, at, mut v) }
+                let .Some(k) = s.shown.find_index({ x => x.item == item }) else { return v.col("row", ui.Box { h: .Fixed(chatlist.ROW) }) { mut _v => } }
+                v.row("row", ui.Box { h: .Fixed(chatlist.ROW), gap: chatlist.PAD, align: .Center, style: if s.marked == .Some(item) { marked } else { plain } }) { mut v =>
+                    v.on_click(.Search(at, .Chosen(item)))
+                    chatlist.draw_row(s.shown[k].row, a, at, mut v, mut seen)
+                }
+                v.on_key(.Escape, ui.Mods {}, .Search(at, .Left))
+                v.on_input_masked(ui.InputMask.of(.Down).with(.Move)) { move e => match e.kind {
+                    .Move => if s.marked is .None && s.tags.lit is .None { .Pass } else { .Send(.Search(at, .Pointed)) },
+                    .Down { button, .. } => pressed(at, item, s.is_recent(), button, e),
+                    _ => .Pass,
+                } }
+            }
+        }
+        for i in 0..blanks { chatlist.draw_blank(i, a, mut v) }
+        if tail != 0 { v.col("none", ui.Box {}) { mut v => s.draw_header(.Nothing, lies + s.top(n), a, at, mut v) } }
+    }
+    v.on_key(.Escape, ui.Mods {}, .Search(at, .Left))
+    v.on_input_masked(ui.InputMask.of(.Wheel).with(.Down)) { move e => match e.kind {
+        .Down { .. } => if s.is_begun { .Send(.Search(at, .Wanted)) } else { .Pass },
+        .Wheel { dy, .. } => .Send(.Search(at, .Scrolled { by: std.num.clamp(top + dy, 0.0, most) - s.scroll })),
+        _ => .Pass,
+    } }
+}
+/// A click is for `on_click`.
+fn pressed(at: app.At, item: Item, is_recent: bool, button: ui.Button, e: ui.InputEvent) -> ui.Reply<app.Msg> {
+    if button is .Right || (button is .Left && e.mods.ctrl) { if item.menu(at, is_recent, e.rect.x + e.x, e.rect.y + e.y) is .Some(m) { return .Send(m) } }
+    if is_recent && button is .Middle { return .Send(.Search(at, .Apart(item.peer()))) }
+    if button is .Left && e.mods.cmd { .Send(.Search(at, .Opened(item))) } else { .Pass }
+}
+/// Before typing a row has a menu, and later a message. The original takes only that one and not its album.
+fn Item.menu(x: Item, at: app.At, is_recent: bool, left: f32, top: f32) -> Option<app.Msg> {
+    let found: Option<(data.PeerId, i64)> = match x { .Post(p, id) | .Message(p, id) => .Some((p, id)), _ => .None }
+    if found is .Some((peer, id)) { return .Some(.Actions(at, .Open(actions.Ask { peer, id, is_found: true, is_part: true, x: left, y: top }))) }
+    if is_recent { .Some(.Search(at, .Offered { item: .Some(x), x: left, y: top })) } else { .None }
+}
+fn Item.peer(x: Item) -> data.PeerId { match x { .Own(p) | .Other(p) | .Post(p, _) | .Message(p, _) | .Friend(p) => p } }
+fn Item.key(x: Item) -> str {
+    match x {
+        .Friend(p) => "f${p.raw}",
+        .Own(p) => "o${p.raw}",
+        .Other(p) => "p${p.raw}",
+        .Post(p, id) => "t${p.raw}-$id",
+        .Message(p, id) => "m${p.raw}-$id",
+    }
+}
+
+/// `SearchEmpty`
+fn draw_nothing(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>) {
+    v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
+        if s.is_recent() { return v.text_box("text", lng.recent_none.now(a.pack), .Fill, .Hug, v.style(ui.Style { color: .Some(a.look.colors().muted), text_align: .Some(.Center) })) }
+        if s.is_failed { return app.draw_failed(a, .Search(at, .Again), mut v) }
+        if is_bare(s.query.trim()) { return v.text_box("text", lng.search_tab_by_hashtag.now(a.pack), .Fill, .Hug, v.style(ui.Style { color: .Some(a.look.colors().muted), text_align: .Some(.Center) })) }
+        v.text("title", lng.search_tab_no_results.now(a.pack), v.style(ui.Style { font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM } }))
+        let q = s.query.trim()
+        let end: u64 = 0
+        let n: u64 = 0
+        for c in q.chars() { if n < 32 {
+            end += std.text.from_scalar(c).len()
+            n += 1
+        } }
+        let cut = if end < q.len() { "${q[..end]}…" } else { q.clone() }
+        v.text_box("text", lng.SearchTabNoResultsText { query: cut }.now(a.pack), .Fill, .Hug, v.style(ui.Style { color: .Some(a.look.colors().muted), text_align: .Some(.Center) }))
+        if s.now.is_posts { ui.kit.button(mut v, "mine", lng.search_tab_my_messages.now(a.pack), ui.kit.ButtonStyle {}, a.look.kit(), .Search(at, .Posts { is_on: false })) }
+        if s.is_limited() { ui.kit.button(mut v, "all", lng.search_tab_try_in_all.now(a.pack), ui.kit.ButtonStyle {}, a.look.kit(), .Search(at, .Everywhere)) }
+    }
+}

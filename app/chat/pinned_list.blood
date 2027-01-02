@@ -1,0 +1,196 @@
+/// All pinned messages of a chat, in place of it: `HistoryView::PinnedWidget`. It is a `State` of its own, `OpenChat.list`, so
+/// the chat keeps its place behind it. Its rows are what the store knows of the pinned messages around `Pins.around`.
+namespace chat
+
+/// The button below the list.
+const PIN_FOOT: f32 = 52.0
+
+// -- What the program calls
+
+pub fn on(mut x: app.OpenChat, mut d: data.Store, pack: lng.Pack, move msg: Msg, mut out: app.Out) {
+    match msg {
+        .List => return open_pins(mut x, mut out),
+        .Unlist => return close_list(mut x, d, mut out),
+        .Plans { id } => return open_plans(mut x, mut d, id, mut out),
+        .Seek { tag } => return seek_tag(mut x, d, tag.clone(), mut out),
+        .Tagged(what) => {
+            clear_for_search(mut x, d)
+            return out.effects.push(.Say(.Search(out.at, .Inside(.SeekTag { room: x.s.room(), what: what.clone() }))))
+        },
+        // Something else is to be seen.
+        .Shown | .Bottom => drop_list(mut x, d),
+        _ => if msg.is_for_list() && !x.list.is_empty() { return x.list[0].on(mut d, pack, move msg, mut out) },
+    }
+    x.s.on(mut d, pack, move msg, mut out)
+}
+pub fn heard(mut x: app.OpenChat, d: data.Store, pack: lng.Pack, n: data.News, mut out: app.Out) {
+    // `sentToScheduled`: whoever wrote it finds it there.
+    if n is .Planned { peer, id } { if peer == x.s.peer && x.list.is_empty() { out.effects.push(.Say(.Chat(x.at, .Plans { id }))) } }
+    x.s.heard(d, pack, n, mut out)
+    if !x.list.is_empty() { x.list[0].heard(d, pack, n, mut out) }
+}
+pub fn seen(mut x: app.OpenChat, mut d: data.Store, active: bool, things: Vec<app.Thing>, mut out: app.Out) {
+    if x.list.is_empty() { x.s.seen(mut d, active, things, mut out) } else { x.list[0].seen(mut d, active, things, mut out) }
+}
+/// `size`: of the place, with the field.
+pub fn settle(mut x: app.OpenChat, d: data.Store, pack: lng.Pack, host: u64, now: i32, size: ui.Size, mut out: app.Out) needs { parts.text.Shaper } {
+    x.s.settle(d, pack, host, now, ui.Size { h: size.h - x.field.height, ..size }, out.kept(message.LARGE))
+    if x.shows() == .History && x.s.turns() != std.i64.MAX { out.ages(x.s.turns()) }
+    if x.list.is_empty() { return }
+    if x.shows() == .Plans { return x.list[0].settle_plans(d, pack, host, now, ui.Size { h: size.h - x.field.height, ..size }, out.kept(message.LARGE)) }
+    // The last one is unpinned, or the bar is hidden.
+    if !d.shows_pins(x.s.room(), true) { return close_list(mut x, d, mut out) }
+    x.list[0].settle_pins(d, pack, host, now, size, mut out)
+}
+pub fn draw(x: app.OpenChat, a: app.State, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    match x.shows() {
+        .History => x.s.draw(a, x.at, mut v, mut seen),
+        .Pins => x.list[0].draw_pins(a, x.at, mut v, mut seen),
+        .Plans => x.list[0].draw_plans(x, a, mut v, mut seen),
+    }
+}
+
+/// `HistoryInner::elementSearchInList`: in this chat, also from a list of it.
+fn seek_tag(mut x: app.OpenChat, d: data.Store, move tag: str, mut out: app.Out) {
+    // `HashtagWithUsernameFromQuery`
+    if tag.contains("@") { return out.effects.push(.Say(.Links(out.at, .Tagged(move tag)))) }
+    clear_for_search(mut x, d)
+    out.effects.push(.Say(.Search(out.at, .Inside(.Seek { room: x.s.room(), tag: move tag }))))
+}
+/// The search ends when messages are selected.
+fn clear_for_search(mut x: app.OpenChat, d: data.Store) {
+    drop_list(mut x, d)
+    x.s.picked = .None
+    x.s.held = .None
+}
+
+// -- The list
+
+/// The button of the bar. The list begins at the message that the bar shows.
+fn open_pins(mut x: app.OpenChat, mut out: app.Out) {
+    let .Some(p) = x.s.pins.at else { return }
+    // Whoever comes back finds nothing selected.
+    x.s.picked = .None
+    x.s.held = .None
+    x.list = [State { peer: x.s.peer, part: x.s.part, shows: .Pins, goal: .Some(p.id), pins: Pins { around: p.id } }]
+    out.later("slow", SLOW, .Chat(out.at, .Slow))
+    out.focus(out.at.win(), list_id())
+}
+/// `showBackFromStack`
+fn close_list(mut x: app.OpenChat, d: data.Store, mut out: app.Out) {
+    drop_list(mut x, d)
+    out.effects.push(.Say(.Compose(x.at, .Focus)))
+}
+
+/// What is for the list and not for the chat behind it.
+fn Msg.is_for_list(m: Msg) -> bool { match m { .Scrolled { .. } | .Paged { .. } | .First | .Down { .. } | .Still | .Slow | .Unmark | .Listed { .. } | .Nearest { .. } | .Touch(_) | .Key(_) => true, _ => false } }
+
+fn State.heard_pins(mut s: State, d: data.Store, n: data.News) {
+    match n {
+        .Changed { peer, id } => if peer == s.peer { if s.row(id) is .Some(i) {
+            s.forget(d, id)
+            s.rows[i] = Row { id }
+            s.relax(i)
+        } },
+        .Gone { peer, id } => if peer == s.peer { if s.row(id) is .Some(i) {
+            s.forget(d, id)
+            s.drop(d, i)
+        } },
+        _ => {},
+    }
+}
+
+/// `PinnedWidget::showAtPosition`
+fn State.seek_pin(mut s: State, id: i64, move query: str) {
+    s.pins.around = id
+    s.pins.near = 0
+    s.goal = .Some(id)
+    s.at = .None
+    s.marked = 0
+    s.lit = .None
+    s.spot = app.Spot { message: id, query: move query }
+}
+/// `listSource`: those that are pinned now have rows.
+fn State.sync_pins(mut s: State, d: data.Store, mut out: app.Out) {
+    if s.pins.near != 0 && d.pin_near(s.room(), s.pins.near) is .Some(id) { s.seek_pin(id, "") }
+    s.put_pins(d)
+    let .Some(id) = s.goal else { return }
+    if s.row(id) is .None { return }
+    s.goal = .None
+    s.at = .Some((id, 0.0))
+    s.is_centred = true
+    // The list opens without a mark. Else the time of the mark begins now, because the message can come late.
+    if s.spot.message != id { return }
+    s.marked = id
+    if d.message(s.peer, id) is .Some(m) && !m.is_service() { s.lit = message.find_words(m.text.text, s.spot.query) }
+    out.later("mark", MARKED, .Chat(out.at, .Unmark))
+}
+fn State.put_pins(mut s: State, d: data.Store) {
+    let (all, has_end) = d.pins_around(s.room(), s.pins.around)
+    let ids = [id for id in all if d.shows(s.peer, id)]
+    s.range = .Some(data.Range { from: 0, till: if has_end { data.END } else { data.LAST } })
+    if ids == [r.id for r in s.rows] { return }
+    let i: u64 = 0
+    while i < s.rows.len() { if ids.contains(s.rows[i].id) { i += 1 } else {
+        let id = s.rows[i].id
+        s.forget(d, id)
+        s.drop(d, i)
+    } }
+    // Whoever stands at the end stays at the message that they see when newer ones come from the server.
+    if s.at is .None && s.first < s.rows.len() && !ids.is_empty() && ids[ids.len() - 1] > s.rows[s.rows.len() - 1].id { s.at = .Some((s.rows[s.first].id, 0.0 - s.top)) }
+    for id in ids { if s.row(id) is .None {
+        let to = s.seek(id)
+        let _ = try s.rows.insert(to, Row { id })
+        s.relax(to)
+    } }
+}
+fn State.settle_pins(mut s: State, d: data.Store, pack: lng.Pack, host: u64, now: i32, size: ui.Size, mut out: app.Out) needs { parts.text.Shaper } {
+    s.sync_pins(d, mut out)
+    s.fit(d, pack, host, ui.Size { h: std.num.max(size.h - HEAD - PIN_FOOT, 0.0), ..size }, out.kept(message.LARGE))
+    let f = message.Frame { host, peer: s.peer, width: size.w, now, is_large: s.has_large, is_thread: s.list_part() != .Whole }
+    s.stand(d, pack, f)
+    s.stand_chosen(d, pack, f)
+}
+
+/// It reads nothing: `PinnedWidget::listMarkReadTill`.
+fn State.seen_pins(mut s: State, mut d: data.Store, mut out: app.Out) {
+    let ids: Vec<i64> = [s.pins.around]
+    if s.pins.near != 0 { ids.push(s.pins.near) }
+    if s.first < s.end && s.end <= s.rows.len() {
+        ids.push(s.rows[s.first].id)
+        ids.push(s.rows[s.end - 1].id)
+    }
+    for id in ids { d.look_pins(s.room(), id, mut out) }
+    for id in d.pins_around(s.room(), s.pins.around).0 { d.want(s.peer, id, mut out) }
+    s.want_answered(mut d, mut out)
+}
+
+fn State.draw_pins(s: State, a: app.State, at: app.At, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let d = a.data(at)
+    let count = lng.Count.of(d.pin_count(s.room()))
+    v.col("chat", ui.Box { h: .Fill, pad: shell.under(a, at) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(HEAD), align: .Center, gap: 8.0, pad: ui.Insets { left: a.chat_lead(at), top: 0.0, right: PAD, bottom: 0.0 } }) { mut v =>
+            if s.picked is .Rows(ids) { return picked(s, ids, a, d, at, mut v) }
+            if search.is_inside(a, at) { return search.draw_inside(a, at, mut v, mut seen) }
+            ui.kit.icon_button(mut v, "back", lng.go_back.now(a.pack), "chevron.left", .Md, .Ghost, a.look.kit(), .Chat(at, .Unlist))
+            v.text("title", lng.PinnedMessagesTitle { count }.now(a.pack), v.style(ui.Style { font: ui.Font { size_pt: 15.0, face: ui.FACE_SEMIBOLD, tabular_digits: true } }))
+            if s.peer == d.me { return }
+            v.space()
+            ui.kit.icon_button(mut v, "find", lng.dlg_filter.now(a.pack), "magnifyingglass", .Md, .Ghost, a.look.kit(), .Search(at, .Inside(.Open { room: s.room(), is_pins: true })))
+            v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Search(at, .Inside(.Open { room: s.room(), is_pins: true })))
+        }
+        if search.is_inside(a, at) { v.on_input_masked(ui.InputMask.of(.Down)) { move e => match e.kind { .Down { button: .Left, .. } => .Send(.Search(at, .Inside(.Focus))), _ => .Pass } } }
+        search.draw_tags(a, at, mut v, mut seen)
+        v.stack("room", ui.Box { h: .Fill }) { mut v =>
+            if search.is_inside_listed(a, at) { return search.draw_inside_list(a, at, mut v, mut seen) }
+            if s.rows.is_empty() { empty(s, a, at, mut v) } else { list(s, a, d, at, mut v, mut seen) }
+        }
+        // `refreshClearButtonText`. For one topic it comes later.
+        if s.part == .Whole { v.row("foot", ui.Box { h: .Fixed(PIN_FOOT), align: .Center, justify: .Center }) { mut v =>
+            let label = if d.can_pin_in(s.peer) { lng.PinnedUnpinAll { count }.now(a.pack) } else { lng.pinned_hide_all.now(a.pack).to_owned() }
+            ui.kit.button(mut v, "clear", label, ui.kit.ButtonStyle {}, a.look.kit(), .Actions(at, .UnpinAll { peer: s.peer }))
+        } }
+        if search.is_inside(a, at) { v.key(.Escape, ui.Mods {}, .Search(at, .Inside(.Back))) }
+        v.key(.Escape, ui.Mods {}, .Chat(at, .Unlist))
+    }
+}

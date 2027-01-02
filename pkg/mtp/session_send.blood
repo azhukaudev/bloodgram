@@ -1,0 +1,405 @@
+/// The sending half of mtproto/session_private.cpp.
+namespace mtp
+
+const CHECK_SENT_REQUEST_TIMEOUT: i64 = 10000
+const SEND_STATE_REQUEST_WAITING: i64 = 1000
+const ACK_SEND_WAITING: i64 = 10000
+/// In ints.
+const CUT_CONTAINER_ON_SIZE: u64 = 16 * 1024
+
+pub const LAYER: i32 = 239
+
+const ID_INVOKE_AFTER: u32 = 0xcb9f372d
+const ID_CONTAINER: u32 = 0x73f1f8dc
+
+/// `wasSent` for a message that has no request.
+const NO_REQUEST: i32 = -1
+
+/// Stands for a request that is written behind it.
+@derive(Copy)
+struct NoQuery {}
+impl tl.Object for NoQuery {
+    fn read(mut _r: tl.In) -> NoQuery fails { tl.Bad } { NoQuery {} }
+    fn write(_x: NoQuery, mut _w: tl.Out) {}
+}
+
+/// `prepareInitParams`: the time zone by the server's clock, in quarters of an hour.
+priv fn tz_offset(u: UnixTime) -> f64 needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let local = (try std.sys.Clock.zone_offset(wall)).ok() ?? 0
+    let shift = u.now().to_i64() - std.i64.div_floor(wall.ns, 1_000_000_000)
+    let sliced = local - shift
+    while sliced < -12 * 3600 { sliced += 24 * 3600 }
+    while sliced > 14 * 3600 { sliced -= 24 * 3600 }
+    let rounded = (sliced.abs().to_f64() / 900.0 + 0.5).floor() * 900.0
+    if sliced < 0 { -rounded } else { rounded }
+}
+
+/// `invokeWithLayer(initConnection(` without a request behind it.
+fn Worker.init_wrapper(w: Worker, n: Net, u: UnixTime) -> Vec<u8> needs { std.sys.Clock } {
+    let cdn = w.current_type == .Cdn
+    let o = w.options
+    let na = std.bytes.of_str("n/a")
+    let key = std.bytes.of_str("tz_offset")
+    let zone = tl.JSONObjectValue { key: tl.Str.of_bytes(key), value: .JsonNumber(tl.d.JsonNumber { value: tz_offset(u) }) }
+    object_bytes(tl.rpc.InvokeWithLayer { r#layer: LAYER, query: tl.rpc.InitConnection {
+        api_id: n.app.api_id,
+        device_model: tl.Str.of_bytes(if cdn { na.clone() } else { n.app.device_model.clone() }),
+        system_version: tl.Str.of_bytes(if cdn { na.clone() } else { n.app.system_version.clone() }),
+        app_version: tl.Str.of_bytes(n.app.app_version),
+        system_lang_code: tl.Str.of_bytes(o.system_lang_code),
+        lang_pack: tl.Str.of_bytes(o.lang_pack_name),
+        lang_code: tl.Str.of_bytes(o.cloud_lang_code),
+        proxy: if o.proxy.is_mtproto() {
+            tl.Opt.of(tl.InputClientProxy { address: tl.Str.of_bytes(o.proxy.host), port: o.proxy.port.to_i32() })
+        } else {
+            .None
+        },
+        params: tl.Opt.of(tl.JSONValue.JsonObject(tl.d.JsonObject { value: [move zone] })),
+        query: NoQuery {},
+    } })
+}
+
+/// `WrapInvokeAfter` and `initConnection` around a request, as each needs it.
+priv fn wrapped_body(r: Request, init: [u8], have_sent: Flat<Request>) -> Vec<u8> {
+    let after: u64 = 0
+    if r.after != 0 {
+        for i in 0..have_sent.len() { if have_sent.values[i].request_id == r.after { after = have_sent.keys[i] } }
+    }
+    let b = Vec.with_capacity<u8>(init.len() + 12 + r.body.len())
+    if !r.need_ack() {
+        b.push_bytes(r.body)
+        return b
+    }
+    if r.needs_layer { b.push_bytes(init) }
+    if after != 0 {
+        b.push_u32_le(ID_INVOKE_AFTER)
+        b.push_u64_le(after)
+    }
+    b.push_bytes(r.body)
+    b
+}
+
+/// Gives the request a message id. One that goes out again keeps its own, if it can.
+fn Worker.prepare_to_send(mut w: Worker, mut r: Request, last_id: u64, force_new: bool, mut d: SessionData, u: UnixTime) -> u64 needs { Uptime } {
+    if r.msg_id != 0 {
+        let _ = w.resending.take(r.msg_id)
+        return if force_new || r.msg_id > last_id { w.replace_msg_id(mut r, last_id, mut d, u) } else { r.msg_id }
+    }
+    r.msg_id = last_id
+    r.seq_no = w.next_seq_no(r.need_ack())
+    last_id
+}
+
+priv fn rename<V>(mut m: Flat<V>, from: u64, to: u64) { if m.take(from) is .Some(v) { let _ = m.insert(to, move v) } }
+
+fn Worker.replace_msg_id(mut w: Worker, mut r: Request, id: u64, mut d: SessionData, u: UnixTime) -> u64 needs { Uptime } {
+    let old = r.msg_id
+    if old == id { return id }
+    let new = id
+    while w.resending.contains(new) || w.acked.contains(new) || d.have_sent.contains(new) { new = u.msg_id() }
+    rename(mut w.resending, old, new)
+    rename(mut w.acked, old, new)
+    rename(mut d.have_sent, old, new)
+    for i in 0..w.containers.len() {
+        for j in 0..w.containers.values[i].messages.len() {
+            if w.containers.values[i].messages[j] == old { w.containers.values[i].messages[j] = new }
+        }
+    }
+    r.msg_id = new
+    r.seq_no = w.next_seq_no(r.need_ack())
+    new
+}
+
+/// What `tryToSend` adds to the requests of others.
+struct Services {
+    ping: Option<Request> = .None
+    ack: Option<Request> = .None
+    resend: Option<Request> = .None
+    state: Option<Request> = .None
+    http_wait: Option<Request> = .None
+    bind: Option<Request> = .None
+}
+
+priv fn object_bytes<T: tl.Object>(x: T) -> Vec<u8> {
+    let w = tl.Out.new()
+    x.write(mut w)
+    w.b.view_of().to_vec()
+}
+
+priv fn ids_of(mut from: Vec<u64>) -> Vec<i64> {
+    let r = Vec.with_capacity<i64>(from.len())
+    for id in from { r.push(id.to_i64()) }
+    from.clear()
+    r
+}
+
+fn Worker.services(mut w: Worker, only_first_ping: bool, d: SessionData, u: UnixTime) -> Option<Services>
+    needs { std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys } {
+    let s = Services {}
+    let is_main = dc_id_shift(w.dc) == 0
+    if w.ping_id_to_send != 0 {
+        let id = std.mem.replace(mut w.ping_id_to_send, 0)
+        let ping_id = id.to_i64()
+        let r = Request.new(if only_first_ping || !is_main {
+            call_bytes(tl.rpc.Ping { ping_id })
+        } else {
+            call_bytes(tl.rpc.PingDelayDisconnect { ping_id, disconnect_delay: PING_DELAY_DISCONNECT })
+        })
+        if !only_first_ping && is_main { w.timers[PING_SENDER].once(PING_SEND_AFTER_FORCE) }
+        w.ping_send_at = r.last_sent_time + PING_SEND_AFTER
+        w.ping_id = id
+        s.ping = .Some(move r)
+    }
+    if only_first_ping { return .Some(move s) }
+    if !w.to_ack.is_empty() { s.ack = .Some(Request.new(object_bytes(tl.MsgsAck { msg_ids: ids_of(mut w.to_ack) }))) }
+    if !w.to_resend.is_empty() { s.resend = .Some(Request.new(object_bytes(tl.MsgResendReq { msg_ids: ids_of(mut w.to_resend) }))) }
+    let ids = Vec.new<i64>()
+    for id in w.to_ask_state.keys { if d.have_sent.contains(id) { ids.push(id.to_i64()) } }
+    w.to_ask_state.clear()
+    if !ids.is_empty() { s.state = .Some(Request.new(object_bytes(tl.MsgsStateReq { msg_ids: move ids }))) }
+    let uses_http = match w.link { .Some(l) => l.using_http_wait, .None => false }
+    if uses_http { s.http_wait = .Some(Request.new(object_bytes(tl.HttpWait { max_delay: 100, wait_after: 30, max_wait: 25000 }))) }
+    if w.bind_msg_id == 0 {
+        if w.creator is .Some(c) {
+            if c.persistent is .Some(persistent) {
+                let .Some(key) = w.key else { return .None }
+                // Its message id is also inside, so it has one already.
+                let .Some(r) = (try bind_request(persistent, key, w.session_id, u)).ok() else { return .None }
+                let bind = r
+                bind.seq_no = w.next_seq_no(bind.need_ack())
+                s.bind = .Some(move bind)
+            }
+        }
+    }
+    .Some(move s)
+}
+
+fn Worker.try_to_send(mut w: Worker, mut n: Net, mut d: SessionData, u: UnixTime)
+    needs { std.sys.Clock, Uptime, std.sys.Random, native.crypto.Sys } {
+    if w.link.is_none() || w.key_id == 0 { return }
+    let needs_layer = !d.connection_inited(n)
+    let only_first_ping = !w.is_connected()
+    let send_all = !only_first_ping && w.creator.is_none()
+    let is_main = dc_id_shift(w.dc) == 0
+    if only_first_ping {
+        if w.ping_id_to_send == 0 { return }
+    } else if is_main && w.ping_id_to_send == 0 && w.ping_id == 0 && w.ping_send_at <= now() {
+        w.ping_id_to_send = random_u64()
+    }
+    let force_new = send_all && !w.is_started
+    if send_all { w.is_started = true }
+    let .Some(s) = w.services(only_first_ping, d, u) else { return }
+
+    // The first requests, up to 64 KB.
+    let sending: u64 = 0
+    let is_cut = false
+    if send_all {
+        let length: u64 = 0
+        while sending < d.to_send.len() && length < CUT_CONTAINER_ON_SIZE {
+            length += d.to_send.values[sending].ints()
+            sending += 1
+        }
+        is_cut = sending < d.to_send.len()
+    }
+    let services: u64 = 0
+    for has in [s.ping.is_some(), s.ack.is_some(), s.resend.is_some(), s.state.is_some(), s.http_wait.is_some(), s.bind.is_some()] {
+        if has { services += 1 }
+    }
+    if services + sending == 0 { return }
+    let init = Vec.new<u8>()
+    if needs_layer {
+        for i in 0..sending { if d.to_send.values[i].needs_layer && init.is_empty() { init = w.init_wrapper(n, u) } }
+    }
+    let requests = Vec.with_capacity<Request>(sending)
+    for _ in 0..sending { if d.to_send.take_at(0) is .Some(r) { requests.push(move r) } }
+
+    let alone = services + sending == 1 && !(sending == 1 && requests[0].force_send_in_container)
+    let needs_answer = s.bind.is_some() || s.ping.is_some() || s.state.is_some() || s.resend.is_some()
+    for r in requests { if r.request_id != 0 && r.need_ack() { needs_answer = true } }
+    if alone {
+        w.send_alone(move s, move requests, init, force_new, mut d, u)
+    } else {
+        w.send_container(move s, move requests, init, force_new, mut d, u)
+    }
+    if needs_answer {
+        // The packet, with the two ints that a transport keeps in front.
+        let size = match w.ops.get_view(w.ops.len() - 1) { .Some(.Seal { plain, .. }) => plain.len() + 32, _ => 0 }
+        w.sent_some(size, send_all, d)
+    }
+    if is_cut { w.post(mut n, .TryToSend) }
+}
+
+/// Salt, session, message and padding, for the thread to seal.
+priv fn Worker.push_sealed(mut w: Worker, r: Request, body: [u8]) {
+    let plain = Vec.with_capacity<u8>(32 + body.len() + r.padding.len())
+    plain.push_u64_le(w.salt)
+    plain.push_u64_le(w.session_id)
+    push_message(mut plain, r.msg_id, r.seq_no, body)
+    plain.push_bytes(r.padding)
+    let .Some(l) = w.link else { return }
+    let .Some(key) = w.key else { return }
+    w.ops.push(.Seal { link: l.id, key: key.clone(), plain: move plain })
+}
+
+priv fn Worker.remember(mut w: Worker, move r: Request, mut d: SessionData) needs { std.sys.Clock } {
+    if r.request_id == 0 { return }
+    if !r.need_ack() {
+        let _ = w.acked.insert(r.msg_id, r.request_id)
+        return
+    }
+    let sent = move r
+    sent.last_sent_time = now()
+    sent.delivered = false
+    let id = sent.msg_id
+    let _ = d.have_sent.insert(id, move sent)
+    if !w.timers[CHECK_SENT].is_active() { w.timers[CHECK_SENT].once(CHECK_SENT_REQUEST_TIMEOUT) }
+}
+
+priv fn Worker.send_alone(mut w: Worker, move s: Services, move requests: Vec<Request>, init: [u8], force_new: bool, mut d: SessionData, u: UnixTime)
+    needs { std.sys.Clock, Uptime, std.sys.Random } {
+    let last = u.msg_id()
+    if s.bind is .Some(b) {
+        let r = b.clone()
+        w.bind_msg_id = w.prepare_to_send(mut r, last, false, mut d, u)
+        w.bind_sent = now()
+        r.add_padding(false)
+        return w.push_sealed(r, r.body)
+    }
+    for service in [s.ping.clone(), s.ack.clone(), s.resend.clone(), s.state.clone(), s.http_wait.clone()] {
+        let .Some(x) = service else { continue }
+        let r = x.clone()
+        let id = w.prepare_to_send(mut r, last, force_new, mut d, u)
+        if s.ping.is_some() { w.ping_msg_id = id }
+        if s.state.is_some() || s.resend.is_some() { let _ = w.state_requests.insert(id, r.clone()) }
+        r.add_padding(false)
+        return w.push_sealed(r, r.body)
+    }
+    let r = requests[0].clone()
+    let _ = w.prepare_to_send(mut r, last, force_new, mut d, u)
+    let body = wrapped_body(r, init, d.have_sent)
+    if r.after == 0 && body.len() == r.body.len() {
+        // The padding stays with the request.
+        r.add_padding(false)
+        w.push_sealed(r, body)
+        return w.remember(move r, mut d)
+    }
+    let out = Request { msg_id: r.msg_id, seq_no: r.seq_no, body: move body }
+    out.add_padding(false)
+    w.push_sealed(out, out.body)
+    w.remember(move r, mut d)
+}
+
+/// `placeToContainer`
+priv fn Worker.place(mut w: Worker, mut to: Vec<u8>, mut last: u64, mut r: Request, force_new: bool, mut d: SessionData, u: UnixTime) -> u64
+    needs { Uptime } {
+    let id = w.prepare_to_send(mut r, last, force_new, mut d, u)
+    if id >= last { last = u.msg_id() }
+    push_message(mut to, r.msg_id, r.seq_no, r.body)
+    id
+}
+
+/// The order is the original's: bind, ping, requests, state, resend, acknowledgements, wait.
+priv fn Worker.send_container(mut w: Worker, move s: Services, move requests: Vec<Request>, init: [u8], force_new: bool, mut d: SessionData, u: UnixTime)
+    needs { std.sys.Clock, Uptime, std.sys.Random } {
+    let count = requests.len()
+    let body = Vec.new<u8>()
+    body.push_u32_le(ID_CONTAINER)
+    body.push_u32_le(0)
+    let last = u.msg_id()
+    let sent = SentContainer { sent: now(), messages: [] }
+    if s.bind is .Some(b) {
+        let r = b.clone()
+        w.bind_msg_id = w.place(mut body, mut last, mut r, false, mut d, u)
+        w.bind_sent = now()
+        sent.messages.push(w.bind_msg_id)
+        count += 1
+    }
+    if s.ping is .Some(p) {
+        let r = p.clone()
+        w.ping_msg_id = w.place(mut body, mut last, mut r, force_new, mut d, u)
+        sent.messages.push(w.ping_msg_id)
+        count += 1
+    }
+    // `containerSize` has room for `initConnection` around a message that never gets it: zeros at the end.
+    let unused: u64 = 0
+    for x in requests {
+        let r = x.clone()
+        if r.needs_layer && !r.need_ack() { unused += init.len() }
+        let id = w.prepare_to_send(mut r, last, force_new, mut d, u)
+        if id >= last { last = u.msg_id() }
+        push_message(mut body, r.msg_id, r.seq_no, wrapped_body(r, init, d.have_sent))
+        if r.request_id != 0 && r.need_ack() { sent.messages.push(id) }
+        w.remember(move r, mut d)
+    }
+    for service in [s.state.clone(), s.resend.clone()] {
+        let .Some(x) = service else { continue }
+        let r = x.clone()
+        let id = w.place(mut body, mut last, mut r, force_new, mut d, u)
+        let _ = w.state_requests.insert(id, move r)
+        count += 1
+    }
+    for service in [s.ack.clone(), s.http_wait.clone()] {
+        let .Some(x) = service else { continue }
+        let r = x.clone()
+        let _ = w.place(mut body, mut last, mut r, force_new, mut d, u)
+        count += 1
+    }
+    std.bytes.store_u32_le(mut body.items, 4, count.to_u32())
+    for _ in 0..unused { body.push(0) }
+    let r = Request { body: move body }
+    let id = w.prepare_to_send(mut r, last, force_new, mut d, u)
+    let _ = w.containers.insert(id, move sent)
+    r.add_padding(false)
+    w.push_sealed(r, r.body)
+}
+
+/// Bytes of requests that the server has not reported yet.
+fn have_sent_bytes(d: SessionData) -> u64 {
+    let r: u64 = 0
+    for x in d.have_sent.values { if !x.delivered { r += x.message_size() } }
+    r
+}
+
+/// The request behind a message id, `NO_REQUEST` for a message without one, 0 for an unknown id.
+fn Worker.was_sent(w: Worker, id: u64, d: SessionData) -> i32 {
+    if id == w.ping_msg_id || id == w.bind_msg_id { return NO_REQUEST }
+    if w.resending.find(id) is .Some(i) { return w.resending.values[i] }
+    if w.acked.find(id) is .Some(i) { return w.acked.values[i] }
+    if w.containers.contains(id) { return NO_REQUEST }
+    let .Some(i) = d.have_sent.find(id) else { return 0 }
+    let request = d.have_sent.values[i].request_id
+    if request != 0 { request } else { NO_REQUEST }
+}
+
+/// Puts a request, or all of a container, back into the list. A negative `can_wait` sends nothing yet.
+fn Worker.resend(mut w: Worker, id: u64, can_wait: i64, mut n: Net, mut d: SessionData) needs { std.sys.Clock } {
+    if w.containers.take(id) is .Some(c) {
+        for inner in c.messages { w.resend(inner, -1, mut n, mut d) }
+    } else if d.have_sent.take(id) is .Some(r) {
+        w.back_to_send(id, move r, mut d)
+    }
+    if id == w.ping_msg_id {
+        w.ping_msg_id = 0
+        w.ping_id = 0
+    } else if id == w.bind_msg_id {
+        w.bind_msg_id = 0
+    }
+    if can_wait >= 0 { d.post(mut n, .SendAnything { dc: w.dc, can_wait }) }
+}
+
+priv fn Worker.back_to_send(mut w: Worker, id: u64, move r: Request, mut d: SessionData) needs { std.sys.Clock } {
+    let again = move r
+    again.last_sent_time = now()
+    again.force_send_in_container = true
+    let _ = w.resending.insert(id, again.request_id)
+    let _ = d.to_send.insert(dc_key(again.request_id), move again)
+}
+
+fn Worker.resend_all(mut w: Worker, mut n: Net, mut d: SessionData) needs { std.sys.Clock } {
+    while d.have_sent.len() > 0 {
+        let id = d.have_sent.keys[0]
+        if d.have_sent.take_at(0) is .Some(r) { w.back_to_send(id, move r, mut d) }
+    }
+    d.post(mut n, .SendAnything { dc: w.dc, can_wait: 0 })
+}

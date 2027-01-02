@@ -1,0 +1,194 @@
+namespace search
+
+fn at() -> app.At { app.At {} }
+fn type(mut d: app.Drive, text: str) needs { parts.text.Shaper } { d.say(.Search(at(), .Typed { text: text.clone() })) }
+/// Types, and waits until the questions have gone out.
+fn look(mut d: app.Drive, text: str) needs { parts.text.Shaper } {
+    type(mut d, text)
+    d.wait(DELAY)
+}
+fn find(mut d: app.Drive, mine: Vec<i64>, others: Vec<i64>) -> bool needs { parts.text.Shaper } {
+    d.answer { _q: tl.rpc.contacts.Search => tl.contacts.Found { my_results: [app.fake.peer(x) for x in mine], results: [app.fake.peer(x) for x in others], chats: [], users: [app.fake.user(x, "Ann $x") for x in others] } }
+}
+fn slice(messages: Vec<tl.Message>, next_rate: Option<i32>, users: Vec<tl.User> = []) -> tl.messages.Messages {
+    .MessagesSlice(tl.d.messages.MessagesSlice { count: 70, next_rate, messages: messages.clone(), topics: [], chats: [], users: users.clone() })
+}
+fn send(mut d: app.Drive, messages: Vec<tl.Message>, next_rate: Option<i32> = .None) -> bool needs { parts.text.Shaper } {
+    d.answer { _q: tl.rpc.messages.SearchGlobal => slice(messages, next_rate) }
+}
+/// The rows, each as a letter for its kind and its peer.
+fn rows(d: app.Drive) -> str { std.text.join([d.s.search.item(i).key() for i in 0..d.s.search.count()], " ") }
+
+test "a name is looked up once the person stops typing" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    let before = d.waits()
+    type(mut d, "an")
+    d.wait(500)
+    type(mut d, "ann")
+    d.wait(899)
+    assert d.waits() == before
+    d.wait(1)
+    // Messages first, as the original.
+    let (Option.Some((first, q)), Option.Some((second, p))) = (d.asked<tl.rpc.messages.SearchGlobal>(), d.asked<tl.rpc.contacts.Search>()) else { assert false }
+    assert first < second && p.q.shown() == "ann" && p.limit == 5
+    assert q.q.shown() == "ann" && q.limit == 50 && q.offset_id == 0 && q.offset_rate == 0 && q.offset_peer is .InputPeerEmpty && q.folder_id.is_none()
+    assert find(mut d, [2], [50]) && send(mut d, [app.fake.message(3, 900, "ann")])
+    assert rows(d) == "o2 p50 m3-900"
+    look(mut d, "anna")
+    assert find(mut d, [], []) && send(mut d, [app.fake.message(3, 800, "anna")]) && rows(d) == "m3-800"
+    // The first messages after an empty field are remembered. Those of the next words are not, but the people are.
+    type(mut d, "ann")
+    assert rows(d) == "o2 p50 m3-900"
+    d.wait(2000)
+    assert d.waits() == before
+    look(mut d, "anna")
+    assert d.waits() == before + 1 && d.asked<tl.rpc.messages.SearchGlobal>().is_some()
+} }
+
+test "own chats are there at once" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    d.s.accounts[0].data.add_people([app.fake.user(1, "Ёлка Жукова"), app.fake.user(2, "José Ann-Marie")], [])
+    for (query, want) in [("person", "o3"), ("PERS 3", "o3"), ("jose", "o2"), ("mar jo", "o2"), ("arie", ""), ("елка", "o1"), ("yolka", "o1"), (";erjd", "o1"), ("  zhu ", "o1"), ("person x", "")] {
+        type(mut d, query)
+        assert "$query: ${rows(d)}" == "$query: $want"
+    }
+    // Signs are no words: the list of chats stays.
+    type(mut d, "-")
+    assert !d.s.search.is_on() && d.s.search.count() == 0
+} }
+
+test "archived chats are found too, and the archive's row is not a chat" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(4)
+    let i = d.s.accounts[0].data.ensure(data.PeerId.user(2))
+    d.s.accounts[0].data.set_place(i, .Archive)
+    type(mut d, "person")
+    assert rows(d) == "o1 o3 o4 o2"
+} }
+
+test "people are not asked about a tag" { provide { parts.text.Shaper.Fixed } {
+    for (query, asks) in [("#red", false), ("$$GRAM", false), ("$$gram", true), ("#red gram", true), ("@red", true)] {
+        let d = app.Drive.with_chats(1)
+        look(mut d, query)
+        assert d.asked<tl.rpc.messages.SearchGlobal>().is_some()
+        assert d.asked<tl.rpc.contacts.Search>().is_some() == asks
+    }
+} }
+
+test "the next messages come before the end of the list" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    look(mut d, "hello")
+    assert find(mut d, [], [])
+    assert send(mut d, [app.fake.message(1 + (i % 3).to_i64(), 500 - i.to_i32(), "hello") for i in 0..50], .Some(77))
+    // 53 rows are more than four heights.
+    assert d.asked<tl.rpc.messages.SearchGlobal>().is_none()
+    d.say(.Search(at(), .Scrolled { by: 2000.0 }))
+    let .Some((_, q)) = d.asked<tl.rpc.messages.SearchGlobal>() else { assert false }
+    let is_there = match q.offset_peer { .InputPeerUser(x) => x.user_id == 2 && x.access_hash == 14, _ => false }
+    assert is_there && q.offset_id == 451 && q.offset_rate == 77 && q.q.shown() == "hello"
+    // The same place again is the end.
+    assert send(mut d, [app.fake.message(1, 450, "hello"), app.fake.message(2, 451, "hello")], .Some(77))
+    assert d.s.search.hits.len() == 51 && d.asked<tl.rpc.messages.SearchGlobal>().is_none()
+} }
+
+test "after an error the person can try again" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    look(mut d, "zzz")
+    assert find(mut d, [], []) && d.refuse<tl.rpc.messages.SearchGlobal>(500, "INTERNAL")
+    assert d.s.search.is_failed && d.asked<tl.rpc.messages.SearchGlobal>().is_none()
+    d.say(.Search(at(), .Again))
+    assert d.asked<tl.rpc.contacts.Search>().is_none() && send(mut d, [app.fake.message(1, 9, "zzz")])
+    assert !d.s.search.is_failed && rows(d) == "m1-9"
+    // Nothing found is no error.
+    look(mut d, "zzzz")
+    assert d.refuse<tl.rpc.messages.SearchGlobal>(400, "SEARCH_QUERY_EMPTY") && !d.s.search.is_failed
+} }
+
+test "keys go through what was found" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    d.click(.Main, 180, app.TOP + 30)
+    d.typed(.Main, "person")
+    assert d.s.search.query == "person" && rows(d) == "o1 o2 o3"
+    d.key(.Main, ui.engine.HOST_KEY_DOWN)
+    d.key(.Main, ui.engine.HOST_KEY_DOWN)
+    assert d.s.search.marked == .Some(d.s.search.item(1))
+    d.key(.Main, 13)
+    assert d.s.open[0].s.peer.raw == 2 && d.s.search.query.is_empty()
+    // Without a mark it is the first one.
+    d.click(.Main, 180, app.TOP + 30)
+    d.typed(.Main, "person 3")
+    d.key(.Main, 13)
+    assert d.s.open[0].s.peer.raw == 3 && d.s.search.query.is_empty()
+    // Nothing fits: Enter does not wait for the timer.
+    d.click(.Main, 180, app.TOP + 30)
+    d.typed(.Main, "zzz")
+    assert d.asked<tl.rpc.messages.SearchGlobal>().is_none()
+    d.key(.Main, 13)
+    assert d.asked<tl.rpc.messages.SearchGlobal>().is_some()
+    d.key(.Main, 27)
+    assert d.s.search.query.is_empty() && d.asked<tl.rpc.messages.SearchGlobal>().is_none() && d.s.open[0].s.peer.raw == 3
+} }
+
+test "a found message opens at its place, and the search stays" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(6)
+    defer d.close()
+    d.s.accounts[0].data.add_people([app.fake.user(2, "Ann With A Name That Goes On And On Until Nobody Reads It")], [])
+    look(mut d, "ann")
+    d.wait(SLOW)
+    d.save(.Main, "search_waits")
+    let far = "Nobody knows yet when the train to the mountains leaves tomorrow, but Anna and ANN will say so, annoyingly late"
+    assert find(mut d, [3], [50, 51])
+    d.s.accounts[0].data.add_people([.User(tl.d.User { id: 51, access_hash: .Some(1), first_name: .Some(tl.Str.of("Ann 51")), username: .Some(tl.Str.of("ann_from_the_mountains_51")) })], [])
+    assert send(mut d, [app.fake.message(1, 900, far), app.fake.message(2, 40, "Ann?"), app.fake.message(5, 30, "one\ntwo ann")])
+    assert rows(d) == "o2 o3 p50 p51 m1-900 m2-40 m5-30"
+    d.save(.Main, "search")
+    d.light()
+    d.save(.Main, "search_light")
+    assert d.clean(.Main) == ""
+    d.say(.Search(at(), .Chosen(.Message(data.PeerId.user(1), 900))))
+    assert d.s.open[0].s.peer.raw == 1 && d.s.open[0].s.spot.message == 900 && d.s.open[0].s.spot.query == "ann" && d.s.search.query == "ann"
+    d.save(.Main, "search_chosen")
+} }
+
+test "an empty field drops the question" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    d.say(.Search(at(), .Typed { text: "ann" }))
+    d.wait(900)
+    let .Some((ticket, _)) = d.asked<tl.rpc.contacts.Search>() else { assert false }
+    d.say(.Search(at(), .Typed { text: "" }))
+    assert d.s.out.effects.find_index({ e => match e { .Cancel { ticket: t, .. } => t == ticket, _ => false } }).is_some()
+    d.take(.Answer { ticket, answer: net.Answer.new([]) })
+    assert d.s.search.people.is_empty() && d.s.search.now.pages.is_empty()
+} }
+
+test "the timer goes on over an empty field" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(1)
+    type(mut d, "n")
+    d.wait(300)
+    type(mut d, "")
+    d.wait(300)
+    type(mut d, "-")
+    d.wait(300)
+    let .Some((_, q)) = d.asked<tl.rpc.contacts.Search>() else { assert false }
+    assert q.q.shown() == "-"
+} }
+
+test "a refused search finds nobody" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    d.say(.Search(at(), .Typed { text: "ann" }))
+    d.wait(900)
+    assert d.refuse<tl.rpc.contacts.Search>(400, "SEARCH_QUERY_EMPTY")
+    let .Some(f) = d.s.search.people.get_view("ann") else { assert false }
+    assert f.mine.is_empty() && f.others.is_empty()
+} }
+
+test "pictures of a search without results" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    look(mut d, "supercalifragilisticexpialidocious-and-more")
+    assert find(mut d, [], []) && send(mut d, [])
+    d.save(.Main, "search_nothing")
+    look(mut d, "zzz")
+    assert find(mut d, [], []) && d.refuse<tl.rpc.messages.SearchGlobal>(500, "INTERNAL")
+    d.save(.Main, "search_failed")
+} }

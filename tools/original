@@ -1,0 +1,52 @@
+#!/bin/bash
+# Compiles a C++ file against the original's own object files, runs it and prints what it says.
+#   tools/original td_mtproto pkg/mtp/fixtures/crypto.cpp > pkg/mtp/fixtures/crypto.txt
+#   tools/original td_ui,data/data_peer_id.cpp FILE.cpp [ARGUMENTS]
+#
+# A part is a CMake target of the original (td_mtproto, td_scheme, td_lang, td_ui, td_iv, td_export
+# and so on) or one source file, such as lang/lang_instance.cpp. The original's libraries (lib_base,
+# lib_ui, lib_storage, Qt, OpenSSL) are always there. The settings are those of the first part.
+# When a part calls the rest of the app, the file defines that function itself.
+#
+# The objects are those of the scripted original in the lab, which this only reads. A file that
+# includes a .cpp of the original replaces its object, and so reaches what the .cpp keeps to itself.
+set -euo pipefail
+parts=${1//,/ }
+source=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2
+original="${ORIGINAL:-$HOME/.config/bloodgram/lab/oracle/tdesktop}"
+app=Telegram.app/Contents/MacOS/Telegram
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$original/out"
+
+# setting <target> <key>: one variable of the build statement for <target>.
+setting() {
+    awk -v target="build $1:" -v key="  $2 = " '
+        index($0, target) == 1 { on = 1; next }
+        on && $0 == "" { exit }
+        on && index($0, key) == 1 { print substr($0, length(key) + 1); exit }
+    ' build.ninja | sed 's/\$ / /g; s/\$\$/$/g'
+}
+
+awk -v target="build $app:" 'index($0, target) == 1 { sub(/ \|.*/, ""); print; exit }' build.ninja \
+    | tr ' ' '\n' | grep '\.o$' > "$work/app"
+for part in $parts; do
+    case $part in
+        # 14 GB of objects: name the source files instead.
+        Telegram) echo "tools/original: name source files, not all of Telegram" >&2; exit 2 ;;
+        *.cpp | *.mm) grep "/$part\.o$" "$work/app" ;;
+        *) grep "/$part\.dir/" "$work/app" ;;
+    esac || { echo "tools/original: the app has no part $part" >&2; exit 2; }
+done > "$work/all"
+like=$(grep -m1 '\.cpp\.o$' "$work/all")
+grep '/lib_[a-z]*\.dir/' "$work/app" >> "$work/all" || true
+for included in $(sed -n 's/^#include "\(.*\.cpp\)"$/\1/p' "$source"); do
+    grep -v "/$included\.o$" "$work/all" > "$work/rest" || true
+    mv "$work/rest" "$work/all"
+done
+
+eval "xcrun clang++ $(setting "$like" DEFINES) $(setting "$like" FLAGS) $(setting "$like" INCLUDES) -I ../Telegram/lib_storage -c '$source' -o '$work/main.o'"
+# From an archive the linker takes only what is used, so nothing drags in the rest of the app.
+xcrun libtool -static -no_warning_for_no_symbols -o "$work/original.a" -filelist "$work/all"
+eval "xcrun clang++ -arch arm64 -mmacosx-version-min=12.0 -Wl,-dead_strip -w '$work/main.o' '$work/original.a' $(setting $app LINK_LIBRARIES) -o '$work/main'"
+"$work/main" "$@"

@@ -1,0 +1,267 @@
+/// Pictures for the windows: which files they need, and how a file becomes pixels. The pixels hang in `app.Seen` of each window
+/// and never in a `State`.
+namespace transfer
+
+/// What a picture shows, and where it was seen.
+@derive(Copy, Show)
+pub enum What {
+    /// Of a person or a chat.
+    Face { peer: data.PeerId, photo: i64 }
+    /// The same with all its pixels, for the viewer, or an older one. `message` has set it, or 0: `data.Face`.
+    Portrait { peer: data.PeerId, message: i64, photo: i64 }
+    /// Of a message.
+    Photo { peer: data.PeerId, message: i64, photo: i64 }
+    /// What stands for the video of a message until it plays: the thumbnail of the document, or the photo that its sender chose.
+    Still { peer: data.PeerId, message: i64, file: i64, is_cover: bool }
+    /// The same for a line about the message, small. Covered it is another picture: a blur.
+    Small { peer: data.PeerId, message: i64, file: i64, is_photo: bool, is_covered: bool }
+    /// The photo beside the words of a page, in a message.
+    Thumb { peer: data.PeerId, message: i64, photo: i64 }
+    /// Of the page behind a link that somebody writes, `peer` being the chat. No message has it.
+    Page { peer: data.PeerId, page: i64, file: i64, is_photo: bool }
+    /// A custom emoji in the text of a message or in a reaction to it.
+    Emoji { peer: data.PeerId, message: i64, id: i64 }
+    /// The sticker of a message.
+    Sticker { peer: data.PeerId, message: i64, id: i64 }
+    /// A file of the person, which the server does not have: `State.own`.
+    Own { file: i64 }
+}
+/// The same photo is the same file, wherever it is seen.
+fn What.id(w: What) -> (i64, i64) { match w { .Face { photo, .. } => (0, photo), .Photo { photo, .. } | .Portrait { photo, .. } => (1, photo), .Thumb { photo, .. } => (9, photo), .Still { file, is_cover, .. } => (if is_cover { 2 } else { 3 }, file), .Small { file, is_photo, is_covered, .. } => (5 + (if is_photo { 1 } else { 0 }) + (if is_covered { 2 } else { 0 }), file), .Page { file, is_photo, .. } => (if is_photo { 6 } else { 5 }, file), .Own { file } => (4, file), .Emoji { id, .. } => (10, id), .Sticker { id, .. } => (11, id) } }
+/// The message it belongs to.
+pub fn What.home(w: What) -> Option<(data.PeerId, i64)> { match w { .Face { .. } | .Own { .. } | .Page { .. } => .None, .Portrait { peer, message, .. } => if message == 0 { .None } else { .Some((peer, message)) }, .Photo { peer, message, .. } | .Thumb { peer, message, .. } | .Still { peer, message, .. } | .Small { peer, message, .. } | .Emoji { peer, message, .. } | .Sticker { peer, message, .. } => .Some((peer, message)) } }
+impl std.Eq for What { fn eq(a: What, b: What) -> bool { a.id() == b.id() } }
+impl std.Hash for What { fn hash(w: What) -> u64 { w.id().hash() } }
+
+/// A picture as a window needs it: at most so many points wide and high.
+@derive(Copy, Eq, Hash, Show)
+pub struct Picture { pub account: u64, pub what: What, pub side: u32 }
+
+/// In pixels.
+pub fn Picture.pixels(p: Picture) -> u32 { p.side * SCALE }
+/// A screen has at most two pixels for a point, and one with one gets the middle of two.
+const SCALE: u32 = 2
+
+/// The face of a person or a chat, and until it is there the letters of the name. For all sections.
+pub fn face(a: app.State, at: app.At, peer: data.PeerId, key: str, side: f32, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    v.stack(key, ui.Box.fixed(side, side)) { mut v =>
+        let shown: Option<parts.pictures.Shown> = .None
+        if a.data(at).photo(peer) is .Some(p) { shown = seen.picture(v, Picture { account: at.account, what: .Face { peer, photo: p.id }, side: side.to_u32() }) }
+        parts.pictures.avatar(mut v, "face", side, a.data(at).name(peer), a.data(at).about(peer).color, shown)
+    }
+}
+
+/// One file of a picture.
+struct Source { stage: parts.pictures.Stage, from: From
+    /// Else it comes only from the cache.
+    is_auto: bool = true
+}
+enum From { Bytes(Vec<u8>), Disk(str), File { dc: i32, place: Place, size: u64, name: str } }
+
+/// A file on its way.
+@derive(Copy) struct Coming { what: What, stage: parts.pictures.Stage, task: u64
+    /// `LoadFromCloudOrLocal`
+    is_auto: bool
+    /// The cache has not answered yet: `loadingLocal`.
+    is_quiet: bool = true
+}
+fn State.coming_at(s: State, what: What, stage: parts.pictures.Stage) -> Option<u64> { s.coming.find_index({ x => x.what == what && x.stage == stage }) }
+
+/// Its files, the worst first. None if it is not the picture any more, for a window that was not drawn since.
+fn State.sources(s: State, d: data.Store, what: What, out: app.Out) -> Vec<Source> {
+    let all = s.sources_of(d, what, out)
+    let .Some((peer, message)) = what.home() else { return all }
+    let .Some(m) = d.message(peer, message) else { return all }
+    if m.lasts() == 0 { return all }
+    // Nothing of what vanishes goes to the disk. The original keeps it there until then: `clearLocalCache`.
+    [match x.from { .File { dc, place, size, .. } => Source { stage: x.stage, is_auto: x.is_auto, from: .File { dc, place: place.clone(), size, name: "" } }, _ => x.clone() } for x in all]
+}
+fn State.sources_of(s: State, d: data.Store, what: What, out: app.Out) -> Vec<Source> {
+    match what {
+        .Face { peer, photo } => {
+            let .Some(p) = d.photo(peer) else { return [] }
+            if p.id != photo { return [] }
+            let place = Place.File(.InputPeerPhotoFileLocation(tl.d.InputPeerPhotoFileLocation { peer: d.input(peer), photo_id: photo }))
+            [Source { stage: .Whole, from: .File { dc: p.dc, place: move place, size: 0, name: "face ${p.dc} $photo" } }]
+        },
+        .Photo { peer, message, .. } => s.photo_sources(d, peer, message, out.kept(AUTO_PHOTOS)),
+        .Portrait { peer, message, photo } => s.portrait_sources(d, peer, data.Face { photo, message }),
+        .Thumb { peer, message, .. } => s.thumb_sources(d, peer, message),
+        .Still { peer, message, .. } => s.still_sources(d, peer, message),
+        .Own { file } => match s.owned.lookup(file) { .Some(x) => [Source { stage: .Whole, from: if x.bytes.is_empty() { .Disk(x.path) } else { .Bytes(x.bytes) } }], .None => [] },
+        .Small { peer, message, file, .. } => s.small_sources(d, peer, message, file, out.kept(AUTO_PHOTOS)),
+        .Page { peer, page, .. } => match d.page(page) { .Some(p) => match p.what.get() { .Some(w) => s.small_files_of(d, peer, on_page(w), out.kept(AUTO_PHOTOS)), .None => [] }, .None => [] },
+        .Emoji { id, .. } => s.emoji_sources(d, id),
+        .Sticker { peer, message, id } => s.sticker_sources(d, peer, message, id),
+    }
+}
+
+/// A window shows this and has not all pixels for it, or with `is_bare` none: `CloudImage::load`. What is on its way goes on when
+/// nobody sees it any more, and what failed is not asked for again until it is another picture.
+pub fn show(mut a: app.Account, what: What, is_bare: bool, mut out: app.Out) {
+    if what is .Emoji { peer, message, id } { a.data.want_emoji(id, if message == 0 { .None } else { .Some((peer, message)) }) }
+    a.transfer.show(a.data, what, is_bare, mut out)
+}
+fn State.show(mut s: State, d: data.Store, what: What, is_bare: bool, mut out: app.Out) {
+    for x in move s.sources(d, what, out) { if x.stage == .Whole || is_bare { s.bring(what, move x, mut out) } }
+}
+fn State.bring(mut s: State, what: What, move x: Source, mut out: app.Out) {
+    let (stage, is_auto) = (x.stage, x.is_auto)
+    if s.failed.contains((what, stage)) || s.coming_at(what, stage).is_some() { return }
+    match move x.from {
+        .Bytes(file) => out.effects.push(.Decode { account: out.at.account, what, stage, file: move file, path: "" }),
+        .Disk(path) => out.effects.push(.Decode { account: out.at.account, what, stage, file: [], path: move path }),
+        .File { dc, place, size, name } => {
+            // `kMaxFileInMemory`
+            if size > MOST_KEPT { return s.spoil(what, stage) }
+            // The cache does not have it, and the rules do not allow more.
+            if name.is_empty() && !is_auto { return s.spoil(what, stage) }
+            let task = s.load(dc, move place, size, size, name, mut out)
+            s.coming.push(Coming { what, stage, task, is_auto })
+        },
+    }
+}
+
+/// Its file is no picture, or a window does not take it.
+pub fn State.spoil(mut s: State, what: What, stage: parts.pictures.Stage) { let _ = s.failed.insert((what, stage)) }
+
+/// After every event: gives away the files of pictures that came, and takes the files that sections send.
+pub fn follow(mut a: app.Account, pack: lng.Pack, mut out: app.Out) {
+    a.transfer.follow(a.data, mut out)
+    for (ticket, percent) in move std.mem.take(mut a.transfer.up.went) { a.data.file_went(ticket, percent, mut out) }
+    a.transfer.tell_refused(pack, mut out)
+}
+fn State.follow(mut s: State, d: data.Store, mut out: app.Out) {
+    s.read_downloads(mut out)
+    let account = out.at.account
+    while out.effects.find_index({ e => match e { .Press { at, .. } => at.account == account, _ => false } }) is .Some(i) {
+        if move out.effects.try_remove(i) is .Some(.Press { at, what, from_ms }) { s.press(d, at, what, from_ms, mut out) }
+    }
+    while out.effects.find_index({ e => match e { .PressFile { at, .. } => at.account == account, _ => false } }) is .Some(i) {
+        if move out.effects.try_remove(i) is .Some(.PressFile { at, peer, message, on_button }) { s.press_paper(d, at, peer, message, on_button, mut out) }
+    }
+    while out.effects.find_index({ e => match e { .ShowFile { account: a, .. } => a == account, _ => false } }) is .Some(i) {
+        if move out.effects.try_remove(i) is .Some(.ShowFile { peer, message, .. }) { if s.saved_of(d, peer, message) is .Some((document, _)) { s.look_then(document, .Show { peer, message }, mut out) } }
+    }
+    while out.effects.find_index({ e => match e { .ShowPrograms { at, .. } => at.account == account, _ => false } }) is .Some(i) {
+        if move out.effects.try_remove(i) is .Some(.ShowPrograms { at, peer, message, x, y }) { if s.saved_of(d, peer, message) is .Some((document, _)) { s.look_then(document, .With { at, peer, message, x, y }, mut out) } }
+    }
+    s.follow_uploads(mut out)
+    // An answer to `Expired` makes the next event.
+    while !s.events.is_empty() { for e in move s.take_events() { match move e {
+        .Loaded { task, bytes } => if s.end_of(task) is .Some(x) { out.effects.push(.Decode { account: out.at.account, what: x.what, stage: x.stage, file: move bytes, path: "" }) } else if s.saving(task) is .Some(x) { s.loaded_file(x, move bytes, mut out) } else if s.grab_by(task, 0) is .Some(g) { s.hand_over(g, bytes, mut out) },
+        .Failed { task } => if s.end_of(task) is .Some(x) { s.spoil(x.what, x.stage) } else if s.saving(task) is .Some(x) { if s.save_of(x.file) is .Some(i) { s.fail_save(i, mut out) } } else if s.grab_by(task, 0) is .Some(g) { s.grabbed.push((g.win, .Broken { why: .Other, is_placed: false })) },
+        .Expired { task, ticket } => {
+            if s.renew_report(d, ticket, mut out) { continue }
+            if s.stream_of(task) is .Some(x) {
+                s.renew(d, Renewal { peer: x.peer, message: x.message, task, ticket }, mut out)
+                continue
+            }
+            if s.coming.find_index({ x => x.task == task }) is .Some(i) { if s.coming[i].what is .Emoji { id, .. } {
+                s.renew_emoji(d, id, task, ticket, mut out)
+                continue
+            } }
+            if s.coming.find_index({ x => x.task == task }) is .Some(i) { if s.coming[i].what is .Sticker { peer, message, id } { if s.renew_sticker(d, peer, message, id, task, ticket, mut out) { continue } } }
+            if s.renew_portrait(d, task, ticket, mut out) { continue }
+            // The small face has no reference that could be renewed.
+            let from: Option<(data.PeerId, i64)> = if s.coming.find_index({ x => x.task == task }) is .Some(i) { s.coming[i].what.home() } else if s.saving(task) is .Some(x) { .Some((x.peer, x.message)) } else if s.grabs.find_index({ x => x.task == task }) is .Some(i) { .Some((s.grabs[i].peer, s.grabs[i].message)) } else { .None }
+            if from is .Some((peer, message)) { s.renew(d, Renewal { peer, message, task, ticket }, mut out) } else { s.refreshed(task, ticket, [], mut out) }
+        },
+        .Part { task, offset, bytes } => if s.stream_of(task) is .Some(x) { out.effects.push(.Media { id: x.player, call: .Came { offset, bytes: move bytes } }) },
+        .Stuck { task } => if s.stream_of(task) is .Some(x) { out.effects.push(.Media { id: x.player, call: .Failed }) },
+        .Speed { .. } => {},
+    } } }
+}
+
+fn State.end_of(mut s: State, task: u64) -> Option<Coming> {
+    let .Some(i) = s.coming.find_index({ x => x.task == task }) else { return .None }
+    s.coming.try_remove(i)
+}
+
+/// A picture of the person: a file, or its bytes.
+struct Lying { path: str, bytes: Vec<u8> }
+/// Pictures that a person wants to send can be shown by this number: `own_photo`. Without `bytes` they lie on the disk.
+pub fn State.own(mut s: State, file: i64, path: str, bytes: Vec<u8> = []) { let _ = s.owned.insert(file, Lying { path: path.clone(), bytes: bytes.clone() }) }
+pub fn State.disown(mut s: State, files: Vec<i64>) {
+    for x in files {
+        let _ = s.owned.remove(x)
+        let _ = s.failed.remove((What.Own { file: x }, parts.pictures.Stage.Whole))
+    }
+}
+
+/// A file to read, and for which sizes. It is `file`, or lies at `path`.
+pub struct Job { pub account: u64, pub what: What, pub stage: parts.pictures.Stage, pub file: Vec<u8>, pub path: str = "", pub sides: Vec<u32> }
+/// The pixels for each side. None at all if the file is no picture.
+pub struct Read { pub account: u64, pub what: What, pub stage: parts.pictures.Stage, pub pictures: Vec<(u32, native.image.Picture)> = [] }
+
+/// With the bytes of `path`.
+fn Job.load(mut j: Job) needs { std.sys.Fs } { if !j.path.is_empty() { j.file = (try std.sys.Fs.read(j.path)).ok() ?? [] } }
+pub fn Job.run(j: Job) -> Read needs { native.image.Sys } {
+    let r = Read { account: j.account, what: j.what, stage: j.stage }
+    let is_blur = j.what is .Small { is_covered: true, .. }
+    for side in j.sides { if (if j.stage == .Tiny { parts.pictures.tiny(j.file) } else if is_blur { parts.pictures.blurred(j.file) } else { (try native.image.read(j.file, side * SCALE)).ok() }) is .Some(p) { r.pictures.push((side, move p)) } }
+    r
+}
+
+/// Threads that read pictures, for all windows.
+pub linear struct Readers {
+    jobs: std.sync.Channel<Job>
+    /// A channel closes with its last sink.
+    sink: std.sync.Sink<Job>
+    done: std.sync.Channel<Read>
+    back: std.sync.Sink<Read>
+    threads: Vec<std.sys.Thread<()>>
+}
+
+linear struct Desk { jobs: std.sync.Receiver<Job>, back: std.sync.Sink<Read>, bell: u64 }
+
+/// `bell` is `Wire.number`: it wakes the loop, which calls `take` then. If the system gives no thread, the letters of
+/// the names stay.
+pub fn Readers.open(threads: u64, bell: u64) -> Readers needs { std.sys.Threads, std.sys.Fs, native.image.Sys, mtp.MainThread } {
+    let (jobs, done) = (std.sync.Channel.unbounded<Job>(), std.sync.Channel.unbounded<Read>())
+    let back = done.sink()
+    let running = Vec.new_linear<std.sys.Thread<()>>()
+    jobs.with_receiver { r =>
+        for _ in 0..threads {
+            match std.sys.Thread.spawn(Desk { jobs: r.share(), back: back.share(), bell }, { move d => work(move d) }) {
+                .Ok(t) => running.push_linear(move t),
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, .. } = move e
+                    leave(move arg)
+                },
+            }
+        }
+    }
+    let sink = jobs.sink()
+    Readers { jobs: move jobs, sink: move sink, done: move done, back: move back, threads: move running }
+}
+
+fn work(move d: Desk) needs { std.sys.Fs, native.image.Sys, mtp.MainThread } {
+    loop {
+        let .Ok(job) = try d.jobs.recv() else { break }
+        job.load()
+        if d.back.try_send(job.run()).is_ok() { mtp.MainThread.notify(d.bell) }
+    }
+    leave(move d)
+}
+fn leave(move d: Desk) {
+    let Desk { jobs, back, .. } = move d
+    std.sync.Receiver.release(move jobs)
+    std.sync.Sink.release(move back)
+}
+
+pub fn Readers.give(r: Readers, move j: Job) { let _ = r.sink.try_send(move j) }
+pub fn Readers.take(r: Readers) -> Option<Read> { (move r.done.try_recv()).ok() }
+
+/// Waits only for what is being read now.
+pub fn Readers.close(move r: Readers) {
+    let Readers { jobs, sink, done, back, threads } = move r
+    jobs.close()
+    let unread = Vec.new<Job>()
+    let _ = jobs.drain(mut unread)
+    std.sync.Sink.release(move sink)
+    Vec.drain_with(move threads, { move t => std.sys.Thread.join(move t) })
+    std.sync.Sink.release(move back)
+    std.sync.Channel.close_drain(move jobs) { move _j => {} }
+    std.sync.Channel.close_drain(move done) { move _x => {} }
+}

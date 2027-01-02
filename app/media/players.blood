@@ -1,0 +1,95 @@
+/// All players of the program, for the loop. Sections know a player only by its number: they say `Effect.Media` and hear
+/// `Input.Media`.
+namespace media
+
+/// What a section, or `transfer`, wants of a player.
+pub enum Call {
+    /// A new one, for a file that is still loading.
+    Open { size: u64 }
+    /// The same for one that was saved.
+    OpenFile { path: str }
+    /// The same for one that is nowhere but in memory.
+    OpenBytes { bytes: Vec<u8> }
+    /// From another place, or for the first time.
+    Play(Options)
+    Resume
+    Pause
+    /// From 0 to 1.
+    Volume(f64)
+    /// While it plays. Every `Play` says it again.
+    Speed(f64)
+    /// The place for the picture, in pixels of the screen.
+    Fit { width: i32, height: i32 }
+    Came { offset: u64, bytes: Vec<u8> }
+    /// What the cache has of the file: the answer to `parts.video.Wish.Read`.
+    Kept { entry: u64, bytes: Vec<u8>, sizes: Vec<u64> }
+    /// The server does not give the file.
+    Failed
+    End
+}
+
+pub linear struct Players { all: Vec<Player>, speaker: Speaker, bell: u64, awake: mac.Awake = .No }
+
+/// `bell` is `Wire.number`. With `is_real` off nobody hears anything: for tests.
+pub fn Players.open(bell: u64, is_real: bool = true) -> Players { Players { all: Vec.new_linear<Player>(), speaker: Speaker.new(is_real), bell } }
+
+fn Players.find(p: Players, id: u64) -> Option<u64> {
+    for i in 0..p.all.len_linear() { if p.all[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Players.hear(mut p: Players, id: u64, move c: Call) needs { std.sys.Threads, native.media.Sys, native.audio.Sys, mtp.MainThread } {
+    if c is .Open { size } { return p.all.push_linear(Player.open(id, .Remote { size, has_cache: true }, p.speaker, p.bell)) }
+    if c is .OpenFile { path } { return p.all.push_linear(Player.open(id, .Path(path.clone()), p.speaker, p.bell)) }
+    if c is .OpenBytes { bytes } { return p.all.push_linear(Player.open(id, .Bytes(bytes.clone()), p.speaker, p.bell)) }
+    let .Some(i) = p.find(id) else { return }
+    match move c {
+        .Open { .. } | .OpenFile { .. } | .OpenBytes { .. } => {},
+        .Play(o) => p.all[i].play(o),
+        .Resume => p.all[i].resume(),
+        .Pause => p.all[i].pause(),
+        .Volume(x) => p.all[i].set_volume(x),
+        .Speed(x) => p.all[i].set_speed(x),
+        .Fit { width, height } => p.all[i].fit(width, height),
+        .Came { offset, bytes } => p.all[i].came(offset, move bytes),
+        .Kept { entry, bytes, sizes } => p.all[i].kept(entry, move bytes, move sizes),
+        .Failed => p.all[i].failed(),
+        .End => p.all[i].end(),
+    }
+}
+
+/// What the players have to say.
+pub fn Players.take(p: Players) -> Option<(u64, Event)> {
+    for i in 0..p.all.len_linear() { if move p.all[i].take() is .Some(e) { return .Some((p.all[i].id, move e)) } }
+    .None
+}
+/// The newest picture of a player. `Surface.free` when the window has it.
+pub fn Players.take_shot(mut p: Players, id: u64) -> Option<Shot> needs { native.media.Sys } {
+    let .Some(i) = p.find(id) else { return .None }
+    p.all[i].take_shot()
+}
+/// Not one that is ending.
+pub fn Players.has(p: Players, id: u64) -> bool { match p.find(id) { .Some(i) => !p.all[i].is_ending, .None => false } }
+
+/// The display stays on while somebody watches, and the Mac while somebody listens.
+pub fn Players.stay_awake(mut p: Players, awake: mac.Awake) needs { mac.Sys } {
+    if p.awake == awake { return }
+    p.awake = awake
+    mac.stay_awake(awake, if awake == .Mac { "Audio playback is active" } else { "Video playback is active" })
+}
+
+/// Clears away what has ended. It waits for nothing, so call it on every turn.
+pub fn Players.sweep(mut p: Players) needs { native.media.Sys } {
+    let kept = Vec.new_linear<Player>()
+    for x in move std.mem.replace(mut p.all, Vec.new_linear<Player>()) { if x.sweep() { Player.close(move x) } else { kept.push_linear(move x) } }
+    Vec.drain_with(move std.mem.replace(mut p.all, move kept)) { move x => Player.close(move x) }
+}
+
+/// Waits for all threads.
+pub fn Players.close(move p: Players) needs { native.media.Sys } {
+    let Players { all, speaker, .. } = move p
+    // All at once, and not one after the other.
+    for i in 0..all.len_linear() { all[i].end() }
+    Vec.drain_with(move all) { move x => Player.close(move x) }
+    Speaker.release(move speaker)
+}

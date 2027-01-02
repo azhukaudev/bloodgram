@@ -1,0 +1,83 @@
+/// What files are, before a person sends them: `PrepareMediaList`, `PrepareDetails`.
+namespace files
+
+/// The same as `Order.read`, but nothing is made of it.
+fn look(path: str, has_premium: bool) -> Item needs { std.sys.Fs, native.image.Sys, native.media.Sys } fails { Refused } {
+    let (size, data) = Order { id: 0, path: path.clone(), date: 0 }.read() catch { std.sys.IoError { .. } => fail .Unreadable }
+    let name = name_of(path)
+    Item.of(path, size, data, has_premium, inside_file(path, size, name, type_of(name, data), POSTER))?
+}
+/// The picture of a film in the box is not larger.
+const POSTER: u32 = 800
+fn Item.of(path: str, size: u64, data: [u8], has_premium: bool, what: Inside) -> Item needs { native.image.Sys } fails { Refused } {
+    check(size, has_premium)?
+    let name = name_of(path)
+    let mime = type_of(name, data)
+    let x = Item { path: path.clone(), name, size, is_sticker: false }
+    if what is .Song(s) {
+        x.kind = .Song
+        x.ms = s.ms
+        x.can_be_voice = s.is_ogg_opus
+        x.title = if s.title.is_empty() && s.performer.is_empty() { "" } else if s.performer.is_empty() { s.title.clone() } else { "${s.performer} – ${if s.title.is_empty() { "Unknown Track" } else { s.title }}" }
+        if s.cover is .Some(c) {
+            x.w = c.w.to_u32()
+            x.h = c.h.to_u32()
+            x.still = c.bytes.clone()
+        }
+        return x
+    }
+    if what is .Film(f) {
+        return Item { kind: .Film, w: f.w.to_u32(), h: f.h.to_u32(), ms: f.ms, still: f.still.bytes.clone(), is_gif: f.is_gif(size), is_quiet_h264: f.is_gif(size) && f.is_h264, ..move x }
+    }
+    if data.len != size { return x }
+    let .Some(h) = (try native.image.measure(data)).ok() else { return x }
+    if h.animated { x.kind = .Alone }
+    if !is_usual(h.width, h.height) { return x }
+    x.w = h.width
+    x.h = h.height
+    // `ValidPhotoForAlbum`
+    if !h.animated && mime.starts_with("image/") { x.kind = .Photo }
+    x.is_sticker = x.kind == .Photo && mime == "image/webp"
+    x
+}
+fn check(size: u64, has_premium: bool) fails { Refused } {
+    if size == 0 { fail .Unreadable }
+    if size > (if has_premium { MOST_PREMIUM } else { MOST }) { fail .TooLarge { helps: size <= MOST_PREMIUM } }
+}
+/// What becomes of the paths that a person gives: `addFiles`, `confirmSendingFiles`.
+enum Plan { Files(Vec<str>), Pack(Pack) }
+/// `inner`: the files of the folder, if it is one folder. It is packed, unless its files are wanted.
+fn Given.plan(x: Given, inner: Option<Vec<str>>) -> Plan {
+    match inner {
+        .Some(all) => if x.photos == .Some(false) { .Files(all.clone()) } else { .Pack(Pack { folder: x.paths[0].clone(), locale: x.locale.clone() }) },
+        .None => if x.is_pack { .Pack(Pack { paths: x.paths.clone(), locale: x.locale.clone() }) } else { .Files(x.paths.clone()) },
+    }
+}
+/// `found`: the files that are looked at. A folder says nothing about photos.
+fn Given.looked(x: Given, at: app.At, to: data.Field, is_folder: bool, move found: Result<Vec<Item>, Unfit>) -> Looked { Looked { at, to, photos: if is_folder || x.is_pack { .None } else { x.photos }, rest: x.rest.clone(), is_words: x.is_words, swaps: x.swaps, opens: x.opens, files: move found } }
+fn Given.look(x: Given, at: app.At, to: data.Field, has_premium: bool) -> Looked needs { std.sys.Fs, native.image.Sys, native.media.Sys, mac.Names } {
+    if !x.data.is_empty() { return x.looked(at, to, false, x.shown(has_premium)) }
+    let inner: Option<Vec<str>> = if x.paths.len() == 1 && is_folder(x.paths[0]) { .Some(files_in(x.paths[0]) ?? []) } else { .None }
+    x.looked(at, to, inner.is_some(), match x.plan(inner) { .Pack(p) => .Ok([p.item()]), .Files(paths) => look_at(paths, has_premium) })
+}
+fn is_folder(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind == .Dir }
+/// Nobody knows its size yet.
+fn Pack.item(x: Pack) -> Item { Item { path: "", name: x.name(), size: 0, pack: .Some(x.clone()) } }
+/// The first one that cannot go stops them all.
+fn look_at(paths: Vec<str>, has_premium: bool) -> Result<Vec<Item>, Unfit> needs { std.sys.Fs, native.image.Sys, native.media.Sys } {
+    let all = Vec.new<Item>()
+    for path in paths { match move try look(path, has_premium) {
+        .Ok(x) => all.push(move x),
+        .Err(why) => return .Err(Unfit { name: name_of(path), why }),
+    } }
+    .Ok(move all)
+}
+/// The bytes of its picture, if that is not the file itself.
+fn Item.picture(x: Item) -> Vec<u8> { if x.still.is_empty() { x.data.clone() } else { x.still.clone() } }
+/// What is no file.
+fn Given.shown(x: Given, has_premium: bool) -> Result<Vec<Item>, Unfit> needs { native.image.Sys } {
+    match move try Item.of(x.name, x.data.len(), x.data, has_premium, .Nothing) {
+        .Ok(i) => .Ok([Item { data: x.data.clone(), ..move i }]),
+        .Err(why) => .Err(Unfit { name: x.name.clone(), why }),
+    }
+}

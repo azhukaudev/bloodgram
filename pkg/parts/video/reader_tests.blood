@@ -1,0 +1,157 @@
+namespace parts.video
+
+/// The bytes of every file: a long one starts like a short one. The same as in `fixtures/reader.cpp`.
+@overflow(wrap)
+fn content(most: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(most)
+    let x: u64 = 0
+    while out.len() < most {
+        x = x + 11400714819323198485
+        out.push_u64_le(x)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// What the cache has: the entries by number.
+struct Cache { entries: Map<u64, Vec<u8>> }
+
+fn Cache.sizes(c: Cache, count: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 1..=count { out.push(if c.entries.get_view(i) is .Some(e) { e.len() } else { 0 }) }
+    out
+}
+
+fn Cache.answer(c: Cache, mut r: Reader, entry: u64, sizes: u64) {
+    let none = Vec.new<u8>()
+    let all = c.sizes(sizes)
+    if c.entries.get_view(entry) is .Some(e) { r.cached(entry, e[..], all) } else { r.cached(entry, none, all) }
+}
+
+/// Writes the wishes the way the original's side writes them.
+fn told(mut r: Reader, mut c: Cache) -> str {
+    let out = ""
+    for w in r.take_wishes() {
+        match w {
+            .Load { offset } => out.push(" L${offset / PART}")
+            .Cancel { offset } => out.push(" C${offset / PART}")
+            .Reset => out.push(" R")
+            .Read { entry, sizes } => out.push(" G$entry,$sizes")
+            .Write { entry, bytes } => {
+                out.push(" P$entry,${bytes.len()},${std.hash.crc32(bytes)}")
+                c.entries.insert(entry, bytes.clone())
+            }
+        }
+    }
+    out
+}
+
+fn number(words: Vec<str>, i: u64) -> u64 fails { Malformed, std.Overflow } { std.num.parse_u64(words[i])? }
+
+/// The story of `fixtures/reader.cpp`: the same parts are asked for in the same order, and the cache gets the same bytes.
+test "reads as the original" {
+    provide { std.sys.Host } {
+        let bytes = content(73400320)
+        let r = Reader.new(1, false)
+        let c = Cache { entries: Map.new() }
+        let size: u64 = 0
+        let line_of: u64 = 0
+        for line in std.sys.Fs.read_text(std.sys.Env.var("READER") ?? "pkg/parts/video/fixtures/reader.txt")?.lines() {
+            line_of += 1
+            let w = line.split(" ")
+            let said = match w[0] {
+                "N" => {
+                    let next = number(w, 1)?
+                    if next != size { c.entries.clear() }
+                    size = next
+                    r = Reader.new(size, w[2] == "1")
+                    "N $size ${w[2]}${told(mut r, mut c)}"
+                }
+                "F" => {
+                    let (at, amount) = (number(w, 1)?, number(w, 2)?)
+                    let out = std.bytes.Bytes.new()
+                    let state = r.fill(at, amount, mut out)
+                    if state == .Done {
+                        assert out.view_of() == bytes[at..at + amount]
+                    } else {
+                        assert out.len() == 0
+                    }
+                    let n: u64 = match state { .Done => 0, .WaitingCache => 1, .WaitingRemote => 2, .Failed => 3 }
+                    "F $at $amount${told(mut r, mut c)} =$n"
+                }
+                "K" => {
+                    c.answer(mut r, number(w, 1)?, number(w, 2)?)
+                    line
+                }
+                "D" => {
+                    let at = number(w, 1)? * PART
+                    r.came(at, bytes[at..std.num.min(at + PART, size) - number(w, 2)?].to_vec())
+                    "D ${w[1]} ${w[2]}${told(mut r, mut c)}"
+                }
+                "H" => {
+                    r.header_done()
+                    "H${told(mut r, mut c)}"
+                }
+                _ => {
+                    let kept: u64 = if r.is_kept { 1 } else { 0 }
+                    r.finish()
+                    "E ${r.header_size()} $kept${told(mut r, mut c)}"
+                }
+            }
+            assert "$line_of: $said" == "$line_of: $line"
+        }
+        assert line_of > 0
+    }
+}
+
+/// Reads as a player does, with a server that has everything. False if the reader waits and asked for nothing.
+fn play(mut r: Reader, mut c: Cache, file: [u8], mut random: std.rand.Rng, reads: u64) -> bool {
+    let at: u64 = 0
+    for i in 0..reads {
+        if i == 4 { r.header_done() }
+        if at == r.size || random.below(6) == 0 { at = random.below(r.size) }
+        let amount = std.num.min(1 + random.below(700000), r.size - at)
+        let out = std.bytes.Bytes.new()
+        loop {
+            let state = r.fill(at, amount, mut out)
+            let wishes = r.take_wishes()
+            if state == .Failed { return true }
+            if state != .Done && wishes.is_empty() { return false }
+            for w in wishes {
+                match w {
+                    .Load { offset } => r.came(offset, file[offset..std.num.min(offset + PART, r.size)].to_vec())
+                    .Read { entry, sizes } => c.answer(mut r, entry, sizes)
+                    .Write { entry, bytes } => { c.entries.insert(entry, bytes.clone()) }
+                    _ => {}
+                }
+            }
+            if state == .Done {
+                assert out.len() == amount
+                break
+            }
+        }
+        at += amount
+    }
+    true
+}
+
+test "a damaged cache stops nobody from reading" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let bytes = content(20971520)
+    let size = if random.below(3) == 0 { 1 + random.below(ONLY_HEADER) } else { ONLY_HEADER + 1 + random.below(ONLY_HEADER) }
+    let c = Cache { entries: Map.new() }
+    for _ in 0..3 {
+        let r = Reader.new(size, true)
+        assert play(mut r, mut c, bytes, mut random, 25)
+        r.finish()
+        for w in r.take_wishes() { if w is .Write { entry, bytes } { c.entries.insert(entry, bytes.clone()) } }
+        for entry in 0..4 {
+            let e = c.entries.remove(entry) ?? Vec.new<u8>()
+            let keep = if random.below(3) == 0 { random.below(e.len() + 1) } else { e.len() }
+            let e = e.slice(0, keep)
+            // The numbers are at the start.
+            for _ in 0..random.below(3) { if e.len() > 0 { e[random.below(std.num.min(e.len(), 16))] = random.below(256).to_u8() } }
+            if random.below(8) == 0 { e.push(7) }
+            c.entries.insert(entry, move e)
+        }
+    }
+}

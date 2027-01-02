@@ -1,0 +1,161 @@
+/// The program itself.
+namespace app
+
+/// What the command line says.
+///
+///     --folder PATH          instead of the folder of this person, which only the bundle for people opens
+///     --server HOST:PORT     a server for tests that plays all data centres, and
+///     --server-key PATH      its public key as PEM. Tests and tools never ask the servers of Telegram
+@derive(Eq, Show) struct Launch { folder: str, downloads: str = "", logs: str = "", server: str = "", port: i32 = 0, key: str = "" }
+
+pub fn main() fails { std.sys.IoError, std.os.Errno, std.Malformed, native.crypto.CryptoFailed, mac.NoPipe } {
+    let l = Launch { folder: "" }
+    let key: Option<str> = .None
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, mac.Sys } {
+        let args = std.os.args()
+        if args.contains("--version") {
+            std.sys.Stdio.write_out("$NAME $VERSION\n")?
+            return
+        }
+        let .Some(x) = move Launch.of(args, std.sys.Env.var("HOME") ?? "") else {
+            std.sys.Stdio.eprintln("$NAME: no folder, or no server")
+            return
+        }
+        l = move x
+        key = mac.resource("telegram-api")
+        if key.is_none() && behind(args, "--folder").is_none() {
+            // The accounts of the person belong to the pair of the bundle.
+            std.sys.Stdio.eprintln("$NAME: this one is for tests, so say --folder PATH")
+            return
+        }
+    }
+    provide { Machine, mac.Others.Live, mac.Clipboard.Live, voice.Ear.Live, lng.Core, ui.desktop.Host.Live } {
+        let h = Host.open()?
+        let r = ui.app.Runner.open<Win, Msg>()
+        defer r.close()
+        for (face, name) in parts.text.faces() { r.font(face, name, 0) }
+        let s = State.new()
+        s.mac_is_light = .Some(mac.look() == .Light)
+        s.pack.locale = lng.Locale.system()
+        let noise = std.sys.Random.bytes(12)?
+        s.out.seed = std.bytes.load_u64_le(noise, 0)
+        if key is .Some(path) {
+            let .Some(api) = move net.Api.read((try std.sys.Fs.read_text(path)).ok() ?? "") else {
+                // Never go on with the pair for tests: the server would sign the person out later.
+                s.trouble = "$NAME.app is damaged. Install it again."
+                show_trouble(mut r, mut s)
+                return
+            }
+            s.out.api = move api
+        }
+        s.out.saving = transfer.Folder { path: l.downloads.clone(), locale: s.pack.locale.clone() }
+        s.out.model = mac.device_model()
+        let g = ground(l.servers()?, s.pack.locale, std.os.cpu_count(), s.out.model, mac.system_version(), s.out.api.id)
+        if l.server.is_empty() { g.web = .All }
+        let w = net.Wire.new(std.bytes.load_u32_le(noise, 8), move g)?
+        defer net.Wire.close(move w)
+        let (d, start) = disk.open(l.folder, w.number()) catch {
+            // The other one has it, and comes to the front: `Sandbox::socketConnected`.
+            disk.Refused.Busy => {
+                mac.call_running(l.folder)
+                return
+            },
+            // The page for it comes with `security`, and until then only a newer version has made such a folder.
+            disk.Refused.Passcode => {
+                s.trouble = "A newer $NAME has locked your accounts with a passcode, and this one can't open them. Install the newest version."
+                show_trouble(mut r, mut s)
+                return
+            },
+            std.sys.IoError { kind, path } => {
+                s.trouble = why_not(std.sys.IoError { kind, path }, "open $NAME again")
+                show_trouble(mut r, mut s)
+                return
+            },
+        }
+        // In a terminal the person reads it there.
+        let is_told = !l.logs.is_empty() && ended.Ends.getppid() == 1
+        if is_told { ended.begin(l.folder, l.logs, "$NAME $VERSION, macOS ${mac.system_version()}") }
+        let book = journal.Book.open(l.logs, "$NAME $VERSION, macOS ${mac.system_version()}")
+        native.media.start_log(false)
+        mac.hear_calls(l.folder)
+        run(mut r, mut s, mut w, mut d, move start, h, move book)
+        disk.Disk.close(move d, mut s.out.values)
+        if is_told { ended.finish(l.folder) }
+    }
+}
+
+/// `EDQUOT`
+const NO_SHARE: i32 = 69
+
+pub fn is_full_disk(e: std.sys.IoError) -> bool { e.kind is .Other { code } && (code == std.os.ENOSPC || code == NO_SHARE) }
+/// `then` is what helps once there is room.
+pub fn disk_is_full(then: str) -> str { "The disk is full. Make some room and $then." }
+
+/// What is wrong with the folder of the program, for the person.
+pub fn why_not(e: std.sys.IoError, then: str) -> str {
+    if is_full_disk(e) { return disk_is_full(then) }
+    match e.kind {
+        .Other { code } if code == std.os.EROFS => "$NAME can't write here:\n\n${e.path}",
+        .Denied | .NotPermitted => "$NAME can't write here:\n\n${e.path}",
+        _ => "$NAME can't use this:\n\n${e.path}\n\n${e.kind}",
+    }
+}
+
+/// Until the person quits.
+fn show_trouble(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost, parts.text.Shaper } {
+    let seen = Vec.new<(Win, Seen)>()
+    while turn(mut r, mut s, mut seen) {}
+}
+
+/// What stands behind this word. Empty if nothing does.
+fn behind(args: Vec<str>, word: str) -> Option<str> {
+    let .Some(i) = args.find_index({ a => a == word }) else { return .None }
+    .Some(args.get_cloned(i + 1) ?? "")
+}
+
+/// Nothing if it cannot be done as it is said.
+fn Launch.of(args: Vec<str>, home: str) -> Option<Launch> {
+    let own = if home.is_empty() { "" } else { "$home/Library/Application Support/$NAME" }
+    let folder = behind(args, "--folder")
+    let server = behind(args, "--server")
+    // Another server says that it does not know the keys, and the accounts would be gone: never with the folder of the person.
+    if server.is_some() && folder.is_none() { return .None }
+    // `DefaultDownloadPath`. With a folder for tests nothing is saved: that of the person is not theirs.
+    let downloads = if folder.is_some() || home.is_empty() { "" } else { "$home/Downloads/$NAME" }
+    // The same goes for the file that says why it ended.
+    let logs = if folder.is_some() || home.is_empty() { "" } else { "$home/Library/Logs/$NAME" }
+    let l = Launch { folder: folder ?? own, downloads: move downloads, logs: move logs }
+    if l.folder.is_empty() { return .None }
+    if server is .Some(x) {
+        let parts = x.split(":")
+        if parts.len() != 2 || parts[0].is_empty() { return .None }
+        l.server = parts[0].clone()
+        l.port = (try std.num.parse_u64(parts[1])).ok()?.to_i32()
+        l.key = behind(args, "--server-key") ?? ""
+        if l.port == 0 || l.key.is_empty() { return .None }
+    }
+    .Some(move l)
+}
+
+fn Launch.servers(l: Launch) -> mtp.DcOptions needs { std.sys.Fs, native.crypto.Sys } fails { std.sys.IoError, std.Malformed, native.crypto.CryptoFailed } {
+    if l.server.is_empty() { mtp.DcOptions.built_in(false)? } else { one_server(l.server, l.port, std.sys.Fs.read_text(l.key)?)? }
+}
+/// One server that plays all data centres.
+fn one_server(ip: str, port: i32, key: str) -> mtp.DcOptions needs { native.crypto.Sys } fails { native.crypto.CryptoFailed } {
+    let o = mtp.DcOptions.new()
+    o.keys.push(mtp.RsaPublicKey.from_pem(key)?)
+    for dc in 1..=5 { let _ = o.add(dc.to_i32(), mtp.Endpoint { flags: 0, ip: ip.clone(), port, secret: [] }) }
+    o
+}
+
+/// What the servers hear about this program: `Instance::Private`, `ComputeAppVersion`.
+fn ground(move options: mtp.DcOptions, l: lng.Locale, cores: u64, model: str, system: str, api_id: i32 = net.API_ID) -> net.Ground {
+    net.Ground {
+        options: move options, cores
+        info: mtp.AppInfo {
+            api_id, device_model: std.bytes.of_str(model), system_version: std.bytes.of_str(system)
+            app_version: std.bytes.of_str("$VERSION arm64"), locale: l.name.clone()
+        }
+        how: mtp.SessionOptions.of(std.bytes.of_str(l.language), std.bytes.of_str("en"), std.bytes.of_str(lng.CLOUD_PACK), mtp.ProxyData {}, true)
+    }
+}

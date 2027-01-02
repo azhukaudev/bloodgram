@@ -1,0 +1,284 @@
+/// How the office gets the settings: no threads, a scripted clock, and answers made here.
+namespace mtp
+
+/// The main thread of a program without workers, and what it was told.
+struct Bureau { o: Office, h: Hub, told: Vec<str> = [] }
+
+fn Bureau.new() -> Bureau {
+    let options = DcOptions.new()
+    for dc in 1..4 { let _ = options.add(dc.to_i32(), Endpoint { flags: 0, ip: "10.0.0.$dc", port: 443, secret: [] }) }
+    let b = Bureau { o: Office.new(how_through(ProxyData {}), 2), h: Hub.new(Net.new(move options, no_lines()), 2, 0) }
+    b.o.main_dc = 2
+    b
+}
+
+/// Does what was posted, and gives what the program was told.
+fn Bureau.take(mut b: Bureau, u: UnixTime) -> str needs { std.sys.Clock, std.sys.Random } {
+    while !b.h.net.posts.is_empty() {
+        for p in std.mem.replace(mut b.h.net.posts, Vec.new<Post>()) {
+            if p is .Work { .. } { continue }
+            match b.o.receive(p, mut b.h, u) {
+                .Some(.Config { config }) => b.told.push("config ${config.expires}"),
+                .Some(.AddressesChanged) => b.told.push("addresses"),
+                .Some(.Received { responses, .. }) => for r in responses { b.told.push("answer ${r.request_id}") },
+                .Some(.Web { op }) => b.told.push(match op {
+                    .Start { id, request } => "web $id ${request.url.split("?")[0].split("/")[2]}",
+                    .Cancel { id } => "cancel $id",
+                }),
+                _ => {},
+            }
+        }
+    }
+    std.text.join(std.mem.replace(mut b.told, Vec.new<str>()), ", ")
+}
+
+/// Which data centres are asked now, and takes the requests as a worker does.
+fn Bureau.asked(mut b: Bureau) -> str {
+    let r = Vec.new<str>()
+    for i in 0..b.h.data.values.len() {
+        if !b.h.data.values[i].alive { continue }
+        for x in b.h.data.values[i].to_send.values {
+            if body_id(x.body) == tl.rpc.help.GetConfig.ID && x.needs_layer && b.h.net.callbacks.contains(x.request_id) { r.push("${b.h.data.values[i].dc}") }
+        }
+        b.h.data.values[i].to_send = Flat.new<Request>()
+    }
+    std.text.join(r, ", ")
+}
+
+/// The server answers the request that is open at `dc`.
+fn Bureau.answer(mut b: Bureau, dc: i32, body: [u8]) needs { std.test.Asserts } {
+    let .Some(i) = b.o.configs.requests.find_index({ r => r.dc == dc }) else { return std.test.fail_msg("nobody asked $dc") }
+    b.answer_to(b.o.configs.requests[i].id, dc, body)
+}
+
+fn Bureau.answer_to(mut b: Bureau, id: i32, dc: i32, body: [u8]) {
+    for i in 0..b.h.data.values.len() {
+        if b.h.data.values[i].dc != dc || !b.h.data.values[i].alive { continue }
+        b.h.data.values[i].received.push(Response { body: body.to_vec(), outer_msg_id: 1, request_id: id })
+    }
+    b.h.net.posts.push(.TryToReceive { dc })
+}
+
+fn Bureau.wait(mut b: Bureau, clock: Shared<Mutex<Moment>>, ms: i64) needs { std.sys.Clock, std.sys.Random } {
+    run_until(clock, now() + ms, { =>
+        if b.o.next_timer() != 0 && b.o.next_timer() <= now() { b.o.run_timers(mut b.h) }
+        b.o.next_timer()
+    })
+}
+
+fn failure(code: i32, text: str) -> Vec<u8> { boxed(tl.RpcError { error_code: code, error_message: tl.Str.of(text) }) }
+
+/// Data centre 2 has a new address, and 3 has gone.
+fn settings(expires: i32, flags: u32 = 0, test_mode: bool = false) -> Vec<u8> {
+    let list = Vec.new<tl.DcOption>()
+    for (dc, ip) in [(1i32, "10.0.0.1"), (2, "10.0.9.2")] { list.push(tl.DcOption { id: dc, ip_address: tl.Str.of(ip), port: 443 }) }
+    config(move list, expires, flags, test_mode)
+}
+pub fn config(move list: Vec<tl.DcOption>, expires: i32, flags: u32 = 0, test_mode: bool = false) -> Vec<u8> {
+    boxed(tl.Config {
+        flags, date: 0, expires, test_mode, this_dc: 2, dc_options: move list, dc_txt_domain_name: tl.Str.of(""), chat_size_max: 0, megagroup_size_max: 0,
+        forwarded_count_max: 0, online_update_period_ms: 0, offline_blur_timeout_ms: 0, offline_idle_timeout_ms: 0, online_cloud_timeout_ms: 0,
+        notify_cloud_delay_ms: 0, notify_default_delay_ms: 0, push_chat_period_ms: 0, push_chat_limit: 0, edit_time_limit: 0, revoke_time_limit: 0,
+        revoke_pm_time_limit: 0, rating_e_decay: 0, stickers_recent_limit: 0, channels_read_media_period: 0, call_receive_timeout_ms: 0,
+        call_ring_timeout_ms: 0, call_connect_timeout_ms: 0, call_packet_timeout_ms: 0, me_url_prefix: tl.Str.of(""), caption_length_max: 0,
+        message_length_max: 0, webfile_dc_id: 0,
+    })
+}
+
+fn Bureau.grow_old(mut b: Bureau, u: UnixTime, clock: Shared<Mutex<Moment>>) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys, std.test.Asserts } {
+    b.o.request_config(mut b.h)
+    b.o.request_config(mut b.h)
+    assert b.asked() == "2"
+    b.answer(2, settings(u.now() + 7300))
+    assert b.take(u) == "addresses, config ${u.now() + 7300}"
+    assert b.h.net.options.endpoints_at(2)[0].ip == "10.0.9.2" && b.h.net.options.endpoints_at(3).is_empty()
+    assert b.o.configs.loader.is_empty() && b.o.configs.requests.is_empty() && b.h.net.callbacks.is_empty()
+    // The same addresses once more are nothing new.
+    b.wait(clock, 7299000)
+    assert b.asked() == ""
+    b.wait(clock, 1000)
+    assert b.asked() == "2"
+    b.answer(2, settings(u.now() + 100000))
+    assert b.take(u) == "config ${u.now() + 100000}"
+}
+
+fn Bureau.ask_if_old(mut b: Bureau, u: UnixTime, clock: Shared<Mutex<Moment>>) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys, std.test.Asserts } {
+    b.o.request_config(mut b.h)
+    let _ = b.asked()
+    b.answer(2, settings(u.now() + 100000))
+    let _ = b.take(u)
+    b.wait(clock, 119999)
+    b.h.net.posts.push(.RequestConfigIfOld)
+    assert b.take(u) == "" && b.asked() == ""
+    b.wait(clock, 1)
+    b.h.net.posts.push(.RequestConfigIfOld)
+    assert b.take(u) == "" && b.asked() == "2"
+    // Where Telegram is blocked they are old sooner.
+    b.answer(2, settings(u.now() + 100000, tl.Config.BLOCKED_MODE))
+    let _ = b.take(u)
+    b.wait(clock, 7999)
+    b.h.net.posts.push(.RequestConfigIfOld)
+    assert b.take(u) == "" && b.asked() == ""
+    b.wait(clock, 1)
+    b.h.net.posts.push(.RequestConfigIfOld)
+    assert b.take(u) == "" && b.asked() == "2"
+    // A session without a key asks whatever the age is.
+    b.answer(2, settings(u.now() + 100000))
+    let _ = b.take(u)
+    b.h.net.posts.push(.RequestConfig)
+    assert b.take(u) == "" && b.asked() == "2"
+}
+
+fn Bureau.meet_errors(mut b: Bureau, u: UnixTime, clock: Shared<Mutex<Moment>>) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys, std.test.Asserts } {
+    b.o.request_config(mut b.h)
+    assert b.asked() == "2"
+    // The loader asks others meanwhile, so it must not run here.
+    b.o.configs.loader.clear()
+    for seconds in [1i64, 2, 4, 8, 16, 32, 64, 64] {
+        b.answer(2, failure(500, "INTERNAL"))
+        assert b.take(u) == ""
+        b.wait(clock, seconds * 1000 + 9)
+        assert b.asked() == ""
+        b.wait(clock, 1)
+        assert b.asked() == "2"
+    }
+    for (text, ms) in [("FLOOD_WAIT_3", 3010i64), ("FLOOD_PREMIUM_WAIT_2", 2010), ("SLOWMODE_WAIT_1", 1010), ("FLOOD_WAIT_99999999999", 10)] {
+        b.answer(2, failure(420, text))
+        assert b.take(u) == ""
+        b.wait(clock, ms - 1)
+        assert b.asked() == ""
+        b.wait(clock, 1)
+        assert b.asked() == "2"
+    }
+    b.h.net.dcenters.values[b.h.net.dc(2)].connection_inited = true
+    b.answer(2, failure(400, "CONNECTION_NOT_INITED"))
+    assert b.take(u) == "" && b.asked() == "2"
+    assert !b.h.net.dcenters.values[b.h.net.dc(2)].connection_inited
+    // Nothing helps against the others.
+    b.answer(2, failure(420, "SLOWMODE_WAIT_3"))
+    assert b.take(u) == "" && b.o.configs.requests.is_empty() && b.h.net.callbacks.is_empty()
+}
+
+fn Bureau.sort_answers(mut b: Bureau, u: UnixTime, clock: Shared<Mutex<Moment>>) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys, std.test.Asserts } {
+    b.o.request_config(mut b.h)
+    b.answer_to(7, 2, settings(1))
+    // Of a request that was given up.
+    b.answer_to(std.i32.MAX, 2, settings(1))
+    assert b.take(u) == "answer 7"
+    // Settings of the test servers, and something else.
+    b.answer(2, settings(u.now() + 100, 0, true))
+    assert b.take(u) == "" && b.h.net.options.endpoints_at(3).len() == 1
+    b.wait(clock, 100000)
+    assert b.asked() == "2"
+    b.answer(2, [1u8, 2, 3, 4])
+    assert b.take(u) == "" && b.o.configs.requests.is_empty()
+}
+
+fn Bureau.ask_another(mut b: Bureau, u: UnixTime, clock: Shared<Mutex<Moment>>) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys, std.test.Asserts } {
+    b.o.use_options(how_through(ProxyData { kind: .Socks5, host: std.bytes.of_str("127.0.0.1"), port: 1 }), mut b.h)
+    b.o.request_config(mut b.h)
+    assert b.asked() == "2"
+    b.wait(clock, 8000)
+    // Behind a proxy nobody else is asked.
+    assert b.take(u) == "" && b.asked() == "10003"
+    b.answer(10003, settings(u.now() + 100000))
+    assert b.take(u) == "addresses, config ${u.now() + 100000}"
+    assert b.o.find(10003).is_none() && b.o.configs.requests.len() == 1
+    b.answer(2, settings(u.now() + 100001))
+    assert b.take(u) == "config ${u.now() + 100001}"
+}
+
+/// `recorded` is fixtures/config.txt, with settings signed by a key for tests.
+fn Bureau.ask_web(mut b: Bureau, u: UnixTime, clock: Shared<Mutex<Moment>>, recorded: str) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys, std.test.Asserts } fails { std.Malformed } {
+    let lines = recorded.lines()
+    let at = lines.find_index({ l => l == "case config special 2" }) ?? 0
+    while !lines[at].starts_with("> web ") { at += 1 }
+    let body = hex(lines[at].split(" ")[5])?
+    let key = text_of(hex(lines[0][4..])?)
+    b.o.set_phone("+7 999 1234567", mut b.h)
+    b.o.request_config(mut b.h)
+    b.o.configs.loader[0].key = key.clone()
+    assert b.asked() == "2"
+    b.wait(clock, 8000)
+    assert b.take(u).starts_with("web 1 ") && b.asked() == "10003"
+    b.o.web_answer(1, WebAnswer { ok: true, date: "Tue, 14 Nov 2023 22:13:20 GMT", body: body.clone() }, mut b.h, u)
+    assert u.http_valid()
+    b.wait(clock, 1)
+    let special = b.o.configs.loader[0].special_current
+    assert is_temporary_dc_id(special) && b.asked() == "$special"
+    b.answer(special, settings(u.now() + 100000))
+    // Only the addresses count: the search for the rest goes on.
+    assert b.take(u) == "addresses" && b.o.configs.loader.len() == 1
+    // With a proxy the detour ends.
+    b.wait(clock, 16000)
+    let _ = b.take(u)
+    assert b.o.configs.loader[0].special.len() == 1
+    b.o.use_options(how_through(ProxyData { kind: .Socks5, host: std.bytes.of_str("127.0.0.1"), port: 1 }), mut b.h)
+    assert b.take(u).starts_with("cancel ") && b.o.configs.loader[0].special.is_empty()
+}
+
+fn Bureau.ask_time(mut b: Bureau, u: UnixTime, clock: Shared<Mutex<Moment>>) needs { std.sys.Clock, std.sys.Random, native.crypto.Sys, std.test.Asserts } {
+    b.h.net.posts.push(.SyncHttpTime)
+    b.h.net.posts.push(.SyncHttpTime)
+    assert b.take(u).split(", ").len() == 1
+    b.wait(clock, 800)
+    assert b.take(u).starts_with("web 2 ")
+    b.o.web_answer(2, WebAnswer { ok: true, date: "Wed, 10 Jul 2019 14:33:38 GMT" }, mut b.h, u)
+    assert b.take(u) == "cancel 1" && u.http_now() == 1562769218 && b.o.configs.clock.is_empty()
+    b.h.net.posts.push(.SyncHttpTime)
+    assert b.take(u) == ""
+    // Another proxy needs it no more, and one of another kind never did.
+    u.http_invalidate()
+    b.h.net.posts.push(.SyncHttpTime)
+    assert b.take(u).starts_with("web 3 ")
+    b.o.use_options(how_through(ProxyData { kind: .Http, host: std.bytes.of_str("127.0.0.1"), port: 1 }), mut b.h)
+    assert b.take(u) == "cancel 3" && b.o.configs.clock.is_empty()
+    b.h.net.posts.push(.SyncHttpTime)
+    assert b.take(u) == ""
+}
+
+/// Gives one of the cases a program, the time and the clock.
+fn in_bureau(case: str, recorded: str = "") needs { native.crypto.Sys, std.test.Asserts } fails { std.Malformed } {
+    let draws = script(1, [])
+    defer { Shared.release_mutex(move draws) }
+    let clock = Shared.new_mutex(clock_at(100000))
+    defer { Shared.release_mutex(move clock) }
+    provide { Replay(draws.share()), ScriptClock(clock.share()) } {
+        let u = UnixTime.new(1)
+        defer { UnixTime.release(move u) }
+        let b = Bureau.new()
+        match case {
+            "grow_old" => b.grow_old(u, clock),
+            "ask_if_old" => b.ask_if_old(u, clock),
+            "meet_errors" => b.meet_errors(u, clock),
+            "sort_answers" => b.sort_answers(u, clock),
+            "ask_another" => b.ask_another(u, clock),
+            "ask_web" => b.ask_web(u, clock, recorded)?,
+            _ => b.ask_time(u, clock),
+        }
+    }
+}
+
+test "settings: asked once, used, and asked again when they are old" { provide { native.crypto.Sys } { in_bureau("grow_old")? } }
+test "settings: only old ones are asked for after a failed connection" { provide { native.crypto.Sys } { in_bureau("ask_if_old")? } }
+test "settings: errors that pass" { provide { native.crypto.Sys } { in_bureau("meet_errors")? } }
+test "settings: the program does not see answers that are not for it" { provide { native.crypto.Sys } { in_bureau("sort_answers")? } }
+test "settings: from another data centre, and late from the main one" { provide { native.crypto.Sys } { in_bureau("ask_another")? } }
+test "settings: new addresses from the web" {
+    provide { std.sys.SystemFs, native.crypto.Sys } { in_bureau("ask_web", std.sys.Fs.read_text("pkg/mtp/fixtures/config.txt")?)? }
+}
+test "settings: the time for a proxy that hides" { provide { native.crypto.Sys } { in_bureau("ask_time")? } }
+
+test "settings: more addresses beside those that are there" { provide { std.sys.Clock.Live, std.sys.Random.Live, mtp.MacUptime } {
+    let b = Bureau.new()
+    let u = UnixTime.new(5)
+    let list = [tl.DcOption { id: 2, ip_address: tl.Str.of("10.0.9.2"), port: 443 }, tl.DcOption { id: 1, ip_address: tl.Str.of("10.0.0.1"), port: 443 }]
+    b.o.add_addresses(list, mut b.h)
+    assert b.take(u) == "addresses"
+    assert b.h.net.options.endpoints_at(dc_key(2)).map({ x => x.ip.clone() }) == ["10.0.0.2", "10.0.9.2"].to_vec() && b.h.net.options.endpoints_at(dc_key(1)).len() == 1
+    assert b.h.net.options.endpoints_at(dc_key(3)).len() == 1
+    // Nothing new, so nothing to write down.
+    b.o.add_addresses(list, mut b.h)
+    assert b.take(u) == ""
+    UnixTime.release(move u)
+} }

@@ -1,0 +1,521 @@
+/// A made-up server that loses, delays and refuses things at random. What we ask of it is compared with what the original asks of
+/// the same server at the same time. original/seeds.sh records other seeds.
+namespace app
+
+/// What the server or the person did.
+struct Step { at: u64, what: str, peer: data.PeerId = data.PeerId { raw: 0 }, id: i64 = 0, ids: Vec<i32> = [], for_all: bool = false, call: Vec<u8> = [], body: Vec<u8> = [] }
+struct Heard { at: u64, call: Vec<u8> }
+
+/// The program with a list of all that it asked.
+struct Play { d: Drive, start: u64, heard: Vec<Heard> = [], last: u64 = 0, places: Vec<data.PeerId> = [] }
+
+const NOBODY: data.PeerId = data.PeerId { raw: 0 }
+
+/// The original asks for entries of the list in the order of their addresses in memory (`_dialogRequests`), so in any order.
+fn is_same(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a == b { return true }
+    if a.len() != b.len() || std.bytes.load_u32_le(a, 0) != tl.rpc.messages.GetPeerDialogs.ID || std.bytes.load_u32_le(b, 0) != tl.rpc.messages.GetPeerDialogs.ID { return false }
+    let (x, y) = (a.clone(), b.clone())
+    x.sort()
+    y.sort()
+    x == y
+}
+/// The request in every order that the original may use.
+fn orders(call: Vec<u8>) -> Vec<Vec<u8>> {
+    if call.is_empty() || std.bytes.load_u32_le(call, 0) != tl.rpc.messages.GetPeerDialogs.ID { return [call.clone()] }
+    let r = tl.In.new(call.clone())
+    let .Some(q) = (try tl.rpc.messages.GetPeerDialogs.read(mut r)).ok() else { return [call.clone()] }
+    let all: Vec<Vec<tl.InputDialogPeer>> = [[]]
+    for p in q.peers {
+        let more = Vec.new<Vec<tl.InputDialogPeer>>()
+        for xs in all { for i in 0..=xs.len() {
+            let ys = xs.clone()
+            let _ = try ys.insert(i, p.clone())
+            more.push(move ys)
+        } }
+        all = move more
+    }
+    [bytes(tl.rpc.messages.GetPeerDialogs { peers: xs.clone() }) for xs in all]
+}
+
+fn Play.new() -> Play needs { parts.text.Shaper } {
+    let d = Drive.open()
+    let start = d.s.out.now
+    let p = Play { d: move d, start }
+    p.places = [NOBODY, NOBODY]
+    p.note()
+    p
+}
+fn Play.now(p: Play) -> u64 { (p.d.s.out.now - p.start) / 1_000_000 }
+/// `OURS` in original/merge.py: the recordings have no other requests.
+fn is_recorded(call: Vec<u8>) -> bool {
+    let id = std.bytes.load_u32_le(call, 0)
+    id != tl.rpc.account.GetNotifySettings.ID && id != tl.rpc.messages.GetDialogFilters.ID && id != tl.rpc.messages.GetStickerSet.ID && id != tl.rpc.contacts.GetContacts.ID
+}
+/// Never answered: what it asks and when is all that counts here.
+fn is_unanswered(call: Vec<u8>) -> bool {
+    let id = std.bytes.load_u32_le(call, 0)
+    id == tl.rpc.contacts.GetTopPeers.ID || id == tl.rpc.messages.GetAvailableReactions.ID
+}
+fn Play.note(mut p: Play) {
+    let at = p.now()
+    for e in p.d.s.out.effects { if e is .Ask(a) { if a.ticket > p.last {
+        p.last = a.ticket
+        if is_recorded(a.call) { p.heard.push(Heard { at, call: a.call.clone() }) }
+    } } }
+}
+/// Goes there in steps from timer to timer, to know when each request went out.
+fn Play.go(mut p: Play, at: u64) needs { parts.text.Shaper } {
+    loop {
+        let next = p.start + at * 1_000_000
+        for t in p.d.s.out.timers { next = std.num.min(next, std.num.max(t.due, p.d.s.out.now)) }
+        let is_end = next == p.start + at * 1_000_000
+        p.d.wait((next - p.d.s.out.now + 999_999) / 1_000_000)
+        p.note()
+        if is_end { return }
+    }
+}
+fn Play.act(mut p: Play, s: Step) needs { parts.text.Shaper } {
+    p.d.s.out.at = At {}.of_account()
+    match s.what {
+        "receive" => {
+            if std.bytes.load_u32_le(s.body, 0) == 0x9ec20908 { p.d.take(.NewSession { account: 0 }) } else {
+                let r = tl.In.new(s.body.clone())
+                if move (try tl.Updates.read(mut r)).ok() is .Some(updates) { p.d.take(.Updates { account: 0, updates: move updates }) } else { assert false }
+            }
+        },
+        "answer" => {
+            let ticket: u64 = 0
+            for e in p.d.s.out.effects { if e is .Ask(a) { if ticket == 0 && is_same(a.call, s.call) && p.d.s.out.waiting.contains(a.ticket) { ticket = a.ticket } } }
+            if ticket == 0 { return }
+            p.d.done(ticket)
+            p.d.take(.Answer { ticket, answer: net.Answer.new(s.body.clone()) })
+        },
+        "reset" => p.d.take(.Reset { account: 0 }),
+        "watch" => {
+            let was = p.places[s.id.to_u64()]
+            if was != s.peer {
+                p.places[s.id.to_u64()] = s.peer
+                if was != NOBODY { p.d.s.accounts[0].data.unwatch(was, mut p.d.s.out) }
+                if s.peer != NOBODY { p.d.s.accounts[0].data.watch(s.peer, mut p.d.s.out) }
+            }
+        },
+        "read" => p.d.s.accounts[0].data.read(s.peer, s.id, mut p.d.s.out),
+        "delete" => p.d.s.accounts[0].data.delete(s.peer, s.ids, s.for_all, mut p.d.s.out),
+        _ => assert false,
+    }
+    p.d.s.out.at = At {}.of_account()
+    p.d.s.accounts[0].data.flush(mut p.d.s.out)
+    p.note()
+}
+
+// -- The server
+
+/// `pts` is that behind the update.
+struct Past { pts: i32, u: tl.Update }
+struct Room { peer: data.PeerId, ids: Vec<i32> = [], read: i32 = 0, pts: i32 = 0, past: Vec<Past> = [] }
+struct Server { r: std.rand.Rng, pts: i32 = 1, seq: i32 = 1, date: i32 = 1_767_225_000, last: i32 = 1000, past: Vec<Past> = [], rooms: Vec<Room> = [], late: Vec<(u64, Vec<u8>)> = [] }
+
+/// Nobody told us of these two.
+const STRANGER: i64 = 9
+const HIDDEN: i64 = 109
+
+fn bytes<T: tl.Object>(x: T) -> Vec<u8> {
+    let w = tl.Out.new()
+    x.write(mut w)
+    std.bytes.Bytes.into_vec(move w.b)
+}
+fn channel(id: i64) -> tl.Chat {
+    .Channel(tl.d.Channel { flags: tl.d.Channel.MEGAGROUP, id, access_hash: .Some(id * 7), title: tl.Str.of("Channel $id"), photo: .ChatPhotoEmpty, date: 1_700_000_000, participants_count: .Some(3) })
+}
+
+fn Server.new(seed: u64) -> Server {
+    let s = Server { r: std.rand.seeded(seed) }
+    for p in [data.PeerId.user(1), data.PeerId.user(2), data.PeerId.user(3), data.PeerId.chat(50), data.PeerId.channel(101), data.PeerId.channel(102), data.PeerId.user(STRANGER), data.PeerId.channel(HIDDEN)] {
+        let room = Room { peer: p, pts: if p.is_channel() { 10 } else { 0 } }
+        for _ in 0..3 {
+            s.last += 1
+            room.ids.push(s.last)
+        }
+        // In some nothing was ever read.
+        room.read = if s.one_in(3) { 0 } else { room.ids[0] }
+        s.rooms.push(move room)
+    }
+    s
+}
+fn Server.one_in(mut s: Server, n: u64) -> bool { s.r.below(n) == 0 }
+fn Server.users(s: Server, all: bool) -> Vec<tl.User> {
+    let _ = s
+    let r = [fake.user(i, "Person $i") for i in 1i64..=3]
+    r.push(.User(tl.d.User { flags: tl.d.User.SELF, id: 1000, access_hash: .Some(1), first_name: .Some(tl.Str.of("Olive")), phone: .Some(tl.Str.of("9996610000")) }))
+    if all { r.push(fake.user(STRANGER, "Stranger")) }
+    r
+}
+fn Server.chats(s: Server, all: bool) -> Vec<tl.Chat> {
+    let _ = s
+    let r: Vec<tl.Chat> = [channel(101), channel(102), .Chat(tl.d.Chat { id: 50, title: tl.Str.of("Group"), photo: .ChatPhotoEmpty, participants_count: 4, date: 1_700_000_000, version: 1 })]
+    if all { r.push(channel(HIDDEN)) }
+    r
+}
+fn Server.message(s: Server, i: u64, id: i32) -> tl.Message {
+    let peer = s.rooms[i].peer
+    let is_mine = id % 5 == 0
+    let from: i64 = if is_mine { 1000 } else if peer.raw < 1000 { peer.bare() } else { 1 + (id % 3).to_i64() }
+    .Message(tl.d.Message { flags: if is_mine { tl.d.Message.OUT } else { 0 }, id, from_id: .Some(fake.peer(from)), peer_id: tl_peer(peer), date: 1_767_000_000 + id, message: tl.Str.of("Text $id") })
+}
+fn tl_peer(p: data.PeerId) -> tl.Peer {
+    if p.is_channel() { .PeerChannel(tl.d.PeerChannel { channel_id: p.bare() }) }
+    else if p.raw == data.PeerId.chat(p.bare()).raw { .PeerChat(tl.d.PeerChat { chat_id: p.bare() }) }
+    else { .PeerUser(tl.d.PeerUser { user_id: p.bare() }) }
+}
+fn Server.dialog(s: Server, i: u64) -> tl.Dialog {
+    let room = s.rooms[i]
+    let unread: i32 = 0
+    for id in room.ids { if id > room.read && id % 5 != 0 { unread += 1 } }
+    .Dialog(tl.d.Dialog { peer: tl_peer(room.peer), top_message: room.ids[room.ids.len() - 1], read_inbox_max_id: room.read, read_outbox_max_id: room.read, unread_count: unread
+        unread_mentions_count: 0, unread_reactions_count: 0, unread_poll_votes_count: 0, notify_settings: tl.PeerNotifySettings {}, pts: if room.peer.is_channel() { .Some(room.pts) } else { .None } })
+}
+fn Server.top(s: Server, i: u64) -> tl.Message { s.message(i, s.rooms[i].ids[s.rooms[i].ids.len() - 1]) }
+fn Server.state(s: Server) -> tl.updates.State { tl.updates.State { pts: s.pts, qts: 1, date: s.date, seq: s.seq, unread_count: 0 } }
+
+/// Counts and remembers it. `u` gets the new points.
+fn Server.happen(mut s: Server, i: u64, count: i32, u: |i32| -> tl.Update) -> tl.Update {
+    if s.rooms[i].peer.is_channel() {
+        s.rooms[i].pts += count
+        let one = u(s.rooms[i].pts)
+        s.rooms[i].past.push(Past { pts: s.rooms[i].pts, u: one.clone() })
+        return one
+    }
+    s.pts += count
+    let one = u(s.pts)
+    s.past.push(Past { pts: s.pts, u: one.clone() })
+    one
+}
+fn Server.remove(mut s: Server, i: u64, ids: Vec<i32>) -> tl.Update {
+    let (peer, n) = (s.rooms[i].peer, ids.len().to_i32())
+    s.rooms[i].ids.retain({ x => !ids.contains(x) })
+    if s.rooms[i].ids.is_empty() {
+        s.last += 1
+        s.rooms[i].ids.push(s.last)
+    }
+    s.happen(i, n) { pts => if peer.is_channel() { .UpdateDeleteChannelMessages(tl.d.UpdateDeleteChannelMessages { channel_id: peer.bare(), messages: ids.clone(), pts, pts_count: n }) } else { .UpdateDeleteMessages(tl.d.UpdateDeleteMessages { messages: ids.clone(), pts, pts_count: n }) } }
+}
+
+/// Somebody does something, and this packet tells of it.
+fn Server.event(mut s: Server) -> tl.Updates {
+    let i = s.r.below(s.rooms.len())
+    // The last two only now and then.
+    if i >= 6 && !s.one_in(4) { i -= 4 }
+    let peer = s.rooms[i].peer
+    s.date += 1
+    let is_channel = peer.is_channel()
+    let what = s.r.below(10)
+    let one: tl.Update = if what < 6 {
+        s.last += 1
+        let id = s.last
+        s.rooms[i].ids.push(id)
+        let m = s.message(i, id)
+        let u = s.happen(i, 1) { pts => if is_channel { .UpdateNewChannelMessage(tl.d.UpdateNewChannelMessage { message: m.clone(), pts, pts_count: 1 }) } else { .UpdateNewMessage(tl.d.UpdateNewMessage { message: m.clone(), pts, pts_count: 1 }) } }
+        if !is_channel && s.one_in(3) {
+            let flags: u32 = if id % 5 == 0 { 2 } else { 0 }
+            let (message, date, pts) = (tl.Str.of("Text $id"), 1_767_000_000 + id, s.pts)
+            if i == 3 { return .UpdateShortChatMessage(tl.d.UpdateShortChatMessage { flags, id, from_id: if flags == 0 { 1 + (id % 3).to_i64() } else { 1000 }, chat_id: 50, message, pts, pts_count: 1, date }) }
+            return .UpdateShortMessage(tl.d.UpdateShortMessage { flags, id, user_id: peer.bare(), message, pts, pts_count: 1, date })
+        }
+        u
+    } else if what == 6 {
+        let m = s.top(i)
+        s.happen(i, 1) { pts => if is_channel { .UpdateEditChannelMessage(tl.d.UpdateEditChannelMessage { message: m.clone(), pts, pts_count: 1 }) } else { .UpdateEditMessage(tl.d.UpdateEditMessage { message: m.clone(), pts, pts_count: 1 }) } }
+    } else if what == 7 {
+        let n = s.rooms[i].ids.len()
+        s.remove(i, [s.rooms[i].ids[s.r.below(n)]])
+    } else {
+        let id = s.rooms[i].ids[s.r.below(s.rooms[i].ids.len())]
+        s.rooms[i].read = std.num.max(s.rooms[i].read, id)
+        let left: i32 = 0
+        for x in s.rooms[i].ids { if x > s.rooms[i].read && x % 5 != 0 { left += 1 } }
+        let max_id = s.rooms[i].read
+        if is_channel {
+            if s.one_in(3) { .UpdateChannelTooLong(tl.d.UpdateChannelTooLong { channel_id: peer.bare(), pts: if s.one_in(2) { .Some(s.rooms[i].pts) } else { .None } }) }
+            else { .UpdateReadChannelInbox(tl.d.UpdateReadChannelInbox { channel_id: peer.bare(), max_id, still_unread_count: left, pts: s.rooms[i].pts }) }
+        } else { s.happen(i, 1) { pts => .UpdateReadHistoryInbox(tl.d.UpdateReadHistoryInbox { peer: tl_peer(peer), max_id, still_unread_count: left, pts, pts_count: 1 }) } }
+    }
+    let date = s.date
+    if s.one_in(4) { return .UpdateShort(tl.d.UpdateShort { update: one, date }) }
+    let seq: i32 = 0
+    if s.one_in(2) {
+        s.seq += 1
+        seq = s.seq
+    }
+    let all = s.one_in(2)
+    .Updates(tl.d.Updates { updates: [one], users: if all { s.users(true) } else { [] }, chats: if all { s.chats(true) } else { [] }, date, seq })
+}
+
+fn error(what: str) -> Vec<u8> {
+    let w = tl.Out.new()
+    w.u32(0x2144ca19)
+    w.i32(400)
+    tl.Str.of(what).write(mut w)
+    std.bytes.Bytes.into_vec(move w.b)
+}
+fn sort_past(past: Vec<Past>, from: i32, till: i32) -> (Vec<tl.Message>, Vec<tl.Update>) {
+    let (messages, others) = (Vec.new<tl.Message>(), Vec.new<tl.Update>())
+    for p in past { if p.pts > from && p.pts <= till { match p.u {
+        .UpdateNewMessage(x) => messages.push(x.message.clone()),
+        .UpdateNewChannelMessage(x) => messages.push(x.message.clone()),
+        u => others.push(u.clone()),
+    } } }
+    (move messages, move others)
+}
+/// Only what is about messages in one of these ranges, if there are any.
+fn in_ranges(past: Vec<Past>, f: tl.ChannelMessagesFilter) -> Vec<Past> {
+    let .ChannelMessagesFilter(x) = f else { return past.clone() }
+    let kept = Vec.new<Past>()
+    for p in past {
+        let ids: Vec<i32> = match p.u {
+            .UpdateNewChannelMessage(u) => [id_of(u.message)],
+            .UpdateEditChannelMessage(u) => [id_of(u.message)],
+            .UpdateDeleteChannelMessages(u) => u.messages.clone(),
+            _ => [],
+        }
+        if ids.find_index({ id => x.ranges.find_index({ r => id >= r.min_id && id <= r.max_id }).is_some() }).is_some() { kept.push(p.clone()) }
+    }
+    kept
+}
+fn id_of(m: tl.Message) -> i32 { if m is .Message(x) { x.id } else { 0 } }
+fn Server.find(s: Server, p: data.PeerId) -> u64 { s.rooms.find_index({ x => x.peer == p }) ?? 0 }
+fn channel_of(c: tl.InputChannel) -> data.PeerId { if c is .InputChannel(x) { data.PeerId.channel(x.channel_id) } else { NOBODY } }
+fn peer_in(p: tl.InputPeer) -> data.PeerId {
+    match p {
+        .InputPeerUser(x) => data.PeerId.user(x.user_id),
+        .InputPeerChat(x) => data.PeerId.chat(x.chat_id),
+        .InputPeerChannel(x) => data.PeerId.channel(x.channel_id),
+        .InputPeerSelf => data.PeerId.user(1000),
+        .InputPeerUserFromMessage(x) => data.PeerId.user(x.user_id),
+        .InputPeerChannelFromMessage(x) => data.PeerId.channel(x.channel_id),
+        _ => NOBODY,
+    }
+}
+
+/// What the server says to this request, or nothing for one it does not know.
+fn Server.answer(mut s: Server, call: Vec<u8>) -> Vec<u8> fails { tl.Bad } {
+    let id = std.bytes.load_u32_le(call, 0)
+    let r = tl.In.new(call.clone())
+    if id == tl.rpc.updates.GetState.ID { return if s.one_in(4) { error("STATE") } else { bytes(s.state()) } }
+    if id == tl.rpc.account.GetSimBindState.ID { return bytes(fake.sim(s.one_in(4))) }
+    // Late already, so it is asked again after the shortest time.
+    if id == tl.rpc.help.GetTermsOfServiceUpdate.ID { return if s.one_in(3) { error("TERMS") } else if s.one_in(2) { bytes(fake.no_terms()) } else { bytes(tl.help.TermsOfServiceUpdate.TermsOfServiceUpdateEmpty(tl.d.help.TermsOfServiceUpdateEmpty { expires: 1 })) } }
+    if id == tl.rpc.updates.GetDifference.ID {
+        let q = tl.rpc.updates.GetDifference.read(mut r)?
+        if s.one_in(5) { return error("DIFFERENCE") }
+        let (date, seq) = (s.date, s.seq)
+        if q.pts >= s.pts && !s.one_in(3) { return bytes(tl.updates.Difference.DifferenceEmpty(tl.d.updates.DifferenceEmpty { date, seq })) }
+        let missed = [p.pts for p in s.past if p.pts > q.pts]
+        if missed.len() > 2 && s.one_in(2) {
+            let till = missed[missed.len() / 2]
+            let (new_messages, other_updates) = sort_past(s.past, q.pts, till)
+            return bytes(tl.updates.Difference.DifferenceSlice(tl.d.updates.DifferenceSlice { new_messages, other_updates, new_encrypted_messages: [], chats: s.chats(true), users: s.users(true), intermediate_state: tl.updates.State { pts: till, ..s.state() } }))
+        }
+        let (new_messages, other_updates) = sort_past(s.past, q.pts, s.pts)
+        for room in s.rooms { if room.peer.is_channel() && s.r.below(3) == 0 { other_updates.push(.UpdateChannelTooLong(tl.d.UpdateChannelTooLong { channel_id: room.peer.bare(), pts: .Some(room.pts) })) } }
+        return bytes(tl.updates.Difference.Difference(tl.d.updates.Difference { new_messages, other_updates, new_encrypted_messages: [], chats: s.chats(true), users: s.users(true), state: s.state() }))
+    }
+    if id == tl.rpc.updates.GetChannelDifference.ID {
+        let q = tl.rpc.updates.GetChannelDifference.read(mut r)?
+        let i = s.find(channel_of(q.channel))
+        let pts = s.rooms[i].pts
+        let timeout: Option<i32> = if s.one_in(2) { .Some(1 + s.r.below(3).to_i32()) } else { .None }
+        if s.one_in(6) { return error("CHANNEL") }
+        if q.pts >= pts { return bytes(tl.updates.ChannelDifference.ChannelDifferenceEmpty(tl.d.updates.ChannelDifferenceEmpty { flags: 1, pts, timeout })) }
+        if s.one_in(5) { return bytes(tl.updates.ChannelDifference.ChannelDifferenceTooLong(tl.d.updates.ChannelDifferenceTooLong { flags: 1, timeout, dialog: s.dialog(i), messages: [s.top(i)], chats: s.chats(true), users: s.users(true) })) }
+        let missed = [p.pts for p in s.rooms[i].past if p.pts > q.pts]
+        let is_part = missed.len() > 1 && s.one_in(2)
+        let till = if is_part { missed[missed.len() / 2 - 1] } else { pts }
+        let (new_messages, other_updates) = sort_past(in_ranges(s.rooms[i].past, q.filter), q.pts, till)
+        return bytes(tl.updates.ChannelDifference.ChannelDifference(tl.d.updates.ChannelDifference { flags: if is_part { 0 } else { 1 }, pts: till, timeout, new_messages, other_updates, chats: s.chats(true), users: s.users(true) }))
+    }
+    if id == tl.rpc.messages.GetPinnedDialogs.ID { return bytes(tl.messages.PeerDialogs { dialogs: [], messages: [], chats: [], users: [], state: s.state() }) }
+    if id == tl.rpc.messages.GetDialogs.ID {
+        return bytes(tl.messages.Dialogs.Dialogs(tl.d.messages.Dialogs { dialogs: [s.dialog(i) for i in 0..6], messages: [s.top(i) for i in 0..6], chats: s.chats(false), users: s.users(false) }))
+    }
+    if id == tl.rpc.messages.GetPeerDialogs.ID {
+        let q = tl.rpc.messages.GetPeerDialogs.read(mut r)?
+        let at = Vec.new<u64>()
+        for p in q.peers { if p is .InputDialogPeer(x) { at.push(s.find(peer_in(x.peer))) } }
+        return bytes(tl.messages.PeerDialogs { dialogs: [s.dialog(i) for i in at], messages: [s.top(i) for i in at], chats: s.chats(true), users: s.users(true), state: s.state() })
+    }
+    if id == tl.rpc.messages.ReadHistory.ID {
+        let q = tl.rpc.messages.ReadHistory.read(mut r)?
+        let i = s.find(peer_in(q.peer))
+        let peer = s.rooms[i].peer
+        s.rooms[i].read = std.num.max(s.rooms[i].read, q.max_id)
+        let _ = s.happen(i, 1) { pts => .UpdateReadHistoryInbox(tl.d.UpdateReadHistoryInbox { peer: tl_peer(peer), max_id: q.max_id, still_unread_count: 0, pts, pts_count: 1 }) }
+        return bytes(tl.messages.AffectedMessages { pts: s.pts, pts_count: 1 })
+    }
+    if id == tl.rpc.channels.ReadHistory.ID {
+        let q = tl.rpc.channels.ReadHistory.read(mut r)?
+        let i = s.find(channel_of(q.channel))
+        s.rooms[i].read = std.num.max(s.rooms[i].read, q.max_id)
+        return bytes(true)
+    }
+    if id == tl.rpc.messages.DeleteMessages.ID {
+        let q = tl.rpc.messages.DeleteMessages.read(mut r)?
+        let i = s.rooms.find_index({ x => x.ids.contains(q.id[0]) }) ?? 0
+        let _ = s.remove(i, q.id)
+        return bytes(tl.messages.AffectedMessages { pts: s.pts, pts_count: q.id.len().to_i32() })
+    }
+    if id == tl.rpc.channels.DeleteMessages.ID {
+        let q = tl.rpc.channels.DeleteMessages.read(mut r)?
+        let i = s.find(channel_of(q.channel))
+        let _ = s.remove(i, q.id)
+        return bytes(tl.messages.AffectedMessages { pts: s.rooms[i].pts, pts_count: q.id.len().to_i32() })
+    }
+    []
+}
+
+/// The next thing that happens at this time.
+fn Server.next(mut s: Server, p: Play, at: u64) -> Option<Step> {
+    if s.late.find_index({ x => x.0 <= at }) is .Some(i) {
+        let .Some(x) = move s.late.try_remove(i) else { return .None }
+        return .Some(Step { at, what: "receive", body: move x.1 })
+    }
+    let x = s.r.below(20)
+    if x < 9 {
+        let open = Vec.new<Vec<u8>>()
+        for e in p.d.s.out.effects { if e is .Ask(a) { if is_recorded(a.call) && !is_unanswered(a.call) && p.d.s.out.waiting.contains(a.ticket) { open.push(a.call.clone()) } } }
+        if open.is_empty() { return .None }
+        let call = open[s.r.below(open.len())].clone()
+        let body = s.answer(call) catch { tl.Bad { .. } => [] }
+        assert !body.is_empty()
+        return .Some(Step { at, what: "answer", call: move call, body: move body })
+    }
+    if x < 15 {
+        let body = bytes(s.event())
+        let luck = s.r.below(20)
+        if luck < 3 { return .None }
+        if luck < 7 {
+            s.late.push((at + 100 + s.r.below(25) * 100, move body))
+            return .None
+        }
+        return .Some(Step { at, what: "receive", body: move body })
+    }
+    let i = s.r.below(6)
+    let peer = s.rooms[i].peer
+    // Nobody can read or open a chat that is not there yet.
+    if x < 19 && p.d.s.accounts[0].data.chat(s.rooms[3].peer).is_none() { return .None }
+    match x {
+        15 | 16 => .Some(Step { at, what: "watch", id: s.r.below(2).to_i64(), peer: if s.one_in(3) { NOBODY } else { s.rooms[3 + s.r.below(3)].peer } }),
+        17 => .Some(Step { at, what: "read", peer, id: s.rooms[i].ids[s.rooms[i].ids.len() - 1 - s.r.below(2) % s.rooms[i].ids.len()].to_i64() }),
+        18 => {
+            let ids = [m for m in s.rooms[i].ids if p.d.s.accounts[0].data.message(peer, m.to_i64()).is_some()]
+            if ids.is_empty() { return .None }
+            .Some(Step { at, what: "delete", peer, ids: [ids[s.r.below(ids.len())]], for_all: s.one_in(2) })
+        },
+        _ => {
+            if s.one_in(2) { return .Some(Step { at, what: "reset" }) }
+            let w = tl.Out.new()
+            w.u32(0x9ec20908)
+            for _ in 0..3 { w.i64(7) }
+            .Some(Step { at, what: "receive", body: std.bytes.Bytes.into_vec(move w.b) })
+        },
+    }
+}
+
+fn play_random(seed: u64, n: u64) -> (Vec<Step>, Vec<Heard>) needs { parts.text.Shaper } {
+    let (s, p, steps, at) = (Server.new(seed), Play.new(), Vec.new<Step>(), 0u64)
+    while steps.len() < n {
+        at += 20 + s.r.below(60) * 10
+        if s.one_in(12) { at += 1000 + s.r.below(300) * 10 }
+        // The clock of the original goes in steps of 10 ms, so nothing may happen just when a timer of it rings.
+        loop {
+            p.go(at)
+            let now = p.d.s.out.now
+            let is_near = p.d.s.out.timers.find_index({ t => t.due < now + 40_000_000 }).is_some() || p.heard.find_index({ h => h.at + 40 > at && h.at != 0 }).is_some()
+            if !is_near { break }
+            at += 40
+        }
+        if move s.next(p, at) is .Some(step) {
+            p.act(step)
+            steps.push(move step)
+        }
+    }
+    p.go(at + 10_000)
+    (move steps, move p.heard)
+}
+
+fn name_of(p: data.PeerId) -> str { if p == NOBODY { "" } else { "${match p.raw >> 48 { 0 => "user", 1 => "chat", _ => "channel" }}:${p.bare()}" } }
+
+/// The steps for `run.py` of the lab.
+fn scenario(steps: Vec<Step>) -> str {
+    let all = Vec.new<str>()
+    for s in steps { for call in orders(s.call) {
+        all.push("{\"do\":\"${s.what}\",\"at\":${s.at},\"peer\":\"${name_of(s.peer)}\",\"id\":${s.id},\"place\":${s.id},\"ids\":[${std.text.join([std.text.show(i) for i in s.ids], ",")}],\"for_all\":${s.for_all},\"call\":\"${std.enc.hex_str(call)}\",\"body\":\"${std.enc.hex_str(s.body)}\"}")
+    } }
+    all.push("{\"do\":\"wait\",\"ticks\":1000}")
+    "{\"name\":\"updates\",\"served\":true,\"settle_ticks\":1,\"self\":{\"id\":1000,\"first_name\":\"Olive\",\"phone\":\"9996610000\"},\"steps\":[\n${std.text.join(all, ",\n")}\n]}\n"
+}
+
+fn peer_of(name: str) -> data.PeerId {
+    let x = name.split(":")
+    let .Some(id) = (try std.num.parse_i64(x[x.len() - 1])).ok() else { return NOBODY }
+    match x[0] { "user" => data.PeerId.user(id), "chat" => data.PeerId.chat(id), _ => data.PeerId.channel(id) }
+}
+fn hex(s: str) -> Vec<u8> { if s == "-" { [] } else { (try std.enc.hex_decode_vec(s)).ok() ?? [] } }
+
+/// The steps and what the original asked.
+fn read_file(path: str) -> (Vec<Step>, Vec<Heard>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let (steps, heard) = (Vec.new<Step>(), Vec.new<Heard>())
+    for line in std.sys.Fs.read_text(path)?.lines() {
+        let x = line.split(" ")
+        let at = std.num.parse_u64(x[1])?
+        if x[0] == "Q" { heard.push(Heard { at, call: hex(x[2]) }); continue }
+        let ids = Vec.new<i32>()
+        if x[5] != "-" { for i in x[5].split(",") { ids.push(std.num.parse_i64(i)?.to_i32()) } }
+        steps.push(Step { at, what: x[2].clone(), peer: peer_of(x[3]), id: std.num.parse_i64(x[4])?, ids, for_all: x[6] == "1", call: hex(x[7]), body: hex(x[8]) })
+    }
+    (move steps, move heard)
+}
+
+/// The time that the clock of the original can be wrong, in ms.
+const NEAR: u64 = 30
+/// How much later than we the original may ask this, in ms. It waits for new terms with `base::call_delayed`, a coarse timer of Qt
+/// that may ring 5% late, also in the lab.
+fn slack(call: Vec<u8>) -> u64 { if std.bytes.load_u32_le(call, 0) == tl.rpc.help.GetTermsOfServiceUpdate.ID { 500 } else { NEAR } }
+
+test "a random server for the original" (seed: u64) { provide { parts.text.Shaper.Fixed, std.sys.SystemEnv, std.sys.SystemFs } {
+    let (steps, _) = play_random(seed, 90)
+    if std.sys.Env.var("REDGRAM_ORIGINAL") is .Some(dir) { std.sys.write_text("$dir/$seed.json", scenario(steps))? }
+} }
+
+test "the same requests as the original" { provide { parts.text.Shaper.Fixed, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+    let dir = std.sys.Env.var("REDGRAM_ORIGINAL") ?? "app/original"
+    let (files, wrong): (u64, u64) = (0, 0)
+    for f in std.sys.Fs.list(dir)? { if f.name.ends_with(".txt") {
+        files += 1
+        let (steps, theirs) = read_file("$dir/${f.name}")?
+        let p = Play.new()
+        let note = Vec.new<(u64, str)>()
+        for s in steps {
+            p.go(s.at)
+            note.push((s.at, "      ${s.at} ${s.what} ${name_of(s.peer)} ${s.id} ${std.enc.hex_str(s.call)} ${std.enc.hex_str(s.body)}"))
+            p.act(s)
+        }
+        p.go(steps[steps.len() - 1].at + 10_000)
+        let ours = move p.heard
+        let total = theirs.len()
+        for h in ours {
+            if theirs.find_index({ x => is_same(x.call, h.call) && x.at < h.at + slack(h.call) && h.at < x.at + NEAR }) is .Some(i) { let _ = theirs.try_remove(i) }
+            else { note.push((h.at, "ONLY WE ${h.at} ${std.enc.hex_str(h.call)}")) }
+        }
+        for h in theirs { note.push((h.at, "ONLY THEY ${h.at} ${std.enc.hex_str(h.call)}")) }
+        let n: u64 = 0
+        for x in note { if x.1.starts_with("ONLY") { n += 1 } }
+        std.sys.Stdio.eprintln("${f.name}: ${ours.len()} requests, $total in the original, $n without a partner")
+        wrong += n
+        if n > 0 && std.sys.Env.var("FULL").is_some() {
+            note.sort_by { a, b => a.0.cmp(b.0) }
+            for x in note { std.sys.Stdio.eprintln(x.1) }
+        }
+    } }
+    assert files > 0 && wrong == 0
+} }

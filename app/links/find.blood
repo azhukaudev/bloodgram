@@ -1,0 +1,231 @@
+/// From an address to a chat, and to a message in it (`SessionNavigation::showPeerByLink`).
+namespace links
+
+/// A request that is on its way for this address.
+struct Find { ticket: u64, url: str, from: From = .Nowhere }
+
+/// It leads to something that no section has yet: stories, gifts, the app of a bot, a call.
+fn is_early(c: parse.Chat) -> bool {
+    let has_place = match c.open {
+        .Chat | .Mention | .Profile | .DirectMessages | .Start { .. } => true,
+        .Boost | .AddToGroup { .. } | .AddToChannel { .. } | .Game { .. } | .App { .. } => false,
+    }
+    !has_place || c.call.is_some() || c.tab.is_some() || c.story != .None || c.album != 0 || c.gifts != 0 || !c.attach.is_empty() || c.main || c.menu.is_some()
+}
+
+/// A second click on the same address waits for the answer to the first one.
+fn State.is_finding(s: State, at: app.At, url: str) -> bool { s.finds.find_index({ x => x.at == at && x.s.url == url }).is_some() }
+fn State.found(mut s: State, at: app.At) { s.finds.retain({ x => x.at != at }) }
+/// Nobody waits for the last address any more.
+fn State.drop_find(mut s: State, mut out: app.Out) {
+    for x in s.finds { if x.at == out.at { out.cancel(x.s.ticket) } }
+    s.found(out.at)
+}
+
+fn State.find_chat(mut s: State, d: data.Store, p: lng.Pack, url: str, from: From, c: parse.Chat, mut out: app.Out) {
+    if s.is_finding(out.at, url) { return }
+    s.drop_find(mut out)
+    let ticket = match c.who {
+        .Phone(digits) => {
+            if d.by_phone(digits) is .Some(peer) { return s.go_to(d, p, url, from, peer, c, mut out) }
+            out.ask(tl.rpc.contacts.ResolvePhone { phone: tl.Str.of(digits) }) { f => .Links(.Who(f, c.clone())) }
+        },
+        .Name(name) => {
+            if c.ref.is_empty() { if d.by_username(name) is .Some(peer) { return s.go_to(d, p, url, from, peer, c, mut out) } }
+            let referer: Option<tl.Str> = if c.ref.is_empty() { .None } else { .Some(tl.Str.of(c.ref)) }
+            out.ask(tl.rpc.contacts.ResolveUsername { username: tl.Str.of(name), referer }) { f => .Links(.Who(f, c.clone())) }
+        },
+        .Channel(id) => {
+            // `PeerId` has 48 bits for it.
+            if id >> 48 != 0 { return out.note(lng.error_post_link_invalid.now(p)) }
+            let peer = data.PeerId.channel(id.to_i64())
+            if d.is_open(peer) { return s.go_to(d, p, url, from, peer, c, mut out) }
+            let who = tl.InputChannel.InputChannel(tl.d.InputChannel { channel_id: peer.bare(), access_hash: 0 })
+            out.ask(tl.rpc.channels.GetChannels { id: [who] }) { f => .Links(.Channel(f, peer, c.clone())) }
+        },
+    }
+    s.finds.push(app.Placed { at: out.at, s: Find { ticket, url: url.clone(), from } })
+}
+
+/// Of `#tag@name`. The hashtag is looked for in the chat with that name.
+fn parts_of(tag: str) -> (str, str) {
+    let i = tag.find("@") catch { NotFound => tag.len() }
+    (tag[0..i].clone(), tag[std.num.min(i + 1, tag.len())..].clone())
+}
+/// `SearchByHashtag`, for a text that is no message: in the chat that it is about, or in all chats if that is a person.
+fn State.seek(mut s: State, d: data.Store, c: Click, mut out: app.Out) {
+    if c.url.contains("@") { return s.find_tagged(d, c.url, mut out) }
+    let peer: Option<data.PeerId> = match c.from { .About(x) => .Some(x), .Message { peer, .. } => .Some(peer), _ => .None }
+    if peer is .Some(x) && !x.is_user() { return show(x, app.Spot { tag: c.url.clone() }, false, mut out) }
+    // After the space nobody offers hashtags instead of messages.
+    out.search_all("${c.url} ")
+}
+fn State.find_tagged(mut s: State, d: data.Store, tag: str, mut out: app.Out) {
+    if s.is_finding(out.at, tag) { return }
+    s.drop_find(mut out)
+    let (word, name) = parts_of(tag)
+    if d.by_username(name) is .Some(peer) { return show(peer, app.Spot { tag: word }, false, mut out) }
+    let ticket = out.ask(tl.rpc.contacts.ResolveUsername { username: tl.Str.of(name) }) { f => .Links(.Tagged(f, tag.clone())) }
+    s.finds.push(app.Placed { at: out.at, s: Find { ticket, url: tag.clone() } })
+}
+fn State.got_tagged(mut s: State, mut d: data.Store, p: lng.Pack, tag: str, move x: Result<tl.contacts.ResolvedPeer, net.Error>, mut out: app.Out) {
+    s.found(out.at)
+    let (word, name) = parts_of(tag)
+    match move x {
+        .Ok(x) => {
+            d.add_people(x.users, x.chats)
+            let peer = data.PeerId.of(x.peer)
+            if d.has_peer(peer) { show(peer, app.Spot { tag: word }, false, mut out) } else { refuse(p, mut out) }
+        },
+        .Err(e) => if e.code == 400 { out.note(lng.UsernameNotFound { user: name }.now(p)) },
+    }
+}
+
+/// `resolveContactToken`. The price that `free` takes away is not there yet.
+fn State.find_contact(mut s: State, url: str, token: str, mut out: app.Out) {
+    if s.is_finding(out.at, url) { return }
+    s.drop_find(mut out)
+    let ticket = out.try_ask(tl.rpc.contacts.ImportContactToken { token: tl.Str.of(token) }) { f => .Links(.Contact(f)) }
+    s.finds.push(app.Placed { at: out.at, s: Find { ticket, url: url.clone() } })
+}
+
+/// `resolveDone`
+fn State.got_who(mut s: State, mut d: data.Store, p: lng.Pack, countries: lng.Countries, c: parse.Chat, move x: Result<tl.contacts.ResolvedPeer, net.Error>, mut out: app.Out) {
+    let (url, from) = s.take_find(out.at)
+    match move x {
+        .Ok(x) => {
+            d.add_people(x.users, x.chats)
+            s.go_to(d, p, url, from, data.PeerId.of(x.peer), c, mut out)
+        },
+        .Err(e) => if e.what == "STARREF_EXPIRED" { out.note(lng.star_ref_stopped.now(p)) } else if e.code == 400 { match c.who {
+            .Name(name) => out.note(lng.UsernameNotFound { user: name.clone() }.now(p)),
+            .Phone(digits) => out.note(lng.UsernameByPhoneNotFound { phone: countries.phone(digits) }.now(p)),
+            .Channel(_) => {},
+        } },
+    }
+}
+
+/// `resolveChannelById`
+fn State.got_channel(mut s: State, mut d: data.Store, p: lng.Pack, id: data.PeerId, c: parse.Chat, move x: Result<tl.messages.Chats, net.Error>, mut out: app.Out) {
+    let (url, from) = s.take_find(out.at)
+    if move x is .Ok(x) {
+        let chats = match move x { .Chats(x) => x.chats, .ChatsSlice(x) => x.chats }
+        d.add_people([], chats)
+        if d.is_open(id) { return s.go_to(d, p, url, from, id, c, mut out) }
+    }
+    out.note(lng.error_post_link_invalid.now(p))
+}
+
+fn State.got_contact(mut s: State, mut d: data.Store, p: lng.Pack, move x: Result<tl.User, net.Error>, mut out: app.Out) {
+    s.found(out.at)
+    match move x {
+        .Ok(u) => {
+            let peer = data.PeerId.user(match u { .User(x) => x.id, .UserEmpty(x) => x.id })
+            d.add_people([move u], [])
+            if d.about(peer).is_deleted { out.note(lng.contact_link_invalid.now(p)) } else { out.effects.push(.Show { at: out.at, peer, way: .Step }) }
+        },
+        // `MTP::IgnoreError`
+        .Err(e) => if e.code != 406 { out.note(if intro.is_flood(e) { lng.flood_error.now(p) } else { lng.contact_link_invalid.now(p) }) },
+    }
+}
+
+/// The address of the request that has just been answered, and where it was clicked.
+fn State.take_find(mut s: State, at: app.At) -> (str, From) {
+    let i = s.finds.find_index({ x => x.at == at }) ?? return ("", .Nowhere)
+    match move s.finds.try_remove(i) { .Some(x) => (x.s.url.clone(), x.s.from), .None => ("", .Nowhere) }
+}
+
+/// `showPeerByLinkResolved`: we know who it is.
+fn State.go_to(mut s: State, d: data.Store, p: lng.Pack, url: str, from: From, peer: data.PeerId, c: parse.Chat, mut out: app.Out) {
+    // A kind of chat that is newer than this program.
+    if !d.has_peer(peer) { return refuse(p, mut out) }
+    let about = d.about(peer)
+    let is_person = about.kind == .Person || about.kind == .Bot
+    let has_topics = about.kind == .Bot && about.is_forum
+    // `t.me/bot/42` is an app with that name.
+    if about.kind == .Bot && !has_topics && c.message != 0 && c.open != .Profile { return on_phone(p, mut out) }
+    let message: i64 = if (peer.is_channel() || has_topics) && c.message > 0 { c.message.to_i64() } else { 0 }
+    match c.under {
+        .Thread(root) => {
+            // `loadAndShowBotTopic`, and the topic "General", which every forum has.
+            if has_topics || (about.is_forum && root == 1) { return show(peer, app.Spot { message, part: data.RoomPart.of(root.to_i64()) }, c.new_window, mut out) }
+            if peer.is_channel() { return s.find_thread(d, url, peer, root.to_i64(), message, c.new_window, mut out) }
+        },
+        .Comment(id) => if peer.is_channel() && message != 0 { return s.find_thread(d, url, peer, message, id.to_i64(), c.new_window, mut out) },
+        .None => {},
+    }
+    if c.open == .Profile || (c.open == .Mention && about.kind == .Person) { return out.effects.push(.Profile { at: out.at, room: data.Room.whole(peer) }) }
+    if c.open == .DirectMessages && about.kind == .Channel {
+        if d.direct(peer) is .Some(to) { return show(to, app.Spot {}, c.new_window, mut out) }
+        let ticket = out.ask(tl.rpc.channels.GetFullChannel { channel: d.input_channel(peer) }) { f => .Links(.Full { f, peer, new_window: c.new_window }) }
+        return s.finds.push(app.Placed { at: out.at, s: Find { ticket, url: url.clone() } })
+    }
+    let word = match c.open { .Start { token } => token.clone(), _ => "" }
+    // `ShowAndMaybeStartBotMsgId`: the bot itself wrote this address in the chat with it, so no button is needed.
+    let is_own = !word.is_empty() && about.kind == .Bot && !c.new_window && from is .Message { peer: by, .. } && by == peer
+    // `applyBotStartToken`
+    show(peer, app.Spot { message, text: if is_person { no_command(c.text) } else { "" }, start: .Some(word) }, c.new_window, mut out)
+    if is_own { out.effects.push(.Say(.Compose(out.at, .Start))) }
+}
+fn show(peer: data.PeerId, move spot: app.Spot, new_window: bool, mut out: app.Out) {
+    if new_window { out.effects.push(.Open { account: out.at.account, peer, spot: move spot }) } else { out.effects.push(.Show { at: out.at, peer, spot: move spot, way: .Step }) }
+}
+
+/// `PreventInlineBotQuery`: a text that begins with the name of a bot would ask that bot, letter by letter.
+fn no_command(text: str) -> str { if text.replace("\u{fffc}", "").starts_with("@") { " $text" } else { text.clone() } }
+
+/// `showRepliesForMessage`
+fn State.find_thread(mut s: State, d: data.Store, url: str, peer: data.PeerId, root: i64, goal: i64, new_window: bool, mut out: app.Out) {
+    let ticket = out.ask(tl.rpc.messages.GetDiscussionMessage { peer: d.input(peer), msg_id: root.to_i32() }) { f => .Links(.Thread { f, peer, root, goal, new_window }) }
+    s.finds.push(app.Placed { at: out.at, s: Find { ticket, url: url.clone() } })
+}
+fn State.got_thread(mut s: State, mut d: data.Store, p: lng.Pack, peer: data.PeerId, root: i64, goal: i64, new_window: bool, move x: Result<tl.messages.DiscussionMessage, net.Error>, mut out: app.Out) {
+    s.found(out.at)
+    match move x {
+        .Ok(x) => {
+            // Under a post there is nothing without its copy in the group. A thread in a group goes on without its first message.
+            let first = d.heard_thread(peer, root, x)
+            if first is .None && d.about(peer).kind == .Channel { return out.note(lng.message_not_found.now(p)) }
+            let (chat, thread) = first ?? (peer, root)
+            show(chat, app.Spot { message: goal, part: data.RoomPart.of(thread) }, new_window, mut out)
+        },
+        .Err(e) => match e.what {
+            "CHANNEL_PRIVATE" | "USER_BANNED_IN_CHANNEL" => out.note(lng.group_not_accessible.now(p)),
+            "MSG_ID_INVALID" => out.note(lng.message_not_found.now(p)),
+            _ => {},
+        },
+    }
+}
+
+/// `fullInfoLoadedHook`: the direct messages, or the channel if it has none.
+fn State.got_full(mut s: State, mut d: data.Store, peer: data.PeerId, new_window: bool, move x: Result<tl.messages.ChatFull, net.Error>, mut out: app.Out) {
+    s.found(out.at)
+    let .Ok(x) = move x else { return }
+    d.add_people(x.users, x.chats)
+    show(d.direct(peer) ?? peer, app.Spot {}, new_window, mut out)
+}
+
+/// `tg://openmessage?user_id=1&message_id=2`, which our own service messages write for a chat that has no public posts
+/// (`message.address`). The original keeps a jump there and no address, so `parse` does not know it.
+fn our_message(url: str) -> Option<(data.PeerId, i64)> {
+    let start = "tg://openmessage?"
+    if !url.starts_with(start) { return .None }
+    let (is_chat, id, message) = (false, 0u64, 0u64)
+    let fields = url[start.len()..].clone()
+    for x in fields.split("&") {
+        let at = x.find("=") ?? return .None
+        let n = std.num.parse_u64(x[at + 1..]) ?? return .None
+        match x[..at] {
+            "user_id" => id = n,
+            "chat_id" => {
+                id = n
+                is_chat = true
+            },
+            "message_id" => message = n,
+            _ => return .None,
+        }
+    }
+    // What `PeerId` and the server have room for.
+    if id == 0 || id >> 48 != 0 || message == 0 || message > std.i32.MAX.to_u64() { return .None }
+    .Some((if is_chat { data.PeerId.chat(id.to_i64()) } else { data.PeerId.user(id.to_i64()) }, message.to_i64()))
+}

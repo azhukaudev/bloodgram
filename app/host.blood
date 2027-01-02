@@ -1,0 +1,189 @@
+/// The Mac around the program: whether it slept, whether its screen is locked, how long nobody has touched it. No section calls
+/// `mac`. The loop does it here, and the state hears an `Input` or reads `Out.idle`.
+namespace app
+
+/// `mac.next` has something when this file can be read. -1 in a test: the Mac says nothing, and the person is there.
+@derive(Copy) pub struct Host { fd: i32 = -1 }
+
+/// Before the first window opens.
+pub fn Host.open() -> Host needs { mac.Sys } fails { mac.NoPipe } { Host { fd: mac.open()? } }
+
+/// Behind each turn, when the time is set. `said` gets what pages say. True if the state changed, or if the person left or is back: then `Seen` has to know.
+fn Host.hear(h: Host, r: ui.app.Runner<Win, Msg>, mut s: State, said: (u64, mac.Web) -> ()) -> bool needs { mac.Sys, ui.WindowHost, parts.text.Shaper } {
+    if h.fd < 0 { return false }
+    let was_away = s.out.is_away()
+    s.sits((mac.idle_seconds() * 1e9).to_u64())
+    let any = s.out.is_away() != was_away
+    s.out.is_calm = mac.wants_calm()
+    if s.asks_microphone() { any = true }
+    if s.out.languages.is_empty() {
+        s.out.languages = mac.languages()
+        s.out.typing = mac.typing_languages()
+    }
+    while move mac.next() is .Some(e) {
+        if e is .Web { web, what } { said(web, what) }
+        if e is .Keyboard { s.out.typing = mac.typing_languages() }
+        if drag_of(e) is .Some((host, x)) { if s.win_of(r, host) is .Some(win) {
+            take(mut s, .Dragged { win, drag: move x })
+            mac.answer_drag(host, s.takes_drag(win))
+            any = true
+        } }
+        if news_of(e, s.asker()) is .Some(x) {
+            take(mut s, move x)
+            any = true
+        }
+    }
+    any
+}
+/// After `Effect.AskMicrophone`. True if macOS knows the answer already.
+fn State.asks_microphone(mut s: State) -> bool needs { mac.Sys, parts.text.Shaper } {
+    let .Some(i) = s.out.effects.find_index({ e => e is .AskMicrophone }) else { return false }
+    let _ = s.out.effects.try_remove(i)
+    let known = mac.device_allowed(.Microphone)
+    // A program without a bundle cannot ask.
+    if known.is_none() && (try mac.ask_device(.Microphone)).is_ok() { return false }
+    take(mut s, .Microphone { is_allowed: known ?? false, was_asked: false })
+    true
+}
+/// Behind `hear`, which `mac.Sight` wakes: which windows a person can see. New ones hear of drags from now on. True if that is news.
+fn Host.look(h: Host, r: ui.app.Runner<Win, Msg>, mut s: State) -> bool needs { mac.Sys, ui.WindowHost, parts.text.Shaper } {
+    if h.fd < 0 { return false }
+    let covered: Vec<Win> = []
+    for i in 0..=s.open.len() {
+        let .Some(w) = s.win_number(i) else { continue }
+        let host = r.window_handle(w)
+        if host != 0 { let _ = (try mac.accept_drops(host)).ok() }
+        if host != 0 && !(mac.is_in_sight(host) catch { mac.NoWindow { .. } => true }) { covered.push(w) }
+    }
+    if covered == s.covered { return false }
+    take(mut s, .Covered(move covered))
+    true
+}
+/// The main window is 0, and behind it come those of the open chats. Both walks happen in each turn, so they make no list.
+fn State.win_number(s: State, i: u64) -> Option<Win> { if i == 0 { .Some(.Main) } else if s.open[i - 1].at.window != 0 { .Some(s.open[i - 1].at.win()) } else { .None } }
+/// Behind `look`. True if the main window goes now, or if a window came to full screen or left it: the viewer has to know.
+fn Host.keep_place(h: Host, r: ui.app.Runner<Win, Msg>, mut s: State) -> bool needs { mac.Sys, parts.text.Shaper } {
+    let was_hidden = s.shell.is_hidden
+    let full: Vec<Win> = []
+    if h.fd >= 0 { for i in 0..=s.open.len() { if s.win_number(i) is .Some(w) { if mac.is_full(r.window_handle(w)) { full.push(w) } } } }
+    let is_new = s.shell.keep(move full, mut s.out)
+    if is_new { on(mut s, .Woke) }
+    is_new || s.shell.is_hidden != was_hidden
+}
+/// What the state has to know of it. The rest comes with the sections that have a use for it. `asker` waits for files.
+fn news_of(e: mac.Event, asker: Option<At> = .None) -> Option<Input> {
+    match e {
+        .Power(.WillSleep) => .Some(.Sleeps),
+        .Power(.Woke) => .Some(.Slept),
+        .Power(.ScreensOn) | .Network => .Some(.NetworkChanged),
+        .Look(x) => .Some(.MacIsLight(x == .Light)),
+        .Power(.Locked) => .Some(.Locked(true)),
+        .Power(.Unlocked) => .Some(.Locked(false)),
+        .Link(url) => .Some(.Link { url: url.clone() }),
+        .Again { is_dock } => .Some(.Again { is_dock }),
+        .Note { id, answer } => .Some(.Noticed { id: id.clone(), button: match answer { .Button(b) => .Some(b.clone()), _ => .None } }),
+        .Device { device: .Microphone, allowed } => .Some(.Microphone { is_allowed: allowed, was_asked: true }),
+        .Notes(x) => .Some(.Notices(x)),
+        .Menu(id) => .Some(.Picked(id)),
+        .Media(k) => .Some(.MediaKey(k)),
+        .Program { file, program, always } => .Some(.ProgramChosen { path: file.clone(), program: program.clone(), always }),
+        .SavePlace { path } => .Some(.Placed { path: path.clone() }),
+        .Chosen(paths) => match asker { .Some(at) => .Some(.Chosen { at, paths: paths.clone() }), .None => .Some(.FolderChosen { path: paths.get_cloned(0) ?? "" }) },
+        _ => .None,
+    }
+}
+
+/// For so many nanoseconds nobody has touched the Mac. Who watches something is there all the same: `updateNonIdle`.
+fn State.sits(mut s: State, untouched: u64) {
+    if s.viewer.is_playing() || s.voice.is_recording() { s.watched = .Some(s.out.now) }
+    s.out.idle = match s.watched { .Some(t) => std.num.min(untouched, s.out.now - t), .None => untouched }
+}
+/// Something plays that a person looks at. A video in a chat has no sound, begins by itself and does not count (`Gif` has no
+/// `updateNonIdle`), or a chat with one would never let the display sleep.
+fn State.plays(s: State) -> mac.Awake { if s.viewer.is_playing() { .Screen } else if s.player.is_playing() { if s.player.is_film() { .Screen } else { .Mac } } else if s.voice.is_recording() || s.voice.is_playing() { .Mac } else { .No } }
+
+/// `_idleFinishTimer`, in nanoseconds
+const LOOK_AGAIN: u64 = 900_000_000
+
+/// `Updates::isIdle`: the program is in front, but nobody sits there. Nothing counts as read then.
+pub fn Out.is_away(o: Out) -> bool { o.idle >= o.away_after }
+
+/// The window that has the keyboard, if it is ours.
+fn focused(r: ui.app.Runner<Win, Msg>, s: State) -> Option<Win> needs { ui.WindowHost } {
+    if r.window(.Main) is .Some(w) { if w.focused { return .Some(.Main) } }
+    for x in s.open { if r.window(x.at.win()) is .Some(w) { if w.focused { return .Some(x.at.win()) } } }
+    .None
+}
+
+/// When the loop has to be back although nothing happens, or 0. macOS does not tell a program that somebody touched the mouse.
+fn State.due(s: State, focus: Option<Win>) -> u64 {
+    if s.farewell is .Some(t) { return t }
+    let due = if focus.is_none() { 0 } else if s.out.is_away() { s.out.now + LOOK_AGAIN } else { s.out.now + s.out.away_after - s.out.idle }
+    for a in s.accounts { due = sooner(due, a.data.status.due()) }
+    due
+}
+
+/// Tells the server which account the person looks at (`Application::hasActiveWindow`): that one first, then the others. At the
+/// end of the program it is none, and the server has to hear that and what the person did last (`Updates::isQuitPrevent`,
+/// `ApiWrap::isQuitPrevent`).
+fn State.tell_status(mut s: State, focus: Option<Win>) {
+    let here: Option<u64> = match focus {
+        // `Application::hasActiveWindow` looks only at the windows with chats, and the viewer of the original is one of its own.
+        .Some(w) if s.viewer.is_over(w) => .None
+        .Some(.Main) => .Some(s.active)
+        .Some(.Chat(n)) => match s.open.find_index({ x => x.at.window == n }) { .Some(i) => .Some(s.open[i].at.account), .None => .None }
+        .None => .None
+    }
+    if s.out.is_over { here = .None }
+    if s.out.is_over { s.notify.end(mut s.out) } else { s.notify.front(focus.is_some(), mut s.out) }
+    let at = s.out.at
+    for is_here in [true, false] { for i in 0..s.accounts.len() { if (here == .Some(i)) == is_here && s.accounts[i].stage == .In {
+        let was_online = s.accounts[i].data.status.is_online
+        s.out.at = At { account: i }.of_account()
+        s.accounts[i].data.tell_status(is_here, mut s.out)
+        // `updateOnline`: what stands in the fields goes to the other devices.
+        if was_online && !s.accounts[i].data.status.is_online { for k in 0..s.open.len() { if s.open[k].at.account == i {
+            let room = s.open[k].s.room()
+            s.accounts[i].data.save_draft(room, mut s.out)
+        } } }
+        if s.out.is_over && was_online { s.out.stay_for(s.accounts[i].data.status.ticket) }
+        if s.out.is_over { s.accounts[i].data.part(mut s.out) }
+    } } }
+    s.out.at = at
+}
+/// `kSystemAlertDuration`, in milliseconds
+const JUMP: i32 = 1000
+
+/// Does what `out` wants from the Mac. In a test it only takes that away. What is for a window that is not open yet stays.
+fn Host.perform(h: Host, r: ui.app.Runner<Win, Msg>, mut s: State) needs { mac.Sys, ui.WindowHost } {
+    for e in move std.mem.take(mut s.out.effects) { match move e {
+        .Front { win, activate } => {
+            let host = r.window_handle(win)
+            if host == 0 { if s.has(win) { s.out.effects.push(.Front { win, activate }) } }
+            else if h.fd >= 0 { let _ = (try mac.front(host, activate)).ok() }
+        },
+        .Full { win, on } => if h.fd >= 0 && mac.is_full(r.window_handle(win)) != on { let _ = ui.WindowHost.toggle_fullscreen(r.window_handle(win)) },
+        .OpenMicrophoneSettings => if h.fd >= 0 { mac.open_device_settings(.Microphone) },
+        .OpenFiles { at, is_seen } => if h.fd < 0 || (try mac.open_files(r.window_handle(at.win()), is_seen)).is_err() { s.no_panel() },
+        .AskFolder { win, folder } => if h.fd < 0 || (try mac.open_folder(r.window_handle(win), folder)).is_err() { s.storage.unasked() },
+        .AskPlace { account, win, folder, name } => if h.fd < 0 || (try mac.save_file(r.window_handle(win), folder, name)).is_err() { s.accounts[account].transfer.unasked() },
+        .ChooseProgram { at, path } => if h.fd >= 0 { if (try mac.choose_program(r.window_handle(at.win()), path, opening.words(path, s.pack))).is_err() { s.out.effects.push(.Reveal { path }) } },
+        // Without a bundle macOS shows none, and nobody has to hear that.
+        .Notice(n) => if h.fd >= 0 { let _ = (try mac.notify(n)).ok() },
+        .TakeBack(ids) => if h.fd >= 0 { let _ = (try mac.take_back(ids)).ok() },
+        .AskNotices => if h.fd >= 0 { let _ = (try mac.ask_notes(.Yes)).ok() },
+        .LookNotices => if h.fd >= 0 { let _ = (try mac.ask_notes(.No)).ok() },
+        .NoticeSettings => if h.fd >= 0 { mac.open_note_settings() },
+        .Badge(text) => if h.fd >= 0 { mac.set_badge(text) },
+        .Bounce => if h.fd >= 0 { mac.bounce(JUMP) },
+        x => s.out.effects.push(move x),
+    } }
+}
+
+/// After `Effect.CheckConnections`, for all accounts.
+fn check_connections(mut out: Out, mut w: net.Wire) needs { net.Engine } {
+    let n = out.effects.len()
+    out.effects.retain({ e => match e { .CheckConnections => false, _ => true } })
+    if out.effects.len() == n { return }
+    for i in 0..w.lines.len_linear() { w.lines[i].s.change { mut o, mut h => o.check_connections(mut h) } }
+}

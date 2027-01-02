@@ -1,0 +1,610 @@
+/// Recording in the window, without a microphone: what the recorder hears is in the effects, and what it says comes from here.
+namespace voice
+
+const HERE: app.At = app.At {}
+fn anybody(id: i64) -> data.PeerId { data.PeerId { raw: id.to_u64() } }
+fn in_row(keys: Vec<str>) -> ui.Id {
+    let at = app.root().child("chat").child("write")
+    for k in keys { at = at.child(k) }
+    at
+}
+fn chosen(mut d: app.Drive, peer: data.PeerId) needs { parts.text.Shaper } { d.say(.Chatlist(HERE, .Chosen(peer))) }
+/// With two chats, and the first is open.
+fn in_chat() -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(5)
+    // Nobody is told of it who is away for long.
+    if d.s.accounts[0].data.peers.find(anybody(2)) is .Some(i) { d.s.accounts[0].data.peers.items[i].about.seen = .Recently }
+    chosen(mut d, anybody(2))
+    let _ = asked_for(mut d)
+    d
+}
+/// What the recorder was told since the last time, and what else was wanted of the microphone.
+fn asked_for(mut d: app.Drive) -> str {
+    let all = Vec.new<str>()
+    let rest = Vec.new<app.Effect>()
+    for e in move std.mem.take(mut d.s.out.effects) { match move e {
+        .Voice { call, .. } => all.push(match call { .Start => "start", .Pause => "pause", .GoOn => "go on", .Finish => "finish", .Drop => "drop" }),
+        .AskMicrophone => all.push("may I"),
+        .OpenMicrophoneSettings => all.push("settings"),
+        x => rest.push(move x),
+    } }
+    d.s.out.effects = move rest
+    std.text.join(all, ", ")
+}
+fn step(d: app.Drive) -> Option<Step> { match d.s.voice.now { .Some(x) => .Some(x.step), .None => .None } }
+fn noted(d: app.Drive) -> str { if d.s.notes.all.is_empty() { "" } else { d.s.notes.all[d.s.notes.all.len() - 1].note.text.clone() } }
+fn says(mut d: app.Drive, move told: Told) needs { parts.text.Shaper } { d.take(.Voice { id: d.s.voice.last, told: move told }) }
+fn sound(ms: i64) -> Take { Take { bytes: std.bytes.of_str("OggS and so on"), bars: [(i * 7 % 32).to_u8() for i in 0u64..100], ms } }
+/// The recorder says for so long how loud it is.
+fn speak(mut d: app.Drive, tenths: u64) needs { parts.text.Shaper } {
+    for i in 0..tenths { says(mut d, .Level { samples: (i + 1) * 5000, level: 400 + (i * 7919 % 23).to_u32() * 900 }) }
+}
+fn yes(mut d: app.Drive) needs { parts.text.Shaper } { d.take(.Microphone { is_allowed: true, was_asked: false }) }
+/// The pointer, from the middle of the button.
+fn hand(mut d: app.Drive, event: u32, dx: i32, dy: i32) needs { ui.WindowHost, parts.text.Shaper, std.test.Asserts } {
+    let .Some(r) = d.rect(.Main, in_row(["ways", "mic"])) else { return std.test.fail_msg("no button") }
+    let (x, y) = ((r.x + r.w / 2.0).to_i32() + dx, (r.y + r.h / 2.0).to_i32() + dy)
+    let _ = d.r.with_window(.Main) { mut sh => let _ = sh.post_event(event, 0, x * 16, y * 16) }
+    for _ in 0..3 { let _ = d.turn() }
+}
+/// The button is held, and it records.
+fn holds(mut d: app.Drive) needs { ui.WindowHost, parts.text.Shaper, std.test.Asserts } {
+    let _ = asked_for(mut d)
+    hand(mut d, ui.engine.EV_MOVE, 0, 0)
+    hand(mut d, ui.engine.EV_DOWN, 0, 0)
+    d.wait(CLICK)
+    std.test.assert_eq("asks", asked_for(mut d), "may I")
+    yes(mut d)
+    std.test.assert_eq("starts", asked_for(mut d), "start")
+}
+fn records_locked(mut d: app.Drive) needs { parts.text.Shaper, std.test.Asserts } {
+    let _ = asked_for(mut d)
+    d.say(.Voice(HERE, .Begin))
+    yes(mut d)
+    std.test.assert_eq("starts", asked_for(mut d), "may I, start")
+}
+
+test "held, spoken and let go: it is sent" { provide { ui.WindowHost, parts.text.Shaper.Live, native.image.Sys, std.sys.SystemEnv } {
+    let d = in_chat()
+    defer d.close()
+    d.save(.Main, "voice-button-dark")
+    holds(mut d)
+    speak(mut d, 43)
+    assert d.asked<tl.rpc.messages.SetTyping>() is .Some((_, q)) && q.action is .SendMessageRecordAudioAction
+    d.save(.Main, "voice-held-dark")
+    hand(mut d, ui.engine.EV_MOVE, -10, -40)
+    d.save(.Main, "voice-held-near-lock-dark")
+    hand(mut d, ui.engine.EV_MOVE, 0, 0)
+    hand(mut d, ui.engine.EV_UP, 0, 0)
+    std.test.assert_eq("ends", asked_for(mut d), "finish")
+    assert step(d) == .Some(.Ending)
+    says(mut d, .Done(.Some(sound(4300))))
+    assert step(d) is .None && d.s.open[0].field.field.focus
+    d.make()
+    for _ in 0..3 { let _ = d.turn() }
+    d.save(.Main, "voice-sent-dark")
+    files.upload_all(mut d)
+    let .Some((_, q)) = d.asked<tl.rpc.messages.SendMedia>() else { return std.test.fail_msg("nothing is sent") }
+    assert q.media is .InputMediaUploadedDocument(x) && x.mime_type.shown() == "audio/ogg" && x.attributes.len() == 2
+    assert q.media is .InputMediaUploadedDocument(x) && x.attributes[1] is .DocumentAttributeAudio(a) && a.is_voice() && a.duration == 4 && a.waveform is .Some(w) && parts.pictures.waveform_values(w) == sound(0).bars
+    assert q.reply_to is .None && q.schedule_date is .None
+    std.test.assert_eq("over", asked_for(mut d), "drop")
+} }
+
+test "a click says how, and letting go outside throws it away" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = in_chat()
+    defer d.close()
+    d.click(.Main, 0, 0)
+    assert d.press(.Main, in_row(["ways", "mic", "action"]))
+    std.test.assert_eq("tip", noted(d), "Please hold the mouse button pressed to record a voice message.")
+    assert step(d) is .None
+    d.wait(1000)
+    std.test.assert_eq("nothing begins", asked_for(mut d), "drop")
+    holds(mut d)
+    speak(mut d, 12)
+    hand(mut d, ui.engine.EV_MOVE, -20, -160)
+    // So far up it is locked.
+    assert d.s.voice.now is .Some(x) && x.is_locked
+    d.s.voice.change { mut x =>
+        x.is_locked = false
+        x.is_inside = true
+    }
+    hand(mut d, ui.engine.EV_MOVE, 0, 0)
+    hand(mut d, ui.engine.EV_MOVE, -200, -70)
+    assert d.s.voice.now is .Some(x) && !x.is_inside && !x.is_locked
+    d.light()
+    d.save(.Main, "voice-outside-light")
+    hand(mut d, ui.engine.EV_UP, -200, -70)
+    assert step(d) is .None
+    std.test.assert_eq("gone", asked_for(mut d), "drop")
+    // For less than a second there is no file.
+    holds(mut d)
+    hand(mut d, ui.engine.EV_UP, 0, 0)
+    says(mut d, .Done(.None))
+    assert step(d) is .None
+    assert d.asked<tl.rpc.messages.SendMedia>() is .None && !d.s.out.effects.any({ e => e is .Files(_) }) && d.asked<tl.rpc.upload.SaveFilePart>() is .None
+} }
+
+test "locked, it stands still, goes on, and goes out with Enter" { provide { ui.WindowHost, parts.text.Shaper.Live, native.image.Sys, std.sys.SystemEnv } {
+    let d = in_chat()
+    defer d.close()
+    holds(mut d)
+    hand(mut d, ui.engine.EV_MOVE, 0, -90)
+    hand(mut d, ui.engine.EV_UP, 0, -90)
+    assert step(d) == .Some(.Running)
+    speak(mut d, 130)
+    d.save(.Main, "voice-locked-dark")
+    d.light()
+    d.save(.Main, "voice-locked-light")
+    assert d.press(.Main, in_row(["hold", "action"]))
+    std.test.assert_eq("still", asked_for(mut d), "pause")
+    says(mut d, .Held { take: sound(13_500), why: .Asked })
+    d.save(.Main, "voice-still-light")
+    d.light(false)
+    d.save(.Main, "voice-still-dark")
+    assert d.press(.Main, in_row(["hold", "action"]))
+    std.test.assert_eq("on", asked_for(mut d), "go on")
+    says(mut d, .Level { samples: 700_000, level: 9000 })
+    assert d.press(.Main, in_row(["hold", "action"]))
+    says(mut d, .Held { take: sound(15_000), why: .Asked })
+    d.key(.Main, 13)
+    assert step(d) is .None
+    std.test.assert_eq("sent", asked_for(mut d), "pause, drop")
+    d.make()
+    files.upload_all(mut d)
+    assert d.asked<tl.rpc.messages.SendMedia>() is .Some((_, q)) && q.media is .InputMediaUploadedDocument(x) && x.attributes[1] is .DocumentAttributeAudio(a) && a.duration == 15
+} }
+
+test "the smallest window" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = in_chat()
+    defer d.close()
+    let _ = d.turn()
+    let _ = d.r.with_window(.Main) { mut sh => let _ = sh.post_event(ui.engine.EV_RESIZE, 0, 380 * 16, 480 * 16) }
+    for _ in 0..3 { let _ = d.turn() }
+    holds(mut d)
+    speak(mut d, 60)
+    d.save(.Main, "voice-small-held")
+    hand(mut d, ui.engine.EV_MOVE, 0, -90)
+    hand(mut d, ui.engine.EV_UP, 0, -90)
+    d.save(.Main, "voice-small-locked")
+    d.say(.Voice(HERE, .Pause))
+    says(mut d, .Held { take: sound(6000), why: .Asked })
+    d.save(.Main, "voice-small-still")
+} }
+
+test "Cmd+R begins it locked, but not behind words" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = in_chat()
+    defer d.close()
+    d.typed(.Main, "Words")
+    d.key(.Main, 114, app.CMD)
+    std.test.assert_eq("words", asked_for(mut d), "")
+    for _ in 0..5 { d.key(.Main, 127) }
+    d.key(.Main, 114, app.CMD)
+    std.test.assert_eq("asks", asked_for(mut d), "may I")
+    yes(mut d)
+    assert d.s.voice.now is .Some(x) && x.is_locked && x.step == .Running
+    // What is typed goes nowhere, and no message can be changed.
+    d.typed(.Main, "x")
+    d.say(.Compose(HERE, .EditLast))
+    std.test.assert_eq("no change", noted(d), lng.edit_caption_voice.now(d.s.pack).to_owned())
+    assert d.s.open[0].field.field.text.text.is_empty() && step(d) == .Some(.Running)
+} }
+
+test "Escape, the bin and another chat ask first" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = in_chat()
+    defer d.close()
+    records_locked(mut d)
+    speak(mut d, 20)
+    d.key(.Main, 27)
+    assert d.s.voice.asks.is_some() && step(d) == .Some(.Running)
+    d.save(.Main, "voice-question-dark")
+    assert d.clean(.Main) == ""
+    assert d.press(.Main, question_id())
+    assert d.s.voice.asks.is_none() && step(d) == .Some(.Running)
+    // The other chat waits for the answer.
+    chosen(mut d, anybody(3))
+    assert d.s.open[0].s.peer == anybody(2) && d.s.voice.asks.is_some()
+    d.say(.Voice(HERE, .Stay))
+    assert d.s.open[0].s.peer == anybody(2)
+    d.say(.Voice(HERE, .Pause))
+    says(mut d, .Held { take: sound(2000), why: .Asked })
+    d.s.out.effects.push(.Shut { at: HERE })
+    d.say(.Woke)
+    assert d.s.open.len() == 1 && d.s.voice.asks.is_some()
+    d.say(.Voice(HERE, .Stay))
+    // The way back leads out of this chat, too.
+    d.s.out.effects.push(.Back { at: HERE })
+    d.say(.Woke)
+    assert d.s.open.len() == 1 && d.s.voice.asks.is_some()
+    d.say(.Voice(HERE, .Stay))
+    chosen(mut d, anybody(3))
+    d.say(.Voice(HERE, .Sure))
+    assert d.s.open[0].s.peer == anybody(3) && step(d) is .None
+    std.test.assert_eq("gone", asked_for(mut d), "pause, drop")
+    // The same chat once more loses nothing.
+    records_locked(mut d)
+    chosen(mut d, anybody(3))
+    assert d.s.voice.asks.is_none() && step(d) == .Some(.Running)
+    // The cancel button of a running one does not ask, and the bin of one that stands still does.
+    assert d.press(.Main, in_row(["bin", "action"])) && step(d) is .None
+    records_locked(mut d)
+    d.say(.Voice(HERE, .Pause))
+    says(mut d, .Held { take: sound(2000), why: .Asked })
+    assert d.press(.Main, in_row(["bin", "action"])) && step(d) == .Some(.Held) && d.s.voice.asks.is_some()
+    d.say(.Voice(HERE, .Sure))
+    assert step(d) is .None
+} }
+
+test "the settings over it let it stand still" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = in_chat()
+    defer d.close()
+    records_locked(mut d)
+    d.say(.Settings(HERE, .Opened))
+    std.test.assert_eq("still", asked_for(mut d), "pause")
+    says(mut d, .Held { take: sound(2000), why: .Asked })
+    // Nothing asks for a turn of its own.
+    for _ in 0..3 { let _ = d.turn() }
+    d.s.out.effects.clear()
+    for _ in 0..5 { let _ = d.turn() }
+    assert d.s.out.effects.is_empty() && step(d) == .Some(.Held)
+} }
+
+test "a closed window does not go on recording" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = in_chat()
+    defer d.close()
+    records_locked(mut d)
+    d.say(.Shell(.Closed(.Main)))
+    assert d.s.shell.is_hidden
+    std.test.assert_eq("still", asked_for(mut d), "pause")
+} }
+
+test "no microphone, or not for us" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = in_chat()
+    defer d.close()
+    d.say(.Voice(HERE, .Begin))
+    d.take(.Microphone { is_allowed: false, was_asked: false })
+    std.test.assert_eq("not allowed", noted(d), "Bloodgram needs the microphone to record voice messages.")
+    let _ = d.turn()
+    d.save(.Main, "voice-not-allowed-dark")
+    assert step(d) is .None
+    assert d.press(.Main, ui.Id.root().child("window").child("notes").index(d.s.notes.all[0].id).child("do"))
+    std.test.assert_eq("settings", asked_for(mut d), "may I, settings")
+    // Who has just answered the question of macOS does not hold the button any more.
+    d.say(.Voice(HERE, .Pressed))
+    d.wait(CLICK)
+    d.take(.Microphone { is_allowed: true, was_asked: true })
+    assert step(d) is .None
+    let _ = asked_for(mut d)
+    records_locked(mut d)
+    says(mut d, .Failed { is_over: true })
+    std.test.assert_eq("none", noted(d), "Could not start audio recording. Please check your microphone.")
+    assert step(d) is .None
+} }
+
+test "a microphone that goes away leaves what there is" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = in_chat()
+    defer d.close()
+    records_locked(mut d)
+    says(mut d, .Held { take: sound(5000), why: .Lost })
+    assert step(d) == .Some(.Held) && d.s.voice.now is .Some(x) && x.can_go_on
+    d.say(.Voice(HERE, .GoOn))
+    says(mut d, .Failed { is_over: false })
+    assert step(d) == .Some(.Held) && d.s.voice.now is .Some(x) && x.can_go_on && d.s.voice.take is .Some(Take { ms: 5000, .. })
+    d.say(.Voice(HERE, .Cancel))
+    records_locked(mut d)
+    says(mut d, .Held { take: sound(500), why: .Lost })
+    assert step(d) is .None
+} }
+
+test "after 100 minutes: locked it waits, held it goes out" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = in_chat()
+    defer d.close()
+    records_locked(mut d)
+    says(mut d, .Held { take: sound(6_000_000), why: .Full })
+    assert step(d) == .Some(.Held) && d.rect(.Main, in_row(["hold"])) is .None
+    d.say(.Voice(HERE, .Cancel))
+    let _ = asked_for(mut d)
+    holds(mut d)
+    says(mut d, .Held { take: sound(6_000_000), why: .Full })
+    assert step(d) is .None
+    d.make()
+    files.upload_all(mut d)
+    assert d.asked<tl.rpc.messages.SendMedia>() is .Some(_)
+} }
+
+test "an answer, without a sound, and later" { provide { ui.WindowHost, parts.text.Shaper.Live, native.image.Sys, std.sys.SystemEnv } {
+    let d = in_chat()
+    defer d.close()
+    let id = if d.s.accounts[0].data.chat(anybody(2)) is .Some(c) { c.newest() } else { 0 }
+    d.say(.Compose(HERE, .Reply { to: data.ReplyTo { peer: anybody(2), id } }))
+    records_locked(mut d)
+    d.say(.Voice(HERE, .Ways))
+    d.save(.Main, "voice-ways-dark")
+    assert d.s.voice.now is .Some(x) && x.menu is .Some(m) && m.all[0] == .Quiet && m.all[1] == .Later
+    d.say(.Voice(HERE, .Picked(0)))
+    std.test.assert_eq("ends", asked_for(mut d), "finish")
+    says(mut d, .Done(.Some(sound(3000))))
+    d.make()
+    files.upload_all(mut d)
+    assert d.asked<tl.rpc.messages.SendMedia>() is .Some((_, q)) && q.flags & tl.rpc.messages.SendMedia.SILENT != 0 && q.reply_to is .Some(.InputReplyToMessage(r)) && r.reply_to_msg_id.to_i64() == id
+    assert match d.s.accounts[0].data.draft(data.Room.whole(anybody(2)).field()) { .Some(x) => x.reply.is_none(), .None => true }
+    // The box for the time stands over one that stands still.
+    let _ = asked_for(mut d)
+    records_locked(mut d)
+    d.say(.Voice(HERE, .Ways))
+    d.say(.Voice(HERE, .Picked(1)))
+    std.test.assert_eq("waits", asked_for(mut d), "pause")
+    says(mut d, .Held { take: sound(3000), why: .Asked })
+    let at = d.s.out.date + 7200
+    d.say(.Compose(HERE, .Later(data.Manner { at })))
+    assert step(d) is .None
+    d.make()
+    files.upload_all(mut d)
+    // The one without a sound still waits for its answer.
+    let plans: Vec<i32> = []
+    for call in d.calls() { if app.call_of<tl.rpc.messages.SendMedia>(call) is .Some(q) && q.schedule_date is .Some(t) { plans.push(t) } }
+    std.test.assert_eq("later", plans, [at])
+} }
+
+test "a chat that takes no voice messages says so at once" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = in_chat()
+    defer d.close()
+    let team = files.team(mut d, 61, tl.ChatBannedRights.SEND_VOICES)
+    chosen(mut d, team)
+    let _ = asked_for(mut d)
+    d.say(.Voice(HERE, .Begin))
+    assert step(d) is .None && !noted(d).is_empty()
+    std.test.assert_eq("nothing", asked_for(mut d), "")
+} }
+
+test "the time that is shown" {
+    let p = lng.Pack.english()
+    std.test.assert_eq("begins", time(0, p), "0:00.0")
+    std.test.assert_eq("some", time(RATE * 65 + RATE / 10 * 3, p), "1:05.3")
+    std.test.assert_eq("most", time(MOST, p), "100:00.0")
+}
+
+/// What was sent, and for how many Stars.
+fn paid(d: app.Drive) -> Vec<i64> {
+    let all: Vec<i64> = []
+    for call in d.calls() { if app.call_of<tl.rpc.messages.SendMedia>(call) is .Some(q) { all.push(q.allow_paid_stars ?? 0) } }
+    all
+}
+fn costs(mut d: app.Drive, stars: i64) {
+    d.s.out.at = HERE
+    let x = tl.d.User { id: 2, access_hash: .Some(7), first_name: .Some(tl.Str.of("Person 2")), send_paid_messages_stars: .Some(stars) }
+    d.s.accounts[0].data.add_people([.User(move x)], [])
+    d.s.accounts[0].data.set_toll(anybody(2), stars, mut d.s.out)
+    d.s.accounts[0].data.set_purse(.StarsAmount(tl.d.StarsAmount { amount: 1000, nanos: 0 }), d.s.out)
+}
+
+test "where a message costs Stars it waits for a yes" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = in_chat()
+    defer d.close()
+    costs(mut d, 10)
+    records_locked(mut d)
+    d.say(.Voice(HERE, .Send))
+    std.test.assert_eq("stands still", asked_for(mut d), "pause")
+    assert d.s.pay.ask.is_some()
+    // No is no, and nothing is lost.
+    d.say(.Pay(HERE, .Away))
+    says(mut d, .Held { take: sound(3000), why: .Asked })
+    assert step(d) == .Some(.Held) && paid(d).is_empty()
+    d.say(.Voice(HERE, .Send))
+    d.say(.Pay(HERE, .Sure))
+    assert step(d) is .None && d.s.pay.ask.is_none()
+    d.make()
+    files.upload_all(mut d)
+    std.test.assert_eq("paid", paid(d), [10])
+    // The yes comes before the recorder has said that it stands still.
+    records_locked(mut d)
+    d.say(.Voice(HERE, .Send))
+    d.say(.Pay(HERE, .Sure))
+    assert step(d) == .Some(.Ending) && d.s.pay.ask.is_none()
+    says(mut d, .Held { take: sound(3000), why: .Asked })
+    assert step(d) is .None && d.s.pay.ask.is_none()
+    d.make()
+    files.upload_all(mut d)
+    std.test.assert_eq("paid twice", paid(d), [10, 10])
+} }
+
+test "a price that goes up while it ends is asked about, and nothing is lost" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = in_chat()
+    defer d.close()
+    records_locked(mut d)
+    d.say(.Voice(HERE, .Send))
+    std.test.assert_eq("ends", asked_for(mut d), "finish")
+    costs(mut d, 10)
+    says(mut d, .Done(.Some(sound(3000))))
+    assert step(d) == .Some(.Held) && d.s.pay.ask.is_some() && d.rect(.Main, in_row(["hold"])) is .None
+    d.say(.Pay(HERE, .Sure))
+    assert step(d) is .None
+    d.make()
+    files.upload_all(mut d)
+    std.test.assert_eq("paid", paid(d), [10])
+} }
+
+/// What the player was told since the last time.
+fn player_hears(mut d: app.Drive) -> str {
+    let all = Vec.new<str>()
+    let rest = Vec.new<app.Effect>()
+    for e in move std.mem.take(mut d.s.out.effects) { match move e {
+        .Media { call, .. } => all.push(match call { .OpenBytes { bytes } => "open ${bytes.len()}", .Play(o) => "play ${o.from_ms}${if o.is_paused { " paused" } else { "" }}", .Pause => "pause", .Resume => "resume", .End => "end", _ => "other" }),
+        x => rest.push(move x),
+    } }
+    d.s.out.effects = move rest
+    std.text.join(all, ", ")
+}
+fn player_says(mut d: app.Drive, move told: media.Told) needs { parts.text.Shaper } { if d.s.voice.listens is .Some(x) { d.take(.Media { id: x.player, event: .Told(move told) }) } }
+fn stands(mut d: app.Drive, ms: i64 = 10_000) needs { parts.text.Shaper, std.test.Asserts } {
+    records_locked(mut d)
+    d.say(.Voice(HERE, .Pause))
+    says(mut d, .Held { take: sound(ms), why: .Asked })
+    let _ = asked_for(mut d)
+    let _ = player_hears(mut d)
+}
+/// The pointer on the waveform, at this part of it.
+fn on_wave(mut d: app.Drive, event: u32, part: f32) needs { ui.WindowHost, parts.text.Shaper, std.test.Asserts } {
+    let .Some(r) = d.rect(.Main, in_row(["line", "wave"])) else { return std.test.fail_msg("no waveform") }
+    let (x, y) = ((r.x + r.w * part).to_i32(), (r.y + r.h / 2.0).to_i32())
+    let _ = d.r.with_window(.Main) { mut sh => let _ = sh.post_event(event, 0, x * 16, y * 16) }
+    for _ in 0..3 { let _ = d.turn() }
+}
+
+test "it is heard before it goes: the button, Space, and the waveform" { provide { ui.WindowHost, parts.text.Shaper.Live, native.image.Sys, std.sys.SystemEnv } {
+    let d = in_chat()
+    defer d.close()
+    stands(mut d)
+    assert d.press(.Main, in_row(["line", "listen", "action"]))
+    std.test.assert_eq("begins", player_hears(mut d), "open 14, play 0")
+    player_says(mut d, .At { ms: 4000, till_ms: 10_000 })
+    assert d.s.voice.is_playing() && d.s.plays() == .Mac
+    d.save(.Main, "voice-listen-dark")
+    d.light()
+    d.save(.Main, "voice-listen-light")
+    let _ = d.turn()
+    d.typed(.Main, " ")
+    std.test.assert_eq("Space", player_hears(mut d), "pause")
+    d.typed(.Main, " ")
+    std.test.assert_eq("Space again", player_hears(mut d), "resume")
+    // While it is held it is silent, and then it goes on from there.
+    on_wave(mut d, ui.engine.EV_MOVE, 0.5)
+    on_wave(mut d, ui.engine.EV_DOWN, 0.5)
+    on_wave(mut d, ui.engine.EV_MOVE, 0.75)
+    std.test.assert_eq("held", player_hears(mut d), "pause")
+    on_wave(mut d, ui.engine.EV_UP, 0.75)
+    let said = player_hears(mut d)
+    assert said.starts_with("play 7") && !said.contains("paused")
+    // The end: the next time it begins at the start.
+    player_says(mut d, .Over)
+    std.test.assert_eq("over", player_hears(mut d), "end")
+    assert d.s.voice.listens is .None && step(d) == .Some(.Held)
+    // A click on the waveform plays from there.
+    on_wave(mut d, ui.engine.EV_DOWN, 0.5)
+    on_wave(mut d, ui.engine.EV_UP, 0.5)
+    assert player_hears(mut d).starts_with("open 14, play ")
+    // Who goes on, sends or deletes hears nothing any more.
+    d.say(.Voice(HERE, .GoOn))
+    std.test.assert_eq("goes on", player_hears(mut d), "end")
+    d.say(.Voice(HERE, .Listen))
+    std.test.assert_eq("not while it records", player_hears(mut d), "")
+    d.say(.Voice(HERE, .Pause))
+    says(mut d, .Held { take: sound(12_000), why: .Asked })
+    d.say(.Voice(HERE, .Listen))
+    d.say(.Voice(HERE, .Send))
+    std.test.assert_eq("sent", player_hears(mut d), "open 14, play 0, end")
+} }
+
+test "listening rests under the settings and when the Mac sleeps" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = in_chat()
+    defer d.close()
+    stands(mut d)
+    d.say(.Voice(HERE, .Listen))
+    d.say(.Settings(HERE, .Opened))
+    std.test.assert_eq("settings", player_hears(mut d), "open 14, play 0, pause")
+    for _ in 0..3 { let _ = d.turn() }
+    d.s.out.effects.clear()
+    for _ in 0..5 { let _ = d.turn() }
+    assert d.s.out.effects.is_empty()
+} }
+
+test "the Mac sleeps: the microphone closes, and nothing is lost" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = in_chat()
+    defer d.close()
+    records_locked(mut d)
+    d.take(.Sleeps)
+    std.test.assert_eq("pause", asked_for(mut d), "pause")
+    says(mut d, .Held { take: sound(3000), why: .Asked })
+    assert step(d) == .Some(.Held)
+    d.say(.Voice(HERE, .Listen))
+    d.take(.Sleeps)
+    std.test.assert_eq("rests", player_hears(mut d), "open 14, play 0, pause")
+} }
+
+test "after the first yes to macOS nothing listens by itself" { provide { parts.text.Shaper.Fixed } {
+    let d = in_chat()
+    d.say(.Voice(HERE, .Begin))
+    d.take(.Microphone { is_allowed: true, was_asked: true })
+    std.test.assert_eq("only asked", asked_for(mut d), "may I")
+    assert step(d) is .None
+} }
+
+test "the program and an account ask before a recording is lost with them" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = in_chat()
+    defer d.close()
+    records_locked(mut d)
+    d.say(.Shell(.Quit))
+    assert !d.s.out.is_over && d.s.voice.asks.is_some() && step(d) == .Some(.Running)
+    d.say(.Voice(HERE, .Stay))
+    assert !d.s.out.is_over && step(d) == .Some(.Running)
+    d.say(.Settings(HERE, .Leaving))
+    d.say(.Settings(HERE, .Leave))
+    assert d.s.voice.asks is .Some(q) && q.then is .SignOut { account: 0 } && !d.s.out.effects.any({ e => e is .SignOut { .. } })
+    d.say(.Voice(HERE, .Stay))
+    let _ = asked_for(mut d)
+    d.say(.Shell(.Quit))
+    d.say(.Voice(HERE, .Sure))
+    assert d.s.out.is_over && step(d) is .None && d.s.voice.take is .None
+    std.test.assert_eq("gone", asked_for(mut d), "drop")
+} }
+
+/// Records in the place where the person is, and sends it.
+fn sends_here(mut d: app.Drive) needs { ui.WindowHost, parts.text.Shaper, native.image.Sys, std.test.Asserts } {
+    records_locked(mut d)
+    d.say(.Voice(HERE, .Send))
+    says(mut d, .Done(.Some(sound(3000))))
+    assert step(d) is .None
+    d.make()
+    files.upload_all(mut d)
+}
+test "in a topic and in comments it stays there" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = chat.rain()
+    records_locked(mut d)
+    speak(mut d, 20)
+    assert d.asked<tl.rpc.messages.SetTyping>() is .Some((_, q)) && q.action is .SendMessageRecordAudioAction && q.top_msg_id == .Some(100)
+    d.say(.Voice(HERE, .Cancel))
+    sends_here(mut d)
+    assert d.asked<tl.rpc.messages.SendMedia>() is .Some((_, q)) && chat.is_rain(q.reply_to)
+    d.close()
+    let e = chat.at_the_post()
+    chat.into_comments(mut e)
+    sends_here(mut e)
+    assert e.asked<tl.rpc.messages.SendMedia>() is .Some((_, q)) && q.reply_to.get() is .Some(.InputReplyToMessage(r)) && r.reply_to_msg_id == 100
+    e.close()
+} }
+
+test "beside the keyboard of a bot, and as the answer that it asks for" { provide { ui.WindowHost, parts.text.Shaper.Live, native.image.Sys, std.sys.SystemEnv } {
+    let d = in_chat()
+    defer d.close()
+    let bot = anybody(2)
+    d.s.accounts[0].data.add_people([.User(tl.d.User { flags: tl.d.User.BOT, id: 2, access_hash: .Some(7), first_name: .Some(tl.Str.of("Garden Helper")) })], [])
+    let last = match d.s.accounts[0].data.chat(bot) { .Some(c) => c.newest().to_i32(), .None => 0 }
+    while d.answer({ q: tl.rpc.messages.GetHistory => app.fake.page(q, 2, last) }) {}
+    let board = tl.ReplyMarkup.ReplyKeyboardMarkup(tl.d.ReplyKeyboardMarkup { rows: [tl.KeyboardButtonRow { buttons: [tl.KeyboardButton { text: tl.Str.of("Roses"), r#type: .ButtonTypeDefault }] } for _ in 0..3] })
+    let asks = tl.ReplyMarkup.ReplyKeyboardForceReply(tl.d.ReplyKeyboardForceReply {})
+    for (i, k) in [(1i32, board), (2, asks)] {
+        let m = tl.Message.Message(tl.d.Message { id: last + i, from_id: .Some(app.fake.peer(2)), peer_id: app.fake.peer(2), date: 1_700_002_000 + i, message: tl.Str.of("Which plant is it?"), reply_markup: tl.Opt.of(k.clone()) })
+        d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: tl.Update.UpdateNewMessage(tl.d.UpdateNewMessage { message: move m, pts: i + 1, pts_count: 1 }), date: 0 }) })
+        for _ in 0..3 { let _ = d.turn() }
+        if i == 1 {
+            assert d.s.open[0].field.board.height > 100.0
+            holds(mut d)
+            speak(mut d, 12)
+            let _ = d.turn()
+            d.save(.Main, "voice-above-keyboard")
+            let assert .Some(pill) = d.rect(.Main, ui.Id.root().child("window").child("lock").child("pill"))
+            let assert .Some(button) = d.rect(.Main, in_row(["ways", "mic"]))
+            assert pill.y + pill.h < button.y && pill.y + pill.h > button.y - 60.0
+            hand(mut d, ui.engine.EV_MOVE, -200, -70)
+            hand(mut d, ui.engine.EV_UP, -200, -70)
+            assert step(d) is .None
+            let _ = asked_for(mut d)
+        }
+    }
+    records_locked(mut d)
+    d.say(.Voice(HERE, .Send))
+    says(mut d, .Done(.Some(sound(3000))))
+    d.make()
+    files.upload_all(mut d)
+    assert d.asked<tl.rpc.messages.SendMedia>() is .Some((_, q)) && q.reply_to is .Some(.InputReplyToMessage(r)) && r.reply_to_msg_id == last + 2
+} }

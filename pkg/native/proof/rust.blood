@@ -1,0 +1,114 @@
+namespace native.proof
+
+/// The lines of one run.
+fn rust(job: Job, list: str) -> str needs { Digest, native.rust.Sys, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow, std.compress.gzip.Error } {
+    let out = ""
+    if job.what == "math" && job.shard == 0 {
+        for i in 0u32..64 { out.push("font $i ${native.rust.math_font_file(i.to_i32()) ?? ""}\n") }
+    }
+    let index: u64 = 0
+    for path in list.lines() {
+        match job.what {
+            "lottie" => {
+                if job.mine(index) {
+                    let file = std.sys.Fs.read(path)?
+                    if file[0] == 0x1f { file = std.compress.gzip.decompress(file, 1 << 28)? }
+                    lottie(path, file, mut out)
+                }
+                index += 1
+            }
+            "markdown" => markdown(job, std.sys.Fs.read(path)?, mut out)?,
+            _ => math(job, std.sys.Fs.read(path)?, mut out)?,
+        }
+    }
+    out
+}
+
+fn lottie(path: str, json: [u8], mut out: str) needs { Digest, native.rust.Sys } {
+    frames(path, json, .None, [], 256, 256, 1, mut out)
+    frames(path, json, .None, [], 512, 512, 20, mut out)
+    let skins: Vec<native.rust.Skin> = [.Color1, .Color2, .Color3, .Color4, .Color5]
+    for skin in skins { frames(path, json, skin, [0xFFFFFFu32, 0x3390EC, 0x000000, 0xE53935], 100, 60, 30, mut out) }
+}
+
+fn frames(path: str, json: [u8], skin: native.rust.Skin, colors: [u32], width: u32, height: u32, step: u32, mut out: str) needs { Digest, native.rust.Sys } {
+    let code: u32 = match skin { .None => 0, .Color1 => 1, .Color2 => 2, .Color3 => 3, .Color4 => 4, .Color5 => 5 }
+    let l = native.rust.Lottie.new(json, skin, colors) catch { native.rust.BadLottie {} => {
+        out.push("$path $code refused\n")
+        return
+    } }
+    defer l.free()
+    let pixels = Vec.filled(width.to_u64() * height.to_u64(), 0u32)
+    let sha = Sha.new()
+    let count: u32 = 0
+    let i: u32 = 0
+    while i < l.frames {
+        if !l.render(i.to_f32(), width, height, mut pixels) { out.push("$path $code frame $i failed\n") }
+        sha.pixels(pixels)
+        count += 1
+        i += step
+    }
+    out.push("$path skin $code, ${l.width}x${l.height}, ${width}x${height}, rate ${l.rate.to_bits()}, $count of ${l.frames} frames ${sha.hex()}\n")
+}
+
+fn markdown(job: Job, file: [u8], mut out: str) needs { Digest, native.rust.Sys } fails { std.Malformed, std.Overflow } {
+    let options: u32 = (1 << 1) | (1 << 13) | (1 << 14)
+    let index: u64 = 0
+    for r in records(file)? {
+        if job.mine(index) {
+            for limit in [120u64 * 1024 * 1024, 4096] {
+                let line = try {
+                    let tree = native.rust.parse_markdown(r.data, options, 0x1F, limit)?
+                    let sha = Sha.new()
+                    sha.nodes(tree.nodes)
+                    sha.bytes(tree.strings)
+                    "${tree.nodes.len()} nodes, ${tree.strings.len()} bytes ${sha.hex()}"
+                } catch {
+                    native.rust.BadMarkdown.MemoryLimit => "status 1",
+                    native.rust.BadMarkdown.Failed => "status 3",
+                }
+                out.push("${r.id} $line\n")
+            }
+        }
+        index += 1
+    }
+}
+
+/// Made up, but it depends on everything the original's font would.
+fn measure(run: native.rust.TextRun) -> native.rust.Rect {
+    let sum: u32 = 0
+    for u in run.text { sum += (u % 7).to_u32() }
+    let size = run.pixel_size.to_f32()
+    native.rust.Rect { x: 0.25, y: size * -0.75, w: size * (sum.to_f32() * 0.125 + 0.5) + run.style.to_f32() + run.family.len().to_f32(), h: size * 1.25 }
+}
+
+fn math(job: Job, file: [u8], mut out: str) needs { Digest, native.rust.Sys } fails { std.Malformed, std.Overflow } {
+    let index: u64 = 0
+    for r in records(file)? {
+        if job.mine(index) {
+            let tex: Vec<u16> = [r.data[i * 2].to_u16() | (r.data[i * 2 + 1].to_u16() << 8) for i in 0..r.data.len() / 2]
+            for width in [720i32 * 64, 90 * 64] { out.push("${r.id} ${formula(tex, width)}\n") }
+        }
+        index += 1
+    }
+}
+
+fn formula(tex: [u16], width: i32) -> str needs { Digest, native.rust.Sys } {
+    let size: f32 = 18.0 * 64.0
+    let known: Vec<native.rust.Measured> = []
+    loop {
+        match native.rust.layout_math(tex, width, size, size * 0.25, 0xFFFFFFFF, known) {
+            .Measure(runs) => {
+                for run in runs { known.push(native.rust.Measured { run: run.clone(), bounds: measure(run) }) }
+            }
+            .Refused(why) => return "refused: $why",
+            .Done(f) => {
+                let sha = Sha.new()
+                sha.ops(f.ops)
+                sha.units(f.text)
+                sha.bytes(f.families)
+                return "${f.width} ${f.height} ${f.depth} ${f.baseline.to_bits()}, ${f.insets[0]} ${f.insets[1]} ${f.insets[2]} ${f.insets[3]}, ${f.ops.len()} ops, ${f.text.len()} units ${sha.hex()}"
+            }
+        }
+    }
+}

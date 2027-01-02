@@ -1,0 +1,147 @@
+/// Quotes and code while they are being written. A block stands on lines of its own: it begins where a line begins and
+/// ends where one ends, as in the field of the original.
+namespace parts.writing
+
+fn block(k: parts.text.Kind) -> bool { k is .Pre || k is .Quote { .. } }
+
+/// The mark of the block a caret stands in.
+fn home(t: parts.text.Rich, at: u64) -> Option<u64> {
+    for i in 0..t.marks.len() {
+        let m = t.marks[i]
+        if block(m.kind) && m.from <= at && at <= m.to { return .Some(i) }
+    }
+    .None
+}
+
+fn in_pre(t: parts.text.Rich, at: u64) -> bool { home(t, at) is .Some(i) && t.marks[i].kind is .Pre }
+
+/// Where the line of `at` begins and ends.
+fn line_of(t: str, at: u64) -> (u64, u64) { parts.text.around(t, at, .Paragraph) }
+
+/// Puts `with` in the place of `from..to` and says where it ends. Text put into a block becomes part of it.
+fn put(mut t: parts.text.Rich, from: u64, to: u64, with: parts.text.Rich, grow: bool) -> u64 {
+    if home(t, from) is .Some(i) {
+        let kind = t.marks[i].kind
+        let data = t.marks[i].data.clone()
+        let inner = with.clone()
+        inner.marks = [m.clone() for m in with.marks if !(kind is .Pre) && !block(m.kind)]
+        t.splice(from, to, inner, grow)
+        t.mark(from, from + with.text.len(), kind, data)
+        tidy(mut t)
+        return from + with.text.len()
+    }
+    let head = with.text.len() > 0 && home(with, 0) is .Some(_) && from > 0 && t.text.byte(from - 1) != '\n'
+    let tail = with.text.len() > 0 && home(with, with.text.len()) is .Some(_) && (to == t.text.len() || t.text.byte(to) != '\n')
+    t.splice(from, to, with, grow)
+    let end = from + with.text.len()
+    if tail { t.splice(end, end, parts.text.plain("\n")); end += 1 }
+    if head { t.splice(from, from, parts.text.plain("\n")); end += 1 }
+    tidy(mut t)
+    end
+}
+
+/// Puts the marks right after an edit. Blocks begin and end with lines, and a line belongs to the block that its first
+/// letter is in.
+fn tidy(mut t: parts.text.Rich) {
+    let n = t.text.len()
+    let free: u64 = 0
+    let out: Vec<parts.text.Mark> = []
+    for m in t.marks {
+        if !block(m.kind) { out.push(m.clone()); continue }
+        let from = std.num.max(m.from, free)
+        if from > 0 && from <= n && t.text.byte(from - 1) != '\n' { from = (t.text.find_from("\n", from) ?? n) + 1 }
+        let to = m.to
+        if to <= from { continue }
+        if to < n && t.text.byte(to) != '\n' {
+            to = if t.text.byte(to - 1) == '\n' { to - 1 } else { t.text.find_from("\n", to) ?? n }
+        }
+        if to <= from { continue }
+        out.push(parts.text.Mark { from, to, kind: m.kind, data: m.data.clone() })
+        free = to + 1
+    }
+    out.sort_by(parts.text.order)
+    t.marks = move out
+    // Code has no other style, only a quote around it.
+    for m in t.marks.clone() {
+        if m.kind is .Pre { clear(mut t, m.from, m.to, { k => !(k is .Pre) }) }
+        if m.kind is .Code { clear(mut t, m.from, m.to, { k => !(k is .Code || block(k)) }) }
+    }
+}
+
+/// Code counts for both of its kinds, and a quote for both of its own.
+priv fn same(want: parts.text.Kind, k: parts.text.Kind) -> bool {
+    match want { .Code => k is .Code || k is .Pre, .Quote { .. } => k is .Quote { .. }, _ => k == want }
+}
+
+/// Whether every letter of `from..to` has the style. Spaces do not count.
+fn covered(t: parts.text.Rich, from: u64, to: u64, kind: parts.text.Kind) -> bool {
+    let any = false
+    for i in from..to {
+        if t.text.byte(i) <= 32 { continue }
+        if !std.slice.any(t.marks, { m => m.from <= i && i < m.to && same(kind, m.kind) }) { return false }
+        any = true
+    }
+    any
+}
+
+priv fn clear(mut t: parts.text.Rich, from: u64, to: u64, which: |parts.text.Kind| -> bool) {
+    let kinds: Vec<parts.text.Kind> = []
+    for m in t.marks { if m.from < to && m.to > from && which(m.kind) && !kinds.contains(m.kind) { kinds.push(m.kind) } }
+    for k in kinds { t.unmark(from, to, k) }
+}
+
+/// Takes the block off all lines that `from..to` touches.
+priv fn unblock(mut t: parts.text.Rich, from: u64, to: u64) {
+    clear(mut t, line_of(t.text, from).0, line_of(t.text, to).1, block)
+    tidy(mut t)
+}
+
+/// Puts a style on the letters `from..to`, or takes it off when all of them have it. Returns where they are then.
+fn toggle(mut t: parts.text.Rich, from: u64, to: u64, kind: parts.text.Kind) -> (u64, u64) {
+    let whole = (from == 0 || t.text.byte(from - 1) == '\n') && (to == t.text.len() || t.text.byte(to) == '\n')
+    let k: parts.text.Kind = if kind is .Code && whole && t.text[from..to].contains("\n") { .Pre } else { kind }
+    if covered(t, from, to, k) {
+        match k {
+            .Quote { .. } => unblock(mut t, from, to)
+            .Code | .Pre => {
+                t.unmark(from, to, .Code)
+                if std.slice.any(t.marks, { m => m.kind is .Pre && m.from < to && m.to > from }) { unblock(mut t, from, to) }
+            }
+            _ => t.unmark(from, to, k)
+        }
+        return (from, to)
+    }
+    if block(k) {
+        // "a code b" becomes three lines.
+        if to < t.text.len() && t.text.byte(to) != '\n' { t.splice(to, to, parts.text.plain("\n")) }
+        let skip: u64 = if from > 0 && t.text.byte(from - 1) != '\n' { 1 } else { 0 }
+        if skip == 1 { t.splice(from, from, parts.text.plain("\n")) }
+        let (a, b) = (from + skip, to + skip)
+        clear(mut t, a, b, block)
+        t.mark(a, b, k)
+        tidy(mut t)
+        return (a, b)
+    }
+    t.mark(from, to, k)
+    tidy(mut t)
+    (from, to)
+}
+
+/// Takes everything off but the custom emoji.
+fn plain(mut t: parts.text.Rich, from: u64, to: u64) {
+    clear(mut t, from, to, { k => !block(k) && !(k is .Emoji { .. }) })
+    unblock(mut t, from, to)
+}
+
+/// The third new line in a row at an edge of a block leaves the block. Returns the new place of the caret.
+fn leave(mut t: parts.text.Rich, at: u64) -> Option<u64> {
+    let i = home(t, at) ?? return .None
+    let (from, to) = (t.marks[i].from, t.marks[i].to)
+    if to - from <= 3 || at < from + 3 { return .None }
+    if t.text.byte(at - 1) != '\n' || t.text.byte(at - 2) != '\n' || t.text.byte(at - 3) != '\n' { return .None }
+    if at != to && at != from + 3 { return .None }
+    t.splice(at - 3, at, parts.text.Rich {})
+    t.splice(at - 3, at - 3, parts.text.plain("\n"))
+    tidy(mut t)
+    .Some(if at == to { at - 2 } else { from })
+}

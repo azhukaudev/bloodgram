@@ -1,0 +1,77 @@
+/// Films of 9 KB that kept FFmpeg busy for ever, until native/patches/ffmpeg/0001-mov-position-0.patch.
+namespace native.media
+
+fn u32s(all: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in all { for shift in [24u32, 16, 8, 0] { out.push((x >> shift & 255).to_u8()) } }
+    out
+}
+fn zeros(n: u64) -> Vec<u8> { Vec.filled(n, 0u8) }
+/// A part of a film: its length, its name, and what is in it.
+fn part(name: str, inside: [Vec<u8>]) -> Vec<u8> {
+    let size: u64 = 8
+    for x in inside { size += x.len() }
+    let out = u32s([size.to_u32()])
+    for b in std.bytes.of_str(name) { out.push(b) }
+    for x in inside { for b in x { out.push(b) } }
+    out
+}
+
+const TURN: [u32; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000]
+
+/// One film stream of 64x64, of the kind `name`. Its only sample has no bytes and lies at the very start of the file. `rest` is how much comes before and
+/// after the part that says so: more than one read, or FFmpeg never goes back to the start.
+fn stuck(name: str, rest: u64) -> Vec<u8> {
+    let entry = part(name, [zeros(6), [0u8, 1], zeros(16), u32s([64 << 16 | 64, 0x480000, 0x480000, 0]), [0u8, 1], zeros(32), [0u8, 24, 255, 255]])
+    let table = part("stbl", [
+        part("stsd", [u32s([0, 1]), move entry]), part("stts", [u32s([0, 0])]), part("stsc", [u32s([0, 0])]),
+        part("stsz", [u32s([0, 0, 0])]), part("stco", [u32s([0, 0])]),
+    ])
+    let here = part("dinf", [part("dref", [u32s([0, 1]), part("url ", [u32s([1])])])])
+    let media = part("mdia", [
+        part("mdhd", [u32s([0, 0, 0, 1000, 0, 0x55c40000])]),
+        part("hdlr", [u32s([0, 0]), std.bytes.of_str("vide"), zeros(13)]),
+        part("minf", [part("vmhd", [u32s([1]), zeros(8)]), move here, move table]),
+    ])
+    let track = part("trak", [part("tkhd", [u32s([7, 0, 0, 1, 0, 0]), zeros(16), u32s(TURN), u32s([64 << 16, 64 << 16])]), move media])
+    let head = part("moov", [
+        part("mvhd", [u32s([0, 0, 0, 1000, 0, 0x10000, 0x1000000]), zeros(8), u32s(TURN), zeros(24), u32s([2])]),
+        move track,
+        part("mvex", [part("trex", [u32s([0, 1, 1, 40, 8, 0])])]),
+    ])
+    // The place that samples are counted from is 0, and the one sample is 0 bytes long.
+    let piece = part("moof", [
+        part("mfhd", [u32s([0, 1])]),
+        part("traf", [part("tfhd", [u32s([0x19, 1, 0, 0, 40, 8])]), part("tfdt", [u32s([0, 0])]), part("trun", [u32s([0x201, 1, 0, 0])])]),
+    ])
+    let out: Vec<u8> = []
+    for x in [part("ftyp", [std.bytes.of_str("isom"), u32s([0]), std.bytes.of_str("isommp42")]), move head, part("free", [zeros(rest)]), move piece, part("mdat", [zeros(rest)])] {
+        for b in x { out.push(b) }
+    }
+    out
+}
+
+/// Without the patch the limit of the door ends it after a while, with an error.
+@timeout(ms: 20000)
+test "a film whose only sample is empty and at the start of the file ends like any other" {
+    provide { Sys } {
+        // FFmpeg complains each time it begins again.
+        start_log(false)
+        for name in ["avc1", "vp09"] {
+            let data = stuck(name, 4096)
+            assert data.len() == 8907
+            let source = Source.bytes(data)
+            defer source.free()
+            let input = Input.open(source, OPEN)?
+            defer input.free()
+            input.find_info()?
+            let count: u64 = 0
+            let end = loop {
+                let packet = input.read() catch { MediaError { code } => break code }
+                packet.free()
+                count += 1
+            }
+            assert count <= 1 && end == END
+        }
+    }
+}

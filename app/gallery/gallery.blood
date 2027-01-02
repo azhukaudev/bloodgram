@@ -1,0 +1,360 @@
+/// The photos, the videos, the files, the songs, the links and the voice messages of a chat, the newest first, as a page of their own:
+/// `Info::Media::ListWidget`, `ListSection`. Which ones there are is in `app/data/shared_lists.blood`. The page itself and the way back
+/// belong to `app/profile`.
+namespace gallery
+
+/// What the page of one kind shows. Where it is scrolled to is kept with the page.
+pub struct State {
+    of: Option<(data.Room, data.SharedKind)> = .None
+    /// It stays while the server is asked anew.
+    list: data.SharedList = data.SharedList {}
+    is_known: bool = false
+    /// Where each line of `list` stands.
+    lines: Vec<Line> = []
+    /// The words in the field of the search, while it is open.
+    query: Option<str> = .None
+    /// Those that the list was asked for, a moment later.
+    words: str = ""
+    is_refused: bool = false
+    size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    /// The date lies over the pictures.
+    is_moving: bool = false
+    is_slow: bool = false
+    menu: Option<Menu> = .None
+    /// The last one that the keyboard or the pointer was on.
+    marked: Option<Spot> = .None
+}
+/// The kinds, in the window.
+struct Menu { x: f32, y: f32, state: ui.kit.MenuState = ui.kit.MenuState { open: true } }
+
+/// `part`: which link of the message.
+@derive(Copy, Eq, Show) pub struct Spot { pub id: i64, pub part: u64 = 0 }
+/// A heading, some squares side by side, or a row: those from `from` to `till`. `y`: below the top of the page.
+@derive(Copy, Eq, Show) struct Line { y: f32, h: f32, from: u64, till: u64, part: u64 = 0, is_head: bool = false }
+
+pub enum Msg {
+    /// A click on the row that leads here.
+    Opened(data.SharedKind)
+    Slow
+    /// After an error.
+    Again
+    Scrolled(f32)
+    /// Nobody has scrolled for a while.
+    Still
+    /// The keyboard goes to this one.
+    Marked(Spot)
+    Chosen(Spot)
+    /// The button of a file, or the small one of a song: it also takes a download back.
+    Pressed(i64)
+    /// The right button on one, there in the window.
+    Asked { spot: Spot, x: f32, y: f32 }
+    /// Opens the field of the search, and closes it.
+    Seek
+    Unseek
+    Typed { text: str }
+    /// Nobody has typed for a while.
+    Stopped
+    /// Opens the menu of the kinds.
+    Kinds { x: f32, y: f32 }
+    Reached { is_down: bool }
+    /// A row of that menu.
+    Turned(u64)
+    Away
+}
+
+/// The kinds that have a page, in the order of their rows.
+pub const KINDS: [data.SharedKind; 6] = [.Photo, .Video, .File, .Song, .Link, .Voice]
+/// How long the first ones may take before the page shows that it loads, in milliseconds.
+const PATIENCE: u64 = 300
+/// `infoScrollDateHideTimeout`
+const STILL: u64 = 1000
+/// So many screens are known beyond the one that is seen: `kPreloadedScreensCount`.
+const AHEAD: u64 = 4
+/// `infoMediaSkip`
+const GAP: f32 = 2.0
+/// A wider page has more in a line, and never less than three.
+const CELL: f32 = 120.0
+/// After the last line: the button that asks again.
+const TAIL: f32 = 52.0
+
+/// Of a file or a link, and of what stands over those of a month or a day.
+const ROW: f32 = 56.0
+const HEADING: f32 = 32.0
+/// `kDefaultSearchTimeoutMs`
+const DELAY: u64 = 200
+
+/// `side`: of a square. `left`: what remains before the first one.
+@derive(Copy, Eq, Show) struct Grid { n: u64, side: f32, left: f32 }
+/// `ListSection::resizeToWidth`
+fn grid(w: f32) -> Grid {
+    let n = std.num.max(((w + GAP) / (CELL + GAP)).to_u64(), 3)
+    let gaps = GAP * (n - 1).to_f32()
+    let side = std.num.max(std.f32.floor((w - gaps) / n.to_f32()), 1.0f32)
+    Grid { n, side, left: std.num.max(std.f32.floor((w - gaps - side * n.to_f32()) / 2.0), 0.0f32) }
+}
+fn Grid.step(g: Grid) -> f32 { g.side + GAP }
+
+fn is_grid(kind: data.SharedKind) -> bool { kind is .Photo | .Video }
+/// What stands over a file, a link or a voice message, and nothing over a song: `Provider::sectionTitle`. The original puts no two months or
+/// days together.
+fn heading(kind: data.SharedKind, date: i32, pack: lng.Pack, now: i32) -> str {
+    match kind { .Song => "", .Link => pack.day_of_month_full(date.to_i64(), now.to_i64()), _ => pack.month_full(date.to_i64(), now.to_i64()) }
+}
+/// The lines of a page of this width.
+fn lay(d: data.Store, pack: lng.Pack, room: data.Room, kind: data.SharedKind, ids: [i64], w: f32, now: i32) -> Vec<Line> {
+    let all = Vec.new<Line>()
+    if is_grid(kind) {
+        let g = grid(w)
+        for i in 0..(ids.len() + g.n - 1) / g.n { all.push(Line { y: i.to_f32() * g.step(), h: g.step(), from: i * g.n, till: std.num.min((i + 1) * g.n, ids.len()) }) }
+        return all
+    }
+    let (y, last): (f32, str) = (0.0, "")
+    for i in 0..ids.len() {
+        let (peer, real) = d.source(room.peer, ids[i])
+        let .Some(m) = d.message(peer, real) else { continue }
+        let head = heading(kind, m.date, pack, now)
+        if head != last {
+            all.push(Line { y, h: HEADING, from: i, till: i + 1, is_head: true })
+            y += HEADING
+            last = move head
+        }
+        for part in 0..parts_of(kind, m) {
+            all.push(Line { y, h: ROW, from: i, till: i + 1, part })
+            y += ROW
+        }
+    }
+    all
+}
+fn parts_of(kind: data.SharedKind, m: data.Message) -> u64 { if kind == .Link { links_of(m).len() } else { 1 } }
+
+/// Of the page.
+pub fn State.width(s: State) -> f32 { s.size.w }
+fn State.has_tail(s: State) -> bool { s.is_refused && !s.list.is_whole }
+fn State.end(s: State) -> f32 { if s.lines.is_empty() { 0.0 } else { s.lines[s.lines.len() - 1].y + s.lines[s.lines.len() - 1].h } }
+/// How far the list goes.
+fn State.most(s: State) -> f32 {
+    let gap = if s.of is .Some((_, kind)) && is_grid(kind) { GAP } else { 0.0 }
+    std.num.max(s.end() - gap + (if s.has_tail() { TAIL } else { 0.0 }) - s.size.h, 0.0)
+}
+/// The line at this height. There has to be one.
+fn State.line_at(s: State, y: f32) -> u64 {
+    let (lo, hi): (u64, u64) = (0, s.lines.len())
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if s.lines[mid].y <= y { lo = mid } else { hi = mid }
+    }
+    lo
+}
+fn State.line_of(s: State, spot: Spot) -> Option<u64> {
+    let k = s.list.ids.find_index({ x => x == spot.id })?
+    s.lines.find_index({ l => !l.is_head && l.part == spot.part && l.from <= k && k < l.till })
+}
+/// The row before a line or behind it, for the arrows.
+fn State.beside(s: State, line: u64, by: i64) -> Option<Spot> {
+    let i = line.to_i64() + by
+    // Never two headings after each other.
+    let i = if i >= 0 && i < s.lines.len().to_i64() && s.lines[i.to_u64()].is_head { i + by } else { i }
+    if i < 0 || i >= s.lines.len().to_i64() { return .None }
+    let l = s.lines[i.to_u64()]
+    .Some(Spot { id: s.list.ids[l.from], part: l.part })
+}
+pub fn State.is_seeking(s: State) -> bool { s.query.is_some() }
+
+/// The numbers beside the kinds: `SharedMediaCountValue`. It may be called on every turn.
+pub fn count(mut d: data.Store, room: data.Room, mut out: app.Out) { for kind in KINDS { d.count_shared(room, kind, mut out) } }
+/// The kinds that this room has something of.
+pub fn kinds(d: data.Store, room: data.Room) -> Vec<data.SharedKind> { [k for k in KINDS if (d.shared_count(room, k) ?? 0) > 0] }
+/// "128 photos", or the name of the kind while nobody knows the number.
+pub fn title(d: data.Store, pack: lng.Pack, room: data.Room, kind: data.SharedKind) -> str {
+    let n = d.shared_count(room, kind) ?? 0
+    if n <= 0 { return (match kind { .Video => lng.media_type_videos, .File => lng.media_type_files, .Link => lng.media_type_links, .Song => lng.media_type_songs, .Voice => lng.media_type_audios, _ => lng.media_type_photos }).now(pack).to_owned() }
+    let count = lng.Count.decimal(n)
+    match kind {
+        .Video => lng.ProfileVideos { count }.now(pack),
+        .File => lng.ProfileFiles { count }.now(pack),
+        .Link => lng.ProfileSharedLinks { count }.now(pack),
+        .Song => lng.ProfileSongs { count }.now(pack),
+        .Voice => lng.ProfileAudios { count }.now(pack),
+        _ => lng.ProfilePhotos { count }.now(pack),
+    }
+}
+pub fn symbol(kind: data.SharedKind) -> str { match kind { .Video => "play.rectangle", .File => "doc", .Link => "link", .Song => "music.note", .Voice => "mic", _ => "photo" } }
+
+pub fn State.settle(mut s: State, mut d: data.Store, pack: lng.Pack, room: data.Room, kind: data.SharedKind, size: ui.Size, mut scroll: f32, mut out: app.Out) {
+    if s.of != .Some((room, kind)) {
+        s = State { of: .Some((room, kind)) }
+        out.later("gallery.slow", PATIENCE, .Profile(out.at, .Media(.Slow)))
+    }
+    count(mut d, room, mut out)
+    let what = d.found_by(kind, s.words)
+    s.look(mut d, room, what, scroll, size, mut out)
+    s.is_refused = d.is_refused(room, what)
+    let was = s.size
+    s.size = size
+    if move d.shared_list(room, what) is .Some(new) {
+        if was.w != size.w || new.ids != s.list.ids || !s.is_known || s.is_stale(d, room, kind, scroll) {
+            let lines = lay(d, pack, room, kind, new.ids, size.w, out.date)
+            // What was at the top stays there when others come or go above it, or when a line has room for more of them.
+            if scroll > 0.0 { scroll = s.kept(new.ids, lines, scroll) }
+            s.lines = move lines
+        }
+        s.list = move new
+        s.is_known = true
+    }
+    scroll = std.num.clamp(scroll, 0.0, s.most())
+}
+/// Somebody has changed the text of a message that is seen, and it has more links now, or fewer.
+fn State.is_stale(s: State, d: data.Store, room: data.Room, kind: data.SharedKind, scroll: f32) -> bool {
+    if kind != .Link || s.lines.is_empty() { return false }
+    for i in s.line_at(scroll)..s.lines.len() {
+        let l = s.lines[i]
+        if l.y > scroll + s.size.h { break }
+        if l.is_head { continue }
+        let (peer, real) = d.source(room.peer, s.list.ids[l.from])
+        let .Some(m) = d.message(peer, real) else { return true }
+        let is_last = i + 1 == s.lines.len() || s.lines[i + 1].from != l.from
+        if l.part >= parts_of(kind, m) || is_last && l.part + 1 != parts_of(kind, m) { return true }
+    }
+    false
+}
+fn State.kept(s: State, ids: [i64], lines: [Line], scroll: f32) -> f32 {
+    if s.lines.is_empty() { return scroll }
+    let first = s.line_at(scroll)
+    // The line itself can be gone, and the next ones too.
+    for i in first..std.num.min(first + 8, s.lines.len()) {
+        let l = s.lines[i]
+        let within = if i == first { scroll - l.y } else { 0.0 }
+        for k in l.from..l.till {
+            let id = s.list.ids[k]
+            let .Some(now) = ids.find_index({ x => x == id }) else { continue }
+            if lines.find_index({ x => x.from <= now && now < x.till && x.part == l.part && x.is_head == l.is_head }) is .Some(j) { return lines[j].y + within }
+        }
+    }
+    scroll
+}
+/// `what`: the kind, or what was found by words.
+fn State.look(s: State, mut d: data.Store, room: data.Room, what: data.SharedKind, scroll: f32, size: ui.Size, mut out: app.Out, again: bool = false) {
+    let g = grid(size.w)
+    let a_screen = if s.of is .Some((_, kind)) && !is_grid(kind) { (size.h / ROW).to_u64() + 2 } else { ((size.h / g.step()).to_u64() + 2) * g.n }
+    // Without the newest ones there is no list.
+    let id = if s.lines.is_empty() || d.shared_list(room, what).is_none() { data.LAST } else { s.list.ids[s.lines[s.line_at(scroll)].from] }
+    d.look_list(room, what, id, a_screen * (AHEAD + 1), mut out, again)
+}
+/// Other words, or none: the page begins at its top.
+fn State.seek(mut s: State, words: str, mut scroll: f32, mut out: app.Out) {
+    if words == s.words { return }
+    s.words = words.clone()
+    s.list = data.SharedList {}
+    s.lines = []
+    s.is_known = false
+    s.is_slow = false
+    s.marked = .None
+    scroll = 0.0
+    out.later("gallery.slow", PATIENCE, .Profile(out.at, .Media(.Slow)))
+}
+
+/// `cells`: the box around the lines. `head`: that of the title. The page itself goes to another kind.
+pub fn State.on(mut s: State, mut d: data.Store, room: data.Room, kind: data.SharedKind, mut scroll: f32, m: Msg, cells: ui.Id, head: ui.Id, mut out: app.Out) {
+    match m {
+        .Opened(_) => {},
+        .Turned(_) => s.menu = .None,
+        .Slow => s.is_slow = true,
+        .Again => {
+            let what = d.found_by(kind, s.words)
+            s.look(mut d, room, what, scroll, s.size, mut out, true)
+        },
+        .Seek => {
+            // Nobody has told what was found the last time of anything new.
+            d.forget_found(room)
+            s.query = .Some("")
+            out.focus(out.at.win(), head.child("seek"))
+        },
+        .Unseek => {
+            s.query = .None
+            s.seek("", mut scroll, mut out)
+            out.focus(out.at.win(), head.child("search"))
+        },
+        .Typed { text } => {
+            if s.query.is_none() { return }
+            if text.trim().is_empty() { s.seek("", mut scroll, mut out) } else { out.later("gallery.seek", DELAY, .Profile(out.at, .Media(.Stopped))) }
+            s.query = .Some(text.clone())
+        },
+        .Stopped => if s.query is .Some(x) {
+            let words = x.trim()
+            s.seek(words, mut scroll, mut out)
+        },
+        .Scrolled(by) => {
+            scroll += by
+            s.is_moving = true
+            out.later("gallery.still", STILL, .Profile(out.at, .Media(.Still)))
+        },
+        .Still => s.is_moving = false,
+        .Marked(spot) => {
+            let .Some(i) = s.line_of(spot) else { return }
+            let l = s.lines[i]
+            // The first one of a month or a day shows which.
+            let top = if i > 0 && s.lines[i - 1].is_head { s.lines[i - 1].y } else { l.y }
+            scroll = std.num.max(std.num.min(scroll, top), l.y + l.h - (if is_grid(kind) { GAP } else { 0.0 }) - s.size.h)
+            s.marked = .Some(spot)
+            let line = if is_grid(kind) { cells.index(i) } else { cells }
+            out.focus(out.at.win(), line.index(key_of(spot)).child("open"))
+        },
+        .Chosen(spot) => {
+            s.marked = .Some(spot)
+            let (peer, real) = d.source(room.peer, spot.id)
+            let .Some(m) = d.message(peer, real) else { return }
+            let show = app.Effect.Show { at: out.at, peer, spot: app.Spot { message: real }, way: .Jump }
+            match kind {
+                .File => transfer.press_file(peer, m, false, mut out),
+                .Song | .Voice => if !player.press(room_of(room, peer), m, false, mut out) { transfer.press_file(peer, m, false, mut out) },
+                .Link => {
+                    let all = links_of(m)
+                    let .Some(x) = all.get_view(spot.part) else { return }
+                    if x.url.is_empty() { out.effects.push(show) } else { out.open(links.Click { url: x.url.clone(), is_hidden: x.is_hidden, from: .Message { peer, id: real } }) }
+                },
+                // Its message is the place that uncovers it.
+                _ => if transfer.is_covered(m) { out.effects.push(show) } else { transfer.press(peer, m, mut out) },
+            }
+        },
+        .Pressed(id) => {
+            let (peer, real) = d.source(room.peer, id)
+            let .Some(m) = d.message(peer, real) else { return }
+            if kind != .Song || !player.press(room_of(room, peer), m, true, mut out) { transfer.press_file(peer, m, true, mut out) }
+        },
+        .Asked { spot, x, y } => {
+            s.marked = .Some(spot)
+            let (peer, real) = d.source(room.peer, spot.id)
+            let is_secret = match d.message(peer, real) { .Some(m) => d.is_guarded(peer, m), .None => false }
+            let link: Option<actions.Link> = match d.message(peer, real) {
+                .Some(m) if kind == .Link => match links_of(m).get_view(spot.part) { .Some(l) if !l.url.is_empty() => .Some(actions.Link { kind: if l.is_mail { .Mail } else { .Address }, text: l.url.clone() }), _ => .None },
+                _ => .None,
+            }
+            out.effects.push(.Say(.Actions(out.at, .Open(actions.Ask { peer, id: real, part: room.part, link: move link, is_secret, is_found: true, is_shared: true, is_part: true, x, y }))))
+        },
+        .Kinds { x, y } => {
+            s.menu = .Some(Menu { x, y })
+            out.focus(out.at.win(), app.menu_id())
+        },
+        .Reached { is_down } => if move std.mem.replace(mut s.menu, .None) is .Some(was) {
+            let m = move was
+            let list = [ui.kit.MenuEntry.Action { id: "", label: "" } for _k in choices(d, room, kind)]
+            let _ = if is_down { m.state.move_next(list) } else { m.state.move_prev(list) }
+            s.menu = .Some(move m)
+        },
+        .Away => s.menu = .None,
+    }
+}
+/// The one that the keyboard goes back to, when a menu or a question about it is closed.
+pub fn State.marked(s: State) -> Option<Spot> { match s.marked { .Some(x) if s.line_of(x).is_some() => .Some(x), _ => .None } }
+/// Those of the old group are below 0.
+fn key_of(x: Spot) -> u64 { (x.id - data.OLD).to_u64() * PARTS + x.part }
+/// More links of one message have no row.
+const PARTS: u64 = 64
+fn head_key(id: i64) -> u64 { key_of(Spot { id, part: PARTS - 1 }) }
+
+/// The kinds to choose from. The one that is seen stays when its last picture goes.
+pub fn choices(d: data.Store, room: data.Room, kind: data.SharedKind) -> Vec<data.SharedKind> { [k for k in KINDS if k == kind || (d.shared_count(room, k) ?? 0) > 0] }
+fn State.entries(s: State, d: data.Store, pack: lng.Pack) -> Vec<ui.kit.MenuEntry> {
+    let .Some((room, kind)) = s.of else { return [] }
+    [ui.kit.MenuEntry.Action { id: "", label: title(d, pack, room, k), shortcut: if k == kind { "✓" } else { "" } } for k in choices(d, room, kind)]
+}

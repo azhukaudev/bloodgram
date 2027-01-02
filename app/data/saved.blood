@@ -1,0 +1,267 @@
+/// The saved messages by the chat that they came from: `Data::SavedMessages`, `Data::SavedSublist`. The messages lie in the chat with
+/// oneself, and each of these chats is a room of it.
+/// Still to come: the direct messages of a channel, which have the same list.
+namespace data
+
+/// `PeerData::kSavedHiddenAuthorId`: all who do not want to be named.
+pub const HIDDEN_AUTHOR: PeerId = PeerId { raw: 2_666_000 }
+
+pub struct SavedChat {
+    pub who: PeerId
+    /// Its newest message. 0: there is none. `.None`: nobody knows.
+    pub top: Option<i64> = .None
+    /// The place among the pinned ones, from 1; 0 is not pinned.
+    pub pin: u32 = 0
+    /// Where it stands among the others. 0: not in the list.
+    pub sort: i64 = 0
+    /// `_restorePinnedWhenNonEmpty`: it was pinned until its last message went.
+    was_pinned: bool = false
+    /// The person deleted it and can still take that back.
+    is_going: bool = false
+}
+@derive(Copy, Eq) struct SavedPlace { date: i32 = 0, id: i64 = 0, who: PeerId = PeerId { raw: 0 } }
+pub struct SavedChats {
+    places: Map<PeerId, u64> = Map.new<PeerId, u64>()
+    pub chats: Vec<SavedChat> = []
+    /// `sort` and the person or chat, the newest last.
+    pub order: Vec<(i64, PeerId)> = []
+    page: u64 = 0
+    offset: SavedPlace = SavedPlace {}
+    pub is_whole: bool = false
+    /// The request for the pinned ones, and whether it has to be sent once more.
+    pins: u64 = 0
+    has_pins: bool = false
+    pins_again: bool = false
+    /// For the end of the turn: ask for the pinned ones, and look for the newest message of these.
+    wants_pins: bool = false
+    unsure: Vec<PeerId> = []
+    /// The server has them for this account: `SavedMessages::supported`.
+    pub is_there: bool = true
+}
+pub enum SavedThen {
+    Page(net.For<tl.messages.SavedDialogs>)
+    Pins(net.For<tl.messages.SavedDialogs>)
+    /// The messages of one up to this one.
+    Deleted(net.For<tl.messages.AffectedHistory>, PeerId, i64)
+}
+
+/// `kListFirstPerPage`, `kListPerPage`
+const FIRST_SAVED: i32 = 20
+const SAVED: i32 = 100
+
+// -- For sections
+
+pub fn Store.saved_chat(d: Store, who: PeerId) -> Option<view SavedChat> { match d.saved.places.lookup(who) { .Some(k) => d.saved.chats.get_view(k), .None => .None } }
+/// `Row::paint`: two of them have names of their own.
+pub fn Store.saved_title(d: Store, pack: lng.Pack, who: PeerId) -> str {
+    if who == d.me { lng.my_notes.now(pack).to_owned() } else if who == HIDDEN_AUTHOR { lng.hidden_author_messages.now(pack).to_owned() } else { d.title(pack, who) }
+}
+/// From whom it was saved, as `HistoryItem::createComponents` finds it out when the server does not say it.
+pub fn Message.saved_from(m: Message, me: PeerId) -> PeerId {
+    let .Some(x) = m.more.get() else { return me }
+    if x.saved_from.raw != 0 { return x.saved_from }
+    let .Some(f) = x.fwd.get() else { return me }
+    if f.saved_from_peer is .Some(p) { return PeerId.of(p) }
+    if f.from_id is .Some(p) { return PeerId.of(p) }
+    if f.from_name is .Some(n) && !n.text.is_empty() { HIDDEN_AUTHOR } else { me }
+}
+/// `loadMore`, which may be called on every turn: the pinned ones and the next page.
+pub fn Store.more_saved(mut d: Store, mut out: app.Out) {
+    let here = out.at
+    out.at = here.of_account()
+    if d.saved.page == 0 && d.saved.is_there {
+        if !d.saved.has_pins { d.ask_saved_pins(mut out) }
+        if !d.saved.is_whole {
+            let from = d.saved.offset
+            let q = tl.rpc.messages.GetSavedDialogs {
+                flags: tl.rpc.messages.GetSavedDialogs.EXCLUDE_PINNED, offset_date: from.date, offset_id: from.id.to_i32(), offset_peer: if from.who.raw != 0 { d.input(from.who) } else { .InputPeerEmpty }
+                limit: if from.id == 0 { FIRST_SAVED } else { SAVED }, hash: 0
+            }
+            d.saved.page = out.ask(q) { f => .Data(.Saved(.Page(f))) }
+        }
+    }
+    out.at = here
+}
+/// `loadPinned`
+fn Store.ask_saved_pins(mut d: Store, mut out: app.Out) { if d.saved.pins == 0 { d.saved.pins = out.ask(tl.rpc.messages.GetPinnedSavedDialogs {}) { f => .Data(.Saved(.Pins(f))) } } }
+/// `refreshPinned`
+fn Store.renew_saved_pins(mut d: Store, mut out: app.Out) { if d.saved.pins != 0 { d.saved.pins_again = true } else { d.ask_saved_pins(mut out) } }
+
+fn Store.got_saved(mut d: Store, t: SavedThen, a: net.Answer, mut out: app.Out) {
+    match t {
+        .Deleted(f, who, till) => d.deleted_saved(who, till, f, a, mut out),
+        .Page(f) => {
+            d.saved.page = 0
+            let x = match move try a.read(f) {
+                .Ok(x) => move x,
+                .Err(e) => {
+                    if e.what == UNSUPPORTED { d.saved.is_there = false }
+                    d.saved.is_whole = true
+                    return
+                },
+            }
+            let was = d.saved.offset
+            let last = d.take_saved(x, false)
+            // Without a last message, or with an order that is none, the original stops, too.
+            let is_end = last is .None || x is .SavedDialogs(_) || x is .SavedDialogsNotModified(_)
+            if last is .Some(p) { if is_end || p == was || (was.date > 0 && p.date > was.date) { d.saved.is_whole = true } else { d.saved.offset = p } } else { d.saved.is_whole = true }
+        },
+        .Pins(f) => {
+            d.saved.pins = 0
+            match move try a.read(f) {
+                .Ok(x) => {
+                    d.saved.has_pins = true
+                    let _ = d.take_saved(x, true)
+                },
+                .Err(e) => if e.what == UNSUPPORTED { d.saved.is_there = false } else { d.saved.has_pins = true },
+            }
+            if std.mem.replace(mut d.saved.pins_again, false) { d.ask_saved_pins(mut out) }
+        },
+    }
+}
+const UNSUPPORTED: str = "SAVED_DIALOGS_UNSUPPORTED"
+
+// -- From the server
+
+/// `applyReceivedSublists`. `is_pins`: these are all that are pinned. Gives where the next page begins, if the last chat has a message.
+fn Store.take_saved(mut d: Store, x: tl.messages.SavedDialogs, is_pins: bool) -> Option<SavedPlace> {
+    let all: Vec<tl.SavedDialog> = match x {
+        .SavedDialogs(x) => {
+            let _ = d.keep_single(x.messages, x.users, x.chats)
+            x.dialogs.clone()
+        },
+        .SavedDialogsSlice(x) => {
+            let _ = d.keep_single(x.messages, x.users, x.chats)
+            x.dialogs.clone()
+        },
+        .SavedDialogsNotModified(_) => return .None,
+    }
+    if is_pins { for k in 0..d.saved.chats.len() {
+        let who = d.saved.chats[k].who
+        if d.saved.chats[k].pin == 0 || all.any({ s => s is .SavedDialog(g) && PeerId.of(g.peer) == who }) { continue }
+        if d.saved.chats[k].top is .None || d.saved.chats[k].top == .Some(0) { d.saved.chats[k].was_pinned = true }
+        d.pin_saved(k, 0)
+    } }
+    let last: Option<SavedPlace> = .None
+    let pin: u32 = 0
+    for s in all { if s is .SavedDialog(g) {
+        let (who, top) = (PeerId.of(g.peer), g.top_message.to_i64())
+        last = match d.message(d.me, top) { .Some(m) if m.is_regular() && !m.is_service() => .Some(SavedPlace { date: m.date, id: top, who }), _ => .None }
+        if last is .None { continue }
+        let k = d.saved.ensure(who)
+        d.saved.chats[k].top = .Some(std.num.max(d.saved.chats[k].top ?? 0, top))
+        if is_pins || g.is_pinned() {
+            pin += 1
+            d.pin_saved(k, if is_pins { pin } else if d.saved.chats[k].pin != 0 { d.saved.chats[k].pin } else { d.saved.last_pin() + 1 })
+        } else { d.pin_saved(k, 0) }
+    } }
+    last
+}
+fn SavedChats.ensure(mut s: SavedChats, who: PeerId) -> u64 {
+    if s.places.lookup(who) is .Some(k) { return k }
+    s.places.insert(who, s.chats.len())
+    s.chats.push(SavedChat { who })
+    s.chats.len() - 1
+}
+fn SavedChats.last_pin(s: SavedChats) -> u32 {
+    let n: u32 = 0
+    for c in s.chats { n = std.num.max(n, c.pin) }
+    n
+}
+fn Store.pin_saved(mut d: Store, k: u64, pin: u32) {
+    d.saved.chats[k].pin = pin
+    d.sort_saved(k)
+}
+/// First by the pins, then by the newest message. One whose message is not known stays where it was.
+fn Store.sort_saved(mut d: Store, k: u64) {
+    let c = d.saved.chats[k]
+    let who = c.who
+    let sort = if c.is_going { 0i64 } else { match c.top {
+        .Some(0) => 0i64,
+        .Some(_) | .None if c.pin != 0 => std.i64.MAX - c.pin.to_i64(),
+        .Some(top) => match d.message(d.me, top) { .Some(m) => m.date.to_i64() << 32 | top, .None => c.sort },
+        // One that comes back has lost its place, and the search for its newest message gives it another.
+        .None => c.sort,
+    } }
+    if c.sort == sort { return }
+    d.saved.chats[k].sort = sort
+    d.saved.order.retain({ x => x.1 != who })
+    if sort == 0 { return }
+    let at = d.saved.order.find_index({ x => x.0 > sort }) ?? d.saved.order.len()
+    let _ = try d.saved.order.insert(at, (sort, who))
+}
+
+/// `Store.change` for the updates about them.
+fn Store.change_saved(mut d: Store, u: tl.Update, mut out: app.Out) {
+    match u {
+        .UpdatePinnedSavedDialogs(x) => {
+            let .Some(order) = x.order() else { return d.ask_saved_pins(mut out) }
+            let all: Vec<PeerId> = []
+            for p in order { if p is .DialogPeer(p) { all.push(PeerId.of(p.peer)) } }
+            for who in all { if d.saved.places.lookup(who) is .None { return d.ask_saved_pins(mut out) } }
+            for k in 0..d.saved.chats.len() { d.pin_saved(k, match all.find_index({ who => who == d.saved.chats[k].who }) { .Some(n) => n.to_u32() + 1, .None => 0 }) }
+        },
+        .UpdateSavedDialogPinned(x) => if x.peer is .DialogPeer(p) {
+            let .Some(k) = d.saved.places.lookup(PeerId.of(p.peer)) else { return d.ask_saved_pins(mut out) }
+            d.pin_saved_first(k, x.is_pinned())
+        },
+        _ => {},
+    }
+}
+/// `setChatPinned`: whoever is pinned now stands above the others.
+fn Store.pin_saved_first(mut d: Store, k: u64, is_on: bool) {
+    if (d.saved.chats[k].pin != 0) == is_on { return }
+    if is_on { for n in 0..d.saved.chats.len() { if d.saved.chats[n].pin != 0 { d.pin_saved(n, d.saved.chats[n].pin + 1) } } }
+    d.pin_saved(k, if is_on { 1 } else { 0 })
+}
+
+// -- Messages
+
+/// `SavedSublist::applyItemAdded`: something was saved just now, or has its id.
+fn Store.came_to_saved(mut d: Store, peer: PeerId, id: i64) {
+    if peer != d.me { return }
+    let .Some(m) = d.message(peer, id) else { return }
+    if m.is_service() { return }
+    let k = d.saved.ensure(m.saved_from(d.me))
+    let was_there = d.saved.chats[k].sort != 0
+    d.saved.chats[k].top = .Some(std.num.max(d.saved.chats[k].top ?? 0, id))
+    d.sort_saved(k)
+    if d.saved.chats[k].pin != 0 { return }
+    if std.mem.replace(mut d.saved.chats[k].was_pinned, false) { d.pin_saved_first(k, true) } else if !was_there { d.saved.wants_pins = true }
+}
+/// `SavedSublist::applyItemRemoved`: `m` is no longer here.
+fn Store.went_from_saved(mut d: Store, peer: PeerId, m: Message) {
+    if peer != d.me || !m.is_regular() { return }
+    let who = m.saved_from(d.me)
+    // The rooms hear the news after the end of the turn. The search for the newest one is before that.
+    if d.shared.find(Room { peer, part: .With(who) }, .All) is .Some(i) { d.shared.items[i].remove(m.id) }
+    let .Some(k) = d.saved.places.lookup(who) else { return }
+    if d.saved.chats[k].top != .Some(m.id) { return }
+    d.saved.chats[k].top = .None
+    d.saved.unsure.push(who)
+}
+/// At the end of the turn: `applyItemRemoved` looks for the newest message then, and asks when nobody knows it.
+fn Store.check_saved(mut d: Store, mut out: app.Out) {
+    if std.mem.replace(mut d.saved.wants_pins, false) { d.renew_saved_pins(mut out) }
+    for who in std.mem.take(mut d.saved.unsure) {
+        let room = Room { peer: d.me, part: .With(who) }
+        if !d.know_saved_top(room) { d.look_room(room, END, mut out) }
+    }
+}
+/// Takes the newest message from what the room knows. False: it does not know its end.
+fn Store.know_saved_top(mut d: Store, room: Room) -> bool {
+    let .With(who) = room.part else { return true }
+    let .Some(k) = d.saved.places.lookup(who) else { return true }
+    if d.saved.chats[k].top.is_some() { return true }
+    let i = d.gallery(room, .All)
+    let .Some(p) = d.shared.items[i].part(END) else { return false }
+    let (ids, from) = (d.shared.items[i].parts[p].ids.clone(), d.shared.items[i].parts[p].range.from)
+    if ids.is_empty() && from != 0 { return false }
+    d.saved.chats[k].top = .Some(if ids.is_empty() { 0 } else { ids[ids.len() - 1] })
+    if ids.is_empty() && d.saved.chats[k].pin != 0 {
+        d.saved.chats[k].was_pinned = true
+        d.saved.chats[k].pin = 0
+    }
+    d.sort_saved(k)
+    true
+}

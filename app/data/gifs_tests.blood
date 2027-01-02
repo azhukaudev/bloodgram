@@ -1,0 +1,135 @@
+/// The saved GIFs: what is asked, what the person saves, and what comes from other devices.
+namespace data
+
+pub fn gif_doc(id: i64, w: i32 = 320, h: i32 = 240, reference: u8 = 1, size: i64 = 9) -> tl.Document {
+    .Document(tl.d.Document { id, access_hash: 1, file_reference: [reference], date: 1, dc_id: 2, mime_type: tl.Str.of("video/mp4"), size, attributes: [.DocumentAttributeVideo(tl.d.DocumentAttributeVideo { duration: 1.0, w, h }), .DocumentAttributeAnimated] })
+}
+pub fn gifs_said(all: Vec<tl.Document>) -> tl.messages.SavedGifs { .SavedGifs(tl.d.messages.SavedGifs { hash: 1, gifs: all.clone() }) }
+fn gif_message(id: i32, x: tl.Document, flags: u32) -> tl.Message {
+    let peer = tl.Peer.PeerUser(tl.d.PeerUser { user_id: 2 })
+    .Message(tl.d.Message { flags: flags.to_u64(), id, peer_id: peer, date: 1, message: tl.Str.of(""), media: tl.Opt.of(tl.MessageMedia.MessageMediaDocument(tl.d.MessageMediaDocument { document: tl.Opt.of(x.clone()) })) })
+}
+fn with_gifs() -> app.Drive needs { ui.WindowHost, parts.text.Shaper } {
+    let d = app.Drive.with_chats(5)
+    let _ = d.turn()
+    peek_in(mut d)
+    assert d.answer { q: tl.rpc.messages.GetSavedGifs => { assert q.hash == 0; gifs_said([gif_doc(1), gif_doc(2), sticker_doc(3, 0)]) } }
+    d
+}
+
+test "saved GIFs: the hash, saving, removing, and an old reference" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = with_gifs()
+    let _ = d.turn()
+    assert numbers_in(stickers(d).gifs) == [1, 2] && d.kept.contains("0 saved gifs")
+    // From a chat. It is here once the server has taken it.
+    let .Document(f) = gif_doc(5) else { assert false }
+    d.s.out.at = app.At {}.of_account()
+    d.s.accounts[0].data.save_gif(f, true, .Some((PeerId.user(2), 7)), mut d.s.out)
+    assert numbers_in(stickers(d).gifs) == [1, 2]
+    // Its reference is too old, and the message has another one.
+    assert d.refuse<tl.rpc.messages.SaveGif>(400, "FILE_REFERENCE_EXPIRED")
+    assert d.answer { _q: tl.rpc.messages.GetMessages => tl.messages.Messages.Messages(tl.d.messages.Messages { messages: [gif_message(7, gif_doc(5, 320, 240, 2), 0)], topics: [], chats: [], users: [] }) }
+    assert d.answer { q: tl.rpc.messages.SaveGif => {
+        assert !q.unsave && q.id is .InputDocument(x) && x.id == 5 && x.file_reference == [2]
+        true
+    } }
+    assert numbers_in(stickers(d).gifs) == [5, 1, 2]
+    // `addSavedGif` asks again, with the hash of what is here now.
+    assert d.answer { q: tl.rpc.messages.GetSavedGifs => {
+        assert q.hash == hashed(hashed(hashed(0, 5), 1), 2).cast_signed()
+        tl.messages.SavedGifs.SavedGifsNotModified
+    } }
+    assert numbers_in(stickers(d).gifs) == [5, 1, 2]
+    // Away at once.
+    let assert .Some(g) = d.s.accounts[0].data.sticker(1)
+    d.s.out.at = app.At {}.of_account()
+    d.s.accounts[0].data.save_gif(g, false, .None, mut d.s.out)
+    assert numbers_in(stickers(d).gifs) == [5, 2]
+    assert d.answer { q: tl.rpc.messages.SaveGif => { assert q.unsave; true } }
+    d.close()
+} }
+
+fn gif_came(id: i32, file: tl.Document, flags: u32, pts: i32) -> tl.Update { .UpdateNewMessage(tl.d.UpdateNewMessage { message: gif_message(id, file, flags), pts, pts_count: 1 }) }
+
+test "a GIF that the person sends is saved, and one that others send is not" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = with_gifs()
+    let pts: i32 = 1
+    for (id, flags, all) in [(8i64, 0u32, "1 2"), (9, 2, "9 1 2"), (2, 2, "2 9 1")] {
+        pts += 1
+        hear(mut d, gif_came(100 + pts, gif_doc(id), flags, pts))
+        std.test.assert_eq("$id", std.text.join(["$x" for x in numbers_in(stickers(d).gifs)], " "), all)
+    }
+    // There is no room for more than the server allows.
+    d.s.accounts[0].data.stickers.gifs = [f for i in 0i64..200 if gif_doc(1000 + i) is .Document(f)]
+    pts += 1
+    hear(mut d, gif_came(100 + pts, gif_doc(5), 2, pts))
+    assert stickers(d).gifs.len() == 200 && stickers(d).gifs[0].id == 5
+    d.close()
+} }
+
+fn found_said(ids: Vec<i64>, next: str) -> tl.messages.BotResults {
+    let results = Vec.new<tl.BotInlineResult>()
+    for id in ids { results.push(.BotInlineMediaResult(tl.d.BotInlineMediaResult { id: tl.Str.of("n$id"), r#type: tl.Str.of("gif"), document: tl.Opt.of(gif_doc(id)), send_message: .BotInlineMessageMediaAuto(tl.d.BotInlineMessageMediaAuto { message: tl.Str.of("") }) })) }
+    tl.messages.BotResults { query_id: 77, next_offset: if next.is_empty() { .None } else { .Some(tl.Str.of(next)) }, results, cache_time: 1, users: [] }
+}
+fn gif_bot() -> tl.contacts.ResolvedPeer { tl.contacts.ResolvedPeer { peer: .PeerUser(tl.d.PeerUser { user_id: 90 }), chats: [], users: [.User(tl.d.User { flags: tl.d.User.BOT, id: 90, access_hash: .Some(5), first_name: .Some(tl.Str.of("Gifs")), username: .Some(tl.Str.of("gif")) })] } }
+fn finds(d: app.Drive) -> str { match d.s.accounts[0].data.found_gifs() { .Some(x) => std.text.join(["${g.file.id}" for g in x.all], " "), .None => "?" } }
+
+test "the bot looks for GIFs, page by page, and what was found is sent through it" { provide { ui.WindowHost, parts.text.Shaper.Fixed } {
+    let d = with_gifs()
+    let who = PeerId.user(2)
+    let want: fn(mut app.Drive, str) -> bool = { d, text =>
+        d.s.out.at = app.At {}.of_account()
+        d.s.accounts[0].data.want_gifs(text, mut d.s.out)
+    }
+    let seek: fn(mut app.Drive) = { d =>
+        d.s.out.at = app.At {}.of_account()
+        d.s.accounts[0].data.seek_gifs(PeerId.user(2), mut d.s.out)
+    }
+    assert want(mut d, "cat") && finds(d) == "?"
+    // The words are ready before the bot is.
+    seek(mut d)
+    assert d.asked<tl.rpc.messages.GetInlineBotResults>() is .None
+    assert d.answer { q: tl.rpc.contacts.ResolveUsername => { assert q.username.shown() == "gif"; gif_bot() } }
+    assert d.answer { q: tl.rpc.messages.GetInlineBotResults => {
+        assert q.bot is .InputUser(b) && b.user_id == 90 && q.peer is .InputPeerUser(p) && p.user_id == 2
+        assert q.query.shown() == "cat" && q.offset.shown() == "" && q.geo_point() is .None
+        found_said([31, 32], "2")
+    } }
+    assert finds(d) == "31 32" && d.s.accounts[0].data.has_more_gifs()
+    seek(mut d)
+    seek(mut d)
+    assert d.answer { q: tl.rpc.messages.GetInlineBotResults => { assert q.offset.shown() == "2"; found_said([33], "") } }
+    seek(mut d)
+    assert finds(d) == "31 32 33" && d.asked<tl.rpc.messages.GetInlineBotResults>() is .None
+    // Other words: what was on its way does not count. The first ones are still known.
+    assert want(mut d, "dog")
+    seek(mut d)
+    assert !want(mut d, "cat") && d.asked<tl.rpc.messages.GetInlineBotResults>() is .None && finds(d) == "31 32 33"
+    assert want(mut d, "dog")
+    seek(mut d)
+    assert d.refuse<tl.rpc.messages.GetInlineBotResults>(400, "BOT_RESPONSE_TIMEOUT")
+    assert finds(d) == "" && !d.s.accounts[0].data.has_more_gifs()
+    let _ = want(mut d, "cat")
+    // Sending. The words in the field stay, and so does the draft of the server.
+    let send: fn(mut app.Drive) = { d =>
+        let assert .Some(x) = d.s.accounts[0].data.found_gif(32)
+        d.s.out.at = app.At {}.of_account()
+        d.s.accounts[0].data.send_sticker(Room.whole(PeerId.user(2)), x.file, .None, .Found { query: x.query, name: x.name.clone() }, mut d.s.out)
+    }
+    send(mut d)
+    let assert .Some((_, q)) = d.asked<tl.rpc.messages.SendInlineBotResult>()
+    assert q.query_id == 77 && q.id.shown() == "n32" && q.is_hide_via() && q.is_clear_draft() && !q.is_silent()
+    let assert .Some(c) = d.s.accounts[0].data.chat(who)
+    assert gif_in_message(c.messages[c.messages.len() - 1]) == 32
+    assert d.refuse<tl.rpc.messages.SendInlineBotResult>(400, "QUERY_ID_INVALID")
+    let assert .Some(c) = d.s.accounts[0].data.chat(who)
+    assert c.messages[c.messages.len() - 1].has_failed()
+    d.s.accounts[0].data.set_draft(Room.whole(who).field(), Draft { text: parts.text.plain("Hello") }, mut d.s.out)
+    send(mut d)
+    assert d.asked<tl.rpc.messages.SendInlineBotResult>() is .Some((_, q)) && !q.is_clear_draft()
+    // No words: nothing is kept.
+    assert !want(mut d, "") && want(mut d, "cat") && finds(d) == "?"
+    d.close()
+} }
+fn gif_in_message(m: Message) -> i64 { match m.media() { .Some(.MessageMediaDocument(x)) => match x.document.get() { .Some(.Document(f)) => f.id, _ => 0 }, _ => 0 } }

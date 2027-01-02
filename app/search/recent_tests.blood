@@ -1,0 +1,190 @@
+namespace search
+
+/// What the column says it shows, and whether the field has the keyboard.
+fn recents(d: app.Drive) -> str { if d.s.search.is_recent() { "[${rows(d)}]" } else { "list" } }
+fn is_listening(mut d: app.Drive) -> bool needs { ui.WindowHost, parts.text.Shaper } {
+    let was = d.s.search.query.clone()
+    d.typed(.Main, "x")
+    let is_there = d.s.search.query == "${was}x"
+    if is_there { d.key(.Main, 127) }
+    is_there && d.s.search.query == was
+}
+
+test "chats from the search come back before typing" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(4)
+    defer d.close()
+    d.click(.Main, 180, app.TOP + 30)
+    assert recents(d) == "[]"
+    d.save(.Main, "recent_none")
+    for name in ["person 3", "person 1", "person 3", "person 2"] {
+        d.say(.Search(at(), .Wanted))
+        d.typed(.Main, name)
+        d.key(.Main, 13)
+        assert recents(d) == "list" && d.s.search.query.is_empty()
+    }
+    // One from the list is not among them.
+    d.say(.Chatlist(at(), .Chosen(data.PeerId.user(4))))
+    d.click(.Main, 180, app.TOP + 30)
+    assert recents(d) == "[o2 o3 o1]"
+    // Enter needs a mark here.
+    d.key(.Main, 13)
+    assert recents(d) == "[o2 o3 o1]"
+    d.key(.Main, ui.engine.HOST_KEY_DOWN)
+    d.key(.Main, ui.engine.HOST_KEY_DOWN)
+    d.key(.Main, 13)
+    assert d.s.open[0].s.peer.raw == 3 && recents(d) == "list"
+    d.say(.Search(at(), .Wanted))
+    let _ = d.turn()
+    let _ = d.turn()
+    assert recents(d) == "[o3 o2 o1]"
+} }
+
+test "somebody from outside of the list is known after a restart" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    look(mut d, "ann")
+    assert find(mut d, [], [50, 51]) && send(mut d, [app.fake.message(3, 900, "ann")])
+    d.say(.Search(at(), .Opened(.Other(data.PeerId.user(50)))))
+    d.say(.Search(at(), .Opened(.Message(data.PeerId.user(3), 900))))
+    let kept = d.s.out.kept(RECENT)
+    let e = app.Drive.with_chats(1)
+    defer e.close()
+    e.s.out.at = at()
+    e.s.out.keep(RECENT, kept)
+    e.click(.Main, 180, app.TOP + 30)
+    assert recents(e) == "[o3 o50]" && e.s.accounts[0].data.name(data.PeerId.user(50)) == "Ann 50"
+    // Who is online, at most once a minute.
+    let .Some((_, q)) = e.asked<tl.rpc.users.GetUsers>() else { assert false }
+    assert q.id.len() == 2 && q.id[1] is .InputUser(x) && x.user_id == 50 && x.access_hash != 0
+    assert e.answer { _q: tl.rpc.users.GetUsers => [app.fake.user(50, "Anna")].to_vec() }
+    assert e.s.accounts[0].data.name(data.PeerId.user(50)) == "Anna"
+    for (ms, asks) in [(0u64, false), (50_000, false), (11_000, true)] {
+        e.wait(ms)
+        e.say(.Search(at(), .Left))
+        e.say(.Search(at(), .Focused))
+        assert e.asked<tl.rpc.users.GetUsers>().is_some() == asks
+    }
+} }
+
+test "the list keeps 48" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(60)
+    for i in 1i64..=60 { d.say(.Search(at(), .Opened(.Own(data.PeerId.user(i))))) }
+    let list = d.s.out.kept(RECENT)
+    assert list.len() == 48 && list[0].peer == 60 && list[47].peer == 13
+} }
+
+test "the keyboard finds the field and leaves it" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(6)
+    defer d.close()
+    let _ = d.turn()
+    // Nobody has clicked anywhere yet.
+    d.typed(.Main, "?")
+    assert d.s.search.query.is_empty()
+    d.typed(.Main, "per")
+    assert d.s.search.query == "per" && d.s.search.count() == 6
+    d.key(.Main, 27)
+    assert recents(d) == "[]"
+    d.key(.Main, 27)
+    assert recents(d) == "list"
+    // Backspace and Tab leave the empty field, too.
+    for key in [127i32, 9] {
+        d.key(.Main, 'f', app.CMD)
+        assert recents(d) == "[]"
+        d.key(.Main, key)
+        assert recents(d) == "list"
+    }
+    // With an open chat Cmd+F is for that one, and its field is the next.
+    d.say(.Chatlist(at(), .Chosen(data.PeerId.user(2))))
+    for _ in 0..3 { let _ = d.turn() }
+    d.click(.Main, 180, app.TOP + 30)
+    assert is_listening(mut d)
+    d.key(.Main, 27)
+    assert recents(d) == "list" && !is_listening(mut d) && d.s.open[0].field.field.focus
+    // Something else opens a chat, a notification for example.
+    d.click(.Main, 180, app.TOP + 30)
+    assert recents(d) == "[]"
+    d.s.out.effects.push(.Show { at: at(), peer: data.PeerId.user(4), spot: app.Spot {} })
+    d.say(.Search(at(), .Pointed))
+    assert recents(d) == "list" && !is_listening(mut d)
+} }
+
+test "a pasted text goes to the search" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(2)
+    defer d.close()
+    let _ = d.turn()
+    d.key(.Main, 'v', app.CMD)
+    d.take(.Pasted { at: at(), text: "person\n2" })
+    for _ in 0..3 { let _ = d.turn() }
+    assert d.s.search.query == "person 2" && rows(d) == "o2" && is_listening(mut d)
+} }
+
+test "the cross and the question keep the keyboard" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(6)
+    defer d.close()
+    d.s.accounts[0].data.add_people([app.fake.user(2, "Ann With A Name That Goes On And On Until Nobody Reads It")], [])
+    for i in [5i64, 2, 1] { d.say(.Search(at(), .Opened(.Own(data.PeerId.user(i))))) }
+    d.click(.Main, 180, app.TOP + 30)
+    d.save(.Main, "recent")
+    d.light()
+    d.save(.Main, "recent_light")
+    d.typed(.Main, "per")
+    d.save(.Main, "recent_cross")
+    let cross = app.root().child("side").child("head").child("field").child("clear")
+    assert d.hover(.Main, cross) && d.press(.Main, cross)
+    assert recents(d) == "[o1 o2 o5]" && is_listening(mut d)
+    let clear = app.root().child("side").child("found").child("o1").child("header").child("clear")
+    for (is_sure, want) in [(false, "[o1 o2 o5]"), (true, "[]")] {
+        assert d.hover(.Main, clear) && d.press(.Main, clear) && d.s.search.asking.is_some()
+        d.save(.Main, "recent_sure")
+        d.key(.Main, if is_sure { 13 } else { 27 })
+        assert !d.s.search.asking.is_some() && recents(d) == want && is_listening(mut d)
+    }
+    assert d.hover(.Main, cross) && d.press(.Main, cross)
+    assert recents(d) == "list"
+    // So does a click on the other side.
+    d.click(.Main, 180, app.TOP + 30)
+    assert recents(d) == "[]"
+    d.point(.Main, 700, 300)
+    d.click(.Main, 700, 300)
+    assert recents(d) == "list"
+} }
+
+test "a question over the list keeps the keyboard, and the program can rest" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(6)
+    defer d.close()
+    let _ = d.turn()
+    d.say(.Chatlist(at(), .Did { peer: data.PeerId.user(2), deed: .Delete }))
+    for _ in 0..4 { let _ = d.turn() }
+    // Each wish for the keyboard is another picture.
+    for _ in 0..4 {
+        let _ = d.turn()
+        assert d.s.out.effects.is_empty()
+    }
+    d.typed(.Main, "per")
+    assert d.s.search.query.is_empty()
+    d.key(.Main, 27)
+    d.typed(.Main, "per")
+    assert d.s.search.query == "per"
+} }
+
+test "the search waits behind the settings" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(6)
+    defer d.close()
+    d.click(.Main, 180, app.TOP + 30)
+    assert recents(d) == "[]"
+    // The pointer stays over the column, which else means that the person is still there.
+    d.key(.Main, ',', app.CMD)
+    assert d.s.settings.is_open
+    d.typed(.Main, "x")
+    assert d.s.search.query.is_empty()
+    d.key(.Main, 27)
+    // The keyboard is back in the field, and what stands there stays.
+    assert !d.s.settings.is_open && recents(d) == "list"
+    d.typed(.Main, "per")
+    assert d.s.search.query == "per" && d.s.search.count() == 6
+    d.key(.Main, ',', app.CMD)
+    d.key(.Main, 27)
+    assert !d.s.settings.is_open && d.s.search.query == "per"
+    d.typed(.Main, "s")
+    assert d.s.search.query == "pers"
+} }

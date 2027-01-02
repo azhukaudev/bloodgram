@@ -1,0 +1,1189 @@
+/// The whole program without a window: real files, real sockets, and a server on this machine.
+namespace app
+
+linear struct Life { board: str, r: ui.app.Runner<Win, Msg>, s: State, w: net.Wire, d: disk.Disk, readers: transfer.Readers, cache: transfer.Cache, fetcher: transfer.Fetcher, maker: files.Maker, players: media.Players, recorder: voice.Recorder, animator: Animator, seen: Vec<(Win, Seen)> }
+
+fn Life.start(folder: str, h: mtp.Host) -> Life needs { Machine, ui.desktop.Host }
+    fails { std.os.Errno, std.sys.IoError, disk.Refused, native.crypto.CryptoFailed } {
+    Life.on(folder, ground(one_server("127.0.0.1", h.port.to_i32(), mtp.SERVER_PEM)?, lng.Locale {}, 2, "Mac", "macOS"))?
+}
+fn Life.on(folder: str, move g: net.Ground) -> Life needs { Machine, ui.desktop.Host }
+    fails { std.os.Errno, std.sys.IoError, disk.Refused, native.crypto.CryptoFailed } {
+    let w = net.Wire.new(5, move g)?
+    errdefer net.Wire.close(move w)
+    let number = w.number()
+    let (d, start) = disk.open(folder, number)?
+    let s = State.new()
+    begin(mut s, mut w, move start)
+    // Nobody listens to the microphone of the person.
+    let recorder = provide { voice.Ear.Nobody } { voice.Recorder.start(number) }
+    Life { board: folder.clone(), r: ui.app.Runner.open_headless<Win, Msg>(), s: move s, w: move w, d: move d, readers: transfer.Readers.open(1, number), cache: transfer.Cache.start(number), fetcher: transfer.Fetcher.start(number), maker: files.Maker.start(number, "$folder/packs"), players: media.Players.open(number, false), recorder: move recorder, animator: Animator.open(), seen: [] }
+}
+fn Life.step(mut l: Life) -> bool needs { Machine, ui.desktop.Host } {
+    l.s.out.later("test", 5, .Woke)
+    provide { mac.Others.Memory(false) } { l.round() }
+}
+/// What the program does again and again.
+fn Life.round(mut l: Life) -> bool needs { Machine, ui.desktop.Host, mac.Others } {
+    let told = MacKnows {}
+    provide { mac.Clipboard.Own(l.board) } { round(mut l.r, mut l.s, mut l.w, mut l.d, mut l.readers, mut l.cache, mut l.fetcher, mut l.maker, mut l.players, mut l.recorder, mut l.animator, mut l.seen, mut told, Host {}) }
+}
+fn Life.until(mut l: Life, what: str, is_done: (State) -> bool) needs { Machine, ui.desktop.Host, std.test.Asserts } {
+    let end = mtp.now() + 20000
+    while !is_done(l.s) {
+        if mtp.now() > end { return std.test.fail_msg("still no $what") }
+        let _ = l.step()
+    }
+}
+/// Until the disk has the first account as it is now.
+fn Life.settle(mut l: Life) needs { Machine, ui.desktop.Host, std.test.Asserts } {
+    let end = mtp.now() + 20000
+    while l.w.lines[0].keys().is_empty() || l.w.lines[0].due != 0 || l.w.lines[0].ticket != 0 {
+        if mtp.now() > end { return std.test.fail_msg("the disk still does not have the account") }
+        let _ = l.step()
+    }
+}
+/// Until the server has seen something.
+fn Life.wait(mut l: Life, h: mtp.Host, what: str, is_done: (mtp.Town) -> bool)
+    needs { Machine, ui.desktop.Host, std.test.Asserts } {
+    let end = mtp.now() + 20000
+    loop {
+        let ok = false
+        h.town { mut t => ok = is_done(t) }
+        if ok { return }
+        if mtp.now() > end { return std.test.fail_msg("the server still has no $what") }
+        let _ = l.step()
+    }
+}
+/// Somebody takes everything that the state wants.
+fn Life.rest_of(mut l: Life) needs { Machine, ui.desktop.Host } {
+    let end = mtp.now() + 10000
+    while l.s.is_owed(l.r) && !l.s.out.is_over {
+        if mtp.now() > end {
+            let _ = dbg("nobody takes what is for ${[e.taken_by() for e in l.s.out.effects]}")
+            assert false
+        }
+        let _ = l.step()
+    }
+}
+fn Life.quit(move l: Life) needs { Machine, ui.desktop.Host } {
+    l.rest_of()
+    on(mut l.s, .Shell(.Quit))
+    while l.step() {}
+    finish(mut l.s, mut l.w, mut l.d)
+    provide { mac.Clipboard.Own(l.board) } { mac.OwnClipboard.end() }
+    let Life { r, s, w, d, readers, cache, fetcher, maker, players, recorder, animator, .. } = move l
+    r.close()
+    readers.close()
+    cache.stop()
+    fetcher.stop()
+    maker.stop()
+    players.close()
+    recorder.stop()
+    animator.close()
+    net.Wire.close(move w)
+    disk.Disk.close(move d, mut s.out.values)
+}
+
+/// To the page of the code.
+fn Life.ask_code(mut l: Life, phone: str) needs { Machine, ui.desktop.Host, std.test.Asserts } {
+    let at = At { account: l.s.active }
+    l.until("data centre", { s => s.intro.nearest == 0 && s.accounts[at.account].is_online })
+    if l.s.intro.step() == .Start { on(mut l.s, .Intro(at, .Next)) }
+    on(mut l.s, .Intro(at, .Next))
+    assert l.s.intro.step() == .Phone
+    l.s.intro.phone.code.set("999")
+    l.s.intro.phone.number.set(phone)
+    on(mut l.s, .Intro(at, .Next))
+    l.until("code", { s => s.intro.step() == .Code })
+}
+fn Life.sign_in(mut l: Life, phone: str) needs { Machine, ui.desktop.Host, std.test.Asserts } {
+    let account = l.s.active
+    l.ask_code(phone)
+    on(mut l.s, .Intro(At { account }, .Pasted { text: "12345" }))
+    l.until("person", { s => s.accounts[account].stage != .New })
+}
+
+/// What the disk has.
+fn kept(folder: str) -> Vec<disk.Login>
+    needs { std.sys.Fs, std.sys.Threads, std.sys.Random, native.crypto.Sys, mtp.MainThread } fails { std.sys.IoError, disk.Refused } {
+    let (d, start) = disk.open(folder, 0)?
+    assert start.lost == 0
+    let r = [x.1.clone() for x in start.logins]
+    let v = move start.values
+    disk.Disk.close(move d, mut v)
+    r
+}
+fn home_key(x: disk.Login) -> str { match x.keys.find_index({ k => k.dc == x.home }) { .Some(i) => x.keys[i].bytes.clone(), .None => "" } }
+fn users(all: Vec<disk.Login>) -> Vec<u64> { [x.user for x in all] }
+
+/// The lasting keys of people on the server.
+fn people(h: mtp.Host) -> Vec<i64> {
+    let r = Vec.new<i64>()
+    h.town { mut t => t.people.for_each { _k, v => r.push(v) } }
+    r.sort()
+    r
+}
+
+/// The files under a folder with what is in them, as they were at one moment.
+fn files_of(folder: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } {
+    let last = Vec.new<(str, Vec<u8>)>()
+    loop {
+        let r = Vec.new<(str, Vec<u8>)>()
+        let ok = try { walk(folder, "", mut r)?; true } catch { std.sys.IoError { .. } => false }
+        if ok && r == last { return r }
+        last = move r
+    }
+}
+fn walk(folder: str, below: str, mut r: Vec<(str, Vec<u8>)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list("$folder$below")? {
+        let name = "$below/${e.name}"
+        if e.kind == .Dir { walk(folder, name, mut r)? } else { r.push((name, std.sys.Fs.read("$folder$name")?)) }
+    }
+}
+
+/// What a killed program leaves, and what was true just before.
+struct Shot { files: Vec<(str, Vec<u8>)>, stage: Stage, people: Vec<u64> }
+fn Life.shoot(mut l: Life, h: mtp.Host, folder: str, mut shots: Vec<Shot>) needs { Machine, ui.desktop.Host } {
+    let stage = l.s.accounts[0].stage
+    let people = Vec.new<u64>()
+    h.town { mut t => t.people.for_each { k, _v => people.push(k) } }
+    let files = files_of(folder)
+    if shots.is_empty() || shots[shots.len() - 1].files != files || shots[shots.len() - 1].stage != stage { shots.push(Shot { files: move files, stage, people: move people }) }
+    let _ = l.step()
+}
+fn Shot.kept(x: Shot, folder: str) -> Vec<disk.Login>
+    needs { std.sys.Fs, std.sys.Threads, std.sys.Random, native.crypto.Sys, mtp.MainThread } fails { std.sys.IoError, disk.Refused, NotFound } {
+    for (name, d) in x.files {
+        std.sys.Fs.make_dir_all(std.path.parent("$folder$name")?)?
+        std.sys.Fs.write("$folder$name", d)?
+    }
+    kept(folder)?
+}
+fn number_of(k: disk.DcKey) -> u64 needs { std.sys.Clock, native.crypto.Sys } {
+    match net.bytes_of(k) { .Some(b) => mtp.AuthKey.new(.ReadFromFile, k.dc, b).key_id, .None => 0 }
+}
+
+test "a person who signed in is still in after a restart" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        assert l.s.accounts.len() == 1 && l.s.accounts[0].stage == .New
+        l.sign_in("6620001")
+        assert l.s.accounts[0].stage == .In && l.s.accounts[0].data.me.raw == 20001
+        Life.quit(move l)
+        let first = kept(folder)?
+        assert users(first) == [20001] && first[0].home == 4 && first[0].phone == "9996620001" && first[0].dying.is_empty()
+        assert first[0].keys.find_index({ k => k.dc == 4 }).is_some()
+        h.town { mut t => t.calls.clear() }
+        let l = Life.start(folder, h)?
+        // Before there is a connection.
+        assert l.s.accounts.len() == 1 && l.s.accounts[0].stage == .In && l.s.accounts[0].phone == "9996620001" && l.s.accounts[0].data.me.raw == 20001
+        l.wait(h, "answer for the same person", { t => t.count(tl.rpc.messages.GetPinnedDialogs.ID) > 0 })
+        Life.quit(move l)
+        let next = kept(folder)?
+        assert next[0].keys == first[0].keys && people(h) == [20001]
+    }
+}
+
+test "a file from the disk reaches the server" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let bytes = [(i * i / 7 % 251).to_u8() for i in 0u64..1_500_000]
+        std.sys.Fs.write("$folder/a", bytes)?
+        let l = Life.start("$folder/Bloodgram", h)?
+        l.sign_in("6620001")
+        let _ = transfer.give(mut l.s, 0, .Disk { name: "a", path: "$folder/a", size: bytes.len(), thumb: .None })
+        l.until("answer", { s => s.accounts[0].transfer.up.queue.is_empty() })
+        h.town { mut t =>
+            assert t.parts.len() == 23
+            t.parts.sort_by { a, b => a.file_part.cmp(b.file_part) }
+            let all = Vec.new<u8>()
+            for q in t.parts { all.append_cloned(q.bytes) }
+            assert all == bytes
+        }
+        Life.quit(move l)
+    }
+}
+
+/// Steps until a window shows this file of the person.
+fn Life.show_own(mut l: Life, what: str, file: i64) needs { Machine, ui.desktop.Host, std.test.Asserts } {
+    let end = mtp.now() + 20000
+    while !l.seen.any({ x => x.1.shown.any({ p => p.what == transfer.What.Own { file } && !x.1.pictures.lacks(p, .Whole) }) }) {
+        if mtp.now() > end { return std.test.fail_msg("still no picture $what") }
+        let _ = l.step()
+    }
+}
+test "a picture from the disk is shown before it is sent or becomes the photo" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        std.sys.Fs.write("$folder/a.jpg", files.jpeg(300, 200)?)?
+        let l = Life.start("$folder/Bloodgram", h)?
+        l.sign_in("6620001")
+        let at = At { account: l.s.active }
+        let me = l.s.accounts[at.account].data.me
+        on(mut l.s, .Portrait(at, .Pick(.Of(me))))
+        l.s.out.effects.retain({ e => !(e is .OpenFiles { .. }) })
+        take(mut l.s, .Chosen { at, paths: ["$folder/a.jpg"] })
+        l.until("box", { s => s.portrait.cutting is .Some(_) })
+        let assert .Some(x) = l.s.portrait.cutting
+        l.show_own("to cut", x.file)
+        Life.quit(move l)
+    }
+}
+
+/// Steps until the viewer has this photo of the person, or knows that it does not get it.
+fn Life.show_face(mut l: Life, photo: i64, is_whole: bool) needs { Machine, ui.desktop.Host, std.test.Asserts } {
+    let end = mtp.now() + 20000
+    loop {
+        let .Some(x) = l.s.viewer.shown else { return assert false }
+        assert x.what == .Face(data.Face { photo })
+        let what = transfer.What.Portrait { peer: x.peer, message: 0, photo }
+        let is_there = l.seen.any({ y => y.1.shown.any({ p => p.what == what && !y.1.pictures.lacks(p, .Whole) }) })
+        if is_there || l.s.accounts[0].transfer.has_failed_portrait(x.peer, data.Face { photo }) { return assert is_there == is_whole }
+        if mtp.now() > end { return std.test.fail_msg("still nothing of the photo $photo") }
+        let _ = l.step()
+    }
+}
+/// The page of a person with these photos, and a click on the big face. The server gives `file` for all of them.
+fn Life.open_face(mut l: Life, h: mtp.Host, id: i64, first: i64, photos: Vec<tl.Photo>, file: Vec<u8>) needs { Machine, ui.desktop.Host, std.test.Asserts } {
+    let who = data.PeerId { raw: id.to_u64() }
+    let full = fake.full(id)
+    full.full_user.profile_photo = tl.Opt.of(photos[0].clone())
+    h.town { mut t =>
+        t.answers.insert(tl.rpc.users.GetFullUser.ID, mtp.boxed(full))
+        t.answers.insert(tl.rpc.photos.GetUserPhotos.ID, mtp.boxed(tl.photos.Photos.Photos(tl.d.photos.Photos { photos: photos.clone(), users: [] })))
+        t.answers.insert(tl.rpc.upload.GetFile.ID, sent(file))
+    }
+    l.s.accounts[0].data.add_people([viewer.with_face(id, first, 0, if who == l.s.accounts[0].data.me { tl.d.User.SELF } else { 0 })], [])
+    l.s.out.effects.push(.Profile { at: At {}, room: data.Room.whole(who) })
+    on(mut l.s, .Woke)
+    let end = mtp.now() + 20000
+    while l.s.accounts[0].data.first_face(who).is_none() {
+        if mtp.now() > end { return std.test.fail_msg("the page still has no photo") }
+        let _ = l.step()
+    }
+    l.s.out.at = At {}
+    transfer.show_face(l.s.accounts[0].data, who, mut l.s.out)
+    on(mut l.s, .Woke)
+}
+fn sent(file: Vec<u8>) -> Vec<u8> { mtp.boxed(tl.upload.File.File(tl.d.upload.File { r#type: .FileJpeg, mtime: 1, bytes: file.clone() })) }
+test "the photos of a person come one after the other, and nobody waits without end for one" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = files.jpeg(640, 640)?
+        // One part has all of it.
+        assert file.len() < 100_000
+        let size = file.len().to_i32()
+        let photos: Vec<tl.Photo> = [.Photo(transfer.usual(53, size, 640, 640)?), .Photo(transfer.usual(52, size, 640, 640)?), .Photo(transfer.usual(51, size, 640, 640)?)]
+        let other: Vec<tl.Photo> = [.Photo(transfer.usual(63, size, 640, 640)?)]
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        l.until("the list", { s => s.out.waiting.is_empty() })
+        l.open_face(h, 2, 53, photos, file)
+        l.show_face(53, true)
+        l.until("the older ones", { s => s.accounts[0].data.face_near(data.PeerId { raw: 2 }, data.Face { photo: 53 }, 1).is_some() && s.out.waiting.is_empty() && s.accounts[0].transfer.coming.is_empty() })
+        // From now on the server says no.
+        h.town { mut t => t.answers.insert(tl.rpc.upload.GetFile.ID, mtp.boxed(tl.RpcError { error_code: 400, error_message: tl.Str.of("LOCATION_INVALID") })) }
+        on(mut l.s, .Viewer(.Turned { by: 1 }))
+        l.show_face(52, true)
+        on(mut l.s, .Viewer(.Turned { by: 1 }))
+        l.show_face(51, false)
+        // It comes when the person looks at it again.
+        on(mut l.s, .Viewer(.Turned { by: -1 }))
+        h.town { mut t => t.answers.insert(tl.rpc.upload.GetFile.ID, sent(file)) }
+        on(mut l.s, .Viewer(.Turned { by: 1 }))
+        l.show_face(51, true)
+        on(mut l.s, .Viewer(.Closed))
+        // What comes is no picture.
+        l.open_face(h, 3, 63, other, Vec.filled(file.len(), 1u8))
+        l.show_face(63, false)
+        Life.quit(move l)
+    }
+}
+test "an old photo of oneself becomes the current one, and another one goes" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = files.jpeg(640, 640)?
+        let size = file.len().to_i32()
+        let of: Vec<tl.Photo> = [.Photo(transfer.usual(60, size, 640, 640)?), .Photo(transfer.usual(53, size, 640, 640)?), .Photo(transfer.usual(52, size, 640, 640)?), .Photo(transfer.usual(51, size, 640, 640)?)]
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        l.until("the list", { s => s.out.waiting.is_empty() })
+        let me = l.s.accounts[0].data.me
+        l.open_face(h, 20001, 53, of[1..4].to_vec(), file)
+        l.show_face(53, true)
+        l.until("the older ones", { s => s.accounts[0].data.face_near(me, data.Face { photo: 53 }, 1).is_some() })
+        on(mut l.s, .Viewer(.Turned { by: 1 }))
+        l.show_face(52, true)
+        // It gets a new number.
+        h.town { mut t =>
+            t.answers.insert(tl.rpc.photos.UpdateProfilePhoto.ID, mtp.boxed(tl.photos.Photo { photo: of[0].clone(), users: [viewer.with_face(20001, 60, 0, tl.d.User.SELF)] }))
+            t.answers.insert(tl.rpc.photos.GetUserPhotos.ID, mtp.boxed(tl.photos.Photos.Photos(tl.d.photos.Photos { photos: [of[0].clone(), of[1].clone(), of[3].clone()], users: [] })))
+            t.answers.insert(tl.rpc.photos.DeletePhotos.ID, mtp.boxed(Vec.filled(1, 53i64)))
+        }
+        on(mut l.s, .Viewer(.Bar(.Did(.Main))))
+        l.until("end of the viewer", { s => !s.viewer.is_over(.Main) })
+        assert l.s.accounts[0].data.first_face(me) == .Some(data.Face { photo: 60 })
+        l.s.out.at = At {}
+        transfer.show_face(l.s.accounts[0].data, me, mut l.s.out)
+        on(mut l.s, .Woke)
+        l.show_face(60, true)
+        on(mut l.s, .Viewer(.Turned { by: 1 }))
+        l.show_face(53, true)
+        on(mut l.s, .Viewer(.Bar(.Did(.Delete))))
+        l.rest_of()
+        h.town { mut t => assert t.count(tl.rpc.photos.DeletePhotos.ID) == 0 }
+        on(mut l.s, .Viewer(.Face(.Sure)))
+        l.wait(h, "photo to delete", { t => t.count(tl.rpc.photos.DeletePhotos.ID) == 1 })
+        l.show_face(51, true)
+        h.town { mut t => assert t.count(tl.rpc.photos.UpdateProfilePhoto.ID) == 1 }
+        Life.quit(move l)
+    }
+}
+
+/// What the viewer has of a video, if it plays one.
+fn film_of(s: State) -> viewer.Film { if s.viewer.shown is .Some(x) && x.film is .Some(f) { f } else { viewer.Film { id: 0, length: 0 } } }
+/// The brightness in the middle of the viewer.
+fn Life.light(mut l: Life) -> i64 needs { Machine } {
+    let sum: i64 = -1
+    let _ = l.r.with_window(.Main) { mut sh =>
+        let z = sh.pixel_size()
+        let all = Vec.filled((z.w * z.h * 4).to_u64(), 0u8)
+        if sh.read_pixels(mut all.items.slice_mut(0, all.len())) > 0 { sum = all[((z.h / 2 * z.w + z.w / 2) * 4 + 1).to_u64()].to_i64() }
+    }
+    sum
+}
+
+test "a voice message plays from the server to its end" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let _ = native.audio.open_loopback(48000, 2)?
+        defer native.audio.close()
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.sys.Fs.read("pkg/native/proof/fixtures/media/voice.ogg")?
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        h.town { mut t => t.answers.insert(tl.rpc.upload.GetFile.ID, mtp.boxed(tl.upload.File.File(tl.d.upload.File { r#type: .FileUnknown, mtime: 1, bytes: file.clone() }))) }
+        l.until("the list", { s => s.out.waiting.is_empty() })
+        l.s.accounts[0].data.add_people([fake.user(2, "Ada Moss")], [])
+        // Its sender says that it is longer than it is.
+        take(mut l.s, .Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateNewMessage(tl.d.UpdateNewMessage { message: player.from_ann(1, player.sound(70, 9, false, .None, file.len().to_i64())), pts: 2, pts_count: 1 }), date: 1 }) })
+        on(mut l.s, .Player(At {}, .Toggled { room: data.Room.whole(data.PeerId { raw: 2 }), id: 1 }))
+        let (begun, heard, most, far) = (mtp.now(), 0u64, 0i16, 0i64)
+        let length: i64 = 0
+        let out = Vec.filled(9600, 0i16)
+        while l.s.player.voice is .Some(x) {
+            assert mtp.now() < begun + 20000
+            let _ = l.step()
+            far = std.num.max(far, x.at)
+            if x.at > 0 && l.s.player.is_playing() { assert l.players.awake == .Mac }
+            if x.length != 9000 { length = x.length }
+            let n = std.num.min((mtp.now() - begun).to_u64() * 48 - heard, 4800)
+            if n > 0 {
+                let _ = native.audio.render(mut out.items.slice_mut(0, n * 2))
+                for v in out.view_of()[0..n * 2] { most = std.num.max(most, v) }
+            }
+            heard += n
+        }
+        assert length > 0 && length < 9000 && far > length / 2 && far <= length && most > 100
+        for _ in 0..50 { let _ = l.step() }
+        assert l.players.all.len_linear() == 0 && l.players.awake == .No && l.s.accounts[0].transfer.streams.is_empty()
+        h.town { mut t => assert t.count(tl.rpc.messages.ReadMessageContents.ID) == 1 }
+        Life.quit(move l)
+    }
+}
+
+test "a video plays from the server to the window" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let _ = native.audio.open_loopback(48000, 2)?
+        defer native.audio.close()
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        // It is brighter with every picture, and one part has all of it.
+        let file = std.sys.Fs.read("app/media/fixtures/steps.mp4")?
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        h.town { mut t => t.answers.insert(tl.rpc.upload.GetFile.ID, mtp.boxed(tl.upload.File.File(tl.d.upload.File { r#type: .FileMp4, mtime: 1, bytes: file.clone() }))) }
+        l.until("the list", { s => s.out.waiting.is_empty() })
+        l.s.accounts[0].data.add_people([fake.user(2, "Ada Moss")], [])
+        take(mut l.s, .Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateNewMessage(tl.d.UpdateNewMessage { message: transfer.sent_photo(1, viewer.film(70, file.len().to_i64())), pts: 2, pts_count: 1 }), date: 1 }) })
+        l.s.out.effects.push(.View { at: At {}, what: .Photo { peer: data.PeerId { raw: 2 }, message: 1, photo: 0 } })
+        on(mut l.s, .Woke)
+        assert l.s.viewer.is_over(.Main)
+        let (begun, heard) = (mtp.now(), 0u64)
+        let sound = Vec.filled(9600, 0i16)
+        let lights = Vec.new<i64>()
+        while film_of(l.s).at < 1500 {
+            assert mtp.now() < begun + 20000
+            let _ = l.step()
+            // Nobody hears it, but somebody has to take it.
+            if film_of(l.s).has_sound {
+                let n = std.num.min((mtp.now() - begun).to_u64() * 48 - heard, 4800)
+                if n > 0 { let _ = native.audio.render(mut sound.items.slice_mut(0, n * 2)) }
+                heard += n
+            }
+            let x = l.light()
+            if lights.is_empty() || lights[lights.len() - 1] != x { lights.push(x) }
+        }
+        assert film_of(l.s).length == 6000 && film_of(l.s).size == .Some(ui.Size { w: 64.0, h: 36.0 })
+        // 37 pictures in that time. A busy machine leaves some out.
+        assert lights.len() > 10 && lights[lights.len() - 1] > lights[1] + 20
+        h.town { mut t => assert t.count(tl.rpc.upload.GetFile.ID) == 1 }
+        assert l.players.awake == .Screen
+        // Closed, nothing of it is left.
+        on(mut l.s, .Viewer(.Closed))
+        l.until("end of the player", { s => !s.viewer.is_over(.Main) })
+        for _ in 0..50 { let _ = l.step() }
+        assert l.players.all.len_linear() == 0 && l.players.awake == .No && l.seen.all({ x => x.1.films.is_empty() })
+        assert l.s.accounts[0].transfer.streams.is_empty()
+        // Again, also after a restart, and the server is not asked any more.
+        for is_new in [false, true] {
+            if is_new {
+                Life.quit(move l)
+                l = Life.start(folder, h)?
+                l.until("the list", { s => s.out.waiting.is_empty() })
+                l.s.accounts[0].data.add_people([fake.user(2, "Ada Moss")], [])
+                take(mut l.s, .Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateNewMessage(tl.d.UpdateNewMessage { message: transfer.sent_photo(1, viewer.film(70, file.len().to_i64())), pts: 2, pts_count: 1 }), date: 1 }) })
+            }
+            l.s.out.effects.push(.View { at: At {}, what: .Photo { peer: data.PeerId { raw: 2 }, message: 1, photo: 0 } })
+            on(mut l.s, .Woke)
+            l.until("the video", { s => film_of(s).size.is_some() })
+            on(mut l.s, .Viewer(.Closed))
+            l.until("end of the player", { s => !s.viewer.is_over(.Main) })
+            for _ in 0..50 { let _ = l.step() }
+        }
+        h.town { mut t => assert t.count(tl.rpc.upload.GetFile.ID) == 1 }
+        Life.quit(move l)
+    }
+}
+
+test "a video that does not play while it loads is saved, and plays from the folder after a restart too" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let (folder, downloads) = ("${t.path()}/Bloodgram", "${t.path()}/Downloads/Bloodgram")
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.sys.Fs.read("app/media/fixtures/steps.mp4")?
+        let sent = transfer.sent_photo(1, viewer.film(70, file.len().to_i64(), 1, 0))
+        let .Some(m) = data.Message.of(sent) else { return assert false }
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        h.town { mut t => t.answers.insert(tl.rpc.upload.GetFile.ID, mtp.boxed(tl.upload.File.File(tl.d.upload.File { r#type: .FileMp4, mtime: 1, bytes: file.clone() }))) }
+        for is_new in [false, true] {
+            if is_new {
+                // The list is written a second after it has changed.
+                Life.quit(move l)
+                l = Life.start(folder, h)?
+            }
+            // `main` says it before the first event.
+            l.s.out.saving.path = downloads.clone()
+            l.s.accounts[0].transfer = transfer.State {}
+            l.until("the list", { s => s.out.waiting.is_empty() })
+            l.s.accounts[0].data.add_people([fake.user(2, "Ada Moss")], [])
+            take(mut l.s, .Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateNewMessage(tl.d.UpdateNewMessage { message: sent.clone(), pts: 2, pts_count: 1 }), date: 1 }) })
+            l.s.out.at = At {}
+            if !is_new {
+                transfer.press(data.PeerId { raw: 2 }, m, mut l.s.out)
+                on(mut l.s, .Woke)
+                l.until("the file", { s => s.accounts[0].transfer.saved(70) is .There { .. } })
+                assert !l.s.viewer.is_over(.Main)
+            }
+            assert (std.sys.Fs.list(downloads) ?? []).len() == 1 && l.s.accounts[0].transfer.saved(70) is .There { path } && path.starts_with("$downloads/video_") && (std.sys.Fs.read(path) ?? []) == file
+            l.s.out.at = At {}
+            transfer.press(data.PeerId { raw: 2 }, m, mut l.s.out)
+            on(mut l.s, .Woke)
+            l.until("the video", { s => film_of(s).size.is_some() })
+            assert film_of(l.s).size == .Some(ui.Size { w: 64.0, h: 36.0 })
+            on(mut l.s, .Viewer(.Closed))
+            l.until("end of the player", { s => !s.viewer.is_over(.Main) })
+        }
+        h.town { mut t => assert t.count(tl.rpc.upload.GetFile.ID) == 1 }
+        Life.quit(move l)
+    }
+}
+
+/// The next picture of the video comes without a call of `draw` and changes nothing beside it, and a window that nobody can see gets none.
+fn Life.film_goes_on(mut l: Life) needs { Machine, ui.desktop.Host, std.test.Asserts } {
+    let end = mtp.now() + 20000
+    while is_moving(mut l.r) || has_work(mut l.r) {
+        assert mtp.now() < end
+        // Each picture wakes `step`, and then all is drawn.
+        refresh(mut l.r)
+        let _ = turn(mut l.r, mut l.s, mut l.seen, -1, 0, true)
+    }
+    let ids: Vec<ui.Id> = []
+    l.seen[0].1.marks.for_each { id, m => if m.thing is .Film(_) { ids.push(id) } }
+    let (box, was): (Option<ui.Rect>, Vec<u8>) = (.None, pixels(mut l.r, .Main))
+    if move l.r.take_slot(0) is .Some(slot) {
+        box = slot.session.scene.rect_of(ids[0])
+        l.r.restore_slot(0, move slot)
+    }
+    l.s.covered = [.Main]
+    for _ in 0..40 {
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+        show_films(mut l.r, l.s, mut l.seen, mut l.players)
+    }
+    assert pixels(mut l.r, .Main) == was
+    l.s.covered = []
+    let now = was.clone()
+    while now == was {
+        assert mtp.now() < end
+        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+        show_films(mut l.r, l.s, mut l.seen, mut l.players)
+        assert !has_work(mut l.r)
+        now = pixels(mut l.r, .Main)
+    }
+    let assert .Some(b) = box
+    let c = change(mut l.r, .Main, was, now)
+    // `pixels` counts those of the screen.
+    let (k, width) = (1.0f32, match l.r.window(.Main) { .Some(x) => x.w, .None => 0.0 })
+    let _ = l.r.with_window(.Main) { mut sh => k = sh.pixel_size().w.to_f32() / width }
+    assert c.x >= b.x * k - 1.0 && c.y >= b.y * k - 1.0 && c.x + c.w <= (b.x + b.w) * k + 1.0 && c.y + c.h <= (b.y + b.h) * k + 1.0
+    l.r.invalidate_all()
+    let _ = turn(mut l.r, mut l.s, mut l.seen, -1, 0, true)
+    assert pixels(mut l.r, .Main) == now
+}
+
+test "a video in the chat plays by itself, again and again" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.sys.Fs.read("app/media/fixtures/steps.mp4")?
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        h.town { mut t => t.answers.insert(tl.rpc.upload.GetFile.ID, mtp.boxed(tl.upload.File.File(tl.d.upload.File { r#type: .FileMp4, mtime: 1, bytes: file.clone() }))) }
+        l.until("the list", { s => s.out.waiting.is_empty() })
+        l.s.accounts[0].data.add_people([fake.user(2, "Ada Moss")], [])
+        take(mut l.s, .Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateNewMessage(tl.d.UpdateNewMessage { message: transfer.sent_photo(1, viewer.film(70, file.len().to_i64())), pts: 2, pts_count: 1 }), date: 1 }) })
+        on(mut l.s, .Chatlist(At {}, .Chosen(data.PeerId { raw: 2 })))
+        // Nothing plays in a window without the keyboard.
+        for _ in 0..50 { let _ = l.step() }
+        assert l.s.accounts[0].transfer.clips.is_empty() && l.seen[0].1.films.is_empty()
+        let _ = l.r.with_window(.Main) { mut sh => let _ = sh.post_event(ui.engine.EV_FOCUS, 0, 0, 0) }
+        l.until("the video", { s => !s.accounts[0].transfer.clips.is_empty() })
+        // Its six seconds are over once, and it is in them again.
+        let (last, turns) = (0i64, 0u64)
+        let end = mtp.now() + 20000
+        let lights = Vec.new<i64>()
+        while turns == 0 || last < 500 {
+            assert mtp.now() < end
+            let _ = l.step()
+            let c = l.s.accounts[0].transfer.clips[0]
+            if c.at < last { turns += 1 }
+            last = c.at
+            if l.seen[0].1.films.any({ x => x.has_picture }) && lights.is_empty() { lights.push(last) }
+        }
+        assert !lights.is_empty() && lights[0] < 1000 && l.players.all.len_linear() == 1 && l.players.awake == .No
+        l.film_goes_on()
+        h.town { mut t => assert t.count(tl.rpc.upload.GetFile.ID) == 1 }
+        let _ = l.r.with_window(.Main) { mut sh => let _ = sh.post_event(ui.engine.EV_BLUR, 0, 0, 0) }
+        l.until("a pause", { s => s.accounts[0].transfer.clips[0].is_paused })
+        let _ = l.r.with_window(.Main) { mut sh => let _ = sh.post_event(ui.engine.EV_FOCUS, 0, 0, 0) }
+        l.until("the end of the pause", { s => !s.accounts[0].transfer.clips[0].is_paused })
+        // Another chat: nobody sees it any more.
+        on(mut l.s, .Chatlist(At {}, .Chosen(data.PeerId { raw: 20001 })))
+        l.until("end of the video", { s => s.accounts[0].transfer.streams.is_empty() })
+        for _ in 0..50 { let _ = l.step() }
+        assert l.players.all.len_linear() == 0 && l.seen[0].1.films.is_empty()
+        Life.quit(move l)
+    }
+}
+
+test "the QR code leads to another data centre, and the person is still in after a restart" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        h.town { mut t => t.scanned = 777 }
+        let l = Life.start(folder, h)?
+        on(mut l.s, .Intro(At {}, .Next))
+        l.until("person", { s => s.accounts[0].stage == .In })
+        Life.quit(move l)
+        let left = kept(folder)?
+        assert users(left) == [777] && left[0].home == 4 && people(h) == [777]
+        h.town { mut t => assert t.people.contains(number_of(left[0].keys[left[0].keys.find_index({ k => k.dc == 4 }) ?? 0])) }
+        let l = Life.start(folder, h)?
+        assert l.s.accounts[0].stage == .In && l.s.accounts[0].phone == "9996600001"
+        Life.quit(move l)
+    }
+}
+
+test "after signing out the first page is there, and the server has forgotten the keys" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        // As a person does it.
+        on(mut l.s, .Settings(At {}, .Opened))
+        on(mut l.s, .Settings(At {}, .Chosen("log-out")))
+        for _ in 0..20 { let _ = l.step() }
+        assert l.s.accounts[0].stage == .In && people(h) == [20001]
+        on(mut l.s, .Settings(At {}, .Leave))
+        l.until("end", { s => s.accounts[0].stage == .Gone })
+        assert l.s.active == 1 && l.s.accounts[1].stage == .New && people(h).is_empty()
+        l.wait(h, "two dead keys", { t => t.dead.len() == 2 })
+        Life.quit(move l)
+        let left = kept(folder)?
+        assert left.len() <= 1 && left.find_index({ x => x.user != 0 || !x.dying.is_empty() }).is_none()
+        let l = Life.start(folder, h)?
+        assert l.s.accounts[l.s.active].stage == .New && l.s.shown() == 0
+        Life.quit(move l)
+    }
+}
+
+test "signing out without a connection is done at once, and the keys die later" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        h.town { mut t => t.is_away = true }
+        l.until("silence", { s => !s.accounts[0].is_online })
+        l.s.out.effects.push(.SignOut { account: 0 })
+        l.until("end", { s => s.accounts[0].stage == .Gone })
+        assert people(h) == [20001]
+        Life.quit(move l)
+        let left = kept(folder)?
+        assert left.len() == 1 && left[0].is_over() && left[0].dying.len() == 2
+        h.town { mut t =>
+            t.is_away = false
+            t.busy = 1
+        }
+        let l = Life.start(folder, h)?
+        assert l.s.accounts[0].stage == .Gone && l.s.accounts[l.s.active].stage == .New
+        l.wait(h, "two dead keys", { t => t.dead.len() == 2 })
+        for _ in 0..20 { let _ = l.step() }
+        Life.quit(move l)
+        assert people(h).is_empty() && !std.sys.Fs.exists("$folder/1")?
+    }
+}
+
+test "whom the server throws out with a word is out when that is read, and the keys die" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        let word = tl.Update.UpdateServiceNotification(tl.d.UpdateServiceNotification { r#type: tl.Str.of("AUTH_KEY_DROP_DUPLICATE"), message: tl.Str.of("Somebody else ended this."), media: .MessageMediaEmpty, entities: [] })
+        take(mut l.s, .Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: move word, date: 1_700_000_000 }) })
+        for _ in 0..20 { let _ = l.step() }
+        assert l.s.accounts[0].stage == .In && notice.is_open(l.s.notice, 0) && people(h) == [20001]
+        on(mut l.s, .Notice(.Read))
+        l.until("end", { s => s.accounts[0].stage == .Gone })
+        assert l.s.active == 1 && l.s.accounts[1].stage == .New
+        l.wait(h, "two dead keys", { t => t.dead.len() == 2 })
+        for _ in 0..20 { let _ = l.step() }
+        Life.quit(move l)
+        assert people(h).is_empty()
+        let left = kept(folder)?
+        assert left.len() <= 1 && left.find_index({ x => x.user != 0 || !x.dying.is_empty() }).is_none()
+    }
+}
+
+test "a key that the server lost is replaced" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        Life.quit(move l)
+        let first = kept(folder)?
+        h.town { mut t =>
+            t.people.for_each { k, _v => t.dead.push(k) }
+            t.heir = 20001
+            t.calls.clear()
+        }
+        let l = Life.start(folder, h)?
+        l.wait(h, "call with a new key", { t => t.count(tl.rpc.updates.GetState.ID) > 0 })
+        Life.quit(move l)
+        let next = kept(folder)?
+        assert users(next) == [20001] && !home_key(next[0]).is_empty() && home_key(next[0]) != home_key(first[0])
+        // It does not know whose the next key is.
+        h.town { mut t =>
+            t.people.for_each { k, _v => t.dead.push(k) }
+            t.people.clear()
+            t.heir = 0
+        }
+        let l = Life.start(folder, h)?
+        l.until("end", { s => s.accounts[0].stage == .Gone })
+        Life.quit(move l)
+    }
+}
+
+test "keys of a sign-in that was not finished die when the next one begins" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.ask_code("6620001")
+        Life.quit(move l)
+        let first = kept(folder)?
+        assert users(first) == [0] && first[0].keys.len() == 2 && first[0].home == 4
+        let l = Life.start(folder, h)?
+        assert l.s.accounts.len() == 1 && l.s.accounts[0].stage == .New
+        // What was asked with the old keys is asked again.
+        on(mut l.s, .Intro(At {}, .Next))
+        l.until("answers", { s => s.out.waiting.is_empty() })
+        l.sign_in("6620002")
+        l.wait(h, "two dead keys", { t => t.dead.len() == 2 })
+        for _ in 0..20 { let _ = l.step() }
+        Life.quit(move l)
+        let next = kept(folder)?
+        assert users(next) == [20002] && next[0].dying.is_empty() && people(h) == [20002]
+        for k in next[0].keys { assert !first[0].keys.contains(k) }
+    }
+}
+
+test "two accounts come back, the one shown last in front, and nobody is there twice" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        // Another number of the same person: the server says who it is.
+        for (phone, stage) in [("6620002", Stage.In), ("7720001", .Gone)] {
+            let account = l.s.add_account()
+            on(mut l.s, .Account { index: account })
+            l.sign_in(phone)
+            assert l.s.accounts[account].stage == stage
+        }
+        assert l.s.active == 0 && l.s.shown() == 2
+        l.wait(h, "end of the second key", { t => t.people.len() == 2 })
+        on(mut l.s, .Account { index: 1 })
+        Life.quit(move l)
+        let l = Life.start(folder, h)?
+        assert l.s.active == 1 && l.s.shown() == 2 && l.s.accounts[1].data.me.raw == 20002
+        l.s.out.effects.push(.SignOut { account: 1 })
+        l.until("other account", { s => s.active == 0 })
+        Life.quit(move l)
+        let l = Life.start(folder, h)?
+        assert l.s.active == 0 && l.s.shown() == 1 && l.s.accounts[0].data.me.raw == 20001
+        l.wait(h, "end of the second person", { t => t.people.len() == 1 })
+        Life.quit(move l)
+        assert people(h) == [20001]
+    }
+}
+
+/// A request of the first account that only a person who is signed in may make.
+fn Life.ask_state(mut l: Life, dc: i32) {
+    l.s.out.at = At { account: 0 }
+    let _ = l.s.out.ask_dc(dc, tl.rpc.updates.GetState {}) { f => .Data(.State(f, false)) }
+}
+/// Who made these calls, by the lasting keys.
+fn callers(h: mtp.Host, id: u32) -> Vec<u64> {
+    let r = Vec.new<u64>()
+    h.town { mut t => for c in t.calls { if c.1 == id { r.push(c.0) } } }
+    r
+}
+
+test "a phone number leads to its data centre, and the person stays there" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        // One wait of the server on the way, which nobody has to hear of.
+        h.town { mut t => t.failures = [(tl.rpc.auth.SendCode.ID, 303, "PHONE_MIGRATE_5"), (tl.rpc.auth.SendCode.ID, 500, "INTERNAL")] }
+        l.sign_in("6620001")
+        assert l.s.accounts[0].stage == .In
+        let who = callers(h, tl.rpc.auth.SendCode.ID)
+        assert who.len() == 3 && who[0] != who[1] && who[1] == who[2]
+        // The new data centre is asked for the settings too, and before the person has signed in.
+        h.town { mut t =>
+            let asked = t.calls.find_index({ c => c == (who[1], tl.rpc.help.GetAppConfig.ID) })
+            let signed = t.calls.find_index({ c => c.1 == tl.rpc.auth.SignIn.ID })
+            assert asked is .Some(a) && signed is .Some(b) && a < b
+        }
+        Life.quit(move l)
+        let left = kept(folder)?
+        assert users(left) == [20001] && left[0].home == 5 && people(h) == [20001]
+    }
+}
+
+test "a person whom the server has thrown out is signed out here" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        l.until("the list", { s => s.out.waiting.is_empty() })
+        h.town { mut t => t.people.clear() }
+        l.ask_state(0)
+        l.until("end", { s => s.accounts[0].stage == .Gone })
+        assert l.s.active == 1 && l.s.accounts[1].stage == .New && notice.is_open(l.s.notice, 1)
+        l.wait(h, "two dead keys", { t => t.dead.len() == 2 })
+        for _ in 0..20 { let _ = l.step() }
+        Life.quit(move l)
+        assert users(kept(folder)?).filter({ x => x != 0 }).is_empty()
+    }
+}
+
+test "another data centre gets to know the person before it answers" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        l.until("the list", { s => s.out.waiting.is_empty() })
+        h.town { mut t =>
+            t.calls.clear()
+            t.failures = [(tl.rpc.auth.ImportAuthorization.ID, 420, "FLOOD_WAIT_1")]
+        }
+        // Two at once wait for the same sign-in.
+        for k in 0i32..2 { l.ask_state(mtp.download_dc_id(5, k)) }
+        l.until("answers", { s => s.out.waiting.is_empty() })
+        assert callers(h, tl.rpc.auth.ExportAuthorization.ID).len() == 1 && callers(h, tl.rpc.auth.ImportAuthorization.ID).len() == 2
+        assert callers(h, tl.rpc.updates.GetState.ID).len() == 4 && people(h) == [20001, 20001]
+        assert l.s.accounts[0].stage == .In
+        Life.quit(move l)
+        assert kept(folder)?[0].home == 4
+    }
+}
+
+test "the program is killed at any moment, and nobody is lost or comes back" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let shots = Vec.new<Shot>()
+        let l = Life.start(folder, h)?
+        l.ask_code("6620001")
+        on(mut l.s, .Intro(At {}, .Pasted { text: "12345" }))
+        let end = mtp.now() + 15000
+        while l.s.accounts[0].stage == .New && mtp.now() < end { l.shoot(h, folder, mut shots) }
+        for _ in 0..5 { l.shoot(h, folder, mut shots) }
+        l.s.out.effects.push(.SignOut { account: 0 })
+        let is_done = false
+        while !is_done && mtp.now() < end {
+            l.shoot(h, folder, mut shots)
+            h.town { mut t => is_done = t.dead.len() == 2 }
+        }
+        for _ in 0..20 { l.shoot(h, folder, mut shots) }
+        assert is_done
+        Life.quit(move l)
+        for want in [Stage.New, .In, .Gone] { assert shots.find_index({ x => x.stage == want }).is_some() }
+        for n in 0..shots.len() {
+            let all = shots[n].kept("${t.path()}/$n/Bloodgram")?
+            let who = users(all).filter { x => x != 0 }
+            assert match shots[n].stage { .New => who.is_empty() || who == [20001], .In => who == [20001] || !all[0].dying.is_empty(), .Gone => who.is_empty() }
+            if shots[n].stage == .New { continue }
+            // Each key that is good for somebody is still known here.
+            let mine = Vec.new<u64>()
+            for x in all { for k in x.keys { mine.push(number_of(k)) }; for k in x.dying { mine.push(number_of(k)) } }
+            for k in shots[n].people { assert mine.contains(k) }
+        }
+    }
+}
+
+fn block(path: str, away: str) -> bool needs { std.sys.Fs } {
+    (try { std.sys.Fs.rename(path, away)?; std.sys.Fs.make_dir_all("$path/x")? }).is_ok()
+}
+fn unblock(path: str, away: str) -> bool needs { std.sys.Fs } {
+    (try { std.sys.Fs.remove_tree(path)?; std.sys.Fs.rename(away, path)? }).is_ok()
+}
+test "another language: the server hears of it, and it is there after a restart without a connection" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let port = h.port.to_i32()
+        let config = language.settings("de")
+        config.expires = 2_000_000_000
+        config.dc_options = [tl.DcOption { id: dc, ip_address: tl.Str.of("127.0.0.1"), port } for dc in [1i32, 2, 3, 4, 5]]
+        let texts: Vec<tl.LangPackString> = [language.text(lng.start_msgs, "Loslegen"), language.text(lng.switch_to_this, "Weiter auf Deutsch")]
+        h.town { mut t =>
+            t.answers.insert(tl.rpc.help.GetConfig.ID, mtp.boxed(config))
+            t.answers.insert(tl.rpc.langpack.GetStrings.ID, mtp.boxed(language.named("Weiter auf Deutsch")))
+            t.answers.insert(tl.rpc.langpack.GetLanguage.ID, mtp.boxed(language.told("de")))
+            t.answers.insert(tl.rpc.langpack.GetLangPack.ID, mtp.boxed(language.difference("de", 0, 7, texts.clone())))
+        }
+        let l = Life.start(folder, h)?
+        l.until("offer", { s => s.language.other(s.pack) == .Some(("Weiter auf Deutsch", "de")) })
+        h.town { mut t => assert !t.languages.is_empty() && t.languages.all({ x => x == "en tdesktop" }) }
+        on(mut l.s, .Language(At {}, .Chosen { id: "de" }))
+        l.until("German", { s => lng.start_msgs.now(s.pack) == "Loslegen" })
+        l.wait(h, "word of German", { t => t.languages.contains("de tdesktop") })
+        Life.quit(move l)
+        h.town { mut t =>
+            t.is_away = true
+            t.languages.clear()
+        }
+        let l = Life.start(folder, h)?
+        assert l.s.pack.id() == "de" && l.s.pack.version() == 7 && lng.start_msgs.now(l.s.pack) == "Loslegen"
+        for _ in 0..20 { let _ = l.step() }
+        h.town { mut t =>
+            assert t.languages.is_empty()
+            t.is_away = false
+        }
+        l.wait(h, "connection", { t => !t.languages.is_empty() })
+        h.town { mut t => assert t.languages.all({ x => x == "de tdesktop" }) }
+        Life.quit(move l)
+    }
+}
+
+test "another name for this device: the server hears it, also after a restart" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        h.town { mut t =>
+            assert !t.devices.is_empty() && t.devices.all({ x => x == "Mac" })
+            t.devices.clear()
+        }
+        on(mut l.s, .Sessions(At {}, .AskName))
+        on(mut l.s, .Sessions(At {}, .Typed(ui.FieldChange { operation: .Paste, selection: l.s.sessions.name.selection, text: "Desk" })))
+        on(mut l.s, .Sessions(At {}, .End))
+        let _ = l.step()
+        // The next request tells it.
+        on(mut l.s, .Settings(At {}, .Opened))
+        l.wait(h, "name", { t => t.devices.contains("Desk") })
+        Life.quit(move l)
+        h.town { mut t => t.devices.clear() }
+        let l = Life.start(folder, h)?
+        l.wait(h, "connection", { t => !t.devices.is_empty() })
+        h.town { mut t => assert t.devices.all({ x => x == "Desk" }) }
+        Life.quit(move l)
+    }
+}
+
+test "nobody is signed in when the disk does not take it" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.ask_code("6620001")
+        l.settle()
+        // A folder is where the file has to go.
+        assert block("$folder/1/keys", "${t.path()}/away")
+        on(mut l.s, .Intro(At {}, .Pasted { text: "12345" }))
+        l.until("word about the disk", { s => s.intro.question.is_some() })
+        assert l.s.accounts[0].stage == .New && (match l.s.intro.question { .Some(.NotSaved { why }) => why.contains("/1/keys"), _ => false })
+        on(mut l.s, .Intro(At {}, .Yes))
+        l.until("word about the second try", { s => s.intro.question.is_some() })
+        assert unblock("$folder/1/keys", "${t.path()}/away")
+        on(mut l.s, .Intro(At {}, .Yes))
+        l.until("person", { s => s.accounts[0].stage == .In })
+        Life.quit(move l)
+        assert users(kept(folder)?) == [20001] && people(h) == [20001]
+    }
+}
+
+/// Whether the cache of the first account has this. Not together with `step`, which takes the answers too.
+fn Life.finds(mut l: Life, what: str) -> bool needs { std.sys.Clock, mtp.Uptime, mtp.MainThread } {
+    l.cache.ask(0, .Find { task: 1, what: what.clone() })
+    let end = mtp.now() + 5000
+    while mtp.now() < end {
+        if move l.cache.take() is .Some(x) { return x.answer is .File { file: .Some(_), .. } }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+    false
+}
+test "an event is written and opened in the calendar, and goes when the person signs out" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        l.settle()
+        for name in ["../keys.ics", "event_1700000000.ics"] { l.s.out.effects.push(.OpenNew { at: At {}, name: name.clone(), text: "BEGIN:VCALENDAR\r\n" }) }
+        let path = "$folder/1/open/event_1700000000.ics"
+        provide { mac.Others.Memory(true) } {
+            let end = mtp.now() + 20000
+            while mac.OthersSeen.opened().is_empty() && mtp.now() < end {
+                l.s.out.later("test", 5, .Woke)
+                let _ = l.round()
+            }
+            assert mac.OthersSeen.opened() == [path]
+        }
+        assert files_of("$folder/1/open") == [("/event_1700000000.ics", std.bytes.of_str("BEGIN:VCALENDAR\r\n"))] && !files_of("$folder/1").any({ x => x.0 == "/keys.ics" })
+        l.s.out.effects.push(.SignOut { account: 0 })
+        l.until("end", { s => s.accounts[0].stage == .Gone })
+        Life.quit(move l)
+        assert !std.sys.Fs.exists("$folder/1/open")?
+    }
+}
+
+test "what was loaded once is there after a restart, and goes when the person signs out" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        let _ = l.step()
+        l.cache.ask(0, .Keep { what: "photo", bytes: [1, 2, 3], is_whole: true })
+        assert l.finds("photo") && !l.finds("other")
+        Life.quit(move l)
+        assert std.sys.Fs.list("$folder/1/cache")?.len() == 1
+        let l = Life.start(folder, h)?
+        let _ = l.step()
+        assert l.finds("photo")
+        for i in 0..200 { l.cache.ask(0, .Keep { what: "$i", bytes: Vec.filled<u8>(1000, 1), is_whole: true }) }
+        l.s.out.effects.push(.SignOut { account: 0 })
+        l.until("end", { s => s.accounts[0].stage == .Gone })
+        assert !l.finds("photo")
+        Life.quit(move l)
+        assert !std.sys.Fs.exists("$folder/1/cache")?
+    }
+}
+
+test "a web page tells the time when the servers do not" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        // A proxy that hides as a web server wants the right time, and this one says that it was wrong.
+        let secret = "ee000102030405060708090a0b0c0d0e0f6578616d706c652e636f6d"
+        let h = mtp.Host.start(mtp.Rules { is_town: true, secret: disk.unhex(secret) ?? [], breaks_hello: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let g = ground(one_server("127.0.0.1", h.port.to_i32(), mtp.SERVER_PEM)?, lng.Locale {}, 2, "Mac", "macOS")
+        g.how.proxy = mtp.ProxyData { kind: .Mtproto, host: std.bytes.of_str("127.0.0.1"), port: h.port.to_u32(), password: std.bytes.of_str(secret) }
+        let web = native.web.Host.start([native.web.reply("200 OK", "Date: Tue, 14 Nov 2023 22:13:20 GMT\r\n", [])])?
+        defer std.test.assert_eq("questions", native.web.Host.stop(move web).len(), 1)
+        g.web = .Only { url: web.url.clone() }
+        let l = Life.on(folder, move g)?
+        let end = mtp.now() + 20000
+        while !l.w.time.http_valid() && mtp.now() < end { let _ = l.step() }
+        assert l.w.time.http_valid() && (l.w.time.http_now() - 1_700_000_000).abs() < 60
+        Life.quit(move l)
+    }
+}
+
+test "addresses that the server has added are there after a restart" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        l.s.out.effects.push(.Addresses { account: 0, list: [tl.DcOption { id: 3, ip_address: tl.Str.of("127.0.0.3"), port: 443 }] })
+        l.until("addresses", { s => s.out.values.get(net.SERVERS, 0).list.len() == 6 })
+        Life.quit(move l)
+        let l = Life.start(folder, h)?
+        assert l.w.lines[0].servers().list.len() == 6
+        Life.quit(move l)
+    }
+}
+
+test "another number of the person is there after a restart" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        l.sign_in("6620001")
+        // Before that an update counts for nothing: the first answer has it too.
+        l.until("updates", { s => !s.accounts[0].data.is_asking(data.ACCOUNT) })
+        l.wait(h, "settings", { t => t.count(tl.rpc.help.GetConfig.ID) > 0 })
+        h.town { mut t => t.calls.clear() }
+        for (user, phone) in [(20002i64, "9996620002"), (20001, "+999 66 20003")] {
+            take(mut l.s, .Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateUserPhone(tl.d.UpdateUserPhone { user_id: user, phone: tl.Str.of(phone) }), date: 1 }) })
+        }
+        assert l.s.accounts[0].phone == "9996620003"
+        // The new number may bring other addresses.
+        l.wait(h, "settings again", { t => t.count(tl.rpc.help.GetConfig.ID) > 0 })
+        Life.quit(move l)
+        assert kept(folder)?[0].phone == "9996620003"
+        let l = Life.start(folder, h)?
+        assert l.s.accounts[0].stage == .In && l.s.accounts[0].phone == "9996620003"
+        Life.quit(move l)
+    }
+}
+
+test "the widths of the columns are there after a restart" {
+    provide { std.sys.SystemEnv, Machine, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.with_prefix("redgram")?
+        let folder = "${t.path()}/Bloodgram"
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = mtp.Host.start(mtp.Rules { is_town: true })?
+        defer std.test.assert_eq("the server", mtp.Host.stop(move h), "")
+        let l = Life.start(folder, h)?
+        assert l.s.shell.side_size(l.s.out).w == 280.0 && shell.page_width(900.0, l.s.out) == 300.0
+        on(mut l.s, .Shell(.Pulled { edge: .List, width: 341.0, is_done: true }))
+        on(mut l.s, .Shell(.Pulled { edge: .Page(.Main), width: 352.0, is_done: true }))
+        Life.quit(move l)
+        let l = Life.start(folder, h)?
+        assert l.s.shell.side_size(l.s.out).w == 341.0 && shell.page_width(900.0, l.s.out) == 352.0
+        Life.quit(move l)
+    }
+}

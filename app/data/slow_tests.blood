@@ -1,0 +1,130 @@
+/// The pause between two messages, and what stands in the way of all of them.
+namespace data
+
+const MOMENT: i32 = 1_700_010_000
+fn slow_club(flags: u64 = 0) -> tl.Chat { club(tl.d.Channel.SLOWMODE_ENABLED | flags) }
+/// The full info of the club, which is open.
+fn know_club(mut d: app.Drive, pause: i32, next: Option<i32>, boosts: i32 = 0, needed: i32 = 0) needs { parts.text.Shaper } {
+    d.s.out.date = MOMENT
+    enter(mut d, CLUB)
+    let is_there = d.answer { _q: tl.rpc.channels.GetFullChannel =>
+        let x = full_channel(77, .None, 0)
+        x.full_chat = match move x.full_chat { .ChannelFull(c) => .ChannelFull(tl.d.ChannelFull { slowmode_seconds: .Some(pause), slowmode_next_send_date: next, boosts_applied: .Some(boosts), boosts_unrestrict: .Some(needed), ..c }), y => y }
+        x
+    }
+    assert is_there
+}
+fn left(d: app.Drive, after: i32 = 0) -> i32 { there(d).slow_left(CLUB, MOMENT + after) }
+fn is_club(mut d: app.Drive, x: tl.Chat) { d.s.accounts[0].data.add_people([], [x.clone()]) }
+
+test "the pause counts from our last message, on whatever device" { provide { parts.text.Shaper.Fixed } {
+    let d = places()
+    is_club(mut d, slow_club())
+    know_club(mut d, 60, .Some(MOMENT + 20))
+    assert left(d) == 20 && left(d, 19) == 1 && left(d, 20) == 0 && left(d, 500) == 0
+    assert there(d).pause(CLUB, MOMENT) == .Some(.Wait(20)) && there(d).pause(CLUB, MOMENT + 20) is .None
+    let peer: tl.Peer = .PeerChannel(tl.d.PeerChannel { channel_id: 77 })
+    let steps: Vec<(u32, i32, i32)> = [(0, MOMENT + 25, 20), (OUT, MOMENT + 5, 65), (OUT, MOMENT - 30, 65)]
+    for i in 0..steps.len() {
+        let id = 5 + i.to_i32()
+        let m: tl.Message = .Message(tl.d.Message { flags: steps[i].0.to_u64(), id, peer_id: peer, date: steps[i].1, message: tl.Str.of("x") })
+        d.take(.Updates { account: 0, updates: packet([.UpdateNewChannelMessage(tl.d.UpdateNewChannelMessage { message: move m, pts: 2 + i.to_i32(), pts_count: 1 })]) })
+        // The clock of the server may be ahead of ours, but nobody waits longer than the pause.
+        std.test.assert_eq("message $i", left(d), std.num.min(steps[i].2, 60))
+    }
+    // It does not hold for those who answer for the group, nor when it is switched off.
+    is_club(mut d, slow_club(tl.d.Channel.CREATOR))
+    assert left(d) == 0 && there(d).pause(CLUB, MOMENT) is .None
+    is_club(mut d, club())
+    assert left(d) == 0
+} }
+
+test "the server says how long to wait" { provide { parts.text.Shaper.Fixed } {
+    let d = places()
+    is_club(mut d, slow_club())
+    know_club(mut d, 60, .None)
+    assert left(d) == 0
+    let _ = d.s.accounts[0].data.send_text(Room.whole(CLUB), parts.text.plain("Hello"), Link {}, mut d.s.out)
+    d.say(.Woke)
+    // One at a time.
+    assert there(d).pause(CLUB, MOMENT) == .Some(.Slow)
+    assert d.refuse<tl.rpc.messages.SendMessage>(420, "SLOWMODE_WAIT_45")
+    assert left(d) == 45 && there(d).pause(CLUB, MOMENT + 45) is .None
+    // Somebody has made it longer: the full info knows.
+    let _ = d.s.accounts[0].data.send_text(Room.whole(CLUB), parts.text.plain("Hello"), Link {}, mut d.s.out)
+    d.say(.Woke)
+    assert !has_asked(d) && d.refuse<tl.rpc.messages.SendMessage>(420, "SLOWMODE_WAIT_300") && has_asked(d)
+} }
+
+test "a text that needs two messages does not go into a slow group" { provide { parts.text.Shaper.Fixed } {
+    let d = places()
+    let long = parts.text.plain("word ".repeat(1000))
+    let ban = there(d).text_ban(Room.whole(CLUB), long)
+    assert ban is .None
+    is_club(mut d, slow_club())
+    assert there(d).text_ban(Room.whole(CLUB), long) == .Some(.TooLong) && there(d).text_ban(Room.whole(CLUB), parts.text.plain("word")) is .None
+} }
+
+/// Nobody may send texts or photos there, and we may not do `own` either.
+fn no_words(own: u32) -> tl.Chat { match slow_club() { .Channel(c) => .Channel(tl.d.Channel { default_banned_rights: limits(tl.ChatBannedRights.SEND_PLAIN | tl.ChatBannedRights.SEND_PHOTOS, 0), banned_rights: limits(own, 0), ..c }), x => x } }
+
+test "boosts lift what is forbidden to all, and the pause" { provide { parts.text.Shaper.Fixed } {
+    let d = places()
+    is_club(mut d, no_words(0))
+    know_club(mut d, 60, .Some(MOMENT + 20), 1, 4)
+    assert there(d).refusal(CLUB) == .Some(.Boosts(3)) && there(d).refusal_of(CLUB, .Video) is .None && left(d) == 20
+    d.s.out.now += FULL_AGAIN + 1
+    enter(mut d, PeerId.user(1))
+    know_club(mut d, 60, .Some(MOMENT + 20), 4, 4)
+    assert there(d).refusal(CLUB) is .None && left(d) == 0
+    // But not what is forbidden to us alone.
+    is_club(mut d, no_words(tl.ChatBannedRights.SEND_PLAIN))
+    assert there(d).refusal(CLUB) == .Some(.Until(0))
+} }
+
+test "a field goes when nothing but polls is left" { provide { parts.text.Shaper.Fixed } {
+    let d = places()
+    let everything: u32 = 0
+    for x in MAIN_SORTS { everything |= x.flag() }
+    for x in OTHER_SORTS { everything |= x.flag() }
+    everything |= Sort.Text.flag()
+    let room = Room.whole(CLUB)
+    let cases: Vec<(u32, Option<Refusal>, Vec<Sort>)> = [
+        (Sort.Text.flag(), .None, MAIN_SORTS.to_vec()), (everything, .Some(.ForAll), []), (everything & ~Sort.Poll.flag(), .Some(.ForAll), [.Poll])
+        (everything & ~Sort.Gif.flag(), .None, []), (everything & ~(Sort.File.flag() | Sort.Photo.flag()), .None, [.Photo, .File])
+    ]
+    for (flags, why, takes) in cases {
+        is_club(mut d, match club() { .Channel(c) => .Channel(tl.d.Channel { default_banned_rights: limits(flags, 0), ..c }), x => x })
+        assert there(d).closed_in(room) == why && there(d).takes(room) == takes && there(d).refusal(CLUB) == .Some(.ForAll)
+    }
+} }
+
+fn freeze(mut d: app.Drive, since: f64) { d.s.accounts[0].data.got_config(.Some(app.fake.config([("freeze_since_date", app.fake.json_number(since)), ("freeze_until_date", app.fake.json_number(1_800_000_000.0)), ("freeze_appeal_url", app.fake.json("https://t.me/spambot?start=x"))])), mut d.s.out) }
+
+test "a frozen account writes only to the bot for appeals" { provide { parts.text.Shaper.Fixed } {
+    let d = places()
+    d.s.accounts[0].data.add_people([.User(tl.d.User { id: 9, access_hash: .Some(1), username: .Some(tl.Str.of("SpamBot")), first_name: .Some(tl.Str.of("Spam Info")) })], [])
+    freeze(mut d, 1_700_000_000.0)
+    assert there(d).is_frozen() && there(d).frozen_until() == 1_800_000_000 && there(d).appeal() == "https://t.me/spambot?start=x"
+    for peer in [PeerId.user(1), CLUB, FAMILY] { assert there(d).refusal(peer) == .Some(.Frozen) && there(d).closed_in(Room.whole(peer)) == .Some(.Frozen) }
+    // A channel of others has its button.
+    assert there(d).refusal(NEWS) == .Some(.Reader) && there(d).refusal(PeerId.user(9)) is .None
+    freeze(mut d, 0.0)
+    assert !there(d).is_frozen() && there(d).refusal(CLUB) is .None
+} }
+
+fn paired(id: i64, flags: u64, to: Option<i64>) -> tl.Chat { .Channel(tl.d.Channel { flags, id, access_hash: .Some(1), title: tl.Str.of("News"), photo: .ChatPhotoEmpty, date: 1, linked_monoforum_id: to }) }
+fn news(to: Option<i64>) -> tl.Chat { paired(78, tl.d.Channel.BROADCAST, to) }
+fn direct(to: Option<i64>) -> tl.Chat { paired(90, tl.d.Channel.MEGAGROUP | tl.d.Channel.MONOFORUM, to) }
+
+test "a channel closes its direct messages, and opens them again" { provide { parts.text.Shaper.Fixed } {
+    let d = places()
+    let peer = PeerId.channel(90)
+    // The channel says it, or the chat itself.
+    let steps: Vec<(tl.Chat, bool)> = [(news(.Some(90)), false), (news(.None), true), (news(.Some(90)), false), (direct(.None), true), (direct(.None), true), (direct(.Some(78)), false)]
+    is_club(mut d, direct(.Some(78)))
+    for (x, is_off) in steps {
+        is_club(mut d, x)
+        assert there(d).refusal(peer) == (if is_off { Option<Refusal>.Some(.Disabled) } else { .None })
+    }
+} }

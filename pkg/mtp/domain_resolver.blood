@@ -1,0 +1,253 @@
+/// mtproto/details/mtproto_domain_resolver.cpp: asks well-known servers over HTTPS for the addresses of a proxy, because
+/// the DNS of a provider may lie about them.
+namespace mtp
+
+/// For the program's HTTPS: a GET, never through a proxy. `headers` replace what the library would say itself, `host` too.
+pub struct WebRequest { pub url: str, pub headers: Vec<(str, str)> }
+
+/// With the headers that Qt adds to every request.
+fn WebRequest.as_qt(r: WebRequest, locale: str) -> WebRequest {
+    let headers = r.headers.clone()
+    headers.push(("accept-encoding", "gzip, deflate"))
+    headers.push(("accept-language", accept_language(locale)))
+    WebRequest { url: r.url.clone(), headers: move headers }
+}
+
+fn Net.ask_web(mut n: Net, op: WebOp) {
+    n.posts.push(.Web { op: match op {
+        .Start { id, request } => .Start { id, request: request.as_qt(n.app.locale) },
+        .Cancel { id } => .Cancel { id },
+    } })
+}
+
+/// `ok` is false for an error of the connection or of the server. `date` is the header with this name, or empty.
+pub struct WebAnswer { pub ok: bool = false, pub date: str = "", pub body: Vec<u8> = [] }
+
+/// What somebody who holds a `WebRequest` has to do with it.
+pub enum WebOp {
+    Start { id: u64, request: WebRequest }
+    /// Nobody waits for the answer any more.
+    Cancel { id: u64 }
+}
+
+const SEND_NEXT_TIMEOUT: i64 = 800
+const MIN_TIME_TO_LIVE: i64 = 10000
+const MAX_TIME_TO_LIVE: i64 = 300000
+
+const USER_AGENT: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36"
+const DNS_GOOGLE: str = "dns.google.com"
+const DNS_MOZILLA: str = "mozilla.cloudflare-dns.com"
+
+/// `DnsDomains`: these servers answer for every name of Google.
+fn front_domains() -> Vec<str> { ["google.com", "www.google.com", "google.ru", "www.google.ru"] }
+
+/// `GenerateDnsRandomPadding`
+fn dns_padding() -> str needs { std.sys.Random } {
+    let count: u64 = 0
+    while count < 13 { count = 1 + random_bytes(1)[0].to_u64() / 2 }
+    let valid = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let r = std.bytes.Bytes.with_capacity(count)
+    for _ in 0..count { r.push_byte(valid.byte(random_bytes(1)[0].to_u64() % valid.len())) }
+    (try r.to_str()).ok() ?? ""
+}
+
+fn random_below(n: u64) -> u64 needs { std.sys.Random } requires n > 0 { std.bytes.load_u32_le(random_bytes(4), 0).to_u64() % n }
+
+/// Any order of the places `from..till` is as likely as any other.
+fn shuffle<T>(mut v: Vec<T>, from: u64, till: u64) needs { std.sys.Random } requires from <= till && till <= v.len() {
+    let i = till - from
+    while i > 1 {
+        i -= 1
+        v.swap(from + i, from + random_below(i + 1))
+    }
+}
+
+/// The part of `QUrl::setQuery` that matters for a name: these bytes cannot stand in an address.
+fn push_query(mut url: str, value: [u8]) {
+    for c in value {
+        if c <= ' ' || c >= 0x7f || c is '"' | '#' | '%' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}' {
+            url.push("%")
+            std.text.push_hex_u64_upper(mut url, c.to_u64(), 2)
+        } else {
+            std.text.push_byte(mut url, c)
+        }
+    }
+}
+
+@derive(Copy, Eq)
+enum DnsServer { Google, Mozilla }
+
+/// `host` is the name of the server that is asked through another one.
+struct DnsAttempt { server: DnsServer, domain: str, host: str = "" }
+
+/// The question for `name` to one of the servers. `kind` is the type of the record.
+fn DnsAttempt.request(a: DnsAttempt, name: [u8], kind: str) -> WebRequest needs { std.sys.Random } {
+    let url = "https://${a.domain}${if a.server == .Mozilla { "/dns-query" } else { "/resolve" }}?name="
+    push_query(mut url, name)
+    url.push("&type=$kind&random_padding=${dns_padding()}")
+    let headers = Vec.new<(str, str)>()
+    if a.server == .Mozilla { headers.push(("accept", "application/dns-json")) }
+    if !a.host.is_empty() { headers.push(("host", a.host.clone())) }
+    headers.push(("user-agent", USER_AGENT))
+    WebRequest { url, headers: move headers }
+}
+
+/// `ttl` is in seconds.
+struct DnsEntry { data: Vec<u8>, ttl: i64 }
+
+/// `ParseDnsResponse`: `{"Answer": [{"data": "10.0.0.1", "TTL": 60, "type": 1}]}`. Leaves out what is not of type `only`.
+fn parse_dns_answer(body: [u8], only: Option<i64>) -> Vec<DnsEntry> {
+    let r = Vec.new<DnsEntry>()
+    let .Some(doc) = (try std.json.decode_value_bytes(body, 64)).ok() else { return r }
+    let .Some(answers) = (try doc.get("Answer")).ok() else { return r }
+    if !(answers is .List { .. }) { return r }
+    let i: u64 = 0
+    while (try answers.at(i)).ok() is .Some(x) {
+        i += 1
+        if only is .Some(kind) { if json_number(x, "type") != .Some(kind) { continue } }
+        let .Some(.Str { value }) = (try x.get("data")).ok() else { continue }
+        r.push(DnsEntry { data: std.bytes.of_str(value), ttl: json_number(x, "TTL") ?? 0 })
+    }
+    r
+}
+
+/// The nearest whole number.
+fn json_number(x: std.json.Value, key: str) -> Option<i64> {
+    let .Some(.Number { value }) = (try x.get(key)).ok() else { return .None }
+    let .Some(n) = (try std.num.parse_f64(value.text)).ok() else { return .None }
+    .Some(std.num.clamp(n.round(), -1.0e15, 1.0e15).to_i64())
+}
+
+/// One of the two questions for a name. `list` holds the servers that were not asked yet, the next one last.
+struct NameQuestion {
+    host: Vec<u8>
+    ipv6: bool
+    list: Vec<DnsAttempt> = []
+    is_asking: bool = false
+    timer: Timer = Timer {}
+    requests: Vec<u64> = []
+    last_request: u64 = 0
+    ips: Vec<Vec<u8>> = []
+    expire_at: i64 = 0
+}
+
+/// No `ips` means that nobody knows the name.
+struct NameAnswer { host: Vec<u8>, ips: Vec<Vec<u8>>, expire_at: i64 }
+
+struct DomainResolver {
+    questions: Vec<NameQuestion> = []
+    ops: Vec<WebOp> = []
+    answers: Vec<NameAnswer> = []
+}
+
+fn DomainResolver.find(r: DomainResolver, host: [u8], ipv6: bool) -> Option<u64> { r.questions.find_index({ q => q.host == host && q.ipv6 == ipv6 }) }
+
+/// Answers later in `answers`, for each address type that is known. `last_id` numbers the requests.
+fn DomainResolver.resolve(mut r: DomainResolver, host: [u8], mut last_id: u64) needs { std.sys.Clock, std.sys.Random } {
+    for ipv6 in [false, true] {
+        if r.find(host, ipv6).is_none() { r.questions.push(NameQuestion { host: host.to_vec(), ipv6 }) }
+        let .Some(i) = r.find(host, ipv6) else { continue }
+        if r.questions[i].is_asking || !r.questions[i].requests.is_empty() { continue }
+        if r.questions[i].expire_at > now() {
+            r.push_answer(host)
+            continue
+        }
+        r.questions[i].list = attempts_for_name()
+        r.questions[i].is_asking = true
+        r.send_next(i, mut last_id)
+    }
+}
+
+fn attempts_for_name() -> Vec<DnsAttempt> needs { std.sys.Random } {
+    let domains = front_domains()
+    shuffle(mut domains, 0, domains.len())
+    let fronts = domains.map({ d => DnsAttempt { server: .Google, domain: d.clone(), host: DNS_GOOGLE } })
+    fronts.reverse()
+    let r: Vec<DnsAttempt> = [DnsAttempt { server: .Google, domain: DNS_GOOGLE }]
+    for i in 0..fronts.len() {
+        if i == 1 { r.push(DnsAttempt { server: .Mozilla, domain: DNS_MOZILLA }) }
+        r.push(fronts[i].clone())
+    }
+    shuffle(mut r, 0, 2)
+    r.reverse()
+    r
+}
+
+fn DomainResolver.send_next(mut r: DomainResolver, i: u64, mut last_id: u64) needs { std.sys.Clock, std.sys.Random } {
+    r.questions[i].timer.cancel()
+    let .Some(a) = r.questions[i].list.try_pop() else { return }
+    if !r.questions[i].list.is_empty() { r.questions[i].timer.once(SEND_NEXT_TIMEOUT) }
+    last_id += 1
+    r.questions[i].requests.push(last_id)
+    r.questions[i].last_request = last_id
+    r.ops.push(.Start { id: last_id, request: a.request(r.questions[i].host, if r.questions[i].ipv6 { "28" } else { "1" }) })
+}
+
+/// The addresses that are still good, the IPv4 ones first. Nothing without those.
+fn DomainResolver.push_answer(mut r: DomainResolver, host: [u8]) needs { std.sys.Clock } {
+    let .Some(i) = r.find(host, false) else { return }
+    if r.questions[i].expire_at <= now() { return }
+    let a = NameAnswer { host: host.to_vec(), ips: r.questions[i].ips.clone(), expire_at: r.questions[i].expire_at }
+    if r.find(host, true) is .Some(k) {
+        if r.questions[k].expire_at > now() {
+            for ip in r.questions[k].ips { a.ips.push(ip.clone()) }
+            a.expire_at = std.num.min(a.expire_at, r.questions[k].expire_at)
+        }
+    }
+    r.answers.push(move a)
+}
+
+/// False if the request was for somebody else.
+fn DomainResolver.answered(mut r: DomainResolver, id: u64, a: WebAnswer) -> bool needs { std.sys.Clock } {
+    let .Some(i) = r.questions.find_index({ q => q.requests.contains(id) }) else { return false }
+    r.questions[i].requests = r.questions[i].requests.filter({ x => x != id })
+    // The original reads the text of an error page too.
+    let entries = parse_dns_answer(a.body, .None)
+    if entries.is_empty() {
+        if r.questions[i].is_asking && r.questions[i].list.is_empty() && r.questions[i].requests.is_empty() {
+            r.questions[i].is_asking = false
+            if !r.questions[i].ipv6 { r.answers.push(NameAnswer { host: r.questions[i].host.clone(), ips: [], expire_at: 0 }) }
+        }
+        return true
+    }
+    for other in r.questions[i].requests { r.ops.push(.Cancel { id: other }) }
+    r.questions[i].requests.clear()
+    r.questions[i].is_asking = false
+    r.questions[i].timer.cancel()
+    let ttl = MAX_TIME_TO_LIVE
+    r.questions[i].ips.clear()
+    for e in entries {
+        r.questions[i].ips.push(e.data.clone())
+        ttl = std.num.min(ttl, std.num.max(e.ttl * 1000, MIN_TIME_TO_LIVE))
+    }
+    r.questions[i].expire_at = now() + ttl
+    r.push_answer(r.questions[i].host.clone())
+    true
+}
+
+fn DomainResolver.next_timer(r: DomainResolver) -> i64 {
+    let next: i64 = 0
+    for q in r.questions { next = sooner(next, q.timer.next) }
+    next
+}
+
+/// Of two times, where 0 is never.
+fn sooner(a: i64, b: i64) -> i64 { if a == 0 || (b != 0 && b < a) { b } else { a } }
+
+fn DomainResolver.run_timers(mut r: DomainResolver, mut last_id: u64) needs { std.sys.Clock, std.sys.Random } {
+    loop {
+        // The one that waits the longest, of two the one that began first.
+        let first: Option<u64> = .None
+        for i in 0..r.questions.len() {
+            let q = r.questions[i]
+            if q.timer.next == 0 || q.timer.next > now() { continue }
+            if first is .Some(k) {
+                let best = r.questions[k]
+                if q.timer.next > best.timer.next || (q.timer.next == best.timer.next && q.last_request > best.last_request) { continue }
+            }
+            first = .Some(i)
+        }
+        let .Some(i) = first else { return }
+        r.send_next(i, mut last_id)
+    }
+}

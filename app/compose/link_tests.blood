@@ -1,0 +1,228 @@
+/// The preview of a link above the field.
+namespace compose
+
+fn a_page(id: i64, url: str, title: str = "", photo: tl.Opt<tl.Photo> = .None) -> tl.WebPage {
+    .WebPage(tl.d.WebPage { id, url: tl.Str.of(url), display_url: tl.Str.of(url), hash: 0, title: if title.is_empty() { .None } else { .Some(tl.Str.of(title)) }, photo: photo.clone() })
+}
+/// What the server is asked about, or "".
+fn asks(d: app.Drive) -> str { match move d.asked<tl.rpc.messages.GetWebPagePreview>() { .Some((_, q)) => q.message.shown(), .None => "" } }
+fn tells(mut d: app.Drive, w: tl.WebPage) -> bool needs { parts.text.Shaper } {
+    d.answer { _q: tl.rpc.messages.GetWebPagePreview => tl.messages.WebPagePreview { media: .MessageMediaWebPage(tl.d.MessageMediaWebPage { webpage: w.clone() }), chats: [], users: [] } }
+}
+fn tells_none(mut d: app.Drive) -> bool needs { parts.text.Shaper } { d.answer { _q: tl.rpc.messages.GetWebPagePreview => tl.messages.WebPagePreview { media: .MessageMediaEmpty, chats: [], users: [] } } }
+/// The two lines of the bar, if it is about a link.
+fn preview(d: app.Drive) -> str { match here(d).bar { .Some(b) => if b.key.about == .Link { "${b.key.title} | ${b.key.text.text}" } else { "-" }, .None => "" } }
+fn deletes(mut d: app.Drive, n: u64) needs { parts.text.Shaper } { for _ in 0..n { d.say(.Compose(at(), .Field(.Key { key: .Backspace, mods: ui.Mods {} }))) } }
+fn clears(mut d: app.Drive) needs { parts.text.Shaper } {
+    d.say(.Compose(at(), .Field(.Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } })))
+    deletes(mut d, 1)
+}
+
+test "a link that is written gets a preview, and the message goes as it is" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    for c in ["s", "e", "e", " ", "a", ".", "c", "o", "m"] { write(mut d, c) }
+    // Letter by letter it is looked at once in a second.
+    assert asks(d) == ""
+    d.wait(1000)
+    assert asks(d) == "a.com" && preview(d) == ""
+    assert tells(mut d, a_page(7, "https://a.com/", "All about A"))
+    assert preview(d) == "All about A | https://a.com/"
+    // The draft has it, for the other devices.
+    d.say(.Chatlist(at(), .Chosen(person(3))))
+    d.wait(1000)
+    assert d.answer { q: tl.rpc.messages.SaveDraft =>
+        assert q.media.get() is .Some(.InputMediaWebPage(m)) && m.url.shown() == "https://a.com/" && m.is_optional() && !q.is_no_webpage()
+        true
+    }
+    d.say(.Chatlist(at(), .Chosen(person(2))))
+    assert asks(d) == "a.com" && tells(mut d, a_page(7, "https://a.com/", "All about A"))
+    enter(mut d)
+    // The server finds the first link itself.
+    assert d.asked<tl.rpc.messages.SendMedia>() is .None && preview(d) == ""
+    assert d.answer { q: tl.rpc.messages.SendMessage =>
+        assert q.message.shown() == "see a.com" && !q.is_no_webpage()
+        short(1500, 2)
+    }
+    let .Some(m) = d.s.accounts[0].data.message(person(2), 1500) else { return assert false }
+    assert m.media() is .None
+} }
+
+test "the cross takes the preview away until there is no link" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    answers(mut d, 1000)
+    write(mut d, "see a.com")
+    assert asks(d) == "a.com" && tells(mut d, a_page(7, "https://a.com/", "A"))
+    // It covers the answer, which is still there.
+    assert preview(d) == "A | https://a.com/"
+    d.say(.Compose(at(), .Unlink))
+    assert preview(d) == "-"
+    write(mut d, " and b.com ")
+    assert asks(d) == "" && preview(d) == "-"
+    enter(mut d)
+    assert d.answer { q: tl.rpc.messages.SendMessage =>
+        assert q.is_no_webpage() && q.reply_to.is_some()
+        short(1500, 2)
+    }
+    write(mut d, "a.com ")
+    assert preview(d) == "A | https://a.com/"
+    d.say(.Compose(at(), .Unlink))
+    clears(mut d)
+    write(mut d, "a.com ")
+    assert preview(d) == "A | https://a.com/"
+} }
+
+test "the first link with something to show counts, and no link is asked for twice" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    write(mut d, "a.com, b.com and c.com, not me@d.com or tg://settings")
+    assert asks(d) == "a.com" && tells_none(mut d)
+    assert asks(d) == "b.com" && d.refuse<tl.rpc.messages.GetWebPagePreview>(400, "X")
+    assert asks(d) == "c.com" && tells(mut d, a_page(9, "https://c.com/", "C"))
+    assert preview(d) == "C | https://c.com/" && asks(d) == ""
+    clears(mut d)
+    assert preview(d) == ""
+    write(mut d, "b.com c.com ")
+    assert preview(d) == "C | https://c.com/" && asks(d) == ""
+    // Another link: the one before it is not waited for any more.
+    clears(mut d)
+    write(mut d, "e.com ")
+    assert asks(d) == "e.com"
+    clears(mut d)
+    assert asks(d) == ""
+    // Code is no link, and what stands behind words is one.
+    let t = parts.text.plain("look x.com here")
+    t.mark(5, 10, .Code)
+    t.marks.push(parts.text.Mark { from: 11, to: 15, kind: .Link, data: "https://f.com/1" })
+    std.test.assert_eq("links", std.text.join(links_in(t), " "), "https://f.com/1")
+} }
+
+fn pending(id: i64, date: i32) -> tl.WebPage { .WebPagePending(tl.d.WebPagePending { id, date }) }
+/// The draft "a.com b.com" of another device, with a link chosen.
+fn chosen_there(mut d: app.Drive, flags: u32, size: u32, url: str) needs { parts.text.Shaper } {
+    let media = tl.InputMedia.InputMediaWebPage(tl.d.InputMediaWebPage { flags: size, url: tl.Str.of(url) })
+    let draft = tl.DraftMessage.DraftMessage(tl.d.DraftMessage { flags, message: tl.Str.of("a.com b.com"), date: 1_700_009_000, media: tl.Opt.of(media) })
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateDraftMessage(tl.d.UpdateDraftMessage { peer: app.fake.peer(2), draft }), date: 0 }) })
+}
+
+test "a page that the server still looks at" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    write(mut d, "a.com ")
+    assert tells(mut d, pending(5, d.s.out.date + 10))
+    assert preview(d) == "Getting Link Info... | a.com"
+    // An update has it, or it is asked for again when the time is over.
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateWebPage(tl.d.UpdateWebPage { webpage: a_page(5, "https://a.com/", "A"), pts: 1, pts_count: 0 }), date: 0 }) })
+    assert preview(d) == "A | https://a.com/"
+    clears(mut d)
+    write(mut d, "b.com ")
+    assert tells(mut d, pending(6, d.s.out.date + 10))
+    assert preview(d) == "Getting Link Info... | b.com" && asks(d) == ""
+    d.s.out.date += 11
+    d.wait(11_000)
+    assert asks(d) == "b.com" && tells(mut d, .WebPageEmpty(tl.d.WebPageEmpty { id: 6 }))
+    assert preview(d) == ""
+} }
+
+test "what another device chose for a draft" { provide { parts.text.Shaper.Fixed } {
+    // The second link, as it is: the message has to name it.
+    let d = opened()
+    chosen_there(mut d, 0, 0, "https://b.com/")
+    assert asks(d) == "a.com" && tells(mut d, a_page(1, "https://a.com/", "A"))
+    assert asks(d) == "b.com" && tells(mut d, a_page(2, "https://b.com/", "B"))
+    assert preview(d) == "B | https://b.com/"
+    enter(mut d)
+    assert d.answer { q: tl.rpc.messages.SendMedia =>
+        assert q.message.shown() == "a.com b.com" && q.media is .InputMediaWebPage(m) && m.url.shown() == "https://b.com/" && m.is_optional()
+        short(1500, 2)
+    }
+    // The same for one that is to be large and above the text.
+    let e = opened()
+    chosen_there(mut e, tl.d.DraftMessage.INVERT_MEDIA, tl.d.InputMediaWebPage.FORCE_LARGE_MEDIA, "https://b.com/")
+    assert asks(e) == "https://b.com/" && tells(mut e, a_page(2, "https://b.com/", "B"))
+    assert preview(e) == "B | https://b.com/"
+    enter(mut e)
+    let .Some((_, q)) = e.asked<tl.rpc.messages.SendMedia>() else { return assert false }
+    assert q.is_invert_media() && q.media is .InputMediaWebPage(m) && m.is_force_large_media()
+} }
+
+test "a message is changed with its preview, and where links are not allowed there is none" { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    let page = tl.MessageMedia.MessageMediaWebPage(tl.d.MessageMediaWebPage { webpage: a_page(3, "https://a.com/", "A") })
+    shows_photo(mut d, 1001, page, "see a.com", tl.d.Message.OUT)
+    shows_photo(mut d, 1002, .MessageMediaEmpty, "see b.com", tl.d.Message.OUT)
+    d.say(.Compose(at(), .Edit { id: 1001 }))
+    assert asks(d) == "a.com" && tells(mut d, a_page(3, "https://a.com/", "A"))
+    assert preview(d) == "A | https://a.com/"
+    d.say(.Compose(at(), .Unlink))
+    enter(mut d)
+    let .Some((_, q)) = d.asked<tl.rpc.messages.EditMessage>() else { return assert false }
+    assert q.is_no_webpage() && !q.media.is_some()
+    d.say(.Compose(at(), .Cancel))
+    let _ = d.s.accounts[0].data
+    // This one had none, and gets none.
+    d.say(.Compose(at(), .Edit { id: 1002 }))
+    write(mut d, " here ")
+    assert asks(d) == "" && preview(d) == "-"
+    d.s.accounts[0].data.add_people([], [.Channel(tl.d.Channel { flags: tl.d.Channel.MEGAGROUP, id: 9, access_hash: .Some(63), title: tl.Str.of("Team"), photo: .ChatPhotoEmpty, date: 1, default_banned_rights: tl.Opt.of(tl.ChatBannedRights { flags: tl.ChatBannedRights.EMBED_LINKS, until_date: 0 }) })])
+    d.say(.Chatlist(at(), .Chosen(data.PeerId.channel(9))))
+    write(mut d, "a.com ")
+    assert text(d) == "a.com " && asks(d) == "" && preview(d) == ""
+} }
+
+/// What the person writes, the server answers and the clock does, in any order: the bar and the draft agree with the text.
+test "links come and go" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let d = opened()
+    let r = std.rand.seeded(seed)
+    for _ in 0..80 {
+        match r.below(7) {
+            0 | 1 => write(mut d, ["a.com ", "b.com ", "c.com ", "word ", "x"][r.below(5)]),
+            2 => deletes(mut d, 1 + r.below(7)),
+            3 => d.say(.Compose(at(), .Unlink)),
+            4 => d.wait(1000),
+            _ => {
+                let link = asks(d)
+                if link == "b.com" { assert tells_none(mut d) } else if link != "" { assert tells(mut d, a_page(link.byte(0).to_i64(), "https://$link/", link)) }
+            },
+        }
+    }
+    d.wait(1000)
+    for _ in 0..4 {
+        let link = asks(d)
+        if link == "b.com" { assert tells_none(mut d) } else if link != "" { assert tells(mut d, a_page(link.byte(0).to_i64(), "https://$link/", link)) }
+    }
+    assert asks(d) == ""
+    let l = here(d).links
+    let all = links_in(here(d).field.text)
+    let first = match all.find_index({ x => x != "b.com" }) { .Some(i) => all[i].clone(), .None => "" }
+    let shown = if l.about.is_removed || first.is_empty() { "" } else { "$first | https://$first/" }
+    std.test.assert_eq("bar", preview(d), shown)
+    assert !l.about.is_removed || !all.is_empty()
+    let draft = match d.s.accounts[0].data.draft(here(d).key()) { .Some(x) => x.link.url.clone(), .None => "" }
+    std.test.assert_eq("draft", draft, if shown.is_empty() { "" } else { "https://$first/" })
+} }
+
+test "how the preview of a link looks" { provide { std.sys.Clock.Live, ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv, std.sys.SystemFs, native.image.Sys } {
+    let d = opened()
+    defer d.close()
+    let photo: tl.Opt<tl.Photo> = match a_photo(61)? { .MessageMediaPhoto(x) => x.photo.clone(), _ => .None }
+    write(mut d, "This is the hill I told you about: hills.example.com/spring ")
+    let long = "The hill behind our house, as it was on the first day of spring when nobody had been up there yet and the snow was still in the shade"
+    let page = tl.WebPage.WebPage(tl.d.WebPage { id: 7, url: tl.Str.of("https://hills.example.com/spring"), display_url: tl.Str.of("hills.example.com/spring"), hash: 0, site_name: .Some(tl.Str.of("Hills and Mountains")), title: .Some(tl.Str.of(long)), photo: move photo })
+    assert tells(mut d, page)
+    load_all(mut d)?
+    d.save(.Main, "link")
+    d.light()
+    load_all(mut d)?
+    d.save(.Main, "link-light")
+    let _ = d.r.with_window(.Main) { mut sh => let _ = sh.post_event(ui.engine.EV_RESIZE, 0, 520 * 16, 440 * 16) }
+    load_all(mut d)?
+    d.save(.Main, "link-small")
+    let _ = d.r.with_window(.Main) { mut sh => let _ = sh.post_event(ui.engine.EV_RESIZE, 0, 900 * 16, 600 * 16) }
+    clears(mut d)
+    write(mut d, "example.org ")
+    assert tells(mut d, .WebPagePending(tl.d.WebPagePending { id: 8, date: d.s.out.date + 50 }))
+    load_all(mut d)?
+    d.save(.Main, "link-loading")
+    // The cross is one.
+    assert d.press(.Main, app.root().child("chat").child("bar").child("cancel"))
+    assert preview(d) == "" && text(d) == "example.org "
+    d.light(false)
+} }

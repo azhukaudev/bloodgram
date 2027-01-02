@@ -1,0 +1,218 @@
+/// Links of proxies: they are opened, copied and pasted.
+namespace proxies
+
+/// A proxy from a link. The person has not said yes: `ShowApplyConfirmation`.
+struct Offer {
+    proxy: Proxy
+    /// Nothing if the link is too long for one.
+    code: Option<parts.qr.Code> = .None
+    /// Its check, or 0.
+    ticket: u64 = 0
+    result: Option<mtp.CheckResult> = .None
+    /// Whether the person knows that a check shows them to the proxy.
+    asks: bool = false
+}
+
+/// `ProxyDataFromFields`
+fn Proxy.of_link(x: parse.Proxy) -> mtp.ProxyData {
+    let d = Proxy { kind: match x.kind { .Socks5 => .Socks5, .Mtproto => .Mtproto, .Web => .Web }, host: x.server.clone(), port: x.port, user: x.user.clone(), password: x.password.clone() }.data()
+    if d.kind == .Web {
+        d.user = []
+        d.set_web_address(std.bytes.of_str(x.server))
+        d.password = mtp.from_link_secret(d.password, !d.user.is_empty())
+    }
+    move d
+}
+
+/// `ProxyDataToQueryPath` behind `site`. There are no links for HTTP.
+fn Proxy.link(p: Proxy, site: str) -> Option<str> {
+    let r = site.clone()
+    match p.kind {
+        .Http => return .None,
+        .Socks5 => {
+            r.push("socks?server=${p.host}&port=${p.port}")
+            for (name, x) in [("user", p.user.clone()), ("pass", p.password.clone())] { if !x.is_empty() {
+                r.push("&$name=")
+                std.url.encode_component(mut r, x)
+            } }
+        },
+        .Mtproto => r.push("proxy?server=${p.host}&port=${p.port}&secret=${p.password}"),
+        .Web => {
+            r.push("webproxy?server=")
+            std.url.encode_component(mut r, p.shown())
+            r.push("&secret=${text_of(p.data().link_secret())}")
+        },
+    }
+    .Some(move r)
+}
+
+/// The code of its link: `ProxyQrTile`. Nothing if there is no link, or if it is too long for a code.
+fn Proxy.code(p: Proxy) -> Option<parts.qr.Code> { match p.link("tg://") { .Some(x) => parts.qr.encode(x, .Quartile), .None => .None } }
+
+/// `ExtractLinkCandidates`: whatever begins like a link, up to the next space.
+fn links_in(text: str) -> Vec<str> {
+    let low = std.bytes.of_str(std.text.ascii_lower_str(text))
+    let r = Vec.new<str>()
+    let i: u64 = 0
+    while i < text.len() {
+        let start: u64 = 0
+        for x in ["https://", "http://", "tg://", "www.t.me/", "www.telegram.me/", "www.telegram.dog/", "t.me/", "telegram.me/", "telegram.dog/"] {
+            if start == 0 && low[i..std.num.min(i + x.len(), low.len())] == std.bytes.of_str(x).view_of() { start = x.len() }
+        }
+        let end = i + start
+        while end < text.len() && !(text.byte(end) is ' ' | '\t' | '\n' | '\r' | 0x0b | 0x0c) { end += 1 }
+        if start > 0 && end > i + start {
+            r.push(text[i..end].clone())
+            i = end
+        } else { i += 1 }
+    }
+    r
+}
+
+/// A name that looks like another one stands there as "xn--..".
+fn Proxy.server(p: Proxy) -> str {
+    if p.kind == .Web { return p.shown() }
+    let x = parse.shown("https://${p.host}/")
+    if x.marks.is_empty() && x.host.lo < x.host.hi { return x.text[x.host.lo..x.host.hi].clone() }
+    let r = std.url.domain_to_ascii(p.host) ?? ""
+    if r.is_empty() { std.url.encode_component(mut r, p.host) }
+    r
+}
+
+/// The messages that need the words of the program.
+pub fn State.share(mut s: State, m: Msg, a: app.Account, p: lng.Pack, mut out: app.Out) {
+    let site = a.data.config.site
+    match m {
+        .Copy(id) => if s.page is .Some(x) { if x.find(id) is .Some(i) { copy(x.rows[i].proxy.link(site), lng.username_copied.now(p), mut out) } },
+        .CopyOffer => if s.offer is .Some(x) { copy(x.proxy.link(site), lng.username_copied.now(p), mut out) },
+        .CopyCode => if s.code is .Some(c) {
+            out.effects.push(.Copy { at: out.at, what: mac.Copied { picture: c.picture() } })
+            out.note(lng.group_invite_qr_copied.now(p))
+        },
+        .CopyAll => if move std.mem.replace(mut s.page, .None) is .Some(x) {
+            let few = x.several.is_on()
+            let all = Vec.new<str>()
+            for r in x.rows { if !r.is_deleted && (!few || x.several.ids.contains(r.id)) { if r.proxy.link(site) is .Some(y) { all.push(y.clone()) } } }
+            if !all.is_empty() { copy(.Some(std.text.join(all, "\n\n")), lng.proxy_edit_share_list_toast.now(p), mut out) }
+            // The buttons for them go too.
+            x.several = Several {}
+            s.page = .Some(move x)
+        },
+        _ => {},
+    }
+}
+fn copy(text: Option<str>, said: str, mut out: app.Out) {
+    let .Some(text) = text else { return }
+    out.effects.push(.Copy { at: out.at, what: mac.Copied { text: text.clone() } })
+    out.note(said)
+}
+
+/// Where the answer to a paste goes. No window has it, so nobody else takes it.
+pub fn takes(at: app.At) -> bool { at.window == PASTE }
+const PASTE: u64 = std.u64.MAX - 2
+
+/// `AddProxyFromClipboard`. The last new one is used.
+pub fn State.pasted(mut s: State, text: str, p: lng.Pack, mut out: app.Out) {
+    let .Some(page) = move std.mem.replace(mut s.page, .None) else { return }
+    let all = links_in(text)
+    let has_one = false
+    let wrong: Option<mtp.ProxyStatus> = .None
+    for url in all {
+        let .Proxy(x) = parse.address(url) else { continue }
+        let d = Proxy.of_link(x)
+        if !d.valid() {
+            wrong = .Some(d.status())
+            continue
+        }
+        has_one = true
+        let proxy = Proxy.of(d)
+        let old = page.with(proxy)
+        let is_there = match old { .Some(i) => !page.rows[i].is_deleted, .None => false }
+        if all.len() == 1 { out.note(if is_there { lng.proxy_add_from_clipboard_existing_toast.now(p) } else { lng.proxy_add_from_clipboard_good_toast.now(p) }) }
+        if is_there { continue }
+        if old is .Some(i) {
+            s.restore(mut page, i, mut out)
+            s.apply(page, page.rows[i].id, mut out)
+        } else { s.add(mut page, proxy, mut out) }
+    }
+    s.page = .Some(move page)
+    if has_one { return }
+    if wrong.is_some() { s.wrong = wrong } else { out.note(lng.proxy_add_from_clipboard_failed_toast.now(p)) }
+}
+/// `MakeInformBox`
+fn why(x: mtp.ProxyStatus, p: lng.Pack) -> str {
+    let text = (match x { .Unsupported => lng.proxy_unsupported, .IncorrectSecret => lng.proxy_incorrect_secret, _ => lng.proxy_invalid }).now(p).to_owned()
+    text.replace("**", "")
+}
+
+/// Everything about a link that was opened.
+fn State.on_offer(mut s: State, move m: Msg, mut out: app.Out) {
+    let x = out.values.get(PROXIES, 0)
+    match move m {
+        .Offered(l) => {
+            s.drop_offer(mut out)
+            let d = Proxy.of_link(l)
+            if !d.valid() {
+                s.wrong = .Some(d.status())
+                return
+            }
+            s.wrong = .None
+            s.code = .None
+            let proxy = Proxy.of(d)
+            let code = proxy.code()
+            s.offer = .Some(Offer { proxy, code })
+        },
+        .ShowCode(id) => if s.page is .Some(p) { if p.find(id) is .Some(i) { s.code = p.rows[i].proxy.code() } },
+        .ShowOfferCode => if s.offer is .Some(o) { s.code = o.code.clone() },
+        .Refused => if s.wrong.is_some() { s.wrong = .None } else if s.code.is_some() { s.code = .None } else if s.offer is .Some(o) && o.asks { s.set_asks(false) } else { s.drop_offer(mut out) },
+        .Status => if x.knows_check { s.check_offer(mut out) } else { s.set_asks(true) },
+        .Proceed => {
+            x.knows_check = true
+            x.keep(mut out)
+            s.set_asks(false)
+            s.check_offer(mut out)
+        },
+        .Connect => {
+            let .Some(o) = s.offer else { return }
+            let proxy = o.proxy.clone()
+            s.drop_offer(mut out)
+            // The page may lie below.
+            if move std.mem.replace(mut s.page, .None) is .Some(page) {
+                match page.with(proxy) {
+                    .Some(i) => {
+                        s.restore(mut page, i, mut out)
+                        s.apply(page, page.rows[i].id, mut out)
+                    },
+                    .None => s.add(mut page, proxy, mut out),
+                }
+                s.page = .Some(move page)
+                return
+            }
+            if !x.list.contains(proxy) {
+                x.list.push(proxy.clone())
+                x.keep(mut out)
+            }
+            s.choose(.Some(proxy), .Own, mut out)
+        },
+        _ => {},
+    }
+}
+fn State.set_asks(mut s: State, asks: bool) {
+    if move std.mem.replace(mut s.offer, .None) is .Some(o) {
+        o.asks = asks
+        s.offer = .Some(move o)
+    }
+}
+fn State.check_offer(mut s: State, mut out: app.Out) {
+    let .Some(o) = move std.mem.replace(mut s.offer, .None) else { return }
+    // One at a time.
+    if o.ticket == 0 || o.result.is_some() {
+        o.ticket = out.ticket()
+        o.result = .None
+        out.effects.push(.Proxies(.Check { account: out.at.account, ticket: o.ticket, proxy: o.proxy.clone() }))
+    }
+    s.offer = .Some(move o)
+}
+fn State.drop_offer(mut s: State, mut out: app.Out) {
+    if move std.mem.replace(mut s.offer, .None) is .Some(o) { if o.ticket != 0 && o.result.is_none() { out.effects.push(.Proxies(.Drop { ticket: o.ticket })) } }
+}

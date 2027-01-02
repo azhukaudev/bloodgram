@@ -1,0 +1,106 @@
+namespace data
+
+/// The words that wait: the topic or 0, and what we do.
+fn words_out(d: app.Drive) -> Vec<str> {
+    let all: Vec<str> = []
+    for call in d.calls() { if app.call_of<tl.rpc.messages.SetTyping>(call) is .Some(q) {
+        let what = match q.action { .SendMessageTypingAction => "typing", .SendMessageUploadPhotoAction(x) => "photo ${x.progress}", .SendMessageUploadDocumentAction(x) => "file ${x.progress}", _ => "other" }
+        all.push("${q.top_msg_id ?? 0} $what")
+    } }
+    all
+}
+fn tells(mut d: app.Drive, room: Room, a: Action = .Typing) {
+    d.s.out.at = app.At {}
+    d.s.accounts[0].data.we_do(room, a, mut d.s.out)
+}
+fn heard_all(mut d: app.Drive) -> u64 needs { parts.text.Shaper } {
+    let n: u64 = 0
+    while d.answer({ _q: tl.rpc.messages.SetTyping => true }) { n += 1 }
+    n
+}
+fn is_away(mut d: app.Drive, who: i64, seen: lng.LastSeen) { if d.s.accounts[0].data.peers.find(PeerId.user(who)) is .Some(i) { d.s.accounts[0].data.peers.items[i].about.seen = seen } }
+
+test "typing is told again after five seconds" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    is_away(mut d, 1, .Recently)
+    let one = Room.whole(PeerId.user(1))
+    tells(mut d, one)
+    assert words_out(d) == ["0 typing"] && heard_all(mut d) == 1
+    d.wait(4999)
+    tells(mut d, one)
+    assert words_out(d).is_empty()
+    d.wait(1)
+    tells(mut d, one)
+    assert heard_all(mut d) == 1
+    // Another thing is counted by itself.
+    tells(mut d, one, .UploadPhoto)
+    assert heard_all(mut d) == 1
+    // When the chat closes nobody is told, but the next word does not wait.
+    d.s.accounts[0].data.we_stop(one, .Typing, mut d.s.out)
+    assert words_out(d).is_empty()
+    tells(mut d, one)
+    assert words_out(d).len() == 1
+    // Without an answer it is given up after five seconds.
+    d.wait(4999)
+    assert words_out(d).len() == 1
+    d.wait(1)
+    assert words_out(d).is_empty()
+} }
+
+test "who does not care hears nothing" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    let now = d.s.out.date.to_i64()
+    let two = Room.whole(PeerId.user(2))
+    let cases: Vec<(lng.LastSeen, bool)> = [(.Recently, true), (.Till(now + 100), true), (.Till(now - 30), true), (.Till(now - 31), false), (.TillHidden(now - 31), false), (.WithinWeek, false), (.WithinMonth, false), (.LongAgo, false)]
+    for (seen, cares) in cases {
+        is_away(mut d, 2, seen)
+        d.s.accounts[0].data.we_stop(two, .Typing, mut d.s.out)
+        tells(mut d, two)
+        std.test.assert_eq("$seen", heard_all(mut d) == 1, cares)
+    }
+    d.s.accounts[0].data.add_people([.User(tl.d.User { flags: tl.d.User.BOT, id: 30, access_hash: .Some(1) })], [app.fake.group(31, "News", tl.d.Channel.BROADCAST), app.fake.group(32, "Town")])
+    let me = d.s.accounts[0].data.me
+    for (peer, n) in [(PeerId.user(30), 0u64), (PeerId.channel(31), 0), (me, 0), (PeerId.channel(32), 1)] {
+        tells(mut d, Room.whole(peer))
+        std.test.assert_eq("${peer.raw}", heard_all(mut d), n)
+    }
+    tells(mut d, Room { peer: PeerId.channel(32), part: .Topic(7) })
+    assert words_out(d) == ["7 typing"]
+} }
+
+test "the others see that a file goes up" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    is_away(mut d, 2, .Recently)
+    d.files.insert("/a.jpg", files.jpeg(300, 200)?)
+    d.files.insert("/b.bin", Vec.filled(100_000, 7u8))
+    attach(mut d, [[attached("/a.jpg")]])
+    assert words_out(d).is_empty()
+    upload(mut d)
+    assert words_out(d) == ["0 photo 0"] && heard_all(mut d) == 1
+    attach(mut d, [[attached("/b.bin", "", false)]])
+    let _ = d.turn()
+    assert d.answer({ _q: tl.rpc.upload.SaveFilePart => true })
+    // One of four parts.
+    assert words_out(d) == ["0 file 32"]
+    // The person takes it back: the word that waits goes, too.
+    let id = waiting(d)[waiting(d).len() - 1].id
+    d.s.accounts[0].data.forsake(THERE, id, mut d.s.out)
+    assert words_out(d).is_empty()
+} }
+
+test "a file in a topic is told to the group and to the topic" { provide { ui.WindowHost, parts.text.Shaper.Fixed, native.image.Sys } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    let town = PeerId.channel(32)
+    d.s.accounts[0].data.add_people([], [app.fake.group(32, "Town")])
+    d.files.insert("/a.jpg", files.jpeg(300, 200)?)
+    attach(mut d, [[attached("/a.jpg")]], .None, false, Room { peer: town, part: .Topic(7) })
+    upload(mut d)
+    assert words_out(d) == ["0 photo 0", "7 photo 0"] && heard_all(mut d) == 2
+    // An answer stands under the message that it answers.
+    attach(mut d, [[attached("/a.jpg")]], .Some(ReplyTo { peer: town, id: 5 }), false, Room.whole(town))
+    d.wait(6000)
+    upload(mut d)
+    assert words_out(d) == ["0 photo 0", "5 photo 0"]
+} }

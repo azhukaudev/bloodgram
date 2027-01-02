@@ -1,0 +1,261 @@
+/// Phone numbers, cards, dates and people in a text, and the links in what a page says.
+namespace chat
+
+fn phone(offset: i32, length: i32) -> tl.MessageEntity { .MessageEntityPhone(tl.d.MessageEntityPhone { offset, length }) }
+fn card(offset: i32, length: i32) -> tl.MessageEntity { .MessageEntityBankCard(tl.d.MessageEntityBankCard { offset, length }) }
+fn moment(offset: i32, length: i32, date: i32) -> tl.MessageEntity { .MessageEntityFormattedDate(tl.d.MessageEntityFormattedDate { offset, length, date }) }
+/// The rows of the open menu, and which of them can be chosen.
+fn menu_says(d: app.Drive) -> Vec<str> {
+    match d.s.actions.menu { .Some(m) => [match x { .Action { label, disabled, .. } => if disabled { "($label)" } else { label.clone() }, .SectionHeader { label } => "($label)", .Separator => "-" } for x in m.list(d.s.accounts[0].data, d.s.pack)], .None => [] }
+}
+fn pick_row(mut d: app.Drive, label: str) needs { parts.text.Shaper } {
+    let assert .Some(i) = menu_says(d).find_index({ x => x == label })
+    d.say(.Actions(at(), .Picked(i)))
+}
+fn copied_text(d: app.Drive) -> str {
+    for e in d.s.out.effects { if e is .Copy { what, .. } { return what.text.clone() } }
+    ""
+}
+fn browsed(d: app.Drive) -> str {
+    for e in d.s.out.effects { if e is .Browse { url } { return url.clone() } }
+    ""
+}
+const COPY_CARD: str = "Copy Card Number"
+const COPY_PHONE: str = "Copy Phone Number"
+
+test "a phone number tells whose it is, and leads there" { provide { parts.text.Shaper.Fixed } {
+    let d = talk([said(1, "Call +49 151 000-11 now", [phone(5, 14)])])
+    tap(mut d, spot(d, 1, 7))
+    assert menu_says(d) == [COPY_PHONE, "-", "(Loading...)"]
+    // The server gets it as it is written.
+    assert d.asked<tl.rpc.contacts.ResolvePhone>() is .Some((_, q)) && q.phone.shown() == "+49 151 000-11"
+    assert d.refuse<tl.rpc.contacts.ResolvePhone>(400, "PHONE_NOT_OCCUPIED") && menu_says(d) == [COPY_PHONE, "-", "(This number is not on Telegram)"]
+    d.s.out.effects.clear()
+    pick_row(mut d, COPY_PHONE)
+    assert copied_text(d) == "+49 151 000-11" && d.s.actions.menu is .None
+    // The right button opens the same menu.
+    open_menu(mut d, spot(d, 1, 7))
+    assert d.answer { _q: tl.rpc.contacts.ResolvePhone => tl.contacts.ResolvedPeer { peer: app.fake.peer(2), chats: [], users: [app.fake.user(2, "Bob")] } }
+    assert menu_says(d) == [COPY_PHONE, "-", "Bob"]
+    pick_row(mut d, "Bob")
+    assert paged(d) == .Some(person(2))
+    // Beside the number it is the menu of the message.
+    open_menu(mut d, spot(d, 1, 1))
+    assert !menu_says(d).contains(COPY_PHONE) && menu_says(d).len() > 2
+} }
+
+test "nobody asks for the owner of a number that is known" { provide { parts.text.Shaper.Fixed } {
+    let d = talk([said(1, "+49 151 000-11", [phone(0, 14)]), said(2, "4242 4242", [card(0, 9)])])
+    d.s.accounts[0].data.add_people([.User(tl.d.User { id: 5, access_hash: .Some(1), first_name: .Some(tl.Str.of("Eve")), phone: .Some(tl.Str.of("4915100011")) })], [])
+    tap(mut d, spot(d, 1, 3))
+    assert menu_says(d) == [COPY_PHONE, "-", "Eve"] && d.asked<tl.rpc.contacts.ResolvePhone>() is .None
+    // An answer for a menu that is closed changes no other.
+    tap(mut d, spot(d, 2, 3))
+    d.say(.Actions(at(), .Away))
+    tap(mut d, spot(d, 1, 3))
+    assert d.refuse<tl.rpc.payments.GetBankCardData>(400, "BANK_CARD_NUMBER_INVALID") && menu_says(d) == [COPY_PHONE, "-", "Eve"]
+} }
+
+test "a card tells its bank, and leads to the pages of it" { provide { parts.text.Shaper.Fixed } {
+    let d = talk([said(1, "Pay 4242 4242 4242 4242", [card(4, 19)])])
+    tap(mut d, spot(d, 1, 6))
+    assert menu_says(d) == [COPY_CARD, "-", "(Loading...)"] && d.asked<tl.rpc.payments.GetBankCardData>() is .Some((_, q)) && q.number.shown() == "4242 4242 4242 4242"
+    assert d.answer { _q: tl.rpc.payments.GetBankCardData => tl.payments.BankCardData { title: tl.Str.of("Garden Bank"), open_urls: [tl.BankCardOpenUrl { url: tl.Str.of("https://pay.example.org/a"), name: tl.Str.of("Pay here") }] } }
+    assert menu_says(d) == [COPY_CARD, "-", "(Garden Bank)", "Pay here"]
+    d.s.out.effects.clear()
+    pick_row(mut d, "Pay here")
+    assert browsed(d) == "https://pay.example.org/a"
+    tap(mut d, spot(d, 1, 6))
+    assert d.refuse<tl.rpc.payments.GetBankCardData>(400, "BANK_CARD_NUMBER_INVALID")
+    std.test.assert_eq("refused", menu_says(d), [COPY_CARD, "-", "(Failed)"])
+    pick_row(mut d, COPY_CARD)
+    assert copied_text(d) == "4242 4242 4242 4242"
+} }
+
+const PARTY: i32 = 1_900_000_000
+test "a date is copied, goes to the calendar, and reminds" { provide { parts.text.Shaper.Fixed } {
+    let d = talk([said(1, "Party; on friday,\nyes \\o/", [moment(10, 6, PARTY)])])
+    d.s.accounts[0].data.me = person(100)
+    d.s.accounts[0].data.add_people([app.fake.me(100, "Me")], [])
+    let full = message.in_full(d.s.pack, PARTY.to_i64())
+    tap(mut d, spot(d, 1, 12))
+    assert menu_says(d) == ["Copy Date", "Add to Calendar", "Set a Reminder"]
+    d.s.out.effects.clear()
+    pick_row(mut d, "Copy Date")
+    assert copied_text(d) == full && full.contains("2030")
+    tap(mut d, spot(d, 1, 12))
+    d.s.out.date = 1_800_000_000
+    pick_row(mut d, "Add to Calendar")
+    let file = ""
+    for e in d.s.out.effects { if e is .OpenNew { name, text, .. } { file = "$name\r\n$text" } }
+    let lines = file.split("\r\n")
+    assert lines[0] == "event_1900000000.ics" && lines[1] == "BEGIN:VCALENDAR" && lines[5] == "DTSTART:20300317T174640Z" && lines[6] == "DTEND:20300317T184640Z" && lines[7] == "DTSTAMP:20270115T080000Z"
+    assert lines[8].starts_with("UID:telegram-1900000000-") && lines[9] == "SUMMARY:${full.replace(",", "\\,")}" && lines[10] == "DESCRIPTION:Party\\; on friday\\,\\nyes \\\\o/" && lines[12] == "END:VCALENDAR" && lines[13] == "" && lines.len() == 14
+    // The server keeps nothing for longer than a year.
+    d.s.out.date = PARTY - 86400
+    tap(mut d, spot(d, 1, 12))
+    pick_row(mut d, "Set a Reminder")
+    d.say(.Schedule(at(), .Done { has_cmd: false }))
+    assert d.asked<tl.rpc.messages.ForwardMessages>() is .Some((_, q)) && q.id == [1] && q.to_peer is .InputPeerSelf && q.schedule_date is .Some(when) && when / 60 == PARTY / 60
+    assert !d.s.notes.all.is_empty() && d.s.notes.all[d.s.notes.all.len() - 1].note.button is .Some(_)
+    let assert .Some((_, leads)) = d.s.notes.all[d.s.notes.all.len() - 1].note.button
+    d.say(leads.clone())
+    assert feed(d).peer == person(100) && d.s.open[0].shows() == .Plans
+} }
+
+test "who may not send a message on is not reminded of its date" { provide { parts.text.Shaper.Fixed } {
+    let d = talk([said(1, "on friday", [moment(3, 6, PARTY)])], tl.d.Channel.MEGAGROUP | tl.d.Channel.NOFORWARDS)
+    tap(mut d, spot(d, 1, 5))
+    assert menu_says(d) == ["Copy Date", "Add to Calendar"]
+} }
+
+test "the pointer tells the whole name, and the whole date" { provide { parts.text.Shaper.Fixed } {
+    let d = talk([said(1, "Ask her on friday", [.MessageEntityMentionName(tl.d.MessageEntityMentionName { offset: 4, length: 3, user_id: 2 }), moment(11, 6, PARTY)])])
+    assert tip_of(d, 1, .Mark(0)) == "Bob" && tip_of(d, 1, .Mark(1)) == message.in_full(d.s.pack, PARTY.to_i64())
+    tap(mut d, spot(d, 1, 5))
+    assert paged(d) == .Some(person(2))
+} }
+
+/// In the first line of what the page says, at its left.
+fn in_page(d: app.Drive, id: i64, byte: u64) -> (f32, f32) {
+    let s = feed(d)
+    let i = s.home(id) ?? 0
+    let assert .Some(p) = s.placed(i)
+    let (x, y) = p.said_at(byte)
+    (x, row_top(s, i) + s.rows[i].lead.height() + y)
+}
+test "the links in what a page says" { provide { parts.text.Shaper.Fixed } {
+    let page = Behind { title: "News", words: "#garden @rose a.com" }
+    let all: Vec<(str, u64, str)> = [("Twitter", 2, "https://twitter.com/hashtag/garden?src=hash"), ("Twitter", 10, "https://twitter.com/rose"), ("Instagram", 2, "https://instagram.com/explore/tags/garden/"), ("Instagram", 10, "https://instagram.com/rose/"), ("Example", 2, NOW_HERE), ("Example", 10, NOW_HERE), ("Example", 16, "http://a.com")]
+    for (site, byte, want) in all {
+        let d = talk([leading(1, Behind { site: site.clone(), ..page.clone() })])
+        d.s.out.effects.clear()
+        tap(mut d, in_page(d, 1, byte))
+        std.test.assert_eq("$site $byte", browsed(d).replace("https://a.com", "http://a.com").replace("a.com/", "a.com"), want)
+    }
+    // The menu copies the address of that link, and not that of the page.
+    let d = talk([leading(1, page)])
+    let (x, y) = in_page(d, 1, 16)
+    assert feed(d).ask(d.s.accounts[0].data, x, y, 0.0, 0.0) is .Some(q) && q.link is .Some(l) && l.text == "a.com"
+} }
+
+test "how marks in a text look" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let code = "fn main() -> u8 {\n    // Says hello\n    let name = \"Ann\"\n    print(name, 42)\n    0\n}"
+    let long = "async function loadEverythingThatIsNeeded(address: string) { return await fetch('https://example.org/' + address, { method: \"GET\" }) }"
+    let d = talk([said(1, code, [.MessageEntityPre(tl.d.MessageEntityPre { offset: 0, length: code.len().to_i32(), language: tl.Str.of("rust") })])
+        said(2, long, [.MessageEntityPre(tl.d.MessageEntityPre { offset: 0, length: long.len().to_i32(), language: tl.Str.of("typescript") })]), said(3, "نعم")])
+    let _ = d.turn()
+    resize(mut d, 900, 640)
+    d.save(.Main, "marks-code")
+    d.light()
+    d.save(.Main, "marks-code-light")
+    d.close()
+    let d = talk([leading(4, Behind { site: "Twitter", title: "Garden news", words: "What grows in winter, by @rose #garden" }), said(5, "Call +49 151 000-11 or pay to 4242 4242 4242 4242 on friday", [phone(5, 14), card(30, 19), moment(53, 6, PARTY)])])
+    defer d.close()
+    let _ = d.turn()
+    resize(mut d, 900, 640)
+    d.save(.Main, "marks")
+    let to = spot(d, 5, 33)
+    let (x, y) = (d.s.chat_end(at()) - d.s.chat_size(at()).w + to.0, 44.0 + to.1)
+    touch_it(mut d, .Down { x: to.0, y: to.1, clicks: 1, mods: ui.Mods {} })
+    touch_it(mut d, .Up { x: to.0, y: to.1, at_x: x, at_y: y })
+    assert d.answer { _q: tl.rpc.payments.GetBankCardData => tl.payments.BankCardData { title: tl.Str.of("The Savings Bank of the Garden Friends of the North and the South"), open_urls: [tl.BankCardOpenUrl { url: tl.Str.of("https://pay.example.org/a"), name: tl.Str.of("Pay to this card") }] } }
+    d.save(.Main, "marks-card")
+    d.light()
+    d.save(.Main, "marks-card-light")
+    d.say(.Actions(at(), .Away))
+    d.save(.Main, "marks-light")
+    d.light(false)
+    let to = spot(d, 5, 7)
+    let (x, y) = (d.s.chat_end(at()) - d.s.chat_size(at()).w + to.0, 44.0 + to.1)
+    touch_it(mut d, .Menu { x: to.0, y: to.1, at_x: x, at_y: y, has_cmd: false })
+    assert d.refuse<tl.rpc.contacts.ResolvePhone>(400, "PHONE_NOT_OCCUPIED")
+    d.save(.Main, "marks-phone")
+    d.say(.Actions(at(), .Away))
+    point_there(mut d, 5, .Mark(2))
+    d.wait(1100)
+    d.save(.Main, "marks-date")
+    assert d.clean(.Main) == ""
+} }
+
+test "a command in a message goes to its bot, and the words in the field stay" { provide { parts.text.Shaper.Fixed } {
+    let command = tl.MessageEntity.MessageEntityBotCommand(tl.d.MessageEntityBotCommand { offset: 5, length: 5 })
+    let d = talk([said(1, "Send /help", [command.clone()]), said(2, "Send /help", [command])])
+    d.s.accounts[0].data.add_people([.User(tl.d.User { flags: tl.d.User.BOT, id: 2, access_hash: .Some(1), first_name: .Some(tl.Str.of("Helper")), username: .Some(tl.Str.of("helper_bot")) })], [])
+    d.say(.Compose(at(), .Put { text: "Hello" }))
+    // The first message is from the bot, the other one from a person.
+    for (id, want) in [(1i64, "/help@helper_bot"), (2, "/help")] {
+        tap(mut d, spot(d, id, 7))
+        d.say(.Woke)
+        let assert .Some((_, q)) = d.asked<tl.rpc.messages.SendMessage>()
+        std.test.assert_eq("$id", q.message.shown(), want)
+        assert q.reply_to is .None && !q.is_clear_draft()
+        assert d.refuse<tl.rpc.messages.SendMessage>(400, "PRIVACY_PREMIUM_REQUIRED")
+    }
+    assert typed_now(d) == "Hello"
+} }
+
+test "a wallet in a message says that it does not open" { provide { parts.text.Shaper.Fixed } {
+    let d = talk([said(1, "To UQabc", [.MessageEntityTonAddress(tl.d.MessageEntityTonAddress { offset: 3, length: 5 })])])
+    tap(mut d, spot(d, 1, 5))
+    assert d.s.notes.all.any({ x => x.note.text == "Telegram can't open this link." })
+} }
+
+fn helps(chat: tl.Peer, by: i64, fwd: Option<i64> = .None) -> tl.Message {
+    .Message(tl.d.Message { id: 5, from_id: if by == 0 { .None } else { .Some(app.fake.peer(by)) }, peer_id: chat, date: 1_700_001_000, message: tl.Str.of("Send /help or @ann")
+        flags: if by == 0 { tl.d.Message.POST } else { 0 }, fwd_from: match fwd { .Some(id) => tl.Opt.of(tl.MessageFwdHeader { from_id: .Some(app.fake.peer(id)), date: 1 }), .None => .None }
+        entities: .Some([.MessageEntityBotCommand(tl.d.MessageEntityBotCommand { offset: 5, length: 5 }), .MessageEntityMention(tl.d.MessageEntityMention { offset: 14, length: 4 })]) })
+}
+/// The chat with this message, where user 3 is a bot.
+fn asks_help(peer: data.PeerId, m: tl.Message, chats: Vec<tl.Chat> = []) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(1)
+    d.s.accounts[0].data.add_people([app.fake.user(1, "Ann"), app.fake.user(2, "Bob"), .User(tl.d.User { flags: tl.d.User.BOT, id: 3, access_hash: .Some(1), first_name: .Some(tl.Str.of("Helper")), username: .Some(tl.Str.of("helper_bot")) })], chats)
+    d.say(.Chatlist(at(), .Chosen(peer)))
+    assert d.answer { _q: tl.rpc.messages.GetHistory => tl.messages.Messages.Messages(tl.d.messages.Messages { messages: [m.clone()], topics: [], chats: [], users: [] }) }
+    d
+}
+/// It looks like a link, and a click sends it: both or neither. The mark behind it leads where it did.
+fn sends_help(mut d: app.Drive) -> bool needs { parts.text.Shaper } {
+    let p = placed_of(d, 5)
+    let is_link = p.text.place_of(0).is_some()
+    assert p.text.place_of(1).is_some()
+    tap(mut d, spot(d, 5, 7))
+    assert d.asked<tl.rpc.messages.SendMessage>().is_some() == is_link
+    is_link
+}
+
+test "a command is a link only where a bot can be" { provide { parts.text.Shaper.Fixed } {
+    let ann = data.PeerId.user(1)
+    let robot = data.PeerId.user(3)
+    let place = tl.Peer.PeerChannel(tl.d.PeerChannel { channel_id: 77 })
+    let cases: Vec<(str, data.PeerId, tl.Message, u64, bool)> = [
+        ("a person", ann, helps(app.fake.peer(1), 1), 0, false)
+        // The one who forwards is the author.
+        ("a person forwards what a bot wrote", ann, helps(app.fake.peer(1), 1, .Some(3)), 0, false)
+        ("a bot", robot, helps(app.fake.peer(3), 3), 0, true)
+        ("a bot forwards what a person wrote", robot, helps(app.fake.peer(3), 3, .Some(1)), 0, true)
+        ("a channel", GROUP, helps(place, 0), tl.d.Channel.BROADCAST, false)
+        ("a bot in the name of a channel", GROUP, helps(place, 3), tl.d.Channel.BROADCAST, false)
+        // It is ours, or nothing could be sent there.
+        ("a bot under its own name in a channel", GROUP, helps(place, 3), tl.d.Channel.BROADCAST | tl.d.Channel.SIGNATURE_PROFILES | tl.d.Channel.CREATOR, true)
+        ("a group whose bots are not known", GROUP, helps(place, 1), tl.d.Channel.MEGAGROUP, true)
+    ]
+    for (name, peer, m, flags, is_link) in cases {
+        let d = asks_help(peer, m, if flags == 0 { [] } else { [app.fake.group(77, "Friends", flags)] })
+        std.test.assert_eq(name, sends_help(mut d), is_link)
+    }
+} }
+
+test "in a small group a command is a link until we know that no bot is there" { provide { parts.text.Shaper.Fixed } {
+    let small = data.PeerId.chat(60)
+    let d = asks_help(small, helps(.PeerChat(tl.d.PeerChat { chat_id: 60 }), 1), [.Chat(tl.d.Chat { id: 60, title: tl.Str.of("Four"), photo: .ChatPhotoEmpty, participants_count: 2, date: 1, version: 1 })])
+    assert placed_of(d, 5).text.place_of(0).is_some()
+    let told: Vec<(i32, Vec<i64>, bool)> = [(2, [1, 2], false), (3, [1, 2, 3], true), (4, [1, 2], false)]
+    for (version, all, is_link) in told {
+        hears(mut d, .UpdateChatParticipants(tl.d.UpdateChatParticipants { participants: .ChatParticipants(tl.d.ChatParticipants { chat_id: 60, version
+            participants: [.ChatParticipant(tl.d.ChatParticipant { user_id: x, inviter_id: 1, date: 1 }) for x in all] }) }))
+        std.test.assert_eq("version $version", placed_of(d, 5).text.place_of(0).is_some(), is_link)
+    }
+    // It is only a word now.
+    assert !sends_help(mut d)
+} }

@@ -1,0 +1,196 @@
+/// mtproto/connection_http.cpp without the sockets, and what Qt does for it: every packet is a request of its own, and
+/// up to six of them are on their way at once, each over its own socket. The headers are those of Qt.
+namespace mtp
+
+const FORCE_HTTP_PORT: u16 = 80
+/// `QHttpNetworkConnectionPrivate::defaultHttpChannelCount`
+const HTTP_LANES: u64 = 6
+const BAD_HTTP_SIZE: i32 = -500
+
+/// A socket and the request that it is busy with.
+struct Lane { id: u64, is_open: bool = false, body: Option<Vec<u8>> = .None, reply: HttpReply = HttpReply {}, tries: u32 = 0, has_auth: bool = false }
+
+/// For the sockets, in this order.
+enum HttpOp {
+    /// Answer with `lane_opened` or `lane_closed`.
+    Open { lane: u64 }
+    Send { lane: u64, data: Vec<u8> }
+    Close { lane: u64 }
+}
+
+pub struct HttpConnection {
+    /// With the port, and brackets around an IPv6 address.
+    priv host: str
+    /// The proxy gets the requests, not a tunnel.
+    priv through_proxy: bool
+    priv proxy: ProxyData
+    priv locale: str
+    priv check_nonce: tl.Int128
+    priv check_for_key_creation: bool
+    priv check_answer: Option<tl.ResPQ> = .None
+    priv status: TcpStatus = .Waiting
+    priv ping_time: i64 = 0
+    priv auth: Option<ProxyAuth> = .None
+    priv lanes: Vec<Lane> = []
+    priv last_lane: u64 = 0
+    /// Bodies that found no free lane.
+    priv waiting: Vec<Vec<u8>> = []
+    priv ops: Vec<HttpOp> = []
+    priv events: Vec<TcpEvent> = []
+}
+
+/// `to` is the address of the server. Its port must be `FORCE_HTTP_PORT`.
+fn HttpConnection.new(to: std.sys.SocketAddr, proxy: ProxyData, locale: str, check_for_key_creation: bool) -> HttpConnection needs { std.sys.Random } {
+    HttpConnection {
+        host: to.text(), through_proxy: proxy.kind == .Http, proxy: proxy.clone(), locale: locale.clone(),
+        check_nonce: random_int128(), check_for_key_creation,
+    }
+}
+
+fn HttpConnection.is_connected(c: HttpConnection) -> bool { c.status == .Ready }
+fn HttpConnection.ping_time(c: HttpConnection) -> i64 { if c.is_connected() { c.ping_time } else { 0 } }
+fn HttpConnection.take_check_answer(mut c: HttpConnection) -> Option<tl.ResPQ> { std.mem.take(mut c.check_answer) }
+fn HttpConnection.next_op(mut c: HttpConnection) -> Option<HttpOp> { c.ops.try_remove(0) }
+fn HttpConnection.next_event(mut c: HttpConnection) -> Option<TcpEvent> { c.events.try_remove(0) }
+
+/// The server has no request that it could answer.
+fn HttpConnection.needs_wait(c: HttpConnection) -> bool { c.waiting.is_empty() && !c.lanes.view_of().any({ l => l.body.is_some() }) }
+
+/// `connectToServer`: a fake `req_pq` shows if this way works.
+fn HttpConnection.start(mut c: HttpConnection, u: UnixTime) needs { std.sys.Random, std.sys.Clock, Uptime } {
+    let id = u.msg_id()
+    let request = if c.check_for_key_creation {
+        call_bytes(tl.rpc.ReqPqMulti { nonce: c.check_nonce })
+    } else {
+        call_bytes(tl.rpc.ReqPq { nonce: c.check_nonce })
+    }
+    c.ping_time = now()
+    c.send_data(prepare_not_secure_packet(request, id))
+}
+
+fn HttpConnection.send_data(mut c: HttpConnection, packet: [u8]) {
+    if c.status == .Finished { return }
+    c.waiting.push(packet.to_vec())
+    c.use_lanes()
+}
+
+fn HttpConnection.lane(c: HttpConnection, id: u64) -> Option<u64> { c.lanes.find_index({ l => l.id == id }) }
+
+fn HttpConnection.use_lanes(mut c: HttpConnection) {
+    while !c.waiting.is_empty() {
+        let i = match c.lanes.find_index({ l => l.body.is_none() }) {
+            .Some(i) => i,
+            .None => {
+                if c.lanes.len() == HTTP_LANES { return }
+                c.last_lane += 1
+                c.lanes.push(Lane { id: c.last_lane })
+                c.ops.push(.Open { lane: c.last_lane })
+                c.lanes.len() - 1
+            },
+        }
+        c.lanes[i].body = c.waiting.try_remove(0)
+        c.lanes[i].tries = 0
+        if c.lanes[i].is_open { c.ask(i) }
+    }
+}
+
+/// The server, or the proxy, listens now.
+fn HttpConnection.lane_opened(mut c: HttpConnection, id: u64) {
+    let .Some(i) = c.lane(id) else { return }
+    c.lanes[i].is_open = true
+    if c.lanes[i].body.is_some() { c.ask(i) }
+}
+
+fn HttpConnection.ask(mut c: HttpConnection, i: u64) {
+    let body = c.lanes[i].body.clone() ?? []
+    let d = std.bytes.Bytes.new()
+    d.push_str(if c.through_proxy { "POST http://${c.host}/api HTTP/1.1\r\n" } else { "POST /api HTTP/1.1\r\n" })
+    d.push_str("Host: ${c.host}\r\nContent-Length: ${body.len()}\r\nContent-Type: application/x-www-form-urlencoded\r\n")
+    d.push_str("Connection: Keep-Alive\r\nAccept-Encoding: gzip, deflate\r\nAccept-Language: ${accept_language(c.locale)}\r\nUser-Agent: Mozilla/5.0\r\n")
+    c.lanes[i].has_auth = false
+    if std.mem.take(mut c.auth) is .Some(taken) {
+        let auth = taken
+        d.push_str("Proxy-Authorization: ")
+        d.push_bytes(auth.header("POST", "/api"))
+        d.push_str("\r\n")
+        c.auth = .Some(move auth)
+        c.lanes[i].has_auth = true
+    }
+    d.push_str("\r\n")
+    d.push_bytes(body)
+    c.lanes[i].tries += 1
+    c.lanes[i].reply = HttpReply {}
+    c.ops.push(.Send { lane: c.lanes[i].id, data: std.bytes.Bytes.into_vec(move d) })
+}
+
+/// `makeAcceptLanguage` of Qt.
+fn accept_language(locale: str) -> str {
+    if locale.is_empty() { "en,*" } else if locale.starts_with("en-") { "$locale,*" } else { "$locale,en,*" }
+}
+
+fn HttpConnection.feed(mut c: HttpConnection, id: u64, d: [u8]) needs { std.sys.Clock, std.sys.Random } { c.read(id, d, false) }
+
+/// The socket broke, or never opened. The lane is gone.
+fn HttpConnection.lane_closed(mut c: HttpConnection, id: u64) needs { std.sys.Clock, std.sys.Random } { c.read(id, [], true) }
+
+fn HttpConnection.read(mut c: HttpConnection, id: u64, d: [u8], is_closed: bool) needs { std.sys.Clock, std.sys.Random } {
+    let .Some(i) = c.lane(id) else { return }
+    let step = if c.lanes[i].body.is_none() {
+        // Nobody asked for anything.
+        ReplyStep.Bad
+    } else {
+        c.lanes[i].reply.feed(d, is_closed)
+    }
+    if step == .More { return }
+    let was_asked = c.lanes[i].body.is_some()
+    let reply = std.mem.replace(mut c.lanes[i].reply, HttpReply {})
+    let again = step == .Done && c.answer_proxy(i, reply)
+    if !again { c.lanes[i].body = .None }
+    let keeps = !is_closed && step == .Done && reply.keeps && reply.incoming.is_empty()
+    if !keeps {
+        if !is_closed { c.ops.push(.Close { lane: id }) }
+        if again {
+            // The same request over another socket.
+            c.last_lane += 1
+            c.lanes[i].id = c.last_lane
+            c.lanes[i].is_open = false
+            c.ops.push(.Open { lane: c.last_lane })
+        } else {
+            let _ = c.lanes.try_remove(i)
+        }
+    } else if again {
+        c.ask(i)
+    }
+    if !again && was_asked {
+        if step == .Done && reply.status < 300 { c.answered(reply) } else { c.error(if reply.status == 0 { ERROR_CODE_OTHER } else { -reply.status }) }
+    }
+    c.use_lanes()
+}
+
+/// True if the proxy wants a password and the request goes out once more.
+fn HttpConnection.answer_proxy(mut c: HttpConnection, i: u64, reply: HttpReply) -> bool needs { std.sys.Random } {
+    if reply.status != 407 || !c.through_proxy || c.lanes[i].tries > 1 { return false }
+    if c.lanes[i].has_auth && !is_stale(reply) { return false }
+    c.auth = ProxyAuth.choose(reply, to_latin1(c.proxy.user), to_latin1(c.proxy.password))
+    c.auth.is_some()
+}
+
+fn HttpConnection.error(mut c: HttpConnection, code: i32) { c.events.push(.Error { code }) }
+
+/// `requestFinished`
+fn HttpConnection.answered(mut c: HttpConnection, reply: HttpReply) needs { std.sys.Clock } {
+    let .Some(packet) = reply.unpacked() else { return c.error(ERROR_CODE_OTHER) }
+    if packet.is_empty() { return }
+    if packet.len() % 4 != 0 || packet.len() < 8 { return c.error(BAD_HTTP_SIZE) }
+    if c.status == .Ready {
+        c.events.push(.ReceivedData { packet: move packet })
+        return
+    }
+    let answer: Option<tl.ResPQ> = match parse_not_secure_response(packet) { .Some(d) => read_all<tl.ResPQ>(d), .None => .None }
+    let .Some(res) = answer else { return c.error(ERROR_CODE_OTHER) }
+    if res.nonce != c.check_nonce { return c.error(ERROR_CODE_OTHER) }
+    c.status = .Ready
+    c.ping_time = now() - c.ping_time
+    if c.check_for_key_creation { c.check_answer = .Some(move res) }
+    c.events.push(.Connected)
+}

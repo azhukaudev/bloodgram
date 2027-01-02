@@ -1,0 +1,315 @@
+/// Lets `ui` look over a window for faults of layout and colour.
+namespace app
+
+/// What a person could read in this box, or in the first box below it that has words.
+fn words_at(d: ui.engine.Decl, i: u64) -> str {
+    if i >= d.len() { return "" }
+    for k in i..d.end[i].to_u64() { if d.text_len[k] > 0 {
+        let from = d.text_at[k].to_u64()
+        return std.text.from_utf8_slice(d.bytes.view_of()[from..from + d.text_len[k].to_u64()]) ?? "?"
+    } }
+    ""
+}
+fn kind_at(d: ui.engine.Decl, i: u64) -> str {
+    match d.kind[i] { .Row { .. } => "row", .Col { .. } => "col", .Stack => "stack", .Grid { .. } => "grid", .Scroll => "scroll", .List { .. } => "list", .Text => "text", .Button => "button", .Spacer => "spacer", .Icon => "icon", .Surface { .. } => "surface" }
+}
+fn box_text(r: ui.Rect) -> str { "${r.x.round().to_i32()},${r.y.round().to_i32()} ${r.w.round().to_i32()}x${r.h.round().to_i32()}" }
+
+/// The letters of a face have the colours of Telegram, and the name stands beside them.
+fn is_face(d: ui.engine.Decl, i: u64) -> bool {
+    let k = i
+    for _ in 0..3 {
+        let up = d.parent[k]
+        if up == ui.NO_NODE { return false }
+        if d.id[k] == d.id[up.to_u64()].child("letters") { return true }
+        k = up.to_u64()
+    }
+    false
+}
+
+/// The shade that this box lies on: each question and each menu has one.
+fn layer_of(w: ui.Scene<Msg>, i: u64) -> u32 {
+    let k = i.to_u32()
+    while k != ui.NO_NODE {
+        if ui.engine.modal_backdrop_cover(w.slab.v.decl, w.slab.shown, k.to_u64()) is .Some(_) { return k }
+        k = w.slab.v.decl.parent[k.to_u64()]
+    }
+    k
+}
+
+/// The box that is drawn over the others and has this one in it, such as the list of a choice.
+fn overlay_of(w: ui.Scene<Msg>, i: u64) -> u32 {
+    let k = i.to_u32()
+    while k != ui.NO_NODE && !w.slab.shown.style[k.to_u64()].overlay { k = w.slab.v.decl.parent[k.to_u64()] }
+    k
+}
+/// Emoji have colours of their own.
+fn has_letters(text: str) -> bool {
+    for c in text.chars() {
+        let n: u32 = c
+        if n > 32 && n < 0x2100 && n != 0x200f && n != 0x200e && n != 0x200d { return true }
+    }
+    false
+}
+
+/// Whether something that is drawn later lies over this point of a box.
+fn is_under(w: ui.Scene<Msg>, i: u64, x: f32, y: f32) -> bool {
+    let (d, s): (view ui.engine.Decl, view ui.engine.Shown) = (w.slab.v.decl, w.slab.shown)
+    for j in 0..d.len() {
+        let over = s.style[j].overlay
+        if (j < d.end[i].to_u64() && !(over && !s.style[i].overlay)) || (s.style[i].overlay && !over) { continue }
+        let (r, c) = (s.presented[j], s.clip[j])
+        if x < r.x || x >= r.right() || y < r.y || y >= r.bottom() || s.alpha[j] < 0.05 { continue }
+        if !ui.engine.is_no_clip(c) && (x < c.x || x >= c.right() || y < c.y || y >= c.bottom()) { continue }
+        let has_ground = match s.style[j].bg { .Some(b) => b.a * s.alpha[j] > 0.05, .None => false }
+        if has_ground || ui.engine.is_glass_style(s.style[j]) || d.images.any({ m => m.node.to_u64() == j }) { return true }
+    }
+    false
+}
+
+/// The words of `run:3`.
+fn run_text(fb: ui.engine.FrameBuffers, d: ui.engine.Decl, name: str) -> str {
+    if !name.starts_with("run:") { return "" }
+    let n = std.num.parse_u64(name.split(":")[1]) catch { std.Malformed { .. } => return "", std.Overflow { .. } => return "" }
+    if n >= fb.runs.len() { return "" }
+    let text: [u8] = if fb.text.is_empty() { d.bytes.view_of() } else { fb.text.view_of() }
+    let (r, from) = (fb.runs[n], fb.runs[n].byte_off.to_u64())
+    "«${std.text.from_utf8_slice(text[from..from + r.byte_len.to_u64()]) ?? "?"}»"
+}
+
+/// One line for each fault of this window.
+pub fn Drive.faults(mut d: Drive, w: Win) -> Vec<str> needs { ui.WindowHost, parts.text.Shaper } {
+    for _ in 0..2 { let _ = d.turn() }
+    faults(mut d.r, w, d.s.look.kit())
+}
+fn faults(mut r: ui.app.Runner<Win, Msg>, w: Win, theme: ui.tokens.Theme) -> Vec<str> needs { ui.WindowHost } {
+    let told = Vec.new<str>()
+    let .Some(i) = r.find_slot(w) else { return told }
+    if move r.take_slot(i) is .Some(slot) {
+        let scene: view ui.Scene<Msg> = slot.session.scene
+        let (decl, shown): (view ui.engine.Decl, view ui.engine.Shown) = (scene.slab.v.decl, scene.slab.shown)
+        let fb = ui.engine.FrameBuffers.empty()
+        fb.ensure_for(decl, shown)
+        ui.engine.encode_gpu(decl, shown, theme, mut fb)
+        let all = ui.lint_layout_frame(scene, fb, ui.LayoutLintConfig { theme, check_text_below_6pt: true, flags: ui.LINT_CONCENTRIC_RADIUS | ui.LINT_REDUNDANT_OVERDRAW | ui.LINT_FOCUS_IN_HIDDEN_FADE })
+        ui.lint_contrast(scene, ui.ContrastConfig { theme }, mut all)
+        for f in all {
+            let (n, o) = (f.node.to_u64(), f.other.to_u64())
+            if f.rule == .LowContrast && is_face(decl, n) { continue }
+            if f.rule == .SiblingOverlap && o == n && (try f.detail.find("overlaps n:")) is .Ok(k) { o = std.num.parse_u64(f.detail[k + 11..f.detail.len()]) ?? n }
+            // A question lies over a page, and a menu over a question.
+            if f.rule == .SiblingOverlap && (layer_of(scene, n) != layer_of(scene, o) || overlay_of(scene, n) != overlay_of(scene, o)) { continue }
+            // A row is one large button, and its own buttons lie on it.
+            if f.rule == .SiblingOverlap && o != n && o < decl.len() {
+                let (row, own) = (std.num.min(o, n), std.num.max(o, n))
+                let (a, b) = (shown.presented[row], shown.presented[own])
+                if words_at(decl, row).is_empty() && b.x >= a.x && b.y >= a.y && b.right() <= a.right() && b.bottom() <= a.bottom() { continue }
+            }
+            // The time is painted beside the tick, so `ui` does not know that it is there.
+            if f.rule == .PillPadAsymmetry && decl.paint_texts.any({ t => t.node.to_u64() == (if o == n { n } else { o }) }) { continue }
+            // The shade behind a question is as wide as the widest window.
+            if f.detail.starts_with("quad:") && f.rect.x <= 0.0 && f.rect.y <= 0.0 && f.rect.right() >= scene.vp().w && f.rect.bottom() >= scene.vp().h { continue }
+            let about = if f.rule is .AuditDefect { .. } { run_text(fb, decl, f.detail) } else { "${kind_at(decl, n)} «${words_at(decl, n)}»${if o != n && o < decl.len() { " / ${kind_at(decl, o)} «${words_at(decl, o)}»" } else { "" }}" }
+            told.push("${f.rule.slug()} at ${box_text(f.rect)} of ${box_text(f.target_rect)}: ${about} ${f.detail} ${f.measured} (${f.limit})")
+        }
+        // Words of a box that is going away are only here.
+        let text: [u8] = if fb.text.is_empty() { decl.bytes.view_of() } else { fb.text.view_of() }
+        let wide = Vec.new<f32>()
+        for t in fb.runs {
+            let from = t.byte_off.to_u64()
+            let words = text[from..from + t.byte_len.to_u64()]
+            wide.push(if t.byte_len == 0 { 0.0 } else { slot.sh.measure_bytes(words, t.size_pt(), t.face, []) })
+        }
+        let over = Vec.new<ui.AuditWarning>()
+        ui.audit_frame_panes(fb, [], wide, [], [], [], [], [], [], [], [], ui.AuditConfig { viewport: ui.Rect.new(0.0, 0.0, scene.vp().w, scene.vp().h), check_all_text_runs: true }, mut over)
+        for x in over { if x.kind == .TextOverflow {
+            let t = fb.runs[std.num.parse_u64(x.ref_id[4..x.ref_id.len()]) ?? 0]
+            let from = t.byte_off.to_u64()
+            let words = "«${std.text.from_utf8_slice(text[from..from + t.byte_len.to_u64()]) ?? "?"}»"
+            if told.any({ f => f.starts_with("content_overflow") && f.contains(words) }) { continue }
+            told.push("text_overflow at ${box_text(x.limit_rect)}: $words needs ${x.rect.w}")
+        } }
+        let pale = pale(scene, slot.sh, fb, wide, if theme is .Light { ui.Theme.light().subtle } else { ui.Theme.dark().subtle })
+        for x in pale { told.push(x.clone()) }
+        r.restore_slot(i, move slot)
+    }
+    told
+}
+
+/// Words that `paint_text` has drawn and that are hard to read. `ui.lint_contrast` leaves them out, so this looks at the pixels:
+/// what there is most of behind the words is their ground.
+fn pale(scene: ui.Scene<Msg>, sh: ui.Window, fb: ui.engine.FrameBuffers, wide: [f32], subtle: ui.Color) -> Vec<str> needs { ui.WindowHost } {
+    let told = Vec.new<str>()
+    let d: view ui.engine.Decl = scene.slab.v.decl
+    if d.paint_texts.is_empty() { return told }
+    let size = sh.pixel_size()
+    let row = size.w.to_u64()
+    // A window that a test has made smaller is still in the corner of the old picture.
+    let (right, bottom) = (std.num.min(row, scene.vp().w.to_u64()), std.num.min(size.h.to_u64(), scene.vp().h.to_u64()))
+    let pixels = Vec.filled<u8>(row * size.h.to_u64() * 4, 0)
+    if sh.read_pixels(mut pixels.items.slice_mut(0, pixels.len())) == 0 { return ["the picture cannot be read"] }
+    let painted = Map.new<u32, u64>()
+    for t in d.paint_texts { painted.insert(t.byte_off, t.node.to_u64()) }
+    for i in 0..fb.runs.len() {
+        let r = fb.runs[i]
+        let .Some(node) = painted.lookup(r.byte_off) else { continue }
+        if r.byte_len == 0 { continue }
+        let said = r.byte_off.to_u64()
+        let words = std.text.from_utf8_slice(d.bytes.view_of()[said..said + r.byte_len.to_u64()]) ?? "?"
+        if !has_letters(words) { continue }
+        // What cannot be chosen now is drawn like this, and WCAG asks nothing of it.
+        let own = ui.Color.srgb(r.rgba[0], r.rgba[1], r.rgba[2], 1.0)
+        if (own.r - subtle.r).abs() + (own.g - subtle.g).abs() + (own.b - subtle.b).abs() < 0.01 { continue }
+        let at = std.simd.f32x4.to_array(r.rect)
+        if is_under(scene, node, at[0] + wide[i] / 2.0, at[1] + at[3] / 2.0) { continue }
+        let (from, till) = (std.num.max(at[0], 0.0f32).to_u64(), std.num.min(std.num.max(at[0] + wide[i], 0.0f32).to_u64(), right))
+        let (top, end) = (std.num.max(at[1], 0.0f32).to_u64(), std.num.min(std.num.max(at[1] + at[3], 0.0f32).to_u64(), bottom))
+        // Most of a line that the edge of the window cuts is not there.
+        if (end - std.num.min(top, end)).to_f32() < at[3] / 2.0 { continue }
+        let many = Map.new<u32, u64>()
+        for y in top..end { for x in from..till {
+            let k = (y * row + x) * 4
+            let c = pixels[k + 2].to_u32() << 16 | pixels[k + 1].to_u32() << 8 | pixels[k].to_u32()
+            many.insert(c, (many.lookup(c) ?? 0) + 1)
+        } }
+        // On a picture each colour is there once, and that of the letters most of all. It counts only when there is no other.
+        let letters = r.rgba[0].to_u32() << 16 | r.rgba[1].to_u32() << 8 | r.rgba[2].to_u32()
+        let (ground, most): (u32, u64) = (letters, 0)
+        many.for_each { c, n => if n > most && c != letters {
+            ground = c
+            most = n
+        } }
+        let ink: u32 = 0
+        for k in 0..3 {
+            let shift = 16 - k.to_u32() * 8
+            let (a, over, under) = (r.rgba[3].to_u32(), r.rgba[k].to_u32(), (ground >> shift) & 255)
+            ink = ink | ((over * a + under * (255 - a)) / 255) << shift
+        }
+        let ratio = ui.tokens.contrast_ratio(ink, ground)
+        if ratio < 4.5 {
+            told.push("pale_paint at ${from},${top}: «$words» $ratio")
+        }
+    }
+    told
+}
+
+/// A page with one mistake in it. `ui` makes the first box as large as the window, so the mistake is in the second. The name is that of the rule which has to see it.
+fn plant(rule: str, mut v: ui.View<Msg>) {
+    let grey = ui.Color.srgb(128, 128, 128, 1.0)
+    let pale = ui.Color.srgb(150, 150, 150, 1.0)
+    let plain = ui.StyleId.none()
+    let on_grey = v.style(ui.Style { bg: .Some(grey) })
+    match rule {
+        "low_contrast" => v.stack("box", ui.Box { style: on_grey, ..ui.Box.fixed(200.0, 30.0) }) { mut v => v.text("t", "Hard to read", v.style(ui.Style { color: .Some(pale) })) },
+        "pale_paint" => v.stack("box", ui.Box { style: on_grey, ..ui.Box.fixed(200.0, 30.0) }) { mut v => let _ = v.paint_text("Hard to read", ui.PaintText { at: ui.Rect.new(0.0, 0.0, 200.0, 20.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: pale }) },
+        "content_overflow" => v.text_box("t", "Words without room", .Fixed(40.0), .Fixed(18.0), plain),
+        "text_overflow" => v.stack("box", ui.Box.fixed(200.0, 30.0)) { mut v => let _ = v.paint_text("Words without room", ui.PaintText { at: ui.Rect.new(0.0, 0.0, 40.0, 20.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: pale }) },
+        "tiny_hit_target" => v.button_box("b", "x", .Fixed(9.0), .Fixed(9.0), plain, .Woke),
+        "zero_size_interactive" => v.button_box("b", "x", .Fixed(0.0), .Fixed(20.0), plain, .Woke),
+        "sibling_overlap" => v.stack("box", ui.Box.fixed(200.0, 30.0)) { mut v =>
+            v.button_box("a", "Yes", .Fixed(80.0), .Fixed(30.0), plain, .Woke)
+            v.button_box("b", "No", .Fixed(60.0), .Fixed(30.0), plain, .Woke)
+        },
+        "clip_slice" => v.stack("box", ui.Box { style: v.style(ui.Style { clip_children: true }), ..ui.Box.fixed(40.0, 20.0) }) { mut v => v.text_box("t", "Cut in half", .Fixed(80.0), .Fixed(18.0), plain) },
+        "duplicate_sibling_key" => v.col("box", ui.Box {}) { mut v => for _ in 0..2 { v.stack("same", ui.Box.fixed(20.0, 20.0)) { mut _v => {} } } },
+        "row_alignment_drift" => v.row("box", ui.Box {}) { mut v =>
+            v.button_box("b", "Yes", .Fixed(60.0), .Fixed(44.0), plain, .Woke)
+            v.text("t", "too high", plain)
+        },
+        "pill_pad_asymmetry" => v.row("box", ui.Box { w: .Hug, pad: ui.Insets { left: 4.0, top: 4.0, right: 30.0, bottom: 4.0 }, style: v.style(ui.Style { bg: .Some(grey), corners: .Capsule }) }) { mut v => v.text("t", "12", plain) },
+        "text_below_6pt" => v.text("t", "Very small", v.style(ui.Style { font: ui.Font { size_pt: 4.0 } })),
+        "squircle_clip" => v.stack("box", ui.Box { style: v.style(ui.Style { bg: .Some(grey), radius: 20.0, squircle: true, clip_children: true }), ..ui.Box.fixed(100.0, 100.0) }) { mut _v => {} },
+        "concentric_radius" => v.stack("box", ui.Box { pad: ui.Insets.all(4.0), style: v.style(ui.Style { bg: .Some(grey), radius: 16.0 }), ..ui.Box.fixed(100.0, 60.0) }) { mut v => v.stack("in", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(pale), radius: 3.0 }) }) { mut _v => {} } },
+        "redundant_overdraw" => v.stack("box", ui.Box { h: .Fill, style: on_grey }) { mut v => v.stack("in", ui.Box { h: .Fill, style: on_grey }) { mut _v => {} } },
+        "clip_violation" => v.stack("box", ui.Box { style: on_grey, ..ui.Box.fixed(900.0, 30.0) }) { mut _v => {} },
+        _ => {},
+    }
+}
+const RULES: [str; 16] = ["low_contrast", "pale_paint", "content_overflow", "text_overflow", "tiny_hit_target", "zero_size_interactive", "sibling_overlap", "clip_slice", "duplicate_sibling_key", "row_alignment_drift", "pill_pad_asymmetry", "text_below_6pt", "squircle_clip", "concentric_radius", "redundant_overdraw", "clip_violation"]
+
+/// What is said of a window that `plant` has drawn.
+fn said_of_page(rule: str) -> Vec<str> needs { ui.WindowHost } {
+    let r = ui.app.Runner.open_headless<Win, Msg>(.Scale1x)
+    defer r.close()
+    r.set_idle_wait_ms(0)
+    let nothing: u64 = 0
+    for _ in 0..3 { let _ = r.next(mut nothing, { _s, mut sh => sh.window(.Main, "Fault", 400.0, 300.0) }, { _w, _s, mut v => v.stack("page", ui.Box { h: .Fill }) { mut v => plant(rule, mut v) } }, { mut _s, move _m, mut _c => {} }) }
+    faults(mut r, .Main, .Dark)
+}
+
+test "a mistake of each kind is found, and a window without one is quiet" { provide { ui.WindowHost } {
+    let missed = Vec.new<str>()
+    for x in RULES {
+        let all = said_of_page(x)
+        if !all.any({ f => f.starts_with("$x ") }) { missed.push("$x, but ${std.text.join(all, "; ")}") }
+    }
+    assert std.text.join(missed, "\n") == ""
+    assert std.text.join(said_of_page("nothing"), "\n") == ""
+} }
+
+/// What is right although a rule complains: a part of the finding, and why.
+const EXCEPT: [(str, str); 18] = [
+    // Words of `ui.kit`, in its red on its red.
+    ("text «SPAM» text contrast", "3.8 where 4.5 is asked: the badge of `ui.kit`"),
+    ("text «SCAM", "4.2 where 4.5 is asked: the badge of `ui.kit`"),
+    // Long on purpose, and cut with "…". What a person needs of them is at the start, or in another place.
+    ("«A song whose name is so long", "the name of a song"),
+    ("The Very Long Name of an Orchestra", "the size of the file comes before it"),
+    ("«00:03 / 00:08 · ", "the times come first, and the date is cut"),
+    ("«Eine Sprache mit einem sehr langen Namen»", "two names share the row"),
+    ("«A language with quite a long name that has no room»", "two names share the row"),
+    ("«t.me/+Donaudampf", "a click copies all of it"),
+    ("(-1234567, +1)", "more people than anybody can choose"),
+    ("Wolfeschlegelsteinhausenbergerdorffwelchevoralternwarengewissenhaft", "the name of a device, an app or a town"),
+    ("«Trip to the mountains with everybody from the garden club", "the name of a file"),
+    // A line that is shorter than the one above it.
+    ("/ text «4 of 6»", "stands below the name in the head of the viewer"),
+    ("/ text «4 وف 6»", "stands below the name in the head of the viewer"),
+    ("Saint Vincent & the Grenadines»", "the longest name of a country"),
+    ("«Thisen messageung wasen automaticallyung markedung »", "the letters end 22 before the edge; `ui` takes the line for wider than it is"),
+    // Our made-up language: each word is longer than in a real one.
+    ("button «Septemberung»", "no real month is longer than September"),
+    ("button «Novemberung»", "no real month is longer than September"),
+    ("button «Decemberung»", "no real month is longer than September"),
+]
+
+fn is_right(fault: str) -> bool {
+    for (part, _) in EXCEPT { if fault.contains(part) { return true } }
+    false
+}
+
+/// Until nothing fades or slides any more, by the real clock of `ui`. A ring that turns for ever is not waited for.
+fn Drive.stand_still(mut d: Drive, w: Win) needs { ui.WindowHost, parts.text.Shaper } {
+    let end = d.r.now_ns() + 700_000_000
+    while d.r.now_ns() < end {
+        let _ = d.turn()
+        let .Some(i) = d.r.find_slot(w) else { return }
+        let is_moving = false
+        if move d.r.take_slot(i) is .Some(slot) {
+            is_moving = slot.session.scene.wants_frame_now()
+            d.r.restore_slot(i, move slot)
+        }
+        if !is_moving { return }
+        d.r.sample_clock()
+        d.r.invalidate_all()
+    }
+}
+
+/// What is wrong with a window: as it is, right-to-left in the other colours, and with long words in the smallest size. Empty when all is
+/// well. Call it at the end of a test, because the wheel turns over each list.
+pub fn Drive.clean(mut d: Drive, w: Win) -> str needs { ui.WindowHost, parts.text.Shaper } {
+    let told = Vec.new<str>()
+    for look in ["", "ar", "de"] {
+        let size: (i32, i32) = if look.is_empty() { (0, 0) } else { d.wear(w, look) }
+        d.stand_still(w)
+        let all = d.faults(w)
+        for x in d.wheels(w) { all.push(x.clone()) }
+        for x in all { if !is_right(x) {
+            // The end of a long text is missing where a test fails.
+            let _ = dbg("$look $x")
+            told.push("$look $x")
+        } }
+        if !look.is_empty() { d.take_off(w, look, size) }
+    }
+    std.text.join(told, "\n")
+}

@@ -1,0 +1,91 @@
+/// Songs: `DocumentData::isAudioFile`. In its message one looks like a file with a button to play it (`player.song`), and `app/player`
+/// plays it.
+namespace transfer
+
+/// `DetectNameType`
+const AUDIO_ENDS: [str; 17] = ["aac", "ac3", "aif", "amr", "caf", "cda", "cue", "flac", "m4a", "m4b", "mid", "midi", "mp3", "ogg", "opus", "wav", "wma"]
+fn is_audio_name(name: str) -> bool {
+    let (_, end) = ended(name)
+    let low = std.text.ascii_lower_str(end)
+    for x in AUDIO_ENDS { if low == ".$x" { return true } }
+    false
+}
+/// What its sender says about it: the name of the file, the title and the performer.
+struct Named { file: str = "", title: str = "", performer: str = "", seconds: i32 = 0, is_song: bool = false }
+fn said_of(f: tl.d.Document) -> Named {
+    let r = Named {}
+    for a in f.attributes { match a {
+        .DocumentAttributeFilename(x) => r.file = x.file_name.shown(),
+        .DocumentAttributeAudio(x) => {
+            r.title = match x.title { .Some(t) => t.shown(), .None => "" }
+            r.performer = match x.performer { .Some(t) => t.shown(), .None => "" }
+            r.seconds = std.num.max(x.duration, 0)
+            r.is_song = true
+        },
+        _ => {},
+    } }
+    r
+}
+/// `enforceNameType`: a song with the name of another kind of file is that file, unless its type says that there is sound in it.
+fn is_playable(f: tl.d.Document) -> bool {
+    // What `parts.video.Reader` takes.
+    if f.size <= 0 || f.size > 0xffffffff { return false }
+    let x = said_of(f)
+    let mime = std.text.ascii_lower_str(f.mime_type.text)
+    if x.is_song { return is_audio_name(x.file) || mime.starts_with("audio/") }
+    if !mime.starts_with("audio/") { return std.text.ascii_lower_str(x.file).ends_with(".opus") }
+    (x.file.is_empty() || is_audio_name(x.file) || std.text.ascii_lower_str(x.file).ends_with(".mp4")) && (mime == "audio/x-wav" || mime == "audio/wav" || mime == "audio/mp4")
+}
+/// None for one that somebody is sending, too: the server does not have it yet.
+fn song_file(m: data.Message) -> Option<tl.d.Document> {
+    if m.has_own_file() { return .None }
+    let f = paper_in(m)?
+    if is_playable(f) { .Some(move f) } else { .None }
+}
+pub fn has_song(m: data.Message) -> bool { song_file(m).is_some() }
+
+/// `FormatSongName`: the title and the performer, or nothing for the second. Without a title it is the name of the file.
+fn song_name(f: tl.d.Document, pack: lng.Pack) -> (str, str) {
+    let x = said_of(f)
+    let has_title = !x.title.trim().is_empty()
+    let shown = if has_title { x.title.clone() } else { x.file.clone() }
+    let title = if shown.trim().is_empty() { (if is_song(f) { lng.in_dlg_audio_file } else { lng.in_dlg_file }).now(pack).to_owned() } else { harmless(shown) }
+    (title, if has_title { harmless(x.performer) } else { "" })
+}
+pub fn song_name_in(m: data.Message, pack: lng.Pack) -> (str, str) { match song_file(m) { .Some(f) => song_name(f, pack), .None => ("", "") } }
+/// The name of the file of a video. Most have none.
+pub fn film_name(m: data.Message) -> str { match file_of_film(m) { .Some(.Document(f)) => harmless(said_of(f).file), _ => "" } }
+
+// -- What the server hears about it
+
+/// Somebody has listened to a song for so many seconds. `ticket` is the number of the request.
+struct Report { ticket: u64, peer: data.PeerId, message: i64, file: tl.d.InputDocument, seconds: i32 }
+
+pub fn input_song(m: data.Message) -> Option<tl.d.InputDocument> {
+    let f = song_file(m)?
+    .Some(tl.d.InputDocument { id: f.id, access_hash: f.access_hash, file_reference: f.file_reference.clone() })
+}
+/// `MusicListenTracker::report`
+pub fn State.report_song(mut s: State, peer: data.PeerId, message: i64, move file: tl.d.InputDocument, seconds: i32, mut out: app.Out) {
+    if s.fresh_files.get_cloned(file.id) is .Some(r) { file.file_reference = r }
+    let ticket = out.ask(tl.rpc.messages.ReportMusicListen { id: .InputDocument(file.clone()), listened_duration: seconds }) { f => .Transfer(.Listened(f)) }
+    s.reports.push(Report { ticket, peer, message, file: move file, seconds })
+}
+fn State.reported(mut s: State, ticket: u64, error: Option<net.Error>) {
+    if error is .Some(e) { if e.code == 400 && e.what.starts_with("FILE_REFERENCE_") { return s.events.push(.Expired { task: 0, ticket }) } }
+    s.reports.retain({ r => r.ticket != ticket })
+}
+/// Whether the request was one of these.
+fn State.renew_report(mut s: State, d: data.Store, ticket: u64, mut out: app.Out) -> bool {
+    let .Some(i) = s.reports.find_index({ r => r.ticket == ticket }) else { return false }
+    let (peer, message) = (s.reports[i].peer, s.reports[i].message)
+    if d.message(peer, message).is_none() { s.reports.retain({ r => r.ticket != ticket }) } else { s.renew(d, Renewal { peer, message, task: 0, ticket }, mut out) }
+    true
+}
+/// It goes again only with another reference.
+fn State.report_again(mut s: State, ticket: u64, mut out: app.Out) {
+    let .Some(i) = s.reports.find_index({ r => r.ticket == ticket }) else { return }
+    let .Some(r) = move s.reports.try_remove(i) else { return }
+    let fresh = s.fresh_files.get_cloned(r.file.id) ?? []
+    if !fresh.is_empty() && fresh != r.file.file_reference { s.report_song(r.peer, r.message, r.file.clone(), r.seconds, mut out) }
+}

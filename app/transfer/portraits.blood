@@ -1,0 +1,116 @@
+/// The photos of a person, a group or a channel itself with all their pixels: `data.Face`. They load whatever the rules say, for only the
+/// viewer shows them.
+namespace transfer
+
+/// The answer with a new reference of the file, and who waits for it.
+pub enum PortraitThen {
+    /// `Data::FileOriginUserPhoto`
+    List(net.For<tl.photos.Photos>, Waiting)
+    /// `Data::FileOriginFullUser`
+    Person(net.For<tl.users.UserFull>, Waiting)
+    /// `Data::FileOriginPeerPhoto`
+    Chat(net.For<tl.messages.ChatFull>, Waiting)
+}
+@derive(Copy) pub struct Waiting { task: u64, ticket: u64, photo: i64 }
+
+fn what_of(peer: data.PeerId, x: data.Face) -> What { .Portrait { peer, message: x.message, photo: x.photo } }
+
+fn State.portrait_sources(s: State, d: data.Store, peer: data.PeerId, x: data.Face) -> Vec<Source> {
+    let .Some(p) = d.face_photo(peer, x) else { return [] }
+    let .Some(whole) = large(p) else { return [] }
+    let all = Vec.new<Source>()
+    if stripped(p.sizes) is .Some(bytes) { all.push(Source { stage: .Tiny, from: .Bytes(bytes) }) }
+    all.push(Source { stage: .Whole, from: file_of(p, whole, s.fresh.get_cloned(p.id) ?? p.file_reference.clone()) })
+    all
+}
+
+// -- For the viewer
+
+/// Width and height in pixels, or none if it cannot be shown.
+pub fn portrait_pixels(d: data.Store, peer: data.PeerId, x: data.Face) -> Option<ui.Size> {
+    let s = large(d.face_photo(peer, x)?)?
+    .Some(ui.Size { w: s.w.to_f32(), h: s.h.to_f32() })
+}
+/// With all its pixels.
+pub fn portrait(a: app.State, at: app.At, peer: data.PeerId, x: data.Face, key: str, size: ui.Size, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    let .Some(p) = portrait_pixels(a.data(at), peer, x) else { return }
+    drawn(a, at, what_of(peer, x), key, size, (std.num.min(std.num.max(p.w, p.h).to_u32(), MOST_SIDE) + SCALE - 1) / SCALE, ui.CornerRadii.new(0.0, 0.0, 0.0, 0.0), mut v, mut seen)
+}
+/// The viewer shows this one. It loads again if that failed before.
+pub fn want_portrait(mut a: app.Account, peer: data.PeerId, x: data.Face, mut out: app.Out) { a.transfer.want_what(a.data, what_of(peer, x), mut out) }
+/// The viewer may show these next. It may be called on every turn.
+pub fn want_portraits(mut a: app.Account, peer: data.PeerId, next: Vec<data.Face>, mut out: app.Out) { a.transfer.want_all(a.data, [what_of(peer, x) for x in next], mut out) }
+pub fn State.has_failed_portrait(s: State, peer: data.PeerId, x: data.Face) -> bool { s.failed.contains((what_of(peer, x), parts.pictures.Stage.Whole)) }
+
+/// As `State.grab`.
+pub fn State.grab_portrait(mut s: State, d: data.Store, peer: data.PeerId, x: data.Face, goal: Goal, win: app.Win, mut out: app.Out) {
+    let .Some(p) = d.face_photo(peer, x) else { return }
+    let .Some(whole) = large(p) else { return }
+    if s.holds(peer, x.message, p.id, goal, win, out) { return }
+    if goal == .Folder && out.kept(ASKS_PLACE) { return s.save_portrait_as(peer, x, win, mut out) }
+    s.bring_grab(p, whole, Grab { peer, message: x.message, photo: p.id, goal: goal.clone(), win }, mut out)
+}
+/// As `State.save_as`.
+pub fn State.save_portrait_as(mut s: State, peer: data.PeerId, x: data.Face, win: app.Win, mut out: app.Out) {
+    if s.asked.is_some() { return }
+    s.asked = .Some(Asked { peer, message: 0, win, face: .Some(x) })
+    out.effects.push(.AskPlace { account: out.at.account, win, folder: "", name: photo_name(out) })
+}
+
+/// For a request about the photo itself: `PhotoData::mtpInput`.
+pub fn State.input_portrait(s: State, d: data.Store, peer: data.PeerId, x: data.Face) -> Option<tl.InputPhoto> {
+    let p = d.face_photo(peer, x)?
+    .Some(.InputPhoto(tl.d.InputPhoto { id: p.id, access_hash: p.access_hash, file_reference: s.fresh.get_cloned(p.id) ?? p.file_reference.clone() }))
+}
+
+// -- References
+
+/// `ApiWrap::refreshFileReference` for one that no message has. False: it is not for such a one.
+fn State.renew_portrait(mut s: State, d: data.Store, task: u64, ticket: u64, mut out: app.Out) -> bool {
+    let of: Option<(data.PeerId, i64)> = .None
+    if s.coming.find_index({ x => x.task == task }) is .Some(i) { if s.coming[i].what is .Portrait { peer, message: 0, photo } { of = .Some((peer, photo)) } }
+    if s.grabs.find_index({ x => x.task == task }) is .Some(i) { if s.grabs[i].message == 0 { of = .Some((s.grabs[i].peer, s.grabs[i].photo)) } }
+    let .Some((peer, photo)) = of else { return false }
+    let w = Waiting { task, ticket, photo }
+    let x = data.Face { photo }
+    let _ = if !peer.is_user() {
+        if peer.is_channel() { out.ask(tl.rpc.channels.GetFullChannel { channel: d.input_channel(peer) }) { f => .Transfer(.RenewedPortrait(.Chat(f, w))) } }
+            else { out.ask(tl.rpc.messages.GetFullChat { chat_id: peer.bare() }) { f => .Transfer(.RenewedPortrait(.Chat(f, w))) } }
+    } else if d.is_public_face(peer, x) || d.is_personal_face(peer, x) { out.ask(tl.rpc.users.GetFullUser { id: d.input_user(peer) }) { f => .Transfer(.RenewedPortrait(.Person(f, w))) } }
+        else { out.ask(tl.rpc.photos.GetUserPhotos { user_id: d.input_user(peer), offset: -1, max_id: photo, limit: 1 }) { f => .Transfer(.RenewedPortrait(.List(f, w))) } }
+    true
+}
+fn State.renewed_portrait(mut s: State, t: PortraitThen, a: net.Answer, mut out: app.Out) {
+    let w = match t {
+        .List(f, w) => {
+            if (move try a.read(f)).ok() is .Some(page) { match page { .Photos(x) => s.learn_photos(x.photos), .PhotosSlice(x) => s.learn_photos(x.photos) } }
+            w
+        },
+        .Person(f, w) => {
+            if (move try a.read(f)).ok() is .Some(x) { for p in [x.full_user.profile_photo(), x.full_user.personal_photo(), x.full_user.fallback_photo()] { if p is .Some(y) { s.learn_photo(y) } } }
+            w
+        },
+        .Chat(f, w) => {
+            if (move try a.read(f)).ok() is .Some(x) { match x.full_chat { .ChatFull(c) => if c.chat_photo() is .Some(y) { s.learn_photo(y) }, .ChannelFull(c) => s.learn_photo(c.chat_photo), .CommunityFull(_) => {} } }
+            w
+        },
+    }
+    s.refreshed(w.task, w.ticket, s.fresh.get_cloned(w.photo) ?? [], mut out)
+}
+fn State.learn_photos(mut s: State, all: Vec<tl.Photo>) { for x in all { s.learn_photo(x) } }
+fn State.learn_photo(mut s: State, x: tl.Photo) { if x is .Photo(p) { let _ = s.fresh.insert(p.id, p.file_reference.clone()) } }
+
+// -- For pages
+
+/// The big face of a page. A click opens its photo, if there is one that is known: `Store.want_face` sees to that.
+pub fn big_face(a: app.State, at: app.At, peer: data.PeerId, key: str, side: f32, move m: app.Msg, mut v: ui.View<app.Msg>, mut seen: app.Seen) {
+    v.stack(key, ui.Box.fixed(side, side)) { mut v =>
+        face(a, at, peer, "picture", side, mut v, mut seen)
+        if a.data(at).first_face(peer).is_none() { return }
+        let none = ui.Color.clear()
+        v.button_box("open", "", .Fill, .Fill, v.style(ui.Style { bg: .Some(none), hover_bg: .Some(ui.Color.srgb(0, 0, 0, 0.12)), pressed_bg: .Some(ui.Color.srgb(0, 0, 0, 0.2)), radius: side / 2.0 }), move m)
+        v.describe_label(lng.profile_open_photo.now(a.pack))
+    }
+}
+/// The click on it.
+pub fn show_face(d: data.Store, peer: data.PeerId, mut out: app.Out) { if d.first_face(peer) is .Some(x) { out.effects.push(.View { at: out.at, what: what_of(peer, x) }) } }

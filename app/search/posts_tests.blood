@@ -1,0 +1,111 @@
+namespace search
+
+const NEWS: data.PeerId = data.PeerId { raw: 2 << 48 | 90 }
+fn news(id: i32) -> tl.Message { .Message(tl.d.Message { flags: tl.d.Message.POST, id, peer_id: .PeerChannel(tl.d.PeerChannel { channel_id: 90 }), date: 1_699_900_000 + id, message: tl.Str.of("News $id about #apple") }) }
+/// Which posts are asked for: the hashtag, and after which one.
+fn wants_posts(d: app.Drive) -> str {
+    let .Some((_, q)) = d.asked<tl.rpc.channels.SearchPosts>() else { return "nothing" }
+    let tag = match q.hashtag { .Some(x) => x.shown(), .None => "" }
+    assert q.query is .None && q.allow_paid_stars is .None && q.limit == 50
+    "$tag from ${q.offset_id} at ${q.offset_rate}"
+}
+fn give_posts(mut d: app.Drive, ids: Vec<i32>, next_rate: Option<i32> = .None) -> bool needs { parts.text.Shaper } {
+    d.answer { _q: tl.rpc.channels.SearchPosts => tl.messages.Messages.MessagesSlice(tl.d.messages.MessagesSlice { count: 70, next_rate, messages: [news(x) for x in ids], topics: [], chats: [app.fake.group(90, "Daily News", tl.d.Channel.BROADCAST)], users: [] }) }
+}
+/// The rows of messages, those of posts and of own chats.
+fn messages(d: app.Drive) -> str { rows(d).replace("${NEWS.raw}-", "") }
+
+test "a few posts stand over own messages, and all of them come at a click" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    d.say(.Search(at(), .Focused))
+    look(mut d, "#apple")
+    // Own messages first, as the original.
+    let (Option.Some((first, _)), Option.Some((second, _))) = (d.asked<tl.rpc.messages.SearchGlobal>(), d.asked<tl.rpc.channels.SearchPosts>()) else { assert false }
+    assert first < second && wants_posts(d) == "apple from 0 at 0"
+    assert send(mut d, [app.fake.message(2, 900, "My #apple")]) && messages(d) == "m2-900"
+    assert give_posts(mut d, [54, 53, 52, 51], .Some(7))
+    std.test.assert_eq("few", messages(d), "t54 t53 t52 m2-900")
+    d.save(.Main, "posts_few")
+    d.light()
+    d.save(.Main, "posts_few_light")
+    // The next page is asked for only when all of them are shown, and the first one is here already.
+    assert wants_posts(d) == "nothing"
+    assert d.press(.Main, app.root().child("side").child("found").child("t${NEWS.raw}-54").child("header").child("more"))
+    std.test.assert_eq("all", messages(d), "m54 m53 m52 m51")
+    assert wants_posts(d) == "apple from 51 at 7" && d.asked<tl.rpc.messages.SearchGlobal>() is .None
+    assert give_posts(mut d, [50], .Some(7)) && messages(d) == "m54 m53 m52 m51 m50"
+    d.save(.Main, "posts_all")
+    // The same rate is no end, an empty page is.
+    assert wants_posts(d) == "apple from 50 at 7" && give_posts(mut d, [], .Some(8)) && wants_posts(d) == "nothing"
+    d.s.out.effects = []
+    for _ in 0..3 { let _ = d.turn() }
+    assert d.s.out.effects.is_empty()
+    // Own messages are asked for again.
+    say_posts(mut d, false)
+    assert d.asked<tl.rpc.messages.SearchGlobal>().is_some() && d.s.search.query == "#apple"
+} }
+fn say_posts(mut d: app.Drive, is_on: bool) needs { parts.text.Shaper } { d.say(.Search(at(), .Posts { is_on })) }
+
+test "among posts the sign stays" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(3)
+    defer d.close()
+    d.say(.Search(at(), .Focused))
+    look(mut d, "#ab")
+    assert send(mut d, []) && give_posts(mut d, [54])
+    say_posts(mut d, true)
+    let _ = d.turn()
+    for (key, want) in [("c", "#abc"), (" ", "#abc"), ("#", "#abc"), ("d", "#abcd")] {
+        d.typed(.Main, key)
+        std.test.assert_eq("typed", d.s.search.query, want)
+        assert d.s.search.field.value == want
+    }
+    for _ in 0..7 { d.key(.Main, 127) }
+    std.test.assert_eq("bare", d.s.search.query, "#")
+    assert d.s.search.field.value == "#" && d.s.search.is_shown() && d.s.search.count() == 0
+    d.wait(DELAY)
+    assert wants_posts(d) == "nothing"
+    d.typed(.Main, "x")
+    assert d.s.search.query == "#x"
+    d.wait(DELAY)
+    assert wants_posts(d) == "x from 0 at 0" && d.asked<tl.rpc.messages.SearchGlobal>() is .None
+    // No own chats, and Escape leads out.
+    assert give_posts(mut d, []) && d.s.search.count() == 0
+    d.save(.Main, "posts_none")
+    d.key(.Main, 27)
+    assert d.s.search.query == "" && !d.s.search.now.is_posts
+} }
+
+test "words that are no hashtag have no posts" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    for (query, want) in [("apple", "nothing"), ("#apple pie", "nothing"), ("#", "nothing"), ("$$aapl", "nothing"), ("$$AAPL", "AAPL from 0 at 0")] {
+        look(mut d, query)
+        std.test.assert_eq(query, wants_posts(d), want)
+    }
+    // A limit is about own messages, and posts are asked for with them.
+    assert send(mut d, []) && give_posts(mut d, [54]) && messages(d) == "t54"
+    d.s.search.limit_to(d.s.accounts[0].data, Limit { kind: .Private }, mut d.s.out)
+    d.say(.Woke)
+    assert messages(d) == "" && wants_posts(d) == "AAPL from 0 at 0"
+    assert d.refuse<tl.rpc.channels.SearchPosts>(400, "FLOOD") && !d.s.search.is_failed
+} }
+
+test "from a chat to the posts" { provide { parts.text.Shaper.Fixed } {
+    let d = talking()
+    say_open(mut d)
+    seek(mut d, "#apple")
+    assert give(mut d, [990], 1) && place_names(d) == ["This Chat✓", "My Messages", "Public Posts"]
+    say(mut d, .Turned(2))
+    assert !is_inside(d.s, at()) && d.s.search.query == "#apple" && d.s.search.now.is_posts
+    assert wants_posts(d) == "apple from 0 at 0" && d.asked<tl.rpc.messages.SearchGlobal>() is .None
+    assert give_posts(mut d, [54, 53]) && messages(d) == "m54 m53"
+    // A post opens, and the others stay.
+    d.say(.Search(at(), .Chosen(.Message(NEWS, 53))))
+    assert d.s.open[0].s.peer == NEWS && d.s.open[0].s.spot.message == 53 && messages(d) == "m54 m53"
+    // A cashtag keeps its own sign, whatever stood there.
+    d.say(.Search(at(), .Sought { text: "$$AAPL", is_posts: true }))
+    assert d.s.search.query == "$$AAPL" && wants_posts(d) == "AAPL from 0 at 0"
+    // Someone who looks for other words from a chat comes back to own messages.
+    d.say(.Search(at(), .Sought { text: "pear", is_posts: false }))
+    assert !d.s.search.now.is_posts && d.asked<tl.rpc.messages.SearchGlobal>().is_some() && wants_posts(d) == "nothing"
+} }

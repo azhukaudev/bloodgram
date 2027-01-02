@@ -1,0 +1,693 @@
+/// Signing in: the first page, the QR code, the number, an e-mail for codes, the code, the password, a new account (intro/). It has the main window while the active account is `.New`.
+/// Still to come: passkeys.
+namespace intro
+
+pub struct State {
+    /// The pages, the open one last. Going back takes it away.
+    steps: Vec<Step> = [.Start]
+    qr: Qr = Qr {}
+    phone: Phone = Phone {}
+    /// The address for codes, when the server demands one.
+    email: ui.TextField = ui.TextField {}
+    code: Code = Code {}
+    password: Password = Password {}
+    person: Person = Person {}
+    /// The language puts the last name first. From `settle`.
+    last_first: bool = false
+    /// The list of countries, over the number.
+    list: Choice = Choice {}
+    /// The one request that the person waits for, and whether they wait so long already that it shows.
+    asked: u64 = 0
+    is_slow: bool = false
+    wrong: Option<Wrong> = .None
+    question: Option<Question> = .None
+    /// The menu of the digits.
+    has_menu: bool = false
+    nearest: u64 = 0
+    /// The signed-in account that the first page leads back to.
+    before: Option<u64> = .None
+    network: Network = .On
+    /// What the service has to say. The first one is on the screen.
+    news: Vec<Sheet> = []
+    /// Signed in, but not on the disk yet.
+    user: Option<tl.User> = .None
+    /// Its folders, for the store of the account.
+    pub folders: Option<tl.messages.DialogFilters> = .None
+}
+@derive(Copy, Eq, Show) enum Step { Start, Qr, Phone, Email, Code, Password, SignUp }
+
+struct Phone {
+    /// Two letters. Empty when no country has the code.
+    country: str = ""
+    /// Without the plus.
+    code: ui.TextField = ui.TextField {}
+    /// Without the space in front of it.
+    number: ui.TextField = ui.TextField {}
+    /// Nothing may replace what the person typed.
+    is_touched: bool = false
+}
+
+/// What `auth.sentCode` said, and the digits.
+struct Code {
+    phone: str = ""
+    hash: tl.Str = tl.Str { text: "" }
+    way: Way = .Phone
+    /// It proves the e-mail, and another code comes behind it.
+    is_setup: bool = false
+    length: u64 = 5
+    digits: ui.TextField = ui.TextField {}
+    /// The last digits that went to the server.
+    sent: str = ""
+    call: Call = .Never
+    /// The request for another way.
+    other: u64 = 0
+}
+/// Where the code went.
+@derive(Eq, Show) enum Way { Telegram, Phone, Email(str), Fragment(str) }
+/// `CallStatus`
+@derive(Copy, Eq, Show) enum Call { Never, Waiting { till: u64, left: u64 }, Calling, Called }
+
+struct Choice { is_open: bool = false, lines: Vec<lng.CountryLine> = [], at: Picker = Picker {} }
+
+@derive(Eq, Show) enum Wrong { Phrase(lng.Key), Server(str) }
+/// A question over the page.
+@derive(Eq, Show) enum Question {
+    Flood
+    Banned { phone: str }
+    /// Signed in, but the disk does not take it.
+    NotSaved { why: str }
+    /// This program is too old for the password of the account.
+    Old
+    /// There is no e-mail to get the password back with, or no way to read it.
+    NoEmail
+    LostEmail
+    /// The data of Telegram Passport goes with the old password.
+    Passport
+    /// Deletes the account.
+    Reset
+    ResetIn { seconds: i64 }
+    ResetRefused
+}
+
+pub enum Msg {
+    Next
+    Back
+    /// The code of the country.
+    Prefix(ui.FieldChange)
+    /// Enter or Space in that field.
+    PrefixDone
+    /// Backspace in front of the number.
+    PrefixErased
+    Number(ui.FieldChange)
+    Countries
+    List(PickerMsg)
+    Email(ui.FieldChange)
+    Digits(ui.FieldChange)
+    /// A click on one digit.
+    Digit(u64)
+    Menu(bool)
+    Paste
+    Pasted { text: str }
+    /// A link of Telegram had the code.
+    Filled { code: str }
+    BySms
+    Tick
+    Slow
+    /// A new token: the old one has run out, or the person asks after an error.
+    QrAgain
+    /// From the number to the QR code.
+    ToQr
+    Password(PasswordMsg)
+    /// On the page of a new account.
+    Person(PersonMsg)
+    Around(AroundMsg)
+    /// The question is answered with its main button, or closed.
+    Yes
+    Closed
+}
+pub enum Then {
+    Countries(net.For<tl.help.CountriesList>)
+    Nearest(net.For<tl.NearestDc>)
+    Sent(net.For<tl.auth.SentCode>, str)
+    SignedIn(net.For<tl.auth.Authorization>)
+    Email(EmailThen)
+    BySms(net.For<tl.auth.SentCode>)
+    Called(net.For<tl.auth.SentCode>)
+    Folders(net.For<tl.messages.DialogFilters>)
+    Password(PasswordThen)
+    SignedUp(net.For<tl.auth.Authorization>)
+    Qr(QrThen)
+}
+
+const SECOND: u64 = 1_000_000_000
+/// How long a request may take before the page shows that it runs, in milliseconds.
+const PATIENCE: u64 = 300
+/// `kMaxDigitsCount`
+const DIGITS_MAX: i32 = 32
+
+// The keys of the fields, as `draw` nests them.
+fn page() -> ui.Id { app.root().child("intro").child("page") }
+fn prefix_id() -> ui.Id { page().child("phone").child("line").child("prefix").child("field") }
+fn number_id() -> ui.Id { page().child("phone").child("line").child("number").child("field") }
+fn digits_id() -> ui.Id { page().child("code").child("digits") }
+fn password_id() -> ui.Id { page().child("password").child("typed") }
+fn letter_id() -> ui.Id { page().child("password").child("letter") }
+fn panel(key: str) -> ui.Id { app.root().child("intro").child(key).child("center").child("middle").child("panel") }
+
+fn State.step(s: State) -> Step { s.steps[s.steps.len() - 1] }
+
+/// The account of the page has just become the active one. `before` is a signed-in account: the one that was active, or any.
+/// `home` is the country of the person's settings.
+pub fn start(mut s: State, all: Vec<app.Account>, before: Option<u64>, c: lng.Countries, home: str, mut out: app.Out) {
+    s.before = before
+    if !all[out.at.account].is_online { s.lost(START, mut out) }
+    s.choose(c, "US", "")
+    s.choose(c, home, "")
+    // `ComputeNewAccountCountry`
+    if before is .Some(i) { s.choose(c, c.iso2_of_phone(all[i].phone), "") }
+    // `CountriesManager::request`, with an empty language.
+    let _ = out.ask(tl.rpc.help.GetCountriesList { lang_code: tl.Str.of(""), hash: c.hash }) { f => .Intro(.Countries(f)) }
+    if before.is_some() {
+        // `EnterPoint::Qr`
+        s.steps = [.Qr]
+        return s.shown(mut out)
+    }
+    // `Widget::getNearestDC`
+    s.nearest = out.ask(tl.rpc.help.GetNearestDc {}) { f => .Intro(.Nearest(f)) }
+}
+
+pub fn State.not_saved(mut s: State, e: std.sys.IoError) { s.question = .Some(.NotSaved { why: "You are signed in, but ${app.NAME} can't save your account.\n\n${app.why_not(e, "try again")}" }) }
+
+pub fn on(mut s: State, all: Vec<app.Account>, c: lng.Countries, move msg: Msg, mut out: app.Out) {
+    match move msg {
+        .Next => match s.step() {
+            .Start => {
+                out.effects.push(.DropStaleKeys { account: out.at.account })
+                s.go(.Qr, mut out)
+            },
+            .Qr => s.go_or_back(.Phone, mut out),
+            .Phone => s.send_phone(all, c, mut out),
+            .Email => s.send_email(mut out),
+            .Password => s.send_password(mut out),
+            .SignUp => s.send_person(mut out),
+            .Code => if s.code.way is .Fragment(url) { out.effects.push(.Browse { url: url.clone() }) } else { s.send_code(mut out) },
+        },
+        .Back => if s.can_go_back() { if s.steps.len() > 1 { s.back(mut out) } else { s.go_home(all, mut out) } },
+        .QrAgain => s.new_token(mut out),
+        .ToQr => if s.step() == .Phone && s.user.is_none() {
+            s.answered(mut out, true)
+            s.go_or_back(.Qr, mut out)
+        },
+        .Prefix(x) => {
+            if s.phone.code.apply_change(x) is .Changed { s.prefix_typed(c, mut out) }
+        },
+        .PrefixDone => if !s.phone.code.value.is_empty() && s.phone.number.value.is_empty() { out.focus(.Main, number_id()) } else { s.send_phone(all, c, mut out) },
+        .PrefixErased => {
+            out.focus(.Main, prefix_id())
+            if s.phone.code.value.is_empty() { return }
+            let was = s.phone.code.value.clone()
+            s.phone.code.set(was[..was.len() - 1])
+            s.prefix_typed(c, mut out)
+        },
+        .Number(x) => if s.phone.number.apply_change(x) is .Changed {
+            s.phone.is_touched = true
+            s.wrong = .None
+            s.group(c)
+        },
+        .Countries => {
+            s.list = Choice { is_open: true, lines: c.search("", s.phone.country) }
+            out.focus(.Main, picked_id("countries"))
+        },
+        .List(.Chosen(i)) => {
+            let .Some(x) = s.list.lines.get_cloned(i) else { return }
+            s.list = Choice {}
+            s.phone.is_touched = true
+            s.wrong = .None
+            s.choose(c, x.iso2, x.code)
+            out.focus(.Main, number_id())
+        },
+        .List(m) => if s.list.at.heard(m, s.list.lines.len()) { s.list.lines = c.search(s.list.at.typed.value, s.phone.country) },
+        .Email(x) => if s.asked == 0 && s.user.is_none() && s.email.apply_change(x) is .Changed { s.wrong = .None },
+        .Digits(x) => s.digits_typed(x, mut out),
+        .Digit(i) => {
+            let at = std.num.min(i, s.code.digits.value.len())
+            s.code.digits.select(at, at)
+            out.focus(.Main, digits_id())
+        },
+        .Menu(is_open) => {
+            s.has_menu = is_open
+            if !is_open { out.focus(.Main, digits_id()) }
+        },
+        .Paste => {
+            s.has_menu = false
+            out.focus(.Main, digits_id())
+            out.effects.push(.Paste { at: out.at })
+        },
+        .Pasted { text } => if s.step() == .Code { s.fill(text, mut out) },
+        .Filled { code } => if s.step() == .Code {
+            s.fill(code, mut out)
+            s.send_code(mut out)
+        },
+        .BySms => {
+            if s.code.other != 0 || s.code.way != .Telegram { return }
+            s.code.other = out.try_ask(s.code.again()) { f => .Intro(.BySms(f)) }
+        },
+        .Tick => s.tick(mut out),
+        .Slow => s.is_slow = s.asked != 0 || s.qr.asked != 0,
+        .Yes => {
+            match move std.mem.replace(mut s.question, .None) {
+                .Some(.Banned { phone }) => out.effects.push(.Browse { url: help_for(phone) }),
+                .Some(.NotSaved { .. }) => if s.user is .Some(u) { out.effects.push(.SignedIn { account: out.at.account, user: u.clone() }) },
+                .Some(.Passport) => s.send_letter(mut out),
+                .Some(.Reset) => s.delete_account(mut out),
+                _ => {},
+            }
+            s.give_keys(mut out)
+        },
+        .Password(m) => if s.step() == .Password { s.on_password(m, mut out) },
+        .Person(m) => if s.step() == .SignUp { s.on_person(m, mut out) },
+        .Around(m) => s.on_around(m, mut out),
+        .Closed => {
+            s.list = Choice {}
+            if s.question is .Some(q) {
+                let lost = q == .NoEmail || q == .LostEmail
+                // There is no way on without a place on the disk.
+                if !(q is .NotSaved { .. }) { s.question = .None }
+                if lost { s.offer_reset(mut out) }
+            } else if s.password.new.is_open { s.close_new(mut out) } else { s.person.over = .Nothing }
+            s.give_keys(mut out)
+        },
+    }
+}
+
+/// `Widget::moveToStep`
+fn State.go(mut s: State, step: Step, mut out: app.Out) {
+    s.leave_qr(mut out)
+    s.answered(mut out)
+    s.steps.push(step)
+    s.shown(mut out)
+}
+/// `StackAction::Replace`. The e-mail behind a code goes with it.
+fn State.replace(mut s: State, step: Step, mut out: app.Out) {
+    let _ = s.steps.pop() catch { NotFound { .. } => step }
+    s.steps.retain({ x => x != .Email })
+    s.steps.push(step)
+    s.shown(mut out)
+}
+/// `Step::goNextOrBack`: the code and the number lead to each other, and do not pile up.
+fn State.go_or_back(mut s: State, step: Step, mut out: app.Out) {
+    if s.user.is_some() { return }
+    if s.steps.len() > 1 && s.steps[s.steps.len() - 2] == step { s.back(mut out) } else { s.go(step, mut out) }
+}
+fn State.shown(mut s: State, mut out: app.Out) {
+    s.wrong = .None
+    match s.step() {
+        .Qr => s.show_qr(mut out),
+        .Email => s.email.select(0, s.email.value.len()),
+        _ => {},
+    }
+    s.give_keys(mut out)
+}
+/// Gives the keyboard to the field of the page, if nothing lies over it.
+pub fn State.give_keys(s: State, mut out: app.Out) {
+    if s.question.is_some() || !s.news.is_empty() || s.list.is_open || s.password.new.is_open || s.person.over != .Nothing { return }
+    match s.step() {
+        .Start | .Qr => {},
+        .Phone => out.focus(.Main, number_id()),
+        .Email => out.focus(.Main, email_id()),
+        .Code => out.focus(.Main, digits_id()),
+        .Password => out.focus(.Main, if s.password.is_recovering { letter_id() } else { password_id() }),
+        .SignUp => out.focus(.Main, if s.last_first { last_name_id() } else { first_name_id() }),
+    }
+}
+
+/// The first page has nothing behind it but another account, and once the server has signed the person in, this cannot be taken back here.
+fn State.can_go_back(s: State) -> bool { (s.steps.len() > 1 || s.before.is_some()) && s.user.is_none() }
+
+/// Takes the open page away and what it waits for.
+fn State.back(mut s: State, mut out: app.Out) {
+    s.answered(mut out, true)
+    s.leave_qr(mut out)
+    if s.step() == .Password && s.password.is_recovering { return s.to_password(mut out) }
+    s.drop_code(mut out)
+    // The e-mail behind it is for the same number.
+    s.code = if s.step() == .Code && s.code.is_setup { Code { phone: s.code.phone.clone(), hash: s.code.hash.clone() } } else { Code {} }
+    out.cancel(s.password.asked)
+    s.password = Password {}
+    s.person = Person {}
+    let _ = s.steps.pop() catch { NotFound { .. } => .Start }
+    // Behind one more account is no first page.
+    if s.steps.is_empty() { s.steps.push(.Qr) }
+    s.shown(mut out)
+}
+
+/// No more calls and messages for the code.
+fn State.drop_code(mut s: State, mut out: app.Out) {
+    out.cancel(s.code.other)
+    out.never("call")
+}
+
+/// The person waits for this request from now on.
+fn State.wait_for(mut s: State, ticket: u64, mut out: app.Out) {
+    s.asked = ticket
+    s.wrong = .None
+    out.later("slow", PATIENCE, .Intro(out.at, .Slow))
+}
+fn State.answered(mut s: State, mut out: app.Out, gave_up: bool = false) {
+    if gave_up { out.cancel(s.asked) }
+    s.asked = 0
+    s.is_slow = false
+    out.never("slow")
+}
+
+// The number
+
+/// Takes a country with one of its codes, or with its first one.
+fn State.choose(mut s: State, c: lng.Countries, iso2: str, code: str) {
+    let .Some(x) = c.by_iso2(iso2) else { return }
+    s.phone.country = iso2.clone()
+    s.phone.code.set(if code.is_empty() { x.codes[0].code } else { code })
+    s.group(c)
+}
+
+/// Writes the number anew, as the country wants it.
+fn State.group(mut s: State, c: lng.Countries) {
+    let f = s.phone.number.value.clone()
+    let w = write_number(f, s.phone.number.selection.caret, pattern(c, s.phone.code.value, f))
+    // The field leaves out the space in front.
+    let skip: u64 = if w.text.starts_with(" ") { 1 } else { 0 }
+    let at = if w.at > skip { w.at - skip } else { 0 }
+    if w.text[skip..] == f && at == s.phone.number.selection.caret { return }
+    s.phone.number.set(w.text[skip..])
+    s.phone.number.select(at, at)
+}
+
+fn State.prefix_typed(mut s: State, c: lng.Countries, mut out: app.Out) {
+    s.phone.is_touched = true
+    s.wrong = .None
+    let caret = digits_of(s.phone.code.value[..s.phone.code.selection.caret]).len()
+    let x = split_code(s.phone.code.value, c)
+    if x.code != s.phone.code.value {
+        s.phone.code.set(x.code)
+        s.phone.code.select(caret, caret)
+    }
+    s.phone.country = if c.by_code(x.code) is .Some(k) { k.iso2.clone() } else { "" }
+    if !x.more.is_empty() {
+        s.phone.number.set("${x.more}${s.phone.number.value}")
+        s.phone.number.select(x.more.len(), x.more.len())
+        out.focus(.Main, number_id())
+    }
+    s.group(c)
+}
+
+/// What the server gets: `PhoneWidget::fullNumber`, with its spaces.
+fn Phone.whole(p: Phone, c: lng.Countries) -> str {
+    let w = write_number(p.number.value, 0, pattern(c, p.code.value, p.number.value))
+    "+${p.code.value}${w.text}"
+}
+
+/// `PhoneWidget::submit`
+fn State.send_phone(mut s: State, all: Vec<app.Account>, c: lng.Countries, mut out: app.Out) {
+    if s.asked != 0 || s.user.is_some() { return }
+    let phone = s.phone.whole(c)
+    let digits = digits_of(phone)
+    if digits.len() <= 1 {
+        s.wrong = .Some(.Phrase(lng.bad_phone))
+        return out.focus(.Main, number_id())
+    }
+    out.cancel(s.nearest)
+    // Somebody with this number is here already.
+    if all.find_index({ a => a.stage == .In && a.phone == digits }) is .Some(to) {
+        out.effects.push(.Leave { account: out.at.account, to })
+        return
+    }
+    out.effects.push(.Phone { account: out.at.account, phone: phone.clone() })
+    let q = tl.rpc.auth.SendCode { phone_number: tl.Str.of(phone), api_id: out.api.id, api_hash: tl.Str.of(out.api.hash), settings: tl.CodeSettings {} }
+    s.wait_for(out.try_ask(q) { f => .Intro(.Sent(f, phone.clone())) }, mut out)
+}
+
+/// `SendToBannedHelp`
+fn help_for(phone: str) -> str {
+    let subject = "Banned phone number: $phone"
+    let body = "I'm trying to use my mobile phone number: $phone\nBut Telegram says it's banned. Please help.\n\nApp version: ${app.VERSION}"
+    let url = "mailto:?to="
+    std.url.encode_component(mut url, "login@stel.com")
+    url.push("&subject=")
+    std.url.encode_component(mut url, subject)
+    url.push("&body=")
+    std.url.encode_component(mut url, body)
+    url
+}
+
+// The code
+
+/// `auth.resendCode` for this number.
+fn Code.again(c: Code) -> tl.rpc.auth.ResendCode { tl.rpc.auth.ResendCode { phone_number: tl.Str.of(c.phone), phone_code_hash: c.hash.clone() } }
+
+/// `Step::fillSentCodeData`. The kinds that this program never asks for change nothing.
+fn Code.fill(mut c: Code, x: tl.d.auth.SentCode) {
+    let way: Way = .Phone
+    let length = c.length.to_i32()
+    match x.r#type {
+        .SentCodeTypeApp(t) => {
+            way = .Telegram
+            length = t.length
+        },
+        .SentCodeTypeSms(t) => length = t.length,
+        .SentCodeTypeCall(t) => length = t.length,
+        .SentCodeTypeFragmentSms(t) => {
+            way = .Fragment(t.url.shown())
+            length = t.length
+        },
+        .SentCodeTypeEmailCode(t) => {
+            way = .Email(t.email_pattern.shown())
+            length = t.length
+        },
+        _ => {},
+    }
+    c.way = move way
+    c.length = std.num.clamp(length, 1, DIGITS_MAX).to_u64()
+}
+
+/// When Telegram calls, if it says so.
+fn State.call_in(mut s: State, x: tl.d.auth.SentCode, mut out: app.Out) {
+    out.never("call")
+    s.code.call = .Never
+    if x.next_type is .Some(.CodeTypeCall) {
+        let left = std.num.max(x.timeout ?? 60, 1).to_u64()
+        s.code.call = .Waiting { till: out.now + left * SECOND, left }
+        if s.code.way != .Telegram { out.later("call", 1000, .Intro(out.at, .Tick)) }
+    }
+}
+/// `CodeWidget::sendCall`
+fn State.tick(mut s: State, mut out: app.Out) {
+    let .Waiting { till, .. } = s.code.call else { return }
+    let left = if till > out.now { (till - out.now + SECOND / 2) / SECOND } else { 0 }
+    if left > 0 {
+        s.code.call = .Waiting { till, left }
+        out.later("call", 1000, .Intro(out.at, .Tick))
+    } else {
+        s.code.call = .Calling
+        s.code.other = out.ask(s.code.again()) { f => .Intro(.Called(f)) }
+    }
+}
+
+fn State.digits_typed(mut s: State, x: ui.FieldChange, mut out: app.Out) {
+    if s.asked != 0 { return }
+    let was = s.code.digits.value.clone()
+    if x.operation is .Paste { return s.fill(x.text, mut out) }
+    // A digit takes the place of the one that is there.
+    let c = x.clone()
+    if (x.operation is .Type || x.operation is .Commit) && c.selection.anchor == c.selection.caret && c.selection.caret < was.len() {
+        c.selection.anchor = c.selection.caret
+        c.selection.caret += 1
+    }
+    if !(s.code.digits.apply_change(c) is .Changed) { return }
+    let caret = digits_of(s.code.digits.value[..s.code.digits.selection.caret]).len()
+    let now = digits_of(s.code.digits.value)
+    if now.len() > s.code.length { now = now[..s.code.length].clone() }
+    if now != s.code.digits.value {
+        s.code.digits.set(now)
+        s.code.digits.select(caret, caret)
+    }
+    if now == was { return }
+    s.wrong = .None
+    if now.len() == s.code.length { s.send_code(mut out) }
+}
+
+/// `CodeInput::insertCodeAndSubmit`
+fn State.fill(mut s: State, text: str, mut out: app.Out) {
+    let digits = digits_of(text)
+    if digits.is_empty() || s.asked != 0 { return }
+    s.code.digits.set(digits[..std.num.min(digits.len(), s.code.length)])
+    s.wrong = .None
+    if s.code.digits.value.len() == s.code.length { s.send_code(mut out) }
+}
+
+/// `CodeWidget::submitCode`: digits that were wrong do not go out again.
+fn State.send_code(mut s: State, mut out: app.Out) {
+    let digits = s.code.digits.value.clone()
+    if s.asked != 0 || s.user.is_some() || digits.len() != s.code.length { return }
+    if digits == s.code.sent { return s.bad_code(.Phrase(lng.bad_code), mut out) }
+    s.code.sent = digits.clone()
+    if s.code.is_setup {
+        let q = tl.rpc.account.VerifyEmail { purpose: s.code.purpose(), verification: .EmailVerificationCode(tl.d.EmailVerificationCode { code: tl.Str.of(digits) }) }
+        return s.wait_for(out.try_ask(q) { f => .Intro(.Email(.Verified(f))) }, mut out)
+    }
+    let q = tl.rpc.auth.SignIn { phone_number: tl.Str.of(s.code.phone), phone_code_hash: s.code.hash.clone() }
+    if s.code.way is .Email(_) {
+        q.email_verification = tl.Opt.of(.EmailVerificationCode(tl.d.EmailVerificationCode { code: tl.Str.of(digits) }))
+    } else { q.phone_code = .Some(tl.Str.of(digits)) }
+    s.wait_for(out.try_ask(q) { f => .Intro(.SignedIn(f)) }, mut out)
+}
+
+fn State.bad_code(mut s: State, move w: Wrong, mut out: app.Out) {
+    s.wrong = .Some(move w)
+    s.code.digits.set("")
+    out.focus(.Main, digits_id())
+}
+
+// The answers
+
+fn is_flood(e: net.Error) -> bool { e.what.starts_with("FLOOD_WAIT_") || e.what.starts_with("FLOOD_PREMIUM_WAIT_") }
+
+pub fn got(mut s: State, all: Vec<app.Account>, mut c: lng.Countries, then: Then, a: net.Answer, mut out: app.Out) {
+    match then {
+        .Countries(f) => if (try a.read(f)).ok() is .Some(x) { if c.apply(x) { s.group(c) } },
+        .Nearest(f) => {
+            s.nearest = 0
+            let .Some(x) = (try a.read(f)).ok() else { return }
+            out.effects.push(.Home { account: out.at.account, dc: x.nearest_dc, is_forced: false })
+            if !s.phone.is_touched { s.choose(c, x.country.shown(), "") }
+        },
+        .Sent(f, phone) => {
+            s.answered(mut out)
+            match move try a.read(f) {
+                .Ok(x) => s.sent(all, x, digits_of(phone), mut out),
+                .Err(e) => if is_flood(e) { s.wrong = .Some(.Phrase(lng.flood_error)) } else {
+                    match e.what {
+                        "PHONE_NUMBER_FLOOD" => s.question = .Some(.Flood),
+                        "PHONE_NUMBER_INVALID" => s.wrong = .Some(.Phrase(lng.bad_phone)),
+                        "PHONE_NUMBER_BANNED" => s.question = .Some(.Banned { phone: phone.clone() }),
+                        _ => s.wrong = unknown(e),
+                    }
+                },
+            }
+        },
+        .SignedIn(f) => {
+            s.answered(mut out)
+            match move try a.read(f) {
+                .Ok(x) => s.finish(all, x, mut out),
+                .Err(e) => if e.what == "SESSION_PASSWORD_NEEDED" { s.ask_password(mut out) } else { s.code_failed(e, mut out) },
+            }
+        },
+        .Email(t) => s.got_email(all, t, a, mut out),
+        .BySms(f) => {
+            s.code.other = 0
+            match move try a.read(f) {
+                .Ok(.SentCode(x)) => {
+                    s.refill(x)
+                    // `codeByTelegram = false`, whatever the server says: this link is there once.
+                    if s.code.way == .Telegram { s.code.way = .Phone }
+                    s.call_in(x, mut out)
+                },
+                .Ok(.SentCodeSuccess(x)) => s.finish(all, x.authorization, mut out),
+                .Ok(_) => {},
+                .Err(e) => if is_flood(e) { s.bad_code(.Phrase(lng.flood_error), mut out) } else if e.what != "SEND_CODE_UNAVAILABLE" {
+                    if move unknown(e) is .Some(w) { s.bad_code(move w, mut out) }
+                },
+            }
+        },
+        .Called(f) => {
+            s.code.other = 0
+            match move (try a.read(f)).ok() {
+                .Some(.SentCode(x)) => {
+                    s.refill(x)
+                    s.code.call = .Called
+                },
+                .Some(.SentCodeSuccess(x)) => s.finish(all, x.authorization, mut out),
+                // Nobody will call.
+                _ => s.code.call = .Never,
+            }
+        },
+        // Without the folders the account is good all the same.
+        .Folders(f) => if s.user is .Some(u) {
+            s.folders = (try a.read(f)).ok()
+            out.effects.push(.SignedIn { account: out.at.account, user: u.clone() })
+        },
+        .Password(t) => s.got_password(all, t, a, mut out),
+        .Qr(t) => s.got_qr(all, t, a, mut out),
+        .SignedUp(f) => {
+            s.answered(mut out)
+            match move try a.read(f) {
+                .Ok(x) => s.finish(all, x, mut out),
+                .Err(e) => s.person_failed(e, mut out),
+            }
+        },
+    }
+}
+
+/// `CodeWidget::codeSubmitFail`
+fn State.code_failed(mut s: State, e: net.Error, mut out: app.Out) {
+    if is_flood(e) {
+        s.code.sent = ""
+        return s.bad_code(.Phrase(lng.flood_error), mut out)
+    }
+    match e.what {
+        "PHONE_NUMBER_INVALID" | "PHONE_CODE_EXPIRED" | "PHONE_NUMBER_BANNED" => s.back_to_number(e, mut out),
+        "PHONE_CODE_EMPTY" | "PHONE_CODE_INVALID" => s.bad_code(.Phrase(lng.bad_code), mut out),
+        _ => {
+            s.code.sent = ""
+            if move unknown(e) is .Some(w) { s.bad_code(move w, mut out) }
+        },
+    }
+}
+
+/// The original goes back without a word.
+fn State.back_to_number(mut s: State, e: net.Error, mut out: app.Out) {
+    let phone = "+${s.code.phone}"
+    s.back(mut out)
+    if s.step() == .Email { s.back(mut out) }
+    match e.what {
+        "PHONE_NUMBER_BANNED" => s.question = .Some(.Banned { phone }),
+        "PHONE_NUMBER_INVALID" => s.wrong = .Some(.Phrase(lng.bad_phone)),
+        "PHONE_NUMBER_OCCUPIED" => s.wrong = told(e),
+        _ => s.wrong = .Some(.Phrase(lng.bad_code)),
+    }
+}
+
+/// `MTP::IgnoreError`: 406 has been told in another way.
+fn unknown(e: net.Error) -> Option<Wrong> { if e.code == 406 { .None } else { .Some(.Server(e.what.clone())) } }
+
+/// Another code is on its way. `setDigitsCountMax` empties the digits.
+fn State.refill(mut s: State, x: tl.d.auth.SentCode) {
+    s.code.fill(x)
+    if s.asked == 0 { s.code.digits.set("") }
+}
+
+/// `Step::finish`
+fn State.finish(mut s: State, all: Vec<app.Account>, a: tl.auth.Authorization, mut out: app.Out) {
+    let x = match a {
+        .Authorization(x) => x,
+        .AuthorizationSignUpRequired(r) => return s.ask_person(r.terms_of_service.get(), mut out),
+    }
+    let .User(u) = x.user else {
+        s.wrong = .Some(.Server(app.SERVER_ERROR))
+        return
+    }
+    if !u.is_self() || u.id == 0 {
+        s.wrong = .Some(.Server(app.SERVER_ERROR))
+        return
+    }
+    // The same person is here already: their first key stays, the new one goes.
+    if all.find_index({ k => k.stage == .In && k.data.me.raw == u.id.to_u64() }) is .Some(to) {
+        out.effects.push(.SignOut { account: out.at.account })
+        out.effects.push(.Leave { account: out.at.account, to })
+        return
+    }
+    s.user = .Some(x.user.clone())
+    s.is_slow = true
+    s.person.over = .Nothing
+    s.drop_code(mut out)
+    let _ = out.ask(tl.rpc.messages.GetDialogFilters {}) { f => .Intro(.Folders(f)) }
+}

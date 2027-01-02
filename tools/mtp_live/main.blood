@@ -1,0 +1,96 @@
+namespace mtp_live
+
+const DC: i32 = 2
+
+/// A thread can use only a layer without a state, so the number of the sessions is that of a box with a mark in it.
+layer Bell: mtp.MainThread {
+    fn notify(sessions: u64) { let _ = mark(sessions, true) }
+}
+
+/// This program connects directly, so nobody asks.
+layer NoProxy: mtp.SystemProxies {
+    fn find(_q: mtp.SystemQuery) -> mtp.SystemAnswer { .Direct }
+}
+
+fn mark(bell: u64, on: bool) -> bool {
+    loop { if std.hot.try_with_box_mut<bool, bool>(bell, { mut m => std.mem.replace(mut m, on) }) is .Some(was) { return was } }
+}
+
+fn say(started: u64, text: str) needs { std.sys.Stdio, std.sys.Clock } {
+    std.sys.Stdio.eprintln("[${(std.sys.Clock.now() - started) / 1000000} ms] $text")
+}
+
+fn ask(id: i32) -> mtp.Request needs { std.sys.Clock } {
+    let w = tl.Out.new()
+    w.u32(tl.rpc.help.GetConfig.ID)
+    let r = mtp.Request.new(std.bytes.Bytes.into_vec(move w.b))
+    r.request_id = id
+    r.needs_layer = true
+    r
+}
+
+/// Prints an answer and says if it is the settings of the test data centre, read to the last byte.
+fn show(started: u64, r: mtp.Response) -> bool needs { std.sys.Stdio, std.sys.Clock } {
+    let from = tl.In.new(r.body.clone())
+    let c = try { tl.Config.read(mut from)? } catch {
+        tl.Bad { at, id } => { say(started, "answer ${r.request_id}: ${r.body.len()} bytes are no settings, at $at id $id"); return false }
+    }
+    say(started, "answer ${r.request_id}: ${r.body.len()} bytes, test_mode ${c.test_mode}, this_dc ${c.this_dc}, ${c.dc_options.len()} addresses, ${from.left()} bytes left")
+    c.test_mode && c.this_dc == DC && from.left() == 0
+}
+
+pub fn main() -> u8 fails { native.crypto.CryptoFailed, std.os.Errno } {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Threads.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, mtp.Mach, mtp.MacUptime, native.crypto.Sys, Bell, NoProxy } {
+        let started = std.sys.Clock.now()
+        let net = mtp.Net.new(mtp.DcOptions.built_in(true)?, mtp.AppInfo {
+            api_id: 17349, device_model: std.bytes.of_str("Test"), system_version: std.bytes.of_str("macOS"), app_version: std.bytes.of_str("0.0.1"),
+        })
+        net.is_test_mode = true
+        let how = mtp.SessionOptions.of(std.bytes.of_str("en"), std.bytes.of_str("en"), std.bytes.of_str("tdesktop"), mtp.ProxyData {}, false)
+        // With "http" as its argument the program speaks only HTTP, else only TCP.
+        let over_http = std.os.args().contains("http")
+        how.use_http = over_http
+        how.use_tcp = !over_http
+        let time = mtp.UnixTime.new(std.bytes.load_u32_le(std.sys.Random.bytes(4)?, 0))
+        let bell = std.hot.box_new_shared<bool>(false)
+        let s = mtp.Sessions.new(move net, move how, time, 4, bell)
+        // The main session makes a lasting and a temporary key. The sessions for settings and files share them: only
+        // addresses for media alone would give files a temporary key of their own.
+        s.send(DC, ask(1), 0)
+        let good: u64 = 0
+        let asked: u64 = 1
+        let end = started + 30_000_000_000
+        while good < 4 && std.sys.Clock.now() < end {
+            if s.next_timer() != 0 && s.next_timer() <= mtp.now() { s.run_timers() }
+            if !mark(bell, false) { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }); continue }
+            while s.next_event() is .Some(e) {
+                match e {
+                    .Received { dc, responses } => for r in responses {
+                        if r.request_id == 0 { say(started, "update for $dc, ${r.body.len()} bytes"); continue }
+                        if show(started, r) { good += 1 }
+                        if asked == 1 {
+                            s.send(mtp.shift_dc_id(DC, mtp.CONFIG_DC_SHIFT), ask(2), 0)
+                            s.send(mtp.download_dc_id(DC, 0), ask(3), 0)
+                            asked = 3
+                        } else if asked == 3 && good == 3 {
+                            say(started, "all connections of the main session start again, with the same keys")
+                            s.change { mut o, mut h => o.restart(DC, mut h) }
+                            s.send(DC, ask(4), 0)
+                            asked = 4
+                        }
+                    },
+                    .StateChanged { dc, state } => say(started, "session $dc: state $state"),
+                    .PersistentKeyChanged { dc, key } => say(started, "data centre $dc: lasting key ${key.is_some()}"),
+                    .SessionReset { dc } => say(started, "session $dc: new on the server"),
+                    .TimeChanged => say(started, "the server's clock is known"),
+                    _ => say(started, "another event"),
+                }
+            }
+        }
+        mtp.Sessions.close(move s)
+        mtp.UnixTime.release(move time)
+        std.hot.box_drop<bool>(bell)
+        say(started, "$good of 4 answers are right")
+        if good == 4 { 0 } else { 1 }
+    }
+}

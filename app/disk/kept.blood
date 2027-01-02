@@ -1,0 +1,95 @@
+/// The one way to keep a value on this computer.
+namespace disk
+
+/// Declares a value. `T` is written as JSON: a field that is missing gets its default, one that this version does not know is
+/// left out.
+pub struct Kept<T> {
+    /// Stands in the file, so it never changes.
+    pub name: str
+    pub of: Of
+    /// What it is until somebody changes it.
+    pub first: T
+}
+@derive(Copy, Eq, Show) pub enum Of {
+    /// All accounts share it, and it can be read before the passcode is typed. It is hidden from a glance and not protected, so
+    /// no secrets of an account here.
+    Program
+    /// It goes when the account signs out.
+    Account
+}
+
+/// Every value, as JSON. Lives in `app.Out`.
+pub struct Values {
+    program: Map<str, str> = Map.new<str, str>()
+    /// By the number in `State.accounts`.
+    accounts: Vec<Map<str, str>> = []
+    changed: Vec<Change> = []
+}
+/// `account` is nothing for the program's own.
+struct Change { account: Option<u64>, name: str, due: u64 }
+
+/// `kDelayedWriteTimeout`, `kDefaultSaveDelay`
+const DELAY: u64 = 1_000_000_000
+/// `Change.due` of a value whose account has no folder yet.
+const NO_PLACE: u64 = std.u64.MAX
+
+fn Of.account(o: Of, account: u64) -> Option<u64> { if o == .Account { .Some(account) } else { .None } }
+
+pub fn Values.get<T: std.Json + std.Clone>(v: Values, k: Kept<T>, account: u64) -> T {
+    match v.text(k.of.account(account), k.name) { .Some(t) => read(t, k.first), .None => k.first.clone() }
+}
+/// `now` is `Out.now`.
+pub fn Values.set<T: std.Json>(mut v: Values, k: Kept<T>, account: u64, x: T, now: u64) {
+    let a = k.of.account(account)
+    let text = std.json.encode(x)
+    if v.text(a, k.name) is .Some(b) && b == text { return }
+    v.put(a, k.name.clone(), move text)
+    // The first change counts: somebody who types for a minute has it written every second.
+    if v.changed.find_index({ c => c.account == a && c.name == k.name }).is_none() { v.changed.push(Change { account: a, name: k.name.clone(), due: now + DELAY }) }
+}
+fn Values.text(v: Values, account: Option<u64>, name: str) -> Option<view str> from { v } {
+    let .Some(a) = account else { return v.program.get_view_str(name) }
+    if a < v.accounts.len() { v.accounts[a].get_view_str(name) } else { .None }
+}
+fn Values.put(mut v: Values, account: Option<u64>, move name: str, move text: str) {
+    let .Some(a) = account else { let _ = v.program.insert(move name, move text); return }
+    while v.accounts.len() <= a { v.accounts.push(Map.new<str, str>()) }
+    let _ = v.accounts[a].insert(move name, move text)
+}
+
+/// When the next one has to be written, or 0.
+pub fn Values.deadline(v: Values) -> u64 {
+    let r: u64 = 0
+    for c in v.changed { if c.due != NO_PLACE && (r == 0 || c.due < r) { r = c.due } }
+    r
+}
+/// The account signed out: its values are what they were at first, and nothing of them is written.
+pub fn Values.forget(mut v: Values, account: u64) {
+    if account < v.accounts.len() { v.accounts[account].clear() }
+    v.changed.retain({ c => c.account != .Some(account) })
+}
+
+/// Reads a value of an older or a newer version. What cannot be read alone falls back to `first`, not the rest.
+fn read<T: std.Json + std.Clone>(text: str, first: T) -> T {
+    if move (try std.json.decode<T>(text)).ok() is .Some(x) { return x }
+    let .Some(.Object { keys, values }) = move (try std.json.decode<std.json.Value>(text)).ok() else { return first.clone() }
+    let r = first.clone()
+    // `first` as it is written, and into it one by one the fields that leave it readable.
+    let good = Map.new<str, str>()
+    if move (try std.json.decode<std.json.Value>(std.json.encode(first))).ok() is .Some(.Object { keys: k, values: w }) {
+        for i in 0..k.len() { let _ = good.insert(k[i].clone(), std.json.encode(w[i])) }
+    }
+    for i in 0..keys.len() {
+        let before = good.get_cloned(keys[i])
+        let _ = good.insert(keys[i].clone(), std.json.encode(values[i]))
+        if move (try std.json.decode<T>(object(good))).ok() is .Some(x) { r = move x; continue }
+        let _ = good.remove(keys[i])
+        if move before is .Some(b) { let _ = good.insert(keys[i].clone(), move b) }
+    }
+    r
+}
+fn object(fields: Map<str, str>) -> str {
+    let parts = Vec.new<str>()
+    fields.for_each { k, v => parts.push("${std.json.encode(k)}:$v") }
+    "{${std.text.join(parts, ",")}}"
+}

@@ -1,0 +1,288 @@
+namespace intro
+
+fn place(text: str, x: str) -> i32 { (text.find(x) ?? 0).to_i32() }
+/// Terms with a link, a bare address, an e-mail and a mention.
+fn some_terms(is_popup: bool = true, age: Option<i32> = .None, more: str = "") -> tl.help.TermsOfService {
+    let text = "Be kind. Read this page, or example.org/tos, write to a@example.org or ask @example.$more"
+    tl.help.TermsOfService { flags: if is_popup { tl.help.TermsOfService.POPUP } else { 0 }, id: tl.DataJSON { data: tl.Str.of("{}") }, text: tl.Str.of(text), min_age_confirm: age, entities: [
+        .MessageEntityTextUrl(tl.d.MessageEntityTextUrl { offset: place(text, "this page"), length: 9, url: tl.Str.of("https://example.org/a") }),
+        .MessageEntityUrl(tl.d.MessageEntityUrl { offset: place(text, "example.org/tos"), length: 15 }),
+        .MessageEntityEmail(tl.d.MessageEntityEmail { offset: place(text, "a@example.org"), length: 13 }),
+        .MessageEntityMention(tl.d.MessageEntityMention { offset: place(text, "ask @") + 4, length: 8 }),
+    ] }
+}
+fn sign_up(x: Option<tl.help.TermsOfService>) -> tl.auth.Authorization {
+    .AuthorizationSignUpRequired(tl.d.auth.AuthorizationSignUpRequired { terms_of_service: match x { .Some(t) => tl.Opt.of(t.clone()), .None => .None } })
+}
+/// The code was right, and nobody has this number.
+fn with_person(x: Option<tl.help.TermsOfService>, others: u64 = 0) -> app.Drive needs { parts.text.Shaper } {
+    let d = with_code(sms(), .Some(9), others)
+    to_person(mut d, x)
+    d
+}
+fn to_person(mut d: app.Drive, x: Option<tl.help.TermsOfService>) needs { parts.text.Shaper } {
+    say_code(mut d, "12345")
+    assert d.answer { _q: tl.rpc.auth.SignIn => sign_up(x) }
+    assert d.s.intro.step() == .SignUp
+}
+/// The same with a window that measures the terms.
+fn see_person(x: Option<tl.help.TermsOfService>, w: f32 = 900.0, h: f32 = 600.0) -> app.Drive needs { parts.text.Shaper, ui.WindowHost } {
+    let d = with_code(sms(), .Some(9))
+    d.say(.Shell(.Sized { win: .Main, w, h }))
+    let _ = d.turn()
+    to_person(mut d, x)
+    d
+}
+fn say_person(mut d: app.Drive, move m: PersonMsg) needs { parts.text.Shaper } { d.say(.Intro(app.At { account: d.s.active }, .Person(move m))) }
+fn say_name(mut d: app.Drive, first: str, last: str) needs { parts.text.Shaper } {
+    d.s.intro.person.first = ui.TextField {}
+    d.s.intro.person.last = ui.TextField {}
+    say_person(mut d, .First(typed(first)))
+    say_person(mut d, .Last(typed(last)))
+}
+fn signing_up(d: app.Drive) -> Option<tl.rpc.auth.SignUp> { match move d.asked<tl.rpc.auth.SignUp>() { .Some((_, q)) => .Some(q.clone()), .None => .None } }
+/// The page that opened, after a yes to the question if there is one.
+fn browsed(mut d: app.Drive) -> str needs { parts.text.Shaper } {
+    let at = app.At { account: d.s.active }
+    if d.s.links.asked(at).is_some() { d.say(.Links(at, .Yes)) }
+    let out = ""
+    for e in d.s.out.effects { if e is .Browse { url } { out = url.clone() } }
+    d.s.out.effects.retain({ e => !(e is .Browse { .. }) })
+    out
+}
+
+test "a person makes an account with the keyboard alone" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = see_person(.Some(some_terms(true, .Some(16))))
+    defer d.close()
+    // The code is spent: nobody calls any more.
+    d.wait(20_000)
+    assert d.asked<tl.rpc.auth.ResendCode>().is_none()
+    d.typed(.Main, " Ann")
+    d.save(.Main, "intro-signup")
+    // Enter goes to the other name while it is empty.
+    d.key(.Main, 13)
+    assert d.s.intro.wrong.is_none()
+    d.key(.Main, 13)
+    assert d.s.intro.wrong == .Some(.Phrase(lng.bad_name)) && d.s.intro.person.over == .Nothing
+    d.save(.Main, "intro-signup-wrong")
+    d.typed(.Main, "Lee ")
+    assert d.s.intro.wrong.is_none()
+    d.key(.Main, 13)
+    // First the terms, and the age.
+    assert d.s.intro.person.over == .Agree && signing_up(d).is_none()
+    d.save(.Main, "intro-terms")
+    d.key(.Main, 13)
+    assert d.s.intro.person.is_age_wrong && signing_up(d).is_none()
+    d.save(.Main, "intro-terms-age")
+    say_person(mut d, .Age)
+    d.key(.Main, 13)
+    let .Some(q) = signing_up(d) else { assert false }
+    assert q.flags == 0 && q.phone_number.text == "9996620001" && q.phone_code_hash.text == "hash" && q.first_name.text == "Ann" && q.last_name.text == "Lee"
+    // Nothing goes out twice, and nothing changes on the way.
+    d.key(.Main, 13)
+    d.typed(.Main, "x")
+    assert d.s.intro.person.last.value == "Lee "
+    assert d.answer { _q: tl.rpc.auth.SignUp => signed(20001) }
+    assert signing_up(d).is_none() && d.s.intro.user.is_some() && d.asked<tl.rpc.messages.GetDialogFilters>().is_some()
+} }
+
+test "terms can be declined, and agreed to after all" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = see_person(.Some(some_terms()))
+    defer d.close()
+    say_name(mut d, "Ann", "Lee")
+    d.say(.Intro(at(), .Next))
+    say_person(mut d, .Decline)
+    assert d.s.intro.person.over == .Sorry
+    d.save(.Main, "intro-terms-sorry")
+    // Declined for good: the page is still there, and nothing went out.
+    d.key(.Main, 27)
+    assert d.s.intro.person.over == .Nothing && d.s.intro.step() == .SignUp && signing_up(d).is_none()
+    d.say(.Intro(at(), .Next))
+    say_person(mut d, .Decline)
+    d.key(.Main, 13)
+    assert d.s.intro.person.over == .Agree && signing_up(d).is_none()
+    say_person(mut d, .Agree)
+    assert signing_up(d).is_some()
+    // Agreed once is enough for another try.
+    assert d.refuse<tl.rpc.auth.SignUp>(400, "FIRSTNAME_INVALID") && d.s.intro.wrong == .Some(.Phrase(lng.bad_name))
+    d.say(.Intro(at(), .Next))
+    assert signing_up(d).is_some() && d.s.intro.person.over == .Nothing
+    // Reading them agrees to nothing.
+    let e = see_person(.Some(some_terms()))
+    defer e.close()
+    say_name(mut e, "Ann", "Lee")
+    say_person(mut e, .Terms)
+    assert e.s.intro.person.over == .Read
+    e.save(.Main, "intro-terms-read")
+    e.key(.Main, 13)
+    say_person(mut e, .Agree)
+    e.say(.Intro(at(), .Closed))
+    assert !e.s.intro.person.is_agreed && signing_up(e).is_none()
+} }
+
+test "terms that need no answer, and no terms at all" { provide { parts.text.Shaper.Fixed } {
+    let empty = some_terms()
+    empty.text = tl.Str.of("")
+    empty.entities = []
+    for (x, has_line) in [(Option<tl.help.TermsOfService>.Some(some_terms(false, .Some(16))), true), (.Some(empty), false), (.None, false)] {
+        let d = with_person(x)
+        assert d.s.intro.person.terms.is_some() == has_line && (d.s.intro.person.line_laid.w > 0.0) == has_line
+        say_person(mut d, .Terms)
+        assert (d.s.intro.person.over == .Read) == has_line
+        d.say(.Intro(at(), .Closed))
+        say_name(mut d, "Ann", "Lee")
+        d.say(.Intro(at(), .Next))
+        assert signing_up(d).is_some()
+    }
+} }
+
+test "the links of the terms" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = see_person(.Some(some_terms(true, .None, "\n\nLine.".repeat(200))))
+    defer d.close()
+    for (i, url) in [(0u32, "https://example.org/a"), (1, "https://example.org/tos"), (2, "mailto:a@example.org"), (3, ""), (4, "")] {
+        say_person(mut d, .Link(i))
+        std.test.assert_eq("$i", browsed(mut d), url)
+    }
+    // With the mouse: the line below the button, then a link in the text, before and after scrolling.
+    d.save(.Main, "intro-signup-line")
+    d.click(.Main, 400, 410)
+    assert d.s.intro.person.over == .Nothing
+    d.click(.Main, 543, 410)
+    assert d.s.intro.person.over == .Read
+    d.save(.Main, "intro-terms-long")
+    let l = d.s.intro.person.terms
+    assert match l { .Some(t) => t.sheet.laid[0].laid.h > 400.0 && t.sheet.laid[0].w == 380.0, .None => false }
+    // Beside a link, on one, and on one that scrolled to its place.
+    for (x, by, url) in [(270i32, 0i32, ""), (374, 0, "https://example.org/a"), (306, 0, ""), (306, 18, "mailto:a@example.org")] {
+        if by != 0 { d.wheel(.Main, x, 300, by) }
+        d.click(.Main, x, 103)
+        std.test.assert_eq("$x $by", browsed(mut d), url)
+    }
+} }
+
+test "what the server says to a new account" { provide { parts.text.Shaper.Fixed } {
+    for (code, what, want) in [(420i32, "FLOOD_WAIT_60", Option<Wrong>.Some(.Phrase(lng.flood_error))), (400, "LASTNAME_INVALID", .Some(.Phrase(lng.bad_name))), (500, "OH_NO", .Some(.Server("OH_NO"))), (406, "X", .None), (400, "PHONE_NUMBER_FLOOD", .None)] {
+        let d = with_person(.None)
+        say_name(mut d, "Ann", "Lee")
+        d.say(.Intro(at(), .Next))
+        assert d.refuse<tl.rpc.auth.SignUp>(code, what)
+        std.test.assert_eq(what, d.s.intro.wrong, want)
+        assert d.s.intro.step() == .SignUp && d.s.intro.asked == 0 && d.s.intro.person.first.value == "Ann"
+        assert (d.s.intro.question == .Some(.Flood)) == (what == "PHONE_NUMBER_FLOOD")
+    }
+    for what in ["PHONE_NUMBER_INVALID", "PHONE_NUMBER_BANNED", "PHONE_CODE_EXPIRED", "PHONE_CODE_EMPTY", "PHONE_CODE_INVALID", "PHONE_NUMBER_OCCUPIED"] {
+        let d = with_person(.None)
+        say_name(mut d, "Ann", "Lee")
+        d.say(.Intro(at(), .Next))
+        assert d.refuse<tl.rpc.auth.SignUp>(400, what)
+        assert d.s.intro.step() == .Phone && d.s.intro.person.first.value == "" && (d.s.intro.wrong.is_some() || d.s.intro.question == .Some(.Banned { phone: "+9996620001" }))
+    }
+    // Asked again for what has just been sent.
+    let d = with_person(.None)
+    say_name(mut d, "Ann", "Lee")
+    d.say(.Intro(at(), .Next))
+    assert d.answer { _q: tl.rpc.auth.SignUp => sign_up(.None) }
+    assert d.s.intro.step() == .SignUp && d.s.intro.person.first.value == "Ann" && d.s.intro.wrong.is_some()
+    // Who scanned a code has told no number.
+    let e = with_qr()
+    e.take(.Updates { account: 0, updates: scanned() })
+    assert e.answer { _q: tl.rpc.auth.ExportLoginToken => tl.auth.LoginToken.LoginTokenSuccess(tl.d.auth.LoginTokenSuccess { authorization: sign_up(.None) }) }
+    assert e.s.intro.step() == .Qr && e.s.intro.qr.has_failed && e.s.intro.wrong.is_some()
+} }
+
+/// A language in which the last name comes first.
+fn turned() -> lng.Pack {
+    let p = lng.Pack.english()
+    assert p.apply_difference(.Current, tl.LangPackDifference { lang_code: tl.Str.of(p.id(.Current)), from_version: 0, version: 1, strings: [.LangPackString(tl.d.LangPackString { key: tl.Str.of("lng_full_name"), value: tl.Str.of("{last_name} {first_name}") })] })
+    p
+}
+
+test "the last name comes first where people write it so" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = with_code(sms())
+    defer d.close()
+    d.s.pack = turned()
+    assert d.s.pack.first_name_goes_second()
+    say_code(mut d, "12345")
+    assert d.answer { _q: tl.rpc.auth.SignIn => sign_up(.None) }
+    d.typed(.Main, "Lee")
+    d.key(.Main, 13)
+    d.typed(.Main, "Ann")
+    assert d.s.intro.person.last.value == "Lee" && d.s.intro.person.first.value == "Ann"
+    d.save(.Main, "intro-signup-turned")
+    d.key(.Main, 13)
+    assert match signing_up(d) { .Some(q) => q.first_name.text == "Ann" && q.last_name.text == "Lee", .None => false }
+} }
+
+test "no account is made without what it needs" (seed: u64) { provide { parts.text.Shaper.Fixed } {
+    let r = std.rand.seeded(seed)
+    let needs_age = r.below(2) == 0
+    let others = r.below(2)
+    let d = with_person(.Some(some_terms(true, if needs_age { .Some(16) } else { .None })), others)
+    let at = app.At { account: others }
+    // What the person did since the terms were last opened.
+    let (is_ticked, is_agreed) = (false, false)
+    for _ in 0..150 {
+        let over = d.s.intro.person.over
+        let had = signing_up(d).is_some()
+        match r.below(14) {
+            0 | 1 => d.say(.Intro(at, .Next)),
+            2 => say_name(mut d, if r.below(3) == 0 { " " } else { "Ann" }, if r.below(3) == 0 { "" } else { "Lee" }),
+            3 | 4 => {
+                if over == .Agree && (is_ticked || !needs_age) { is_agreed = true }
+                say_person(mut d, .Agree)
+            },
+            5 => say_person(mut d, .Decline),
+            6 | 7 => {
+                is_ticked = !is_ticked
+                say_person(mut d, .Age)
+            },
+            8 => say_person(mut d, .Terms),
+            9 => d.say(.Intro(at, .Closed)),
+            10 => say_person(mut d, .Down),
+            11 => d.wait(r.below(2_000)),
+            12 => { let _ = d.refuse<tl.rpc.auth.SignUp>(400, if r.below(2) == 0 { "ODD" } else { "FLOOD_WAIT_3" }) },
+            _ => d.say(.Shell(.Sized { win: .Main, w: 380.0 + r.below(600).to_f32(), h: 480.0 + r.below(600).to_f32() })),
+        }
+        if d.s.intro.person.over == .Agree && over != .Agree { is_ticked = false }
+        if signing_up(d) is .Some(q) && !had {
+            assert is_agreed && q.first_name.text == "Ann" && q.last_name.text == "Lee"
+        }
+        assert signing_up(d).is_some() == (d.s.intro.asked != 0) && d.s.intro.step() == .SignUp
+    }
+} }
+
+test "a new account in light, and in the smallest window with long words" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = see_person(.Some(some_terms(true, .Some(16))))
+    defer d.close()
+    d.light()
+    say_name(mut d, "Ann", "Lee")
+    d.save(.Main, "intro-signup-light")
+    d.say(.Intro(at(), .Next))
+    d.save(.Main, "intro-terms-light")
+    let e = see_person(.Some(some_terms(true, .Some(16), "\n\nAnd so on, one more thing that has to be said here.".repeat(40))), 380.0, 480.0)
+    defer e.close()
+    say_name(mut e, "Maximiliana-Alexandrina Wilhelmina Bartholomea", "Wolfeschlegelsteinhausenbergerdorff")
+    e.s.intro.wrong = .Some(.Phrase(lng.flood_error))
+    e.save(.Main, "intro-signup-small")
+    e.say(.Intro(at(), .Next))
+    e.save(.Main, "intro-terms-small")
+    e.wheel(.Main, 190, 200, 100000)
+    e.save(.Main, "intro-terms-small-end")
+    say_person(mut e, .Decline)
+    e.save(.Main, "intro-terms-sorry-small")
+} }
+
+test "a link of the terms opens by each of its lines" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let url = "https://example.org/${"rules-of-the-house/".repeat(12)}"
+    let d = see_person(.Some(tl.help.TermsOfService { flags: tl.help.TermsOfService.POPUP, id: tl.DataJSON { data: tl.Str.of("{}") }, text: tl.Str.of("$url\nBe kind"), min_age_confirm: .None
+        entities: [.MessageEntityUrl(tl.d.MessageEntityUrl { offset: 0, length: url.len().to_i32() })] }))
+    defer d.close()
+    say_person(mut d, .Terms)
+    let .Some(r) = d.rect(.Main, panel("terms").child("text").child("all")) else { assert false }
+    let all: Vec<(f32, f32)> = match d.s.intro.person.terms { .Some(t) => [(l.y, l.h) for l in t.sheet.laid[0].laid.lines], .None => [] }
+    assert all.len() > 2
+    for i in 0..all.len() {
+        d.click(.Main, (r.x + 12.0).to_i32(), (r.y + all[i].0 + all[i].1 / 2.0).to_i32())
+        std.test.assert_eq("$i", browsed(mut d), if i + 1 < all.len() { url } else { "" })
+    }
+} }

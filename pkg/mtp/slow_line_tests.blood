@@ -1,0 +1,124 @@
+/// A slow line between a client and the server of a test. Each piece of bytes waits in it, both ways, and the line remembers when it came and went.
+namespace mtp
+
+/// In nanoseconds of `std.sys.Clock.now`.
+@derive(Copy) pub struct Passed { pub is_up: bool, pub line: u64, pub size: u64, pub came: u64, pub went: u64 }
+struct Underway { line: u64, is_up: bool, came: u64, bytes: std.bytes.Bytes }
+linear struct Ends { line: u64, client: std.os.Fd, server: std.os.Fd }
+/// `ms`: so long is the way in one direction.
+struct Road { ms: u64, is_over: bool = false, passed: Vec<Passed> = [] }
+linear struct Slow { listener: std.os.Fd, poller: std.sys.Poller, to: u16, ends: Vec<Ends>, count: u64 = 0, under: Vec<Underway> = [], road: Shared<Mutex<Road>> }
+
+pub linear struct SlowLine { pub port: u16, thread: std.sys.Thread<str>, waker: std.sys.Waker, road: Shared<Mutex<Road>> }
+
+fn Ends.close(move e: Ends) needs { std.sys.Net } {
+    let Ends { client, server, .. } = move e
+    std.sys.Net.close_quiet(move client)
+    std.sys.Net.close_quiet(move server)
+}
+fn Slow.drop_line(mut s: Slow, line: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(i) = s.ends.find_index({ e => e.line == line }) else { return }
+    if s.ends.try_remove(i) is .Some(e) {
+        let _ = try std.sys.Poll.deregister_fd(mut s.poller, e.client.borrow())
+        let _ = try std.sys.Poll.deregister_fd(mut s.poller, e.server.borrow())
+        Ends.close(move e)
+    }
+    s.under.retain({ u => u.line != line })
+}
+fn Slow.greet(mut s: Slow) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let client = std.sys.Net.accept(s.listener)?
+    let server = match move try std.sys.Net.connect(std.sys.SocketAddr.localhost(s.to), .None) {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move client)
+            fail e
+        },
+    }
+    s.count += 1
+    let a = try std.sys.Poll.register_fd(mut s.poller, client.borrow(), std.sys.Token { raw: s.count * 2 }, std.sys.Interest.of(.Readable))
+    let b = try std.sys.Poll.register_fd(mut s.poller, server.borrow(), std.sys.Token { raw: s.count * 2 + 1 }, std.sys.Interest.of(.Readable))
+    s.ends.push_linear(Ends { line: s.count, client: move client, server: move server })
+    a?
+    b?
+}
+fn Slow.run(mut s: Slow) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(mut s.poller, s.listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let ready = Vec.new<std.sys.PollEvent>()
+    loop {
+        let (ms, is_over) = Shared.with_mutex(s.road, { mut x => (x.ms, x.is_over) })
+        if is_over { return }
+        // What has waited long enough goes on. All wait equally long, so the first one is always the next one.
+        while !s.under.is_empty() && s.under[0].came + ms * 1_000_000 <= std.sys.Clock.now() {
+            let .Some(u) = s.under.try_remove(0) else { break }
+            let .Some(i) = s.ends.find_index({ e => e.line == u.line }) else { continue }
+            let went = std.sys.Clock.now()
+            Shared.with_mutex(s.road, { mut x => x.passed.push(Passed { is_up: u.is_up, line: u.line, size: u.bytes.len(), came: u.came, went }) })
+            let sent = if u.is_up { try std.sys.Net.send(s.ends[i].server, u.bytes.view_of()) } else { try std.sys.Net.send(s.ends[i].client, u.bytes.view_of()) }
+            if sent.is_err() { s.drop_line(u.line) }
+        }
+        let now = std.sys.Clock.now()
+        let rest: Option<u64> = if s.under.is_empty() { .None } else { .Some(std.num.max(s.under[0].came + ms * 1_000_000, now) - now) }
+        let _ = std.sys.Poll.wait(mut s.poller, mut ready, rest)?
+        for e in ready {
+            if e.token.raw == WAKE { continue }
+            if e.token.raw == 1 {
+                let _ = try s.greet()
+                continue
+            }
+            let (line, is_up) = (e.token.raw / 2, e.token.raw % 2 == 0)
+            let .Some(i) = s.ends.find_index({ x => x.line == line }) else { continue }
+            let bytes = std.bytes.Bytes.new()
+            let n = (if is_up { try std.sys.Net.recv_upto(s.ends[i].client, mut bytes, 65536) } else { try std.sys.Net.recv_upto(s.ends[i].server, mut bytes, 65536) }).ok() ?? 0
+            if n == 0 { s.drop_line(line) } else { s.under.push(Underway { line, is_up, came: std.sys.Clock.now(), bytes: move bytes }) }
+        }
+    }
+}
+fn Slow.release(move s: Slow) needs { std.sys.Net, std.sys.Poll } {
+    let Slow { listener, poller, ends, road, .. } = move s
+    Vec.drain_with(move ends, { move e => Ends.close(move e) })
+    std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Poll.close(mut poller)
+    Shared.release_mutex(move road)
+}
+
+/// A line to this port of the same machine.
+pub fn SlowLine.start(to: u16, ms: u64) -> SlowLine needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64, v6_only: .None })?
+    let port = (try std.sys.Net.local_port(listener)).ok() ?? 0
+    let waker = match move try poller.waker(std.sys.Token { raw: WAKE }) {
+        .Ok(w) => w,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    let road = Shared.new_mutex(Road { ms })
+    let s = Slow { listener: move listener, poller: move poller, to, ends: Vec.new_linear<Ends>(), road: road.share() }
+    let started = std.sys.Thread.spawn(move s) { move x =>
+        let why = match try x.run() { .Ok(_) => "", .Err(e) => "the slow line: ${e.kind}" }
+        Slow.release(move x)
+        why
+    }
+    match move started {
+        .Ok(thread) => SlowLine { port, thread: move thread, waker: move waker, road: move road },
+        .Err(e) => {
+            Slow.release(move e.arg)
+            std.sys.Waker.release(move waker)
+            Shared.release_mutex(move road)
+            fail e.error
+        },
+    }
+}
+/// What has gone through so far.
+pub fn SlowLine.passed(l: SlowLine) -> Vec<Passed> { Shared.with_mutex(l.road, { mut x => x.passed.clone() }) }
+/// What went wrong in it, or nothing.
+pub fn SlowLine.stop(move l: SlowLine) -> str {
+    let SlowLine { thread, waker, road, .. } = move l
+    Shared.with_mutex(road, { mut x => x.is_over = true })
+    waker.wake()
+    let why = std.sys.Thread.join(move thread)
+    std.sys.Waker.release(move waker)
+    Shared.release_mutex(move road)
+    why
+}

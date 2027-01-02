@@ -1,0 +1,161 @@
+/// Why the last run of the program ended by itself. What it says on its way down goes into a private file in the folder of the
+/// program. The next start keeps the kind of the fault and the place in the code, in a file that a person can send to somebody. The
+/// words of the fault itself may have a name or a text in them, so none of them is kept.
+namespace ended
+
+pub shareable extern service Ends {
+    /// 1 when Finder or `open` started this program.
+    pub fn getppid() -> i32 = "getppid"
+    fn dup2(from: i32, to: i32) -> i32 = "dup2"
+    /// How far macOS moved the program in memory this time. Without it the numbers of two runs do not compare.
+    fn slide(image: u32) -> i64 = "_dyld_get_image_vmaddr_slide"
+}
+
+const ERRORS: i32 = 2
+/// So much of the end of a file is read. A trap is the last that a program says.
+const TAIL: u64 = 65_536
+const HEAD: u64 = 512
+const KEPT: u64 = 10
+const FRAMES: u64 = 40
+/// Where every program for this kind of Mac begins, and more than ours needs.
+const START: u64 = 0x1_0000_0000
+const SIZE: u64 = 0x2000_0000
+/// For the owner alone.
+const PRIVATE: u32 = 384
+
+pub const TITLE: str = "Why Bloodgram ended by itself, the newest at the end. No names and no texts of chats are in here."
+
+fn last_words(folder: str) -> str { "$folder/last-words" }
+
+/// The caller holds the lock of the folder: a second copy of the program must not touch the words of the first.
+/// `about` is the version and the system, `folder` that of the program and `logs` the one for the reasons.
+pub fn begin(folder: str, logs: str, about: str) needs { std.sys.Fs, std.sys.Clock, Ends } {
+    let now = moment(std.sys.Clock.wall())
+    let _ = try look_back(folder, logs, now)
+    let _ = try listen(folder, "$about, started $now", ERRORS)
+}
+
+/// It ends because the person wants it.
+pub fn finish(folder: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(last_words(folder)) }
+
+fn moment(t: std.time.Timestamp) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: t.ns / 1_000_000_000 * 1_000_000_000 }) }
+
+/// From now on `to` is a new file that nobody else can read. It begins with `about`.
+fn listen(folder: str, about: str, to: i32) needs { std.sys.Fs, Ends } fails { std.sys.IoError } {
+    let _ = try std.sys.Fs.remove(last_words(folder))
+    let f = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(last_words(folder)), .CreateNew, PRIVATE)?
+    defer std.sys.Fs.close_quiet(move f)
+    std.sys.Fs.write_all(f, std.bytes.of_str("$about\nslide ${Ends.slide(0)}\n"))?
+    let _ = Ends.dup2(f.borrow().raw_fd(), to)
+}
+
+fn look_back(folder: str, logs: str, now: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = last_words(folder)
+    if !std.sys.Fs.exists(path)? { return }
+    let f = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move f)
+    let at = std.sys.Fs.stat_fd(f)?
+    let n = at.len
+    let head = plain(std.sys.Fs.read_exact_at(f, 0, std.num.min(n, HEAD))?)
+    let tail = plain(std.sys.Fs.read_exact_at(f, n - std.num.min(n, TAIL), std.num.min(n, TAIL))?)
+    std.sys.Fs.make_dir_all(logs)?
+    let name = "$logs/ended.txt"
+    let old = match move (try std.sys.Fs.read_regular_bounded(name, TAIL)).ok() { .Some(b) => plain(b.view_of()), .None => "" }
+    std.sys.Fs.write_atomic(name, std.bytes.of_str(with_one_more(old, reason(head, tail, moment(at.modified), now))))?
+}
+
+/// The code of a program is ASCII, so what is not cannot be a place in it.
+fn plain(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    for b in bytes { out.push_byte(if b == '\n' || (b >= ' ' && b < 127) { b } else { '?' }) }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// `old` has the title and then an entry in each paragraph.
+fn with_one_more(old: str, entry: str) -> str {
+    let all: Vec<str> = [e.trim() for e in old.split("\n\n") if !e.trim().is_empty() && e.trim() != TITLE]
+    all.push(entry.clone())
+    let from = all.len() - std.num.min(all.len(), KEPT)
+    let out = "$TITLE\n"
+    for e in all.slice(from, all.len()) { out.push("\n$e\n") }
+    out
+}
+
+/// What may be kept. `head` is what `listen` wrote, `tail` whatever else came: only words of a known shape are taken from it, and from
+/// them only the parts that the compiler made.
+fn reason(head: str, tail: str, when: str, now: str) -> str {
+    let first = head.lines()
+    let about = first.get_cloned(0) ?? ""
+    let lines = tail.lines()
+    for i in 0..lines.len() {
+        if fault(lines[i]) is .Some(what) {
+            let out = "$when $about\n$what"
+            for x in frames(lines, i + 1, slide_of(first.get_cloned(1) ?? "")) { out.push("\n  $x") }
+            return out
+        }
+    }
+    "$now $about\nended without a word. If macOS knows more, it is in ~/Library/Logs/DiagnosticReports"
+}
+
+/// `blood trap: KIND in FUNCTION at FILE:LINE: words of the fault`, or `blood failure: TYPE` when nobody caught it.
+fn fault(line: str) -> Option<str> {
+    if line.starts_with("blood failure: ") { return .Some("nobody caught ${word(line, "blood failure: ".len())}") }
+    if !line.starts_with("blood trap: ") { return .None }
+    let from = "blood trap: ".len()
+    let kind = word(line, from)
+    // The words of the fault come last, so the first of each belongs to the compiler.
+    let of = match (try line.find_from(" in ", from)).ok() { .Some(at) => word(line, at + 4), .None => "?" }
+    let at = match (try line.find_from(" at ", from)).ok() { .Some(at) => place(line, at + 4), .None => "?" }
+    .Some("$kind in $of at $at")
+}
+
+/// The name in the code that begins at `at`: until a blank, or until the types that it was made for.
+fn word(line: str, at: u64) -> str {
+    let end = at
+    while end < line.len() && is_name(line.byte(end)) { end += 1 }
+    if end == at { "?" } else { line[at..end] }
+}
+fn is_name(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || is_digit(b) || b == '_' || b == '.' || b == ':' || b == '#' || b == '$' }
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// `app/chat/chat.blood:12`
+fn place(line: str, at: u64) -> str {
+    let end = at
+    while end < line.len() && (is_name(line.byte(end)) || line.byte(end) == '/' || line.byte(end) == '-') { end += 1 }
+    let x = line[at..end]
+    let .Some(dot) = (try x.find(".blood:")).ok() else { return "?" }
+    let n = dot + ".blood:".len()
+    let last = n
+    while last < x.len() && is_digit(x.byte(last)) { last += 1 }
+    if last == n { "?" } else { x[0..last].clone() }
+}
+
+fn slide_of(line: str) -> Option<u64> { if line.starts_with("slide ") { (try std.num.parse_u64(word(line, 6))).ok() } else { .None } }
+
+/// The numbers under `backtrace:`, as they are in the program on the disk. `atos` gives them their names. What is not in the program
+/// belongs to macOS.
+fn frames(lines: Vec<str>, from: u64, slide: Option<u64>) -> Vec<str> {
+    let .Some(slide) = slide else { return [] }
+    let out: Vec<str> = []
+    let is_on = false
+    for i in from..lines.len() {
+        let line = lines[i]
+        if !is_on { is_on = line == "backtrace:"; continue }
+        if !line.starts_with("  #") || out.len() == FRAMES { break }
+        let .Some(at) = (try line.find("0x")).ok() else { break }
+        let x = (try std.num.parse_u64_radix(word(line, at + 2), 16)).ok() ?? 0
+        let is_ours = x >= slide && x - slide >= START && x - slide < START + SIZE
+        out.push(if is_ours { "0x${hex(x - slide)}" } else { "macOS" })
+    }
+    out
+}
+fn hex(n: u64) -> str {
+    let out = ""
+    let shift: u64 = 64
+    while shift > 0 {
+        shift -= 4
+        let d = (n >> shift) & 15
+        if d > 0 || !out.is_empty() || shift == 0 { out.push(std.enc.hex_str([d.to_u8()])[1..2]) }
+    }
+    out
+}

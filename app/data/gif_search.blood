@@ -1,0 +1,92 @@
+/// The search for GIFs: a bot that the server names looks for them, and what it has found goes out through it: `GifsListWidget`.
+/// Still to come: what it finds outside of Telegram, and the groups of feelings.
+namespace data
+
+pub struct GifSearch {
+    /// `_inlineNextQuery`: the words of the person.
+    want: str = ""
+    /// `_searchBot`
+    bot: Option<PeerId> = .None
+    bot_ticket: u64 = 0
+    /// The bot was needed before the server had named it: the chat that it is asked for.
+    due: Option<PeerId> = .None
+    ticket: u64 = 0
+    /// `_inlineCache`, by the words
+    pages: Map<str, FoundGifs> = Map.new<str, FoundGifs>()
+}
+/// `next`: where the next page begins, empty if there is none.
+pub struct FoundGifs { pub all: Vec<FoundGif> = [], next: str = "" }
+/// The server finds it again by the number of the answer and its name there.
+pub struct FoundGif { pub file: tl.d.Document, pub query: i64, pub name: tl.Str }
+
+/// `searchForGifs`: the words are others now. True: the server is to be asked when the person has stopped for `kSearchRequestDelay`.
+pub fn Store.want_gifs(mut d: Store, text: str, mut out: app.Out) -> bool {
+    if d.gif_search.want != text {
+        if d.gif_search.ticket != 0 { out.cancel(d.gif_search.ticket) }
+        d.gif_search.ticket = 0
+        d.gif_search.due = .None
+        d.gif_search.want = text.clone()
+    }
+    if text.is_empty() {
+        d.gif_search.pages.clear()
+        return false
+    }
+    if d.gif_search.bot.is_none() && d.gif_search.bot_ticket == 0 {
+        d.gif_search.bot_ticket = out.ask(tl.rpc.contacts.ResolveUsername { username: tl.Str.of(d.config.gif_bot) }) { f => .Data(.Stickers(.GifBot(f))) }
+    }
+    !d.gif_search.pages.contains(text)
+}
+/// `sendInlineRequest`: the first page, or the next one. `peer`: the chat it is for.
+pub fn Store.seek_gifs(mut d: Store, peer: PeerId, mut out: app.Out) {
+    if d.gif_search.want.is_empty() || d.gif_search.ticket != 0 { return }
+    let query = d.gif_search.want.clone()
+    let offset: str = match d.gif_search.pages.get_view(query) { .Some(x) => x.next.clone(), .None => "" }
+    if offset.is_empty() && d.gif_search.pages.contains(query) { return }
+    let .Some(bot) = d.gif_search.bot else {
+        d.gif_search.due = .Some(peer)
+        return
+    }
+    let q = tl.rpc.messages.GetInlineBotResults { bot: d.input_user(bot), peer: d.input(peer), query: tl.Str.of(query), offset: tl.Str.of(offset) }
+    d.gif_search.ticket = out.ask(q) { f => .Data(.Stickers(.Found(f, query.clone()))) }
+}
+fn Store.got_gif_bot(mut d: Store, x: Option<tl.contacts.ResolvedPeer>, mut out: app.Out) {
+    d.gif_search.bot_ticket = 0
+    if x is .Some(x) {
+        d.add_people(x.users, x.chats)
+        let id = PeerId.of(x.peer)
+        if id.is_user() { d.gif_search.bot = .Some(id) }
+    }
+    let .Some(peer) = d.gif_search.due else { return }
+    d.gif_search.due = .None
+    // Without a bot there is nothing to find. Other words ask for it again.
+    if d.gif_search.bot.is_some() { d.seek_gifs(peer, mut out) } else { d.gif_search.pages.insert(d.gif_search.want.clone(), FoundGifs {}) }
+}
+/// `inlineResultsDone`. A request that failed ends the list, as the original shows no word for it.
+fn Store.got_gifs(mut d: Store, query: str, x: Option<tl.messages.BotResults>) {
+    d.gif_search.ticket = 0
+    let page = d.gif_search.pages.remove(query) ?? FoundGifs {}
+    page.next = ""
+    if x is .Some(x) {
+        d.add_people(x.users, [])
+        let n = page.all.len()
+        for r in x.results {
+            let .BotInlineMediaResult(m) = r else { continue }
+            let .Some(.Document(f)) = m.document.get() else { continue }
+            if !is_gif(f) { continue }
+            d.make_film(f)
+            page.all.push(FoundGif { file: f.clone(), query: x.query_id, name: m.id.clone() })
+        }
+        if page.all.len() > n { if x.next_offset is .Some(next) { page.next = next.shown() } }
+    }
+    d.gif_search.pages.insert(query.clone(), move page)
+}
+
+/// What there is for the words of the person. None: the server has not answered yet, or there are no words.
+pub fn Store.found_gifs(d: Store) -> Option<view FoundGifs> { d.gif_search.pages.get_view(d.gif_search.want) }
+/// There is more, and nobody has asked for it.
+pub fn Store.has_more_gifs(d: Store) -> bool { d.gif_search.ticket == 0 && match d.found_gifs() { .Some(x) => !x.next.is_empty(), .None => false } }
+/// `id`: of the document.
+pub fn Store.found_gif(d: Store, id: i64) -> Option<FoundGif> {
+    for k in d.gif_search.pages.keys_view() { if d.gif_search.pages.get_view(k) is .Some(p) { if p.all.find_index({ x => x.file.id == id }) is .Some(i) { return p.all.get_cloned(i) } } }
+    .None
+}

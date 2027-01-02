@@ -1,0 +1,126 @@
+namespace data
+
+fn frequent(d: app.Drive) -> str { std.text.join(["${x.raw}" for x in store(d).top_people()], " ") }
+/// Signed in, with three chats. Nobody has said yet who is written to.
+fn unpinned() -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.open()
+    assert d.answer { _q: tl.rpc.updates.GetState => app.fake.state() }
+    assert d.answer { _q: tl.rpc.messages.GetDialogs => app.fake.dialogs(3) }
+    d
+}
+fn answer_pins(mut d: app.Drive) -> bool needs { parts.text.Shaper } {
+    d.answer { _q: tl.rpc.messages.GetPinnedDialogs => tl.messages.PeerDialogs { dialogs: [], messages: [], chats: [], users: [], state: app.fake.state() } }
+}
+/// We have written to somebody, on another device. `after` seconds after now.
+fn writes(mut d: app.Drive, chat: i64, pts: i32, after: i32 = 10, is_ours: bool = true) needs { parts.text.Shaper } {
+    let message = tl.Message.Message(tl.d.Message { flags: if is_ours { tl.d.Message.OUT } else { 0 }, id: 2000 + pts, peer_id: app.fake.peer(chat), date: d.s.out.date + after, message: tl.Str.of("x") })
+    d.take(.Updates { account: 0, updates: .Updates(tl.d.Updates { updates: [.UpdateNewMessage(tl.d.UpdateNewMessage { message, pts, pts_count: 1 })], users: [], chats: [], date: d.s.out.date, seq: 0 }) })
+}
+
+test "the server is asked once, when the whole list is here" { provide { parts.text.Shaper.Fixed } {
+    let d = unpinned()
+    assert d.asked<tl.rpc.contacts.GetTopPeers>() is .None
+    assert answer_pins(mut d)
+    let .Some((_, q)) = d.asked<tl.rpc.contacts.GetTopPeers>() else { assert false }
+    assert q.flags == 1 && q.offset == 0 && q.limit == 64 && q.hash == 0
+    assert d.answer { _q: tl.rpc.contacts.GetTopPeers => app.fake.top([3, 1]) }
+    assert frequent(d) == "3 1"
+    d.say(.Woke)
+    assert d.asked<tl.rpc.contacts.GetTopPeers>() is .None
+} }
+
+test "own messages move people up" { provide { parts.text.Shaper.Fixed } {
+    let d = unpinned()
+    d.s.accounts[0].data.add_people([.User(tl.d.User { flags: tl.d.User.BOT, id: 7, access_hash: .Some(1), first_name: .Some(tl.Str.of("Bot")) })], [])
+    assert answer_pins(mut d) && d.answer { _q: tl.rpc.contacts.GetTopPeers => app.fake.top([3, 1]) }
+    // 3 has 2 points and 1 has 1: a tie goes to the last one.
+    writes(mut d, 1, 2)
+    assert frequent(d) == "1 3"
+    writes(mut d, 2, 3)
+    assert frequent(d) == "1 3 2"
+    // From others, to a bot, and before the answer.
+    writes(mut d, 2, 4, 10, false)
+    writes(mut d, 7, 5)
+    writes(mut d, 2, 6, -100_000)
+    writes(mut d, 2, 6, -100_000)
+    assert frequent(d) == "1 3 2" && store(d).top.all[2].rating < 1.1
+    // A long time later one message counts for more.
+    writes(mut d, 2, 7, 2_419_200)
+    assert frequent(d) == "2 1 3" && (store(d).top.all[0].rating - 1.0 - std.f64.exp(1.0)).abs() < 0.001
+} }
+
+test "a message that we send counts once" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(3)
+    d.s.out.date += 5
+    d.s.out.at = app.At {}
+    assert d.s.accounts[0].data.send_text(Room.whole(PeerId.user(2)), parts.text.plain("Hello"), Link {}, mut d.s.out)
+    d.say(.Woke)
+    assert frequent(d) == ""
+    let date = d.s.out.date
+    assert d.answer { _q: tl.rpc.messages.SendMessage => tl.Updates.UpdateShortSentMessage(tl.d.UpdateShortSentMessage { id: 1500, pts: 2, pts_count: 1, date }) }
+    assert frequent(d) == "2" && store(d).top.all[0].rating < 1.1
+} }
+
+test "the list outlives the program, and the server hears what we know" { provide { parts.text.Shaper.Fixed } {
+    let d = unpinned()
+    assert answer_pins(mut d) && d.answer { _q: tl.rpc.contacts.GetTopPeers => app.fake.top([3, 1]) }
+    d.s.out.at = app.At {}
+    let kept = d.s.out.kept(TOP)
+    let e = unpinned()
+    e.s.out.at = app.At {}
+    e.s.out.keep(TOP, kept)
+    // Somebody was written to before the list was whole, so it was read.
+    writes(mut e, 1, 2, -1_700_000_000 + 1)
+    assert answer_pins(mut e)
+    let .Some((_, q)) = e.asked<tl.rpc.contacts.GetTopPeers>() else { assert false }
+    // It moved 1 above 3. `Api::HashUpdate` for both.
+    let h: u64 = 1
+    h ^= h >> 21
+    h ^= h << 35
+    h ^= h >> 4
+    assert frequent(e) == "1 3" && q.hash == (h + 3).cast_signed()
+    // Nothing new: ours stays.
+    assert e.answer { _q: tl.rpc.contacts.GetTopPeers => tl.contacts.TopPeers.TopPeersNotModified }
+    assert frequent(e) == "1 3"
+    // Switched off, nobody is counted.
+    let f = unpinned()
+    f.s.out.at = app.At {}
+    f.s.out.keep(TOP, kept)
+    assert answer_pins(mut f) && f.answer { _q: tl.rpc.contacts.GetTopPeers => tl.contacts.TopPeers.TopPeersDisabled }
+    writes(mut f, 1, 2)
+    assert frequent(f) == "" && store(f).top.is_off
+    f.s.out.at = app.At {}
+    assert f.s.out.kept(TOP).is_off && f.s.out.kept(TOP).all.is_empty()
+} }
+
+test "somebody is taken out, and the list is turned off and on" { provide { parts.text.Shaper.Fixed } {
+    let d = unpinned()
+    assert answer_pins(mut d) && d.answer { _q: tl.rpc.contacts.GetTopPeers => app.fake.top([3, 1]) }
+    d.s.out.at = app.At {}
+    // The server hears it also about somebody who is not here.
+    for (id, left) in [(3i64, "1"), (2, "1")] {
+        d.s.accounts[0].data.remove_top(PeerId.user(id), mut d.s.out)
+        assert frequent(d) == left
+        assert d.answer { q: tl.rpc.contacts.ResetTopPeerRating => q.peer is .InputPeerUser(x) && x.user_id == id }
+    }
+    assert d.s.out.kept(TOP).all.len() == 1
+    d.s.out.at = app.At {}
+    d.s.accounts[0].data.toggle_top(false, mut d.s.out)
+    assert frequent(d) == "" && d.s.out.kept(TOP).is_off
+    assert d.asked<tl.rpc.contacts.ToggleTopPeers>() is .Some((_, q)) && !q.enabled
+    assert d.answer { _q: tl.rpc.contacts.ToggleTopPeers => true }
+    assert d.asked<tl.rpc.contacts.GetTopPeers>() is .None
+    writes(mut d, 1, 2)
+    assert frequent(d) == ""
+    // Only when it is on do we ask who is in it, and once at a time.
+    d.s.out.at = app.At {}
+    for _ in 0..2 { d.s.accounts[0].data.toggle_top(true, mut d.s.out) }
+    for _ in 0..2 { assert d.answer { q: tl.rpc.contacts.ToggleTopPeers => q.enabled } }
+    assert d.answer { q: tl.rpc.contacts.GetTopPeers => if q.hash == 0 { app.fake.top([2]) } else { app.fake.top([]) } }
+    assert d.asked<tl.rpc.contacts.GetTopPeers>() is .None && frequent(d) == "2" && !store(d).top.is_off
+    // After an answer the next one may go out.
+    d.s.out.at = app.At {}
+    d.s.accounts[0].data.toggle_top(true, mut d.s.out)
+    assert d.answer { _q: tl.rpc.contacts.ToggleTopPeers => true }
+    assert d.asked<tl.rpc.contacts.GetTopPeers>().is_some()
+} }

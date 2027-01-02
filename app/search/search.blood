@@ -1,0 +1,507 @@
+/// The search over the list of chats: what is asked, and what came back. Which words find a chat is in `words.blood`, what a person
+/// sees in `column.blood`. The search inside one chat is a thing of its own: `inside.blood`.
+///
+/// The original remembers answers in two places, and both are emptied at their own time (`_searchProcess`, `Api::PeerSearch`). The
+/// server sees that, so `Stream.pages` and `people` do the same: fixtures/typing.txt.
+namespace search
+
+pub struct State {
+    pub query: str = ""
+    /// The same words with the caret.
+    field: ui.TextField = ui.TextField {}
+    tags: Tags = Tags {}
+    /// The field has the keyboard. Without words the column shows recent chats then.
+    is_begun: bool = false
+    menu: Option<Menu> = .None
+    /// The question whether to forget all of them is open.
+    asking: Option<Whole> = .None
+    limit: Limit = Limit {}
+    link: Link = Link {}
+    /// The post of the link in the field, from `settle`.
+    post: Option<(data.PeerId, i64)> = .None
+    /// The people one writes to most, and whether all of them are shown.
+    friends: Vec<Friend> = []
+    is_wide: bool = false
+    /// When we asked who of them is online.
+    looked_at: u64 = 0
+    /// `PeerSearch::_cache`, by query.
+    people: Map<str, People> = Map.new<str, People>()
+    /// `_searchQuery`: what the pages of both are about.
+    asked: str = ""
+    /// What the column is about, and the other one of own messages and public posts. Beside own messages a few posts are shown.
+    now: Stream = Stream {}
+    other: Stream = Stream { is_posts: true }
+    /// `_searchResultsDropped`: the same query is asked again.
+    is_dropped: bool = false
+    is_failed: bool = false
+    /// The person has just typed, and nothing has gone out yet.
+    is_typing: bool = false
+    /// The answer takes a while, so its shape is shown.
+    is_slow: bool = false
+    scroll: f32 = 0.0
+    /// The row that the keys have reached.
+    marked: Option<Item> = .None
+    /// The box that gives a tag a name: `tag_name.blood`.
+    naming: Option<Naming> = .None
+    /// At most one for each place.
+    inside: Vec<app.Placed<Inside>> = []
+    // From `settle`
+    names: Map<data.PeerId, Names> = Map.new<data.PeerId, Names>()
+    /// Own chats that fit, those of the list before those of the server.
+    own: Vec<data.PeerId> = []
+    /// What the first `listed` of them were made from: the query and `Store.comings`.
+    own_of: str = ""
+    own_at: u64 = 0
+    listed: u64 = 0
+    others: Vec<data.PeerId> = []
+    /// Public posts over own messages.
+    posts: Vec<(data.PeerId, i64)> = []
+    hits: Vec<(data.PeerId, i64)> = []
+    shown: Vec<Shown> = []
+}
+struct People { ticket: u64, mine: Vec<data.PeerId> = [], others: Vec<data.PeerId> = [] }
+@derive(Copy) struct Last { peer: Option<data.PeerId> = .None, id: i64 = 0 }
+struct Page {
+    hits: Vec<(data.PeerId, i64)> = []
+    count: i64 = 0
+    /// `nextRate`
+    rate: i32 = 0
+    /// `full`: there is no other page.
+    is_whole: bool = false
+    last: Last = Last {}
+}
+/// A row of the results.
+@derive(Copy, Eq, Show) pub enum Item { Own(data.PeerId), Other(data.PeerId), Post(data.PeerId, i64), Message(data.PeerId, i64), Friend(data.PeerId) }
+
+pub enum Msg {
+    Typed { text: str }
+    /// Typed there, or only the caret has moved.
+    Edited(ui.FieldChange)
+    /// A hashtag from before goes into the field, or is forgotten.
+    Tagged(str)
+    Untagged(str)
+    /// Asks how one's own tag is to be called, what is typed there, and the answer.
+    Name(tl.Reaction)
+    NameTyped { change: ui.FieldChange }
+    NameDone { is_sure: bool }
+    /// The field got the keyboard, or lost it.
+    Focused
+    Blurred
+    /// The keyboard goes to the field.
+    Wanted
+    /// Typed or pasted while the list has the keyboard.
+    Begun { text: str }
+    Paste
+    /// The menu of a row that stands here before typing, or the one of the limits.
+    Offered { item: Option<Item>, x: f32, y: f32 }
+    Reached { is_down: bool }
+    /// A row of the menu, counted with its lines.
+    Picked(u64)
+    Away
+    /// Messages are looked for everywhere again.
+    Everywhere
+    /// In a window of its own, by the middle button.
+    Apart(data.PeerId)
+    /// Whether to forget all of them, and the answer.
+    Asked(Whole)
+    Cleared { is_sure: bool }
+    /// The person stopped typing.
+    Stopped
+    Slow
+    Scrolled { by: f32 }
+    Chosen(Item)
+    /// In a window of its own.
+    Opened(Item)
+    /// The pointer moved over the rows.
+    Pointed
+    /// A key moves the mark, in a column of this height.
+    Stepped { step: chatlist.Step, height: f32 }
+    /// Among the people of the strip, which opens and closes.
+    Aside { is_right: bool, height: f32 }
+    Widened
+    Entered { has_cmd: bool }
+    /// Once more, after an error.
+    Again
+    Left
+    /// Tab in the empty field.
+    Passed
+    /// These words are looked for in all chats or in public posts, whatever stood there before.
+    Sought { text: str, is_posts: bool }
+    /// All public posts with this hashtag, or own messages again.
+    Posts { is_on: bool }
+    Inside(Act)
+}
+pub enum Then { Seen(net.For<Vec<tl.User>>), People(net.For<tl.contacts.Found>, str), Page(net.For<tl.messages.Messages>, bool)
+    /// Of `Link`.
+    Named(net.For<tl.contacts.ResolvedPeer>), Channel(net.For<tl.messages.Chats>, data.PeerId), Post(net.For<tl.messages.Messages>, data.PeerId, i32)
+    Inside(net.For<tl.messages.Messages>) }
+
+/// `kSearchRequestDelay`, in milliseconds
+const DELAY: u64 = 900
+/// `SearchPeopleLimit`
+const PEOPLE: i32 = 5
+/// `kSearchPerPage`
+const MESSAGES: i32 = 50
+/// Before that an empty column says nothing.
+const SLOW: u64 = 300
+
+/// There is something to look for. Signs alone are no words: then the list of chats stays.
+pub fn State.is_on(s: State) -> bool { s.now.is_posts || is_query(s.query) }
+/// The column has something else to show than the list of chats.
+pub fn State.is_shown(s: State) -> bool { s.is_on() || s.is_recent() }
+fn is_query(q: str) -> bool { q == "@" || !words(q).is_empty() }
+
+pub fn on(mut s: State, mut d: data.Store, move msg: Msg, mut out: app.Out) {
+    match move msg {
+        .Typed { text } => s.typed(d, move text, mut out),
+        .Edited(x) => {
+            let _ = s.field.apply_change(x)
+            let now = s.field.value.clone()
+            s.typed(d, move now, mut out)
+        },
+        .Tagged(tag) => s.take_tag(d, tag, mut out),
+        .Untagged(tag) => {
+            out.effects.push(.Say(.Data(out.at, .Tags(.Forget { of: .Sought, tag: move tag }))))
+            // The cross took the keyboard.
+            out.focus(.Main, field_id())
+        },
+        .Name(what) => s.ask_name(d, move what, mut out),
+        .NameTyped { change } => s.type_name(change),
+        .NameDone { is_sure } => s.end_name(mut d, is_sure, mut out),
+        .Focused => s.begin(mut d, mut out),
+        .Blurred => if s.menu is .None { s.is_begun = false },
+        .Wanted => {
+            s.menu = .None
+            // `ui` says it only when a person has clicked.
+            s.begin(mut d, mut out)
+            out.focus(.Main, field_id())
+        },
+        .Begun { text } => {
+            s.begin(mut d, mut out)
+            s.typed(d, "${s.query}${text.replace("\n", " ")}", mut out)
+            out.focus(.Main, field_id())
+        },
+        .Paste => out.effects.push(.Paste { at: out.at }),
+        .Offered { item, x, y } => s.offer(d, item, x, y, mut out),
+        .Reached { is_down } => s.reach(is_down),
+        .Picked(i) => if move std.mem.replace(mut s.menu, .None) is .Some(m) { if m.all.get_cloned(i) is .Some(x) { s.act(mut d, m, x, mut out) } },
+        .Everywhere => s.limit_to(d, Limit {}, mut out),
+        .Away => {
+            s.menu = .None
+            out.focus(.Main, field_id())
+        },
+        .Apart(peer) => s.apart(peer, mut out),
+        .Asked(what) => s.asking = .Some(what),
+        .Cleared { is_sure } => {
+            let what = std.mem.replace(mut s.asking, .None)
+            if is_sure { match what {
+                .Some(.Recent) => out.keep(RECENT, []),
+                .Some(.Frequent) => d.toggle_top(false, mut out),
+                .None => {},
+            } }
+            out.focus(.Main, field_id())
+        },
+        .Stopped => {
+            s.is_typing = false
+            s.ask(d, mut out)
+        },
+        .Slow => s.is_slow = true,
+        .Sought { text, is_posts } => {
+            s.begin(mut d, mut out)
+            if s.now.is_posts != is_posts { s.turn(mut out) }
+            // It brings its own sign.
+            if is_posts && s.query != text { s.query = "" }
+            s.typed(d, move text, mut out)
+            s.hurry(d, mut out)
+        },
+        .Posts { is_on } => if s.now.is_posts != is_on {
+            s.marked = .None
+            s.scroll = 0.0
+            s.turn(mut out)
+            s.hurry(d, mut out)
+        },
+        .Scrolled { by } => s.scroll = std.num.max(s.scroll + by, 0.0),
+        .Chosen(x) => s.open(mut d, x, false, mut out),
+        .Opened(x) => s.open(mut d, x, true, mut out),
+        .Pointed => {
+            s.marked = .None
+            s.tags.lit = .None
+        },
+        .Stepped { step, height } => if !(s.is_recent() && s.step_strip(step, height)) && !s.step_tags(step, height) { s.step(step, height) },
+        .Aside { is_right, height } => s.step_aside(is_right, height),
+        .Widened => {
+            s.is_wide = !s.is_wide
+            s.scroll = 0.0
+            s.marked = .None
+            // The link had taken it.
+            out.focus(.Main, field_id())
+        },
+        // `Widget::submit`: when nothing fits it does not wait for the timer.
+        .Entered { has_cmd } => {
+            if s.tags.lit is .Some(i) { return s.take_tag(d, s.tags.all[i].tag.clone(), mut out) }
+            // Over hashtags nothing is chosen by itself.
+            let x: Option<Item> = if s.marked is .None && !s.tags.all.is_empty() { .None } else if s.marked is .None && !s.is_recent() { s.first() } else { s.marked }
+            if x is .Some(x) { s.open(mut d, x, has_cmd, mut out) } else if s.is_on() { s.again(d, mut out) }
+        },
+        .Again => s.again(d, mut out),
+        .Inside(x) => s.act_inside(mut d, move x, mut out),
+        // The words go first.
+        .Left => if s.query.is_empty() { s.end(mut out) } else {
+            s.leave(d, mut out)
+            if s.is_begun { out.focus(.Main, field_id()) }
+        },
+        .Passed => s.pass(mut out),
+    }
+}
+
+/// `Widget::applySearchState`
+fn State.typed(mut s: State, d: data.Store, move typed: str, mut out: app.Out) {
+    let text = if s.now.is_posts { s.keep_sign(move typed) } else { move typed }
+    if text == s.query { return }
+    if s.field.value != text { s.field.set(text) }
+    if s.now.is_posts && !is_tag(text) { s.turn(mut out) }
+    let was = is_query(s.query)
+    s.query = move text
+    s.marked = .None
+    s.scroll = 0.0
+    if s.query.is_empty() { return s.clear(mut out) }
+    if !s.is_on() {
+        // The timer and the request go on.
+        if was { s.is_dropped = true }
+        return
+    }
+    if s.is_known(d, false, mut out) { return }
+    s.is_typing = true
+    out.later("search", DELAY, .Search(out.at, .Stopped))
+    s.is_slow = false
+    out.later("search slow", SLOW, .Search(out.at, .Slow))
+}
+/// The field is empty. The timer goes on, and asks about what stands there when it rings.
+fn State.clear(mut s: State, mut out: app.Out) {
+    out.never("search slow")
+    s.forget(false, mut out)
+    s.limit = Limit {}
+    s.is_dropped = true
+    s.is_failed = false
+    s.names = Map.new<data.PeerId, Names>()
+}
+/// `Widget::clearSearchCache`
+fn State.forget(mut s: State, keeps_posts: bool, mut out: app.Out) {
+    s.forget_people(mut out)
+    s.forget_link(mut out)
+    s.cancel(mut out)
+    s.asked = ""
+    s.now.forget(keeps_posts)
+    s.other.forget(keeps_posts)
+}
+/// `Widget::cancelSearch`
+fn State.leave(mut s: State, d: data.Store, mut out: app.Out) {
+    if s.now.is_posts { s.turn(mut out) }
+    s.now.last = Last {}
+    s.other.last = Last {}
+    s.typed(d, "", mut out)
+}
+fn State.forget_people(mut s: State, mut out: app.Out) {
+    s.people.for_each { _q, p => if p.ticket != 0 { out.cancel(p.ticket) } }
+    s.people = Map.new<str, People>()
+}
+/// `cancelSearchRequest`
+fn State.cancel(mut s: State, mut out: app.Out) {
+    s.now.cancel(mut out)
+    s.other.cancel(mut out)
+}
+
+/// `Widget::search` with `inCache`: shows what is known, or says that it is not.
+fn State.is_known(mut s: State, d: data.Store, is_now: bool, mut out: app.Out) -> bool {
+    let q = s.query.trim()
+    if is_bare(q) {
+        s.find_nothing(mut out)
+        return true
+    }
+    if !s.is_post_known(d, is_now, mut out) { return false }
+    let .Some(p) = s.now.pages.lookup(q) else { return false }
+    s.cancel(mut out)
+    s.asked = q.clone()
+    s.now.last = p.last
+    s.now.page = move p
+    s.other.page = if s.has_few(q) { s.other.pages.lookup(q) ?? Page {} } else { Page {} }
+    s.is_dropped = false
+    s.is_failed = false
+    true
+}
+/// Only the sign of a hashtag is here. The pages stay, the people do not.
+fn is_bare(q: str) -> bool { q.starts_with("#") && q[1..].trim().is_empty() }
+fn State.find_nothing(mut s: State, mut out: app.Out) {
+    s.cancel(mut out)
+    s.forget_people(mut out)
+    s.asked = ""
+    s.now.last = Last {}
+    s.now.page = Page { is_whole: true }
+    if !s.now.is_posts { s.other.last = Last {} }
+    s.other.page = Page {}
+    s.is_failed = false
+}
+/// `Widget::search`
+fn State.ask(mut s: State, d: data.Store, mut out: app.Out) {
+    let q = s.query.trim()
+    if q.is_empty() || is_bare(q) { return s.find_nothing(mut out) }
+    if s.is_dropped || s.asked != q {
+        s.cancel(mut out)
+        s.asked = q.clone()
+        s.now.page = Page {}
+        s.other.page = Page {}
+        s.ask_page(d, true, mut out)
+        s.is_dropped = false
+        s.is_failed = false
+    }
+    // `PeerSearch::request`
+    let who = people_of(q)
+    if is_tag(who) || s.people.contains(who) { return }
+    let ticket = out.ask(tl.rpc.contacts.Search { q: tl.Str.of(who), limit: PEOPLE }) { f => .Search(.People(f, who.clone())) }
+    let _ = s.people.insert(who.clone(), People { ticket })
+}
+/// The person does not wait for the timer, or tries once more.
+fn State.again(mut s: State, d: data.Store, mut out: app.Out) {
+    if s.is_failed { s.is_dropped = true }
+    out.never("search")
+    s.is_typing = false
+    s.ask(d, mut out)
+}
+
+/// `Widget::requestMessages`, `Widget::requestPublicPosts`
+fn State.ask_page(mut s: State, d: data.Store, is_first: bool, mut out: app.Out) {
+    // The posts beside own messages are asked for with the first page of these.
+    if s.now.ask(s.asked, s.limit, d, is_first, mut out) && s.has_few(s.asked) { let _ = s.other.ask(s.asked, s.limit, d, true, mut out) }
+}
+
+pub fn got(mut s: State, mut d: data.Store, then: Then, a: net.Answer, mut out: app.Out) {
+    match then {
+        .Named(_) | .Channel(_, _) | .Post(_, _, _) => s.got_link(mut d, then, a, mut out),
+        .Inside(f) => s.got_inside(mut d, f, a, mut out),
+        .Seen(f) => if move (try a.read(f)).ok() is .Some(x) { d.add_people(x, []) },
+        .People(f, q) => {
+            // An error is an empty answer.
+            let p = People { ticket: 0 }
+            if move (try a.read(f)).ok() is .Some(x) {
+                d.add_people(x.users, x.chats)
+                p.mine = [data.PeerId.of(x) for x in x.my_results]
+                p.others = [data.PeerId.of(x) for x in x.results]
+            }
+            let _ = s.people.insert(q.clone(), move p)
+        },
+        .Page(f, is_first) => {
+            let is_on = s.is_on()
+            if s.other.ticket == f.id {
+                let _ = s.other.got(mut d, s.asked, f, is_first, is_on, a)
+            } else if s.now.ticket == f.id && !s.now.got(mut d, s.asked, f, is_first, is_on, a) { s.is_failed = is_first }
+        },
+    }
+}
+/// What an answer with messages says, whoever asked. The messages are in the store then.
+struct Batch {
+    hits: Vec<(data.PeerId, i64)> = []
+    count: Option<i64> = .None
+    rate: Option<i32> = .None
+    is_whole: bool = false
+    pts: Option<i32> = .None
+    topics: Vec<tl.ForumTopic> = []
+    /// It says that there can be more: `messagesSlice`.
+    is_slice: bool = false
+    is_empty: bool = false
+    /// `last` of the page before, until a message comes.
+    last: Last
+}
+fn Batch.of(mut d: data.Store, x: tl.messages.Messages, last: Last) -> Batch {
+    let b = Batch { last }
+    match x {
+        .Messages(x) => b.topics = x.topics.clone(),
+        .MessagesSlice(x) => b.topics = x.topics.clone(),
+        .ChannelMessages(x) => b.topics = x.topics.clone(),
+        .MessagesNotModified(_) => {},
+    }
+    match x {
+        .Messages(x) => {
+            b.count = .Some(x.messages.len().to_i64())
+            b.is_whole = true
+            b.add(mut d, x.messages, x.users, x.chats)
+        },
+        .MessagesSlice(x) => {
+            b.count = .Some(x.count.to_i64())
+            b.is_slice = true
+            b.rate = x.next_rate
+            b.is_whole = x.next_rate is .None
+            b.add(mut d, x.messages, x.users, x.chats)
+        },
+        .ChannelMessages(x) => {
+            b.count = .Some(x.count.to_i64())
+            b.pts = .Some(x.pts)
+            b.is_whole = x.messages.is_empty()
+            b.add(mut d, x.messages, x.users, x.chats)
+        },
+        .MessagesNotModified(_) => b.is_whole = true,
+    }
+    b
+}
+fn Batch.add(mut b: Batch, mut d: data.Store, messages: Vec<tl.Message>, users: Vec<tl.User>, chats: Vec<tl.Chat>) {
+    b.is_empty = messages.is_empty()
+    b.hits = [(peer, id) for (peer, id, _) in d.keep_single(messages, users, chats)]
+    // Also one that is empty counts as the last.
+    for m in messages { b.last = Last { peer: if data.peer_of(m) is .Some(p) { .Some(p) } else { b.last.peer }, id: (match m { .Message(x) => x.id, .MessageService(x) => x.id, .MessageEmpty(x) => x.id }).to_i64() } }
+}
+
+/// `IsHashOrCashtagSearchQuery`: the search for people never hears of these.
+fn is_tag(q: str) -> bool {
+    if q.starts_with("#") {
+        for c in q.chars() { if std.text.is_whitespace(c) { return false } }
+        return true
+    }
+    if !q.starts_with("$") { return false }
+    for c in q[1..].chars() { if c < 'A' || c > 'Z' { return false } }
+    true
+}
+
+/// What came is about the words that stand in the field, and not about those before.
+fn State.is_here(s: State) -> bool {
+    let q = s.query.trim()
+    s.asked == q || is_bare(q)
+}
+fn State.is_waiting(s: State) -> bool { !s.is_here() || ((s.now.ticket != 0 || s.other.ticket != 0) && s.now.page.hits.is_empty()) }
+
+/// The topic of a found message, if we know it. 0: the whole chat.
+fn topic_of(d: data.Store, peer: data.PeerId, id: i64) -> i64 {
+    // The old group behind this one had no topics.
+    if !d.about(peer).is_forum || data.is_old(id) { return 0 }
+    let .Some(m) = d.message(peer, id) else { return 0 }
+    let root = m.topic()
+    if d.topic(peer, root) is .Some(_) { root } else { 0 }
+}
+/// `FakeRow::invalidateTopic`: asks for one that we do not know.
+fn want_topic(mut d: data.Store, peer: data.PeerId, id: i64) {
+    if !d.about(peer).is_forum || data.is_old(id) || topic_of(d, peer, id) != 0 { return }
+    let .Some(m) = d.message(peer, id) else { return }
+    let root = m.topic()
+    if !d.is_topic_gone(peer, root) { d.renew_topic(peer, root) }
+}
+
+fn State.open(mut s: State, mut d: data.Store, x: Item, is_apart: bool, mut out: app.Out) {
+    let (peer, message) = match x { .Own(p) | .Other(p) | .Friend(p) => (p, 0i64), .Post(p, id) | .Message(p, id) => (p, id) }
+    let thread = topic_of(d, peer, message)
+    let spot = app.Spot { message, part: data.RoomPart.of(thread), query: if message == 0 { "" } else { s.query.clone() } }
+    // `_topPeerChosen` does not count.
+    if !(x is .Friend(_)) { bump(d, peer, mut out) }
+    if is_apart { return out.effects.push(.Open { account: out.at.account, peer, spot }) }
+    if message == 0 && d.shows_topics(peer) {
+        // The topics stand where the chats are.
+        s.leave(d, mut out)
+        rest(mut s, mut out)
+        return out.effects.push(.Say(.Topics(out.at, .Opened(peer))))
+    }
+    // `saveViewAsMessages`
+    if thread != 0 { d.view_flat(peer, false, mut out) }
+    out.effects.push(.Show { at: out.at, peer, spot })
+    // The one who reads found messages goes on to the next.
+    if x is .Message(_, _) || x is .Post(_, _) {
+        out.effects.push(.Say(.Data(out.at, .Tags(.Used { of: .Sought, text: s.query.clone() }))))
+        s.marked = .Some(x)
+    } else { s.leave(d, mut out) }
+}

@@ -1,0 +1,245 @@
+/// What the list knows of a chat besides its messages: whether it is muted, marked as unread, and what in it waits for us.
+/// Still to come: what a community passes on to its groups.
+namespace data
+
+pub struct Entry {
+    /// What was set for this chat alone. What is missing here follows the default of its kind, and none at all is all of it.
+    pub notify: tl.Opt<tl.PeerNotifySettings> = .None
+    /// The server has said what is set, so `.None` means nothing. `!settingsUnknown`
+    has_notify: bool = false
+    /// Its request.
+    notify_ticket: u64 = 0
+    /// The person wants to come back to it.
+    pub is_marked: bool = false
+    pub is_spam: bool = false
+    /// See `Store.timer`.
+    timer: i32 = 0
+    /// How many messages that name us, how many with new reactions to ours, and how many with new votes nobody has looked at.
+    pub mentions: i32 = 0
+    pub reactions: i32 = 0
+    pub votes: i32 = 0
+    /// The tone of a chat whose sound was turned off here.
+    tone: tl.Opt<tl.NotificationSound> = .None
+    /// Never an empty one.
+    draft: tl.Opt<tl.d.DraftMessage> = .None
+}
+
+/// `DefaultNotify`
+@derive(Copy, Eq, Show) pub enum NotifyKind { Users, Groups, Channels }
+/// The settings of one kind of chats.
+struct NotifyDefault { settings: tl.Opt<tl.PeerNotifySettings> = .None, ticket: u64 = 0 }
+struct NotifyDefaults { users: NotifyDefault = NotifyDefault {}, groups: NotifyDefault = NotifyDefault {}, channels: NotifyDefault = NotifyDefault {} }
+
+pub enum EntryThen {
+    Default(net.For<tl.PeerNotifySettings>, NotifyKind)
+    Notify(net.For<tl.PeerNotifySettings>, PeerId)
+    DraftSaved(net.For<bool>, Room)
+    /// Done here already, and the original does not look at the answer either.
+    Heard(net.For<bool>)
+    Timed(net.For<tl.Updates>, PeerId)
+}
+@derive(Copy) pub enum EntryMsg {
+    /// The time of a muted chat is over.
+    Unmuted
+    /// Somebody has stopped typing.
+    Quiet
+    /// The person has not touched the field of this chat for a while.
+    Rested(Room)
+    SaveDrafts
+    ReadTopic(PeerId, i64)
+    /// Tells the server what the person has chosen.
+    SaveNotify
+    /// Nobody needs to hear any more that we were writing.
+    Stale
+}
+
+/// `tl.d.Message.MENTIONED`, `.MEDIA_UNREAD`
+const MENTIONED: u32 = 0x10
+const NOT_PLAYED: u32 = 0x20
+/// `kMaxNotifyCheckDelay`, in seconds
+const LONGEST: i64 = 86400
+
+// -- Muted
+
+/// `DefaultNotifyType`
+pub fn Store.notify_kind(d: Store, peer: PeerId) -> NotifyKind {
+    match d.about(peer).kind { .Person | .Bot => .Users, .Channel => .Channels, .Group | .Supergroup | .Monoforum => .Groups }
+}
+fn Store.default_of(d: Store, k: NotifyKind) -> view NotifyDefault from { d } { match k { .Users => d.defaults.users, .Groups => d.defaults.groups, .Channels => d.defaults.channels } }
+fn Store.set_default(mut d: Store, k: NotifyKind, move x: NotifyDefault) { match k { .Users => d.defaults.users = move x, .Groups => d.defaults.groups = move x, .Channels => d.defaults.channels = move x } }
+
+fn until(s: tl.Opt<tl.PeerNotifySettings>) -> Option<i32> { match s.get() { .Some(x) => x.mute_until, .None => .None } }
+/// `NotifySettings::isMuted`: until when, as the server's time. `.None` while nobody has told us, and then it is muted.
+pub fn Store.mute_until(d: Store, peer: PeerId) -> Option<i32> {
+    if d.chats.get(peer) is .Some(c) { if until(c.entry.notify) is .Some(t) { return .Some(t) } }
+    until(d.default_of(d.notify_kind(peer)).settings)
+}
+pub fn Store.is_muted(d: Store, peer: PeerId, now: i32) -> bool { match d.mute_until(peer) { .Some(t) => t > now, .None => true } }
+
+/// `Session::Session`, `requestNotifySettings`
+fn Store.ask_defaults(mut d: Store, mut out: app.Out) {
+    for k in NOTIFY_KINDS {
+        let x = d.default_of(k)
+        if x.ticket != 0 || until(x.settings).is_some() { continue }
+        let ticket = out.ask(tl.rpc.account.GetNotifySettings { peer: k.input() }) { f => .Data(.Entry(.Default(f, k))) }
+        d.set_default(k, NotifyDefault { ticket })
+    }
+}
+
+/// `NotifySettings::request`: is it known what is set for this one? If not, the server is asked, once.
+pub fn Store.knows_notify(mut d: Store, peer: PeerId, mut out: app.Out) -> bool {
+    if d.peers.find(peer) is .None { return true }
+    let i = d.ensure(peer)
+    if d.chats.items[i].entry.has_notify { return true }
+    if d.chats.items[i].entry.notify_ticket == 0 {
+        let q = tl.rpc.account.GetNotifySettings { peer: .InputNotifyPeer(tl.d.InputNotifyPeer { peer: d.input(peer) }) }
+        d.chats.items[i].entry.notify_ticket = out.ask(q) { f => .Data(.Entry(.Notify(f, peer))) }
+    }
+    false
+}
+fn Entry.set_notify(mut e: Entry, x: tl.PeerNotifySettings) {
+    e.notify = kept(x)
+    e.has_notify = true
+}
+
+/// `PeerNotifySettings::change`: without a flag nothing is set.
+fn kept(s: tl.PeerNotifySettings) -> tl.Opt<tl.PeerNotifySettings> {
+    let is_empty = s.mute_until is .None && s.silent is .None && s.show_previews is .None && s.other_sound is .None && s.stories_muted is .None
+    if is_empty { .None } else { tl.Opt.of(s.clone()) }
+}
+
+/// `unmuteByFinishedDelayed`: wakes up when the first of them is over.
+fn Store.watch_mutes(d: Store, mut out: app.Out) {
+    let next = LONGEST
+    let is_any = false
+    let look: Vec<Option<i32>> = [until(d.defaults.users.settings), until(d.defaults.groups.settings), until(d.defaults.channels.settings)]
+    for c in d.chats.items { if c.entry.notify is .Some(_) { look.push(until(c.entry.notify)) } }
+    for f in d.forums.items { for t in f.topics { if t.notify is .Some(_) { look.push(until(t.notify)) } } }
+    for t in look { if t is .Some(x) { if x > out.date {
+        next = std.num.min(next, x.to_i64() - out.date.to_i64())
+        is_any = true
+    } } }
+    if is_any { out.later("unmute", next.to_u64() * 1000, .Data(out.at, .Entry(.Unmuted))) } else { out.never("unmute") }
+}
+
+// -- From the server
+
+/// `History::applyDialog`. `Store.count_nudges` has the mentions and the reactions.
+fn Entry.fill(mut e: Entry, g: tl.d.Dialog) {
+    e.set_notify(g.notify_settings)
+    e.is_marked = g.is_unread_mark()
+    e.is_spam = g.is_spam()
+    e.votes = g.unread_poll_votes_count
+    // The list says it only of chats that have one, and nothing about the others.
+    if g.ttl_period is .Some(t) { e.timer = t }
+}
+
+/// `Store.change` for the updates that are about the list.
+fn Store.change_entry(mut d: Store, u: tl.Update, mut out: app.Out) {
+    match u {
+        .UpdateNotifySettings(x) => {
+            match x.peer {
+                .NotifyUsers => d.set_default(.Users, NotifyDefault { settings: tl.Opt.of(x.notify_settings.clone()) }),
+                .NotifyChats => d.set_default(.Groups, NotifyDefault { settings: tl.Opt.of(x.notify_settings.clone()) }),
+                .NotifyBroadcasts => d.set_default(.Channels, NotifyDefault { settings: tl.Opt.of(x.notify_settings.clone()) }),
+                .NotifyPeer(p) => {
+                    let peer = PeerId.of(p.peer)
+                    if d.peers.find(peer) is .None { return }
+                    return d.take_notify(peer, x.notify_settings, mut out)
+                },
+                _ => return,
+            }
+            d.watch_mutes(mut out)
+        },
+        .UpdateDialogUnreadMark(x) => {
+            if x.peer is .DialogPeer(p) { if d.chats.find(PeerId.of(p.peer)) is .Some(i) && x.saved_peer_id is .None { d.chats.items[i].entry.is_marked = x.is_unread() } }
+        },
+        .UpdateDialogPinned(_) | .UpdatePinnedDialogs(_) => d.change_pins(u, mut out),
+        .UpdateDialogFilter(_) | .UpdateDialogFilterOrder(_) | .UpdateDialogFilters => d.change_folders(u, mut out),
+        .UpdateDraftMessage(x) => {
+            let peer = PeerId.of(x.peer)
+            if x.saved_peer_id.is_some() || d.peers.find(peer) is .None { return }
+            // `forumTopicFor`: only a topic has one there.
+            if x.top_msg_id is .Some(_) && !d.about(peer).is_forum { return }
+            d.hear_draft(Room { peer, part: match x.top_msg_id { .Some(root) => .Topic(root.to_i64()), .None => .Whole } }, x.draft, mut out)
+        },
+        .UpdateReadMessagesContents(x) => {
+            for id in x.messages {
+                let .Some(peer) = d.owners.lookup(id) else {
+                    // Perhaps it named us.
+                    d.want_one(.None, .None, id, true, mut out)
+                    continue
+                }
+                // Somebody has listened to what we recorded.
+                if d.message(peer, id.to_i64()) is .Some(m) { if m.flags & (OUT | NOT_PLAYED) == OUT | NOT_PLAYED { d.is_there(peer, out) } }
+                d.played_there(peer, id.to_i64(), x.date ?? 0, out.date)
+            }
+        },
+        .UpdateChannelReadMessagesContents(x) => {
+            let peer = PeerId.channel(x.channel_id)
+            for id in x.messages { if d.message(peer, id.to_i64()).is_some() { d.played_there(peer, id.to_i64(), 0, out.date) } else { d.want(peer, id.to_i64(), mut out, true) } }
+        },
+        .UpdateUserStatus(x) => d.heard_status(x),
+        .UpdateUserTyping(x) => d.did(PeerId.user(x.user_id), x.top_msg_id ?? 0, PeerId.user(x.user_id), x.action, mut out),
+        .UpdateChatUserTyping(x) => d.did(PeerId.chat(x.chat_id), 0, PeerId.of(x.from_id), x.action, mut out),
+        .UpdateChannelUserTyping(x) => d.did(PeerId.channel(x.channel_id), x.top_msg_id ?? 0, PeerId.of(x.from_id), x.action, mut out),
+        .UpdateMessageReactions(x) => d.reacted(PeerId.of(x.peer), x.msg_id.to_i64(), x.reactions, mut out),
+        _ => d.change_members(u, mut out),
+    }
+}
+
+/// `NotifySettings::apply`
+fn Store.take_notify(mut d: Store, peer: PeerId, x: tl.PeerNotifySettings, mut out: app.Out) {
+    let i = d.ensure(peer)
+    d.chats.items[i].entry.set_notify(x)
+    d.watch_mutes(mut out)
+}
+
+/// The server says so.
+fn Store.played_there(mut d: Store, peer: PeerId, id: i64, date: i32, now: i32) {
+    let was_waiting = d.message(peer, id) is .Some(m) && m.is_unplayed()
+    d.played(peer, id, now)
+    if was_waiting { d.looked_at(peer, id, date, now) }
+}
+/// `markMediaAndMentionRead`
+fn Store.played(mut d: Store, peer: PeerId, id: i64, now: i32) {
+    let .Some(i) = d.chats.find(peer) else { return }
+    let .Some(k) = d.chats.items[i].find(id) else { return }
+    let flags = d.chats.items[i].messages[k].flags
+    if flags & NOT_PLAYED == 0 { return }
+    d.chats.items[i].messages[k].flags = flags & (0x7fff_ffff ^ NOT_PLAYED)
+    if flags & (MENTIONED | OUT) == MENTIONED { d.unnudge(peer, id, d.chats.items[i].messages[k].topic(), .Mention) }
+    let lasts = if d.chats.items[i].messages[k].is_fleeting() { d.chats.items[i].messages[k].lasts() } else { 0 }
+    if lasts != 0 && lasts != ONCE { d.burn(peer, id, now.to_i64() + lasts.to_i64()) }
+    d.news.push(.Changed { peer, id })
+}
+
+fn Store.entry_got(mut d: Store, t: EntryThen, a: net.Answer, mut out: app.Out) {
+    match t {
+        .Default(f, k) => {
+            // A refusal counts as settings that say nothing.
+            let settings = (try a.read(f)).ok() ?? tl.PeerNotifySettings {}
+            d.set_default(k, NotifyDefault { settings: tl.Opt.of(move settings) })
+            d.watch_mutes(mut out)
+        },
+        .Notify(f, peer) => {
+            let i = d.ensure(peer)
+            d.chats.items[i].entry.notify_ticket = 0
+            // The entry of the list, or an update, was faster.
+            if d.chats.items[i].entry.has_notify { return }
+            d.chats.items[i].entry.set_notify((try a.read(f)).ok() ?? tl.PeerNotifySettings {})
+            d.watch_mutes(mut out)
+        },
+        .Timed(f, peer) => d.timed(f, peer, a, mut out),
+        .DraftSaved(f, room) => d.draft_saved(room, (try a.read(f)).is_ok(), mut out),
+        .Heard(_) => {},
+    }
+}
+
+/// A message came just now.
+fn Store.came(mut d: Store, chat: PeerId, m: Message) {
+    let (from, date) = (m.from, m.date)
+    if m.names_us() { for room in d.nudge_rooms(chat, m.topic()) { if m.id > d.counted_in(room) { d.nudge_in(room, m.id, .Mention, true) } } }
+    d.doing.retain({ x => x.chat != chat || x.who != from || x.action == .Speaking })
+    d.was_active(from, date)
+}

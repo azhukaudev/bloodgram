@@ -1,0 +1,130 @@
+/// Messages that come page by page: `Widget::SearchProcessState`. There are two, own messages (`_searchProcess`) and the public posts with a
+/// hashtag (`_postsProcess`). The column is about one of them, and turns to the other: `ChatSearchTab::PublicPosts`.
+namespace search
+
+struct Stream {
+    is_posts: bool = false
+    /// `cache`: first pages, by query.
+    pages: Map<str, Page> = Map.new<str, Page>()
+    page: Page = Page {}
+    /// The request for a page, or 0.
+    ticket: u64 = 0
+    /// The answer goes into `pages`.
+    keeps: bool = false
+    /// `lastPeer`, `lastId`: of the last page that came, whatever it was about.
+    last: Last = Last {}
+}
+/// `kPreviewPostsLimit`
+const FEW: u64 = 3
+
+fn Stream.cancel(mut s: Stream, mut out: app.Out) {
+    if s.ticket != 0 { out.cancel(s.ticket) }
+    s.ticket = 0
+}
+fn Stream.forget(mut s: Stream, keeps_posts: bool) {
+    if !(s.is_posts && keeps_posts) { s.pages = Map.new<str, Page>() }
+    s.page = Page {}
+}
+/// Where to look is said here and nowhere else. True if it is a first page.
+fn Stream.ask(mut s: Stream, q: str, limit: Limit, d: data.Store, is_first: bool, mut out: app.Out) -> bool {
+    let last = if is_first || s.last.id == 0 { Last {} } else { s.last }
+    let is_first = last.peer is .None
+    let (offset_rate, offset_id) = if is_first { (0i32, 0i32) } else { (s.page.rate, last.id.to_i32()) }
+    let offset_peer: tl.InputPeer = match last.peer { .Some(p) => d.input(p), .None => .InputPeerEmpty }
+    s.keeps = s.is_posts || s.last.id == 0
+    if s.is_posts {
+        // Without its sign, and a cashtag goes the same way.
+        s.ticket = out.ask(tl.rpc.channels.SearchPosts { hashtag: .Some(tl.Str.of(q[1..].clone())), offset_rate, offset_peer, offset_id, limit: MESSAGES }) { f => .Search(.Page(f, is_first)) }
+        return is_first
+    }
+    let flags = match limit.kind {
+        .All => 0, .Private => tl.rpc.messages.SearchGlobal.USERS_ONLY, .Groups => tl.rpc.messages.SearchGlobal.GROUPS_ONLY
+        .Channels => tl.rpc.messages.SearchGlobal.BROADCASTS_ONLY
+    }
+    let ask = tl.rpc.messages.SearchGlobal {
+        flags, folder_id: if limit.has_archive { .None } else { .Some(0) }
+        q: tl.Str.of(q), filter: .InputMessagesFilterEmpty, min_date: 0, max_date: 0, limit: MESSAGES
+        offset_rate, offset_id, offset_peer
+    }
+    s.ticket = out.ask(ask) { f => .Search(.Page(f, is_first)) }
+    is_first
+}
+/// False after an error.
+fn Stream.got(mut s: Stream, mut d: data.Store, q: str, f: net.For<tl.messages.Messages>, is_first: bool, is_on: bool, a: net.Answer) -> bool {
+    s.ticket = 0
+    match move try a.read(f) {
+        .Ok(x) => s.take(mut d, q, x, is_first, is_on),
+        .Err(e) => {
+            if e.what != "SEARCH_QUERY_EMPTY" {
+                s.page.is_whole = true
+                return false
+            }
+            s.take(mut d, q, .Messages(tl.d.messages.Messages { messages: [], topics: [], chats: [], users: [] }), is_first, is_on)
+        },
+    }
+    true
+}
+/// `Widget::searchReceived`
+fn Stream.take(mut s: Stream, mut d: data.Store, q: str, x: tl.messages.Messages, is_first: bool, is_on: bool) {
+    let was = if is_first { Last {} } else { s.last }
+    let b = Batch.of(mut d, x, was)
+    s.last = b.last
+    if b.count is .Some(n) { s.page.count = n }
+    for x in b.hits { if !s.page.hits.contains(x) {
+        s.page.hits.push(x)
+        want_topic(mut d, x.0, x.1)
+    } }
+    if s.is_posts && b.is_slice {
+        // Posts end with an empty page, whatever is said of the next one.
+        if b.is_empty { s.page.is_whole = true }
+        if b.rate is .Some(next) { s.page.rate = next }
+    } else {
+        if b.is_whole { s.page.is_whole = true }
+        if b.rate is .Some(next) { if next == s.page.rate { s.page.is_whole = true } else { s.page.rate = next } }
+    }
+    s.page.last = s.last
+    if is_first && s.keeps && is_on { let _ = s.pages.insert(q.clone(), s.page.clone()) }
+}
+
+/// `computeSearchWithPostsPreview`: a few public posts stand over own messages.
+fn State.has_few(s: State, q: str) -> bool { !s.now.is_posts && is_tag(q) && !is_bare(q) }
+/// `Widget::applySearchState` with another tab: own messages are asked for again then, and posts are not.
+fn State.turn(mut s: State, mut out: app.Out) {
+    s.limit = Limit {}
+    s.forget(true, mut out)
+    let was = std.mem.replace(mut s.now, Stream {})
+    s.now = std.mem.replace(mut s.other, move was)
+}
+/// Without waiting for more letters.
+fn State.hurry(mut s: State, d: data.Store, mut out: app.Out) {
+    out.focus(.Main, field_id())
+    if !s.is_on() { return }
+    if s.is_typing || (s.asked != s.query.trim() && !s.is_known(d, true, mut out)) {
+        s.is_slow = false
+        out.later("search slow", SLOW, .Search(out.at, .Slow))
+        s.again(d, mut out)
+    }
+}
+/// `FixHashtagSearchQuery`: among posts the sign stays in front, and there are no spaces.
+fn State.keep_sign(mut s: State, move text: str) -> str {
+    let was = if s.query.is_empty() { text.trim() } else { s.query.trim() }
+    let sign = if was.starts_with("$$") { "$$" } else { "#" }
+    let caret = if s.field.value == text { s.field.selection.caret } else { text.len() }
+    let out = sign.clone()
+    let to = sign.len()
+    let at: u64 = 0
+    while at < text.len() {
+        let x = std.text.decode_char(text, at)
+        let letter = text[at..at + x.len]
+        if letter != sign && !std.text.is_whitespace(x.c) {
+            out.push(letter)
+            if at < caret { to = out.len() }
+        }
+        at += x.len
+    }
+    if s.field.value != out {
+        s.field.set(out)
+        s.field.select(to, to)
+    }
+    out
+}

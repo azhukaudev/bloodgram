@@ -1,0 +1,235 @@
+/// Custom emoji in a text are pictures over the letters. Whatever can be done with the text still works with them.
+namespace chat
+
+const TINY: str = "pkg/parts/pictures/fixtures/tiny.jpg"
+
+/// Two units of UTF-16 at `offset` are this emoji.
+fn smile(offset: i32, id: i64) -> tl.MessageEntity { .MessageEntityCustomEmoji(tl.d.MessageEntityCustomEmoji { offset, length: 2, document_id: id }) }
+/// The pictures lie in the cache, and the server says what the emoji are.
+fn show_all(mut d: app.Drive, ids: Vec<i64>) needs { ui.WindowHost, std.sys.Fs, native.image.Sys, parts.text.Shaper } fails { std.sys.IoError } {
+    let file = std.sys.Fs.read(TINY)?
+    for id in ids { d.kept.insert("0 file 2 $id", (file.clone(), true)) }
+    let _ = d.turn()
+    // One question at a time, and the next one waits for the answer.
+    for _ in 0..4 {
+        let _ = d.answer { q: tl.rpc.messages.GetCustomEmojiDocuments => [reactions.emoji_doc(id, file.len()) for id in q.document_id] }
+        let _ = d.turn()
+        let _ = d.pictures()
+    }
+}
+/// The emoji in the window and where they are, from the top and then from the left.
+fn boxes(mut d: app.Drive) -> Vec<(i64, ui.Rect)> needs { ui.WindowHost, parts.text.Shaper } {
+    let _ = d.turn()
+    let marks: Vec<(ui.Id, i64)> = []
+    d.seen[0].1.marks.for_each { box, m => if m.thing is .Mover { m, .. } && m.p.what is .Emoji { id, .. } { marks.push((box, id)) } }
+    let out: Vec<(i64, ui.Rect)> = []
+    if move d.r.take_slot(0) is .Some(slot) {
+        for (box, id) in marks { if slot.session.scene.rect_of(box) is .Some(r) { out.push((id, r)) } }
+        d.r.restore_slot(0, move slot)
+    }
+    // Those of one line stand at the same height, or nearly.
+    out.sort_by { a, b => if (a.1.y - b.1.y).abs() > 4.0 { a.1.y.to_i64().cmp(b.1.y.to_i64()) } else { a.1.x.to_i64().cmp(b.1.x.to_i64()) } }
+    out
+}
+fn ids_of(all: Vec<(i64, ui.Rect)>) -> Vec<i64> { [x.0 for x in all] }
+fn heights(d: app.Drive) -> Vec<f32> { [r.h for r in feed(d).rows] }
+fn took(mut d: app.Drive) -> mac.Copied {
+    let assert .Some(i) = d.s.out.effects.find_index({ e => match e { .Copy { .. } => true, _ => false } })
+    match move d.s.out.effects.try_remove(i) { .Some(.Copy { what, .. }) => what, _ => mac.Copied {} }
+}
+fn emoji_in(t: parts.text.Rich) -> Vec<(u64, i64)> {
+    let out: Vec<(u64, i64)> = []
+    for m in t.marks { if m.kind is .Emoji { id } { out.push((m.from, id)) } }
+    out
+}
+
+test "a row has its height before its emoji are known, and keeps it" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemFs, std.sys.SystemEnv, native.image.Sys } {
+    let long = "A long text that needs several lines in this window, with one 🙂 in the middle of it and then more words, so that the line can break before or after it, and one more 🙂"
+    let d = talk([said(1, "🙂🙂", [smile(0, 5), smile(2, 6)]), said(2, long, [smile(62, 7), smile(165, 5)]), said(3, "Words only")])
+    defer d.close()
+    let _ = d.turn()
+    let was = heights(d)
+    let places = boxes(mut d)
+    assert places.len() == 4
+    show_all(mut d, [5, 6, 7])?
+    assert heights(d) == was && boxes(mut d) == places
+    assert d.seen[0].1.movers.all({ m => !d.seen[0].1.pictures.lacks(m.p, .Whole) })
+    // Even one that the server does not know leaves its place free.
+    let d2 = talk([said(1, "🙂", [smile(0, 9)])])
+    defer d2.close()
+    let _ = d2.turn()
+    let was = heights(d2)
+    assert d2.answer { _q: tl.rpc.messages.GetCustomEmojiDocuments => { let none: Vec<tl.Document> = []; none } }
+    let _ = d2.turn()
+    assert heights(d2) == was && boxes(mut d2).len() == 1
+} }
+
+test "emoji are selected with the words, by the pointer on them too, and copied as text with their marks" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemFs, std.sys.SystemEnv, native.image.Sys } {
+    let d = talk([said(1, "Hi 🙂 there 🙂", [smile(3, 5), smile(12, 6)])])
+    defer d.close()
+    show_all(mut d, [5, 6])?
+    let all = boxes(mut d)
+    assert ids_of(all) == [5, 6]
+    // From the left half of the first one to beyond the second one.
+    let (a, b) = (all[0].1, all[1].1)
+    mouse(mut d, ui.engine.EV_DOWN, (a.x + 3.0).to_i32(), (a.y + a.h / 2.0).to_i32())
+    mouse(mut d, ui.engine.EV_MOVE, (b.x + b.w - 2.0).to_i32(), (b.y + b.h / 2.0).to_i32())
+    mouse(mut d, ui.engine.EV_UP, (b.x + b.w - 2.0).to_i32(), (b.y + b.h / 2.0).to_i32())
+    assert words(d) == "🙂 there 🙂"
+    d.key(.Main, 'c', app.CMD)
+    let what = took(mut d)
+    assert what.text == "🙂 there 🙂"
+    let back = parts.text.pasted(what, d.s.accounts[0].data.me.raw.to_i64())
+    assert back.text == "🙂 there 🙂" && emoji_in(back) == [(0u64, 5i64), (11u64, 6i64)]
+    // In the field they are pictures again.
+    let n = boxes(mut d).len()
+    d.take(.Taken { at: at(), what, is_plain: false })
+    assert emoji_in(d.s.open[0].field.field.text) == [(0u64, 5i64), (11u64, 6i64)]
+    assert boxes(mut d).len() == n + 2
+    // The menu copies the whole message.
+    touch_it(mut d, .Clear)
+    open_menu(mut d, spot(d, 1, 1))
+    let assert .Some(m) = d.s.actions.menu
+    let assert .Some(i) = m.all.find_index({ x => x == .CopyText })
+    d.say(.Actions(at(), .Picked(i)))
+    let what = took(mut d)
+    assert emoji_in(parts.text.pasted(what, d.s.accounts[0].data.me.raw.to_i64())) == [(3u64, 5i64), (14u64, 6i64)]
+} }
+
+test "a quote takes its emoji along, into the bar and into the answer" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemFs, std.sys.SystemEnv, native.image.Sys } {
+    let answer = match said(2, "Yes") { .Message(m) => tl.Message.Message(tl.d.Message { reply_to: tl.Opt.of(.MessageReplyHeader(tl.d.MessageReplyHeader { reply_to_msg_id: .Some(1) })), ..m.clone() }), x => x.clone() }
+    let d = talk([said(1, "one 🙂 two", [smile(4, 5)]), move answer])
+    defer d.close()
+    show_all(mut d, [5])?
+    // In the message, and in the line above its answer.
+    assert ids_of(boxes(mut d)) == [5, 5]
+    push(mut d, spot(d, 1, 0))
+    drag(mut d, spot(d, 1, 10))
+    let_go(mut d, spot(d, 1, 10))
+    open_menu(mut d, spot(d, 1, 1))
+    take_quote(mut d)
+    let r = reply_of(d)
+    assert r.quote.text.contains("🙂") && emoji_in(r.quote) == [(4u64, 5i64)]
+    assert ids_of(boxes(mut d)) == [5, 5, 5]
+} }
+
+test "found words are marked beside emoji" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemFs, std.sys.SystemEnv, native.image.Sys } {
+    let d = talk([said(1, "Meet 🙂 noon 🙂", [smile(5, 5), smile(13, 6)]), said(2, "x")])
+    defer d.close()
+    show_all(mut d, [5, 6])?
+    let was = boxes(mut d)
+    d.s.out.effects.push(.Show { at: at(), peer: GROUP, spot: app.Spot { message: 1, query: "noon" } })
+    d.say(.Woke)
+    assert lit(d) == "noon" && ids_of(boxes(mut d)) == ids_of(was)
+} }
+
+test "in a line from right to left the first emoji stands at the right" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemFs, std.sys.SystemEnv, native.image.Sys } {
+    let d = talk([said(1, "שלום 🙂 עולם 🙂", [smile(5, 5), smile(13, 6)]), said(2, "אבג 🙂 one two 🙂 דהו", [smile(4, 5), smile(15, 6)])])
+    defer d.close()
+    show_all(mut d, [5, 6])?
+    let all = boxes(mut d)
+    assert ids_of(all) == [6, 5, 6, 5]
+    for i in [0u64, 2] { assert all[i].1.x + all[i].1.w < all[i + 1].1.x }
+    for id in [1i64, 2] {
+        // The caret stands at both sides of each.
+        let assert .Some(p) = feed(d).placed(feed(d).row(id) ?? 0)
+        let assert .Some(m) = d.s.accounts[0].data.message(GROUP, id)
+        for x in p.text.emoji(m.text) {
+            let (a, b): (u64, u64) = match m.text.marks.find_index({ k => k.kind == .Emoji { id: x.id } }) { .Some(i) => (m.text.marks[i].from, m.text.marks[i].to), .None => (0, 0) }
+            assert (p.text.caret(a).1.x - x.at.x - x.at.w).abs() < 1.0 && (p.text.caret(b).1.x - x.at.x).abs() < 1.0
+        }
+    }
+    let (a, b) = (all[1].1, all[0].1)
+    mouse(mut d, ui.engine.EV_DOWN, (a.x + a.w - 2.0).to_i32(), (a.y + a.h / 2.0).to_i32())
+    mouse(mut d, ui.engine.EV_MOVE, (b.x + 2.0).to_i32(), (b.y + b.h / 2.0).to_i32())
+    mouse(mut d, ui.engine.EV_UP, (b.x + 2.0).to_i32(), (b.y + b.h / 2.0).to_i32())
+    assert words(d) == "🙂 עולם 🙂"
+} }
+
+test "a hidden emoji is a picture once the text is open" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemFs, std.sys.SystemEnv, native.image.Sys } {
+    let d = talk([said(1, "secret 🙂", [.MessageEntitySpoiler(tl.d.MessageEntitySpoiler { offset: 0, length: 9 }), smile(7, 5)])])
+    defer d.close()
+    let _ = d.turn()
+    // Nobody sees it, so nobody asks.
+    assert boxes(mut d).is_empty() && d.asked<tl.rpc.messages.GetCustomEmojiDocuments>().is_none()
+    tap(mut d, spot(d, 1, 2))
+    show_all(mut d, [5])?
+    assert ids_of(boxes(mut d)) == [5]
+} }
+
+/// Ann writes to us.
+fn writes(mut d: app.Drive, id: i32, text: str, marks: Vec<tl.MessageEntity>) needs { parts.text.Shaper } {
+    let m = tl.d.Message { id, from_id: .Some(app.fake.peer(1)), peer_id: app.fake.peer(1), date: d.s.out.date, message: tl.Str.of(text), entities: .Some(marks.clone()) }
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateNewMessage(tl.d.UpdateNewMessage { message: .Message(m), pts: id - 999, pts_count: 1 }), date: 0 }) })
+}
+
+test "the list of chats shows the emoji of the last message, and those of the name of a folder" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemFs, std.sys.SystemEnv, native.image.Sys } {
+    let d = app.Drive.with_chats(1)
+    defer d.close()
+    writes(mut d, 1001, "Hi 🙂\nthere 🙂 and so many words behind it that the line ends before the last one 🙂", [smile(3, 5), smile(12, 6), smile(84, 7)])
+    show_all(mut d, [5, 6, 7, 8])?
+    let all = boxes(mut d)
+    // The last one is behind the "…".
+    assert ids_of(all) == [5, 6] && all[1].1.x + all[1].1.w < 280.0
+    let title = tl.TextWithEntities { text: tl.Str.of("🙂 Work"), entities: [smile(0, 8)] }
+    let f = tl.DialogFilter.DialogFilter(tl.d.DialogFilter { flags: tl.d.DialogFilter.TITLE_NOANIMATE, id: 2, title, emoticon: .None, pinned_peers: [], include_peers: [.InputPeerUser(tl.d.InputPeerUser { user_id: 1, access_hash: 7 })], exclude_peers: [] })
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateDialogFilters, date: 1 }) })
+    assert d.answer { _q: tl.rpc.messages.GetDialogFilters => tl.messages.DialogFilters { filters: [f.clone()] } }
+    show_all(mut d, [8])?
+    // The folder stands in the column, below the height of the first chat.
+    assert ids_of(boxes(mut d)) == [5, 6, 8]
+    // Whoever made the folder wants its name to stand still.
+    assert [m.p.what.id().1 for m in d.seen[0].1.movers if m.is_still] == [8]
+} }
+
+test "a found message keeps its emoji beside the marked words" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemFs, std.sys.SystemEnv, native.image.Sys } {
+    let d = app.Drive.with_chats(1)
+    defer d.close()
+    let found = match app.fake.message(1, 900, "Noon 🙂 or noon🙂") { .Message(m) => tl.Message.Message(tl.d.Message { entities: .Some([smile(5, 5), smile(15, 6)]), ..m.clone() }), x => x.clone() }
+    d.say(.Search(at(), .Typed { text: "noon" }))
+    d.wait(1000)
+    let _ = d.answer { _q: tl.rpc.contacts.Search => tl.contacts.Found { my_results: [], results: [], chats: [], users: [] } }
+    assert d.answer { _q: tl.rpc.messages.SearchGlobal => tl.messages.Messages.Messages(tl.d.messages.Messages { messages: [found.clone()], topics: [], chats: [], users: [] }) }
+    show_all(mut d, [5, 6])?
+    assert ids_of(boxes(mut d)) == [5, 6]
+} }
+
+test "how emoji look in a text" { provide { ui.WindowHost, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live, native.rust.Sys, native.media.Sys, native.image.Sys, parts.text.Shaper.Live } {
+    let (pin, cocoon) = (std.sys.Fs.read("pkg/parts/pictures/fixtures/pin.tgs")?, std.sys.Fs.read("pkg/parts/pictures/fixtures/cocoon.tgs")?)
+    let g = app.Animator.open()
+    let link = tl.MessageEntity.MessageEntityTextUrl(tl.d.MessageEntityTextUrl { offset: 4, length: 15, url: tl.Str.of("https://a.example/") })
+    let d = talk([
+        said(1, "Good morning 🙂 The train leaves at nine 🙂 so be at the station a little earlier than that 🙂🙂🙂", [smile(13, 5), smile(41, 6), smile(92, 5), smile(94, 6), smile(96, 5)])
+        said(2, "See the plan 🙂 here", [link, smile(13, 6)])
+        said(3, "مرحبا 🙂 بكم في المحطة 🙂", [smile(6, 5), smile(23, 6)])
+        said(4, "Hidden 🙂 words", [.MessageEntitySpoiler(tl.d.MessageEntitySpoiler { offset: 0, length: 9 }), smile(7, 5)])
+        reply(5, "Fine 🙂", quote("The train leaves 🙂"))
+    ])
+    writes(mut d, 1001, "🙂 Hi 🙂 there", [smile(0, 5), smile(6, 6)])
+    d.kept.insert("0 file 2 5", (cocoon.clone(), true))
+    d.kept.insert("0 file 2 6", (pin.clone(), true))
+    let _ = d.turn()
+    // The second one takes the colour of its text.
+    let _ = d.answer { q: tl.rpc.messages.GetCustomEmojiDocuments => [reactions.emoji_doc(id, (if id == 5 { cocoon } else { pin }).len(), 0, id == 6) for id in q.document_id] }
+    push(mut d, spot(d, 1, 0))
+    drag(mut d, spot(d, 1, 24))
+    let_go(mut d, spot(d, 1, 24))
+    open_menu(mut d, spot(d, 1, 1))
+    take_quote(mut d)
+    push(mut d, spot(d, 1, 5))
+    drag(mut d, spot(d, 1, 50))
+    let_go(mut d, spot(d, 1, 50))
+    let text = parts.text.plain("And now 🙂 I write 🙂")
+    text.mark(8, 12, .Emoji { id: 5 })
+    text.mark(21, 25, .Emoji { id: 6 })
+    d.take(.Taken { at: at(), what: parts.text.copied(text, 1, { _ => .None }), is_plain: false })
+    assert reactions.until(mut d, mut g, reactions.all_here)
+    for _ in 0..40 { reactions.go_on(mut d, mut g) }
+    d.save(.Main, "emoji")
+    d.light()
+    assert reactions.until(mut d, mut g, reactions.all_here)
+    for _ in 0..40 { reactions.go_on(mut d, mut g) }
+    d.save(.Main, "emoji-light")
+    d.close()
+    g.close()
+} }

@@ -1,0 +1,127 @@
+/// A long text goes out as several messages.
+namespace parts.text
+
+/// The messages in which a text is sent, each ready for `entities`: `outgoing`, then cut like `CutPart` does it. `limit`
+/// is what the server allows, in characters. `find` says which links the chat knows, so that none of them is cut.
+/// Nothing when the text is only spaces.
+pub fn messages(t: Rich, limit: u64, find: parse.Find = parse.Find {}) -> Vec<Rich> {
+    let t = outgoing(t)
+    if t.text.is_empty() { return [] }
+    if t.text.len() <= limit { return [t] }
+    let marks = with_links(t, find)
+    let emoji = emoji.find_all(t.text)
+    let out: Vec<Rich> = []
+    let left = Left {}
+    while left.from < t.text.len() {
+        let from = left.from
+        let s = bounds(t.text, t.marks, from, left.cut(t.text, marks, emoji, limit))
+        if s.from >= s.to { continue }
+        let part = Rich { text: t.text[s.from..s.to].clone() }
+        for m in t.marks {
+            if m.to <= s.from || m.from >= s.to { continue }
+            // A piece of a custom emoji or of a date with a format would show all of it again.
+            if m.kind.replaces() && (m.from < s.from || m.to > s.to) { continue }
+            let (from, to) = (std.num.max(m.from, s.from) - s.from, std.num.min(m.to, s.to) - s.from)
+            part.marks.push(Mark { from, to, kind: m.kind, data: m.data.clone() })
+        }
+        out.push(move part)
+    }
+    out
+}
+
+/// The marks of a text and the links in it, by their start.
+priv fn with_links(t: Rich, find: parse.Find) -> Vec<Mark> {
+    let links = parse.links(t.text, find)
+    let out = Vec.with_capacity<Mark>(t.marks.len() + links.len())
+    let next: u64 = 0
+    for l in links {
+        while next < t.marks.len() && t.marks[next].from <= l.lo { out.push(t.marks[next].clone()); next += 1 }
+        out.push(Mark { from: l.lo, to: l.hi, kind: .Url })
+    }
+    while next < t.marks.len() { out.push(t.marks[next].clone()); next += 1 }
+    out
+}
+
+/// The part of a text that is not sent yet: from this byte on, with the marks from this one on.
+priv struct Left { from: u64 = 0, mark: u64 = 0, emoji: u64 = 0 }
+
+/// Where the next message ends. The best place in its second half wins, and of equal ones the last.
+priv fn Left.cut(mut l: Left, text: str, marks: [Mark], emoji: [emoji.Found], limit: u64) -> u64 {
+    let half = limit / 2
+    let good = l.from
+    let good_mark = l.mark
+    let good_level: u64 = 0
+    let good_breaks = false
+    let i = l.mark
+    let e = l.emoji
+    let at = l.from
+    let n: u64 = 0
+    let before: u32 = 0
+    while at < text.len() {
+        while i < marks.len() && marks[i].to <= at { i += 1 }
+        let c = std.text.decode_char(text, at)
+        if n > half {
+            let inside = i < marks.len() && marks[i].from < at
+            let level = if inside && !marks[i].kind.splits() { 0 } else { place_level(text, marks, i, l.mark, at, c.c, before, inside) }
+            if level >= good_level {
+                good_level = level
+                good = at
+                good_mark = i
+                good_breaks = inside && !marks[i].kind.splits()
+            }
+        }
+        while e < emoji.len() && emoji[e].from < at {
+            e += 1
+            if n == 0 { l.emoji = e }
+        }
+        let next = at + c.len
+        let last: u32 = c.c
+        if e < emoji.len() && emoji[e].from == at {
+            next = emoji[e].to
+            for k in at + 1..next { if text.is_char_boundary(k) { n += 1 } }
+            last = 0
+        }
+        if n >= limit {
+            // Only an emoji longer than half a message leaves no place.
+            if good == l.from { good = next }
+            // A mark that had to be cut does not hold the rest together.
+            l.mark = if good_breaks { good_mark + 1 } else { good_mark }
+            l.from = bounds(text, marks[l.mark..marks.len()], good, text.len()).from
+            return good
+        }
+        at = next
+        before = last
+        n += 1
+    }
+    l.from = text.len()
+    text.len()
+}
+
+/// How good it is to cut before the character `c` at `at`: between two lines, after a sentence, after a word.
+priv fn place_level(text: str, marks: [Mark], i: u64, first: u64, at: u64, c: u32, before: u32, inside: bool) -> u64 {
+    let free: u64 = if inside { 0 } else { 1 }
+    if c == '\n' || c == 0x9c {
+        let after = at + std.text.scalar_len(text.byte(at))
+        let next: u32 = if after < text.len() { std.text.decode_char(text, after).c } else { 0 }
+        let empty = next == '\n' || next == 0x9c
+        if inside { return if empty { 12 } else { 11 } }
+        if empty { return 15 }
+        let block_next = i < marks.len() && marks[i].from == after && marks[i].kind.is_block()
+        let block_ends = i > first && marks[i - 1].to == at && marks[i - 1].kind.is_block()
+        return if block_next || block_ends { 14 } else { 13 }
+    }
+    if is_space(c) || c < 0x20 || c == 0xfffc {
+        return free + match before { '.' | '?' | '!' => 9, ',' | ':' | ';' => 7, _ => 5 }
+    }
+    free + if separates_words(before) { 3 } else { 1 }
+}
+
+priv fn Kind.is_block(k: Kind) -> bool { k is .Pre | .Quote { .. } }
+/// Whether a mark can go on in the next message.
+priv fn Kind.splits(k: Kind) -> bool { k.is_block() || k is .Code }
+
+/// `IsWordSeparator`
+priv fn separates_words(c: u32) -> bool {
+    if c < 0x80 { return has(" \n.,?!@#$:;-<>[](){}=/+%&^*'\"`~|", c) }
+    match c { 0x2013 | 0x2014 | 0x2018 | 0x2019 | 0x201c | 0x201d | 0x2026 | 0xfffc => true, _ => false }
+}

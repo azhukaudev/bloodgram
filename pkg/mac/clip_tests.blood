@@ -1,0 +1,144 @@
+/// Every test has a pasteboard of its own: the clipboard of the person at the machine stays as it is.
+namespace mac
+
+priv fn hex(s: str) -> Vec<u8> fails { std.Malformed } { if s == "-" { [] } else { std.enc.hex_decode_vec(s)? } }
+
+/// fixtures/clipboard.cpp makes the lines with the code of Telegram Desktop. CLIPBOARD names a file made with another seed.
+test "tags are the bytes of the original, both ways" {
+    provide { std.sys.Host } {
+        let n: u64 = 0
+        for line in std.sys.Fs.read_text(std.sys.Env.var("CLIPBOARD") ?? "pkg/mac/fixtures/clipboard.txt")?.lines() {
+            let w = line.split(" ")
+            let text = std.text.from_utf8(hex(w[0])?)?
+            let tags: Vec<Tag> = []
+            let i: u64 = 2
+            while i + 2 < w.len() {
+                tags.push(Tag { at: std.num.parse_u64(w[i])?.to_u32(), len: std.num.parse_u64(w[i + 1])?.to_u32(), id: std.text.from_utf8(hex(w[i + 2])?)? })
+                i += 3
+            }
+            assert tags.len() == std.num.parse_u64(w[1])?
+            let bytes = hex(w[w.len() - 1])?
+            if tags.is_empty() { assert bytes.is_empty() } else {
+                assert write_tags(tags).view_of().to_vec() == bytes
+                assert read_tags(bytes, std.utf16.utf8_to_utf16(text).len()) == tags
+            }
+            n += 1
+        }
+        assert n == 100
+    }
+}
+
+test "tags of another program can be anything" {
+    let good = write_tags([Tag { at: 0, len: 2, id: "**" }, Tag { at: 3, len: 1, id: "__" }])
+    assert read_tags(good, 4).len() == 2
+    // The second reaches past the end of a text of 3.
+    assert read_tags(good, 3) == [Tag { at: 0, len: 2, id: "**" }]
+    // More tags than letters
+    assert read_tags(good, 1).is_empty()
+    for n in 0 .. good.len() { assert read_tags(good.view_of()[0 .. n], 4).len() < 2 }
+    assert read_tags([255, 255, 255, 255, 0], 9).is_empty()
+}
+
+test "random bytes are no trouble" (seed: u64, mut t: std.Tape) {
+    // Small numbers often, so that some lengths fit.
+    let b = t.vec<u8>(60) { mut t => if t.bool() { t.pick(4).to_u8() } else { t.pick(256).to_u8() } }
+    let units = t.pick(9)
+    for tag in read_tags(b, units) { assert tag.at.to_u64() + tag.len.to_u64() <= units }
+    assert unpack_copied(b).files.len() <= b.len()
+}
+
+/// Puts it on a board and takes it off again.
+priv fn over(board: str, c: Copied) -> Copied needs { Sys } fails { NotCopied } {
+    copy_to(board, c)?
+    paste_from(board)
+}
+
+/// One pixel each, of rgb(10, 200, 30)
+const PNG: str = "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63e03a21070001d000f1245c91f40000000049454e44ae426082"
+const JPEG: str = "ffd8ffe000104a46494600010100004800480000ffc00011080001000103012200021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffdb0043000404040404040604040609060606090c090909090c0f0c0c0c0c0c0f120f0f0f0f0f0f121212121212121215151515151519191919191c1c1c1c1c1c1c1c1c1cffdb0043010405050707070c07070c1d1410141d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1dffda000c03010002110311003f00af451457e2a7f2e9ffd9"
+
+test "a copy comes back" {
+    provide { Sys } {
+        let board = "bloodgram.test.back"
+        defer Sys.c_board_end(std.bytes.of_str(board))
+        let marked = Marked { text: "see 👍 this", tags: [Tag { at: 4, len: 2, id: "custom-emoji://5" }, Tag { at: 7, len: 4, id: "https://example.com" }] }
+        let c = Copied { text: "see 👍 this (https://example.com)", html: "see 👍 <a href=\"https://example.com\">this</a>", marked: .Some(marked), forward: "7" }
+        assert over(board, c)? == c
+        assert kinds_of(Sys.c_kinds(std.bytes.of_str(board))) == Kinds { text: true, forward: true }
+
+        // No marks, no types of our own, as in the original.
+        assert over(board, Copied { text: "a", marked: .Some(Marked { text: "a", tags: [] }) })? == Copied { text: "a" }
+        assert over(board, Copied { text: "a\r\nb" })?.text == "a\nb"
+
+        // A link with its title, and one alone.
+        let link = Copied { text: "Example", link: "https://example.com/" }
+        assert over(board, link)? == link && kinds_of(Sys.c_kinds(std.bytes.of_str(board))) == Kinds { text: true }
+        assert over(board, Copied { link: "https://example.com/" })? == Copied { text: "https://example.com/" }
+        assert over(board, Copied { text: "a", link: "a" })? == Copied { text: "a" }
+
+        let files = over(board, Copied { files: ["/a b/ü.txt", "/c"] })?
+        assert files.files == ["/a b/ü.txt", "/c"]
+        assert files.picture.is_empty()
+        assert kinds_of(Sys.c_kinds(std.bytes.of_str(board))).files
+        let picture = over(board, Copied { picture: hex(JPEG)? })?
+        assert picture == Copied { picture: hex(JPEG)? }
+        assert over(board, Copied { picture: hex(PNG)? })?.picture[0] == 137
+        let _ = over(board, files)?
+        assert (try copy_to(board, Copied {})).is_err()
+        assert (try copy_to(board, Copied { picture: [1, 2, 3] })).is_err()
+        // It begins as a picture does, and the rest is missing: after 41 to 56 bytes macOS knows its size and cannot draw it.
+        let whole = hex(PNG)?
+        for n in 0..57 { std.test.assert_eq("$n bytes of a picture", (try copy_to(board, Copied { picture: whole.slice(0, n) })).is_err(), true) }
+        // No path, which `files` of a caller should never have.
+        assert (try copy_to(board, Copied { files: [""] })).is_err() && (try copy_to(board, Copied { text: "a", files: ["/c", ""] })).is_err()
+        // What was there is still there.
+        assert paste_from(board).files.len() == 2
+    }
+}
+
+test "RTF becomes HTML" {
+    provide { Sys } {
+        let board = std.bytes.of_str("bloodgram.test.rtf")
+        defer Sys.c_board_end(board)
+        let out = std.bytes.Bytes.new()
+        put_pair(mut out, "rtf", std.bytes.of_str(r"{\rtf1\ansi a \b bold\b0  word}"))
+        assert Sys.c_copy(board, out) == 1
+        let html = paste_from("bloodgram.test.rtf").html
+        assert html.contains("<b>bold</b>")
+        assert html.starts_with("<!DOCTYPE") && html.ends_with("</html>")
+    }
+}
+
+test "without a window nothing can be dropped or dragged" {
+    provide { Sys } {
+        assert (try accept_drops(0)).is_err()
+        answer_drag(0, false)
+        assert (try drag(0, Copied { text: "a" })).is_err()
+    }
+}
+
+/// fixtures/clipboard.sh runs this with Telegram Desktop's code at the other end of two boards. Alone, it reads what it
+/// wrote itself.
+test "Telegram Desktop and Bloodgram read each other" {
+    provide { Sys, std.sys.Host } {
+        let marked = Marked { text: "see 👍 this", tags: [Tag { at: 4, len: 2, id: "custom-emoji://5" }, Tag { at: 7, len: 4, id: "https://example.com" }] }
+        let ours = std.sys.Env.var("OURS") ?? "bloodgram.test.both"
+        let text = Copied {
+            text: "see 👍 this (https://example.com)", html: "<body>see 👍 <a href=\"https://example.com\">this</a></body>"
+            marked: .Some(marked.clone()), files: ["/a b/ü.txt", "/c"]
+        }
+        copy_to(ours, text)?
+        copy_to("$ours.picture", Copied { picture: hex(PNG)? })?
+        copy_to("$ours.jpeg", Copied { picture: hex(JPEG)? })?
+
+        let theirs = std.sys.Env.var("THEIRS") ?? ours
+        let c = paste_from(theirs)
+        assert c.text == text.text
+        assert c.html.contains("<a href=\"https://example.com\">this</a>")
+        assert c.marked == .Some(marked)
+        assert c.files == text.files
+        assert kinds_of(Sys.c_kinds(std.bytes.of_str("$theirs.picture"))) == Kinds { picture: true }
+        assert paste_from("$theirs.picture").picture[0] == 137
+        for board in [theirs.clone(), "$theirs.picture", "$theirs.jpeg"] { Sys.c_board_end(std.bytes.of_str(board)) }
+    }
+}

@@ -1,0 +1,244 @@
+/// Notes about money and gifts: the second half of `HistoryItem::setServiceMessageByAction`.
+namespace message
+
+/// `kCreditsCurrency`
+const STARS: str = "XTR"
+
+/// `AmountAndStarCurrency`
+fn Note.amount(s: Note, n: i64, currency: str) -> str { if currency == STARS { "⭐${s.pack.locale.count(if n < 0 { 0 - std.num.max(n, 0 - std.i64.MAX) } else { n })}" } else { s.pack.locale.money(n, currency) } }
+/// `UniqueGiftName`. Empty for a usual gift.
+fn unique_name(g: tl.StarGift) -> str { match g { .StarGiftUnique(x) => "${x.title.shown()} #${x.num}", _ => "" } }
+/// `isServiceUser`
+fn is_service_user(id: data.PeerId) -> bool { id.raw >> 48 == 0 && id.raw % 1000 == 0 }
+
+fn Note.money(s: Note, a: tl.MessageAction) -> Option<parts.text.Rich> {
+    let p = s.pack
+    let from = s.sender()
+    match a {
+        .MessageActionPaymentSentMe(x) => {
+            let amount = s.amount(x.total_amount, x.currency.shown())
+            .Some(fill(if x.is_recurring_used() { lng.ActionPaymentBotRecurring { amount }.pieces(p) } else { lng.ActionPaymentBotDone { amount }.pieces(p) }, []))
+        },
+        .MessageActionPaymentSent(x) => {
+            let (amount, user) = (s.amount(x.total_amount, x.currency.shown()), s.name(s.peer))
+            let (peer, id) = s.meant()
+            let invoice = match s.d.message(peer, id) { .Some(m) => match m.media() { .Some(k) => match k { .MessageMediaInvoice(i) => i.title.shown(), _ => "" }, .None => "" }, .None => "" }
+            if !invoice.is_empty() { return .Some(fill(if x.is_recurring_init() { lng.ActionPaymentInitRecurringFor { amount, user, invoice }.pieces(p) } else { lng.ActionPaymentDoneFor { amount, user, invoice }.pieces(p) }, [whole(.Invoice, .Link, address(peer, id))])) }
+            if x.is_recurring_used() { return .Some(fill(lng.ActionPaymentUsedRecurring { amount }.pieces(p), [])) }
+            .Some(fill(if x.is_recurring_init() { lng.ActionPaymentInitRecurring { amount, user }.pieces(p) } else { lng.ActionPaymentDone { amount, user }.pieces(p) }, []))
+        },
+        .MessageActionPaymentRefunded(x) => {
+            let id = data.PeerId.of(x.peer)
+            .Some(fill(lng.ActionPaymentRefunded { peer: s.name(id), amount: s.amount(x.total_amount, x.currency.shown()) }.pieces(p), [who(.Peer, id)]))
+        },
+        .MessageActionGramTransfer(x) => .Some(s.transfer(x)),
+        .MessageActionWalletTonConnectRequest(x) => .Some(s.ton_connect(x)),
+        .MessageActionNoPaidMessagesTokenUsed => .Some(if s.m.is_out() { s.words(lng.action_you_no_paid_token_used) } else { s.by(lng.ActionNoPaidTokenUsed { r#from: from }.pieces(p)) }),
+        .MessageActionPaidMessagesRefunded(x) => {
+            let count = lng.Count.of(x.stars)
+            if s.is_me() { return .Some(fill(lng.ActionPaidMessageRefundSelf { count, name: s.short(s.peer) }.pieces(p), [who(.Name, s.peer)])) }
+            .Some(s.by(lng.ActionPaidMessageRefund { count, r#from: s.short(s.m.from) }.pieces(p)))
+        },
+        .MessageActionPaidMessagesPrice(x) => {
+            let count = lng.Count.of(x.stars)
+            if s.is_broadcast() { return .Some(if x.stars > 0 { fill(lng.ActionDirectMessagesPaid { count }.pieces(p), []) } else { s.words(if x.is_broadcast_messages_allowed() { lng.action_direct_messages_enabled } else { lng.action_direct_messages_disabled }) }) }
+            .Some(if x.stars != 0 { fill(lng.ActionMessagePricePaid { count }.pieces(p), []) } else { s.words(lng.action_message_price_free) })
+        },
+        .MessageActionSuggestedPostApproval(x) => .Some(s.words(if x.is_rejected() { lng.action_post_rejected } else if x.is_balance_too_low() { lng.action_not_enough_funds } else { lng.suggest_action_agreement })),
+        .MessageActionSuggestedPostSuccess(x) => {
+            let price = lng.Coins.of(x.price)
+            let count = lng.Count { n: price.value(), form: .Decimal }
+            let from = s.short(s.m.from)
+            .Some(s.by(if price.grams { lng.ActionSuggestSuccessTon { count, r#from: from }.pieces(p) } else { lng.ActionSuggestSuccessStars { count, r#from: from }.pieces(p) }))
+        },
+        .MessageActionSuggestedPostRefund(x) => .Some(s.words(if x.is_payer_initiated() { lng.action_suggest_refund_user } else { lng.action_suggest_refund_admin })),
+        .MessageActionGiveawayLaunch(x) => {
+            let is_group = s.d.about(s.peer).kind == .Supergroup
+            let stars = x.stars ?? 0
+            if stars == 0 { return .Some(s.by(if is_group { lng.ActionGiveawayStartedGroup { r#from: from }.pieces(p) } else { lng.ActionGiveawayStarted { r#from: from }.pieces(p) })) }
+            let amount = lng.ActionGiveawayCreditsStartedAmount { count: lng.Count.decimal(stars) }.now(p)
+            .Some(fill(if is_group { lng.ActionGiveawayCreditsStartedGroup { r#from: from, amount }.pieces(p) } else { lng.ActionGiveawayCreditsStarted { r#from: from, amount }.pieces(p) }, [who(.From, s.m.from), whole(.Amount, .Bold)]))
+        },
+        .MessageActionGiveawayResults(x) => {
+            let count = lng.Count.of(x.winners_count.to_i64())
+            if x.winners_count == 0 { return .Some(s.words(lng.action_giveaway_results_none)) }
+            if x.unclaimed_count != 0 { return .Some(s.words(if x.is_stars() { lng.action_giveaway_results_credits_some } else { lng.action_giveaway_results_some })) }
+            .Some(fill(if x.is_stars() { lng.ActionGiveawayResultsCredits { count }.pieces(p) } else { lng.ActionGiveawayResults { count }.pieces(p) }, []))
+        },
+        .MessageActionBoostApply(x) => .Some(if s.is_me() { s.words(lng.action_boost_apply_me) } else { s.by(lng.ActionBoostApply { count: lng.Count.of(x.boosts.to_i64()), r#from: from }.pieces(p)) }),
+        _ => .None,
+    }
+}
+
+/// `prepareGramTransferText`
+fn Note.transfer(s: Note, x: tl.d.MessageActionGramTransfer) -> parts.text.Rich {
+    let p = s.pack
+    let is_out = s.m.is_out()
+    let amount = p.grams(x.amount)
+    // In the chat of the service only the address is known, and it is not said.
+    let is_hidden = s.peer == data.NOTIFICATIONS
+    let id = if is_out { s.peer } else { s.m.from }
+    let is_person = !is_hidden && s.is_known(id)
+    let user = if is_person { s.short(id) } else if is_hidden { "" } else { x.peer_address.shown() }
+    let marks: Vec<Put> = if is_person { [who(.User, id)] } else { [] }
+    let text = if user.is_empty() {
+        fill(if is_out { lng.ActionGramTransferSentUnknown { amount }.pieces(p) } else { lng.ActionGramTransferReceivedUnknown { amount }.pieces(p) }, [])
+    } else {
+        fill(if is_out { lng.ActionGramTransferSent { amount, user }.pieces(p) } else { lng.ActionGramTransferReceived { user, amount }.pieces(p) }, marks)
+    }
+    let comment = if x.is_comment_encrypted() { s.say(lng.action_gram_transfer_encrypted_comment) } else { match x.comment { .Some(c) => c.shown().replace("\n", " "), .None => "" } }
+    if comment.is_empty() { return text }
+    fill(lng.ActionGramTransferComment { text: text.text.clone(), comment }.pieces(p), [Put { tag: .Text, marks: text.marks.clone() }])
+}
+
+/// `prepareTonConnectRequestText`, by the name that the server sent along.
+fn Note.ton_connect(s: Note, x: tl.d.MessageActionWalletTonConnectRequest) -> parts.text.Rich {
+    let p = s.pack
+    let app = match x.dapp_name { .Some(n) => n.shown().replace("\n", " ").trim(), .None => "" }
+    let is_known = !app.is_empty()
+    let loud = [whole(.App, .Bold)]
+    if x.is_accepted() { return if is_known { fill(lng.ActionTonConnectAccepted { app }.pieces(p), loud) } else { s.words(lng.action_ton_connect_accepted_unknown) } }
+    if x.is_declined() { return if is_known { fill(lng.ActionTonConnectDeclined { app }.pieces(p), loud) } else { s.words(lng.action_ton_connect_declined_unknown) } }
+    if x.expires <= s.now { return if is_known { fill(lng.ActionTonConnectExpired { app }.pieces(p), loud) } else { s.words(lng.action_ton_connect_expired_unknown) } }
+    if !is_known { return s.words(lng.action_ton_connect_request_unknown) }
+    fill(match (match x.topic { .Some(t) => t.shown(), .None => "" }) {
+        "sendTransaction" => lng.ActionTonConnectSendTransaction { app }.pieces(p),
+        "signData" => lng.ActionTonConnectSignData { app }.pieces(p),
+        "signMessage" => lng.ActionTonConnectSignMessage { app }.pieces(p),
+        "disconnect" => lng.ActionTonConnectDisconnect { app }.pieces(p),
+        _ => lng.ActionTonConnectRequest { app }.pieces(p),
+    }, loud)
+}
+
+fn Note.gift(s: Note, a: tl.MessageAction) -> Option<parts.text.Rich> {
+    let p = s.pack
+    match a {
+        .MessageActionGiftPremium(x) => .Some(s.gift_cost(x.amount, x.currency.shown())),
+        .MessageActionGiftStars(x) => .Some(s.gift_cost(x.amount, x.currency.shown())),
+        .MessageActionGiftTon(x) => .Some(s.gift_cost(x.amount, x.currency.shown())),
+        .MessageActionGiftCode(x) => {
+            let .Some(b) = x.boost_peer else { return .Some(s.given(s.amount(x.amount ?? 0, match x.currency { .Some(c) => c.shown(), .None => "" }))) }
+            let channel = s.name(data.PeerId.of(b))
+            .Some(fill(if x.is_unclaimed() { lng.PrizeUnclaimedAbout { channel }.pieces(p) } else if x.is_via_giveaway() { lng.PrizeAbout { channel }.pieces(p) } else { lng.PrizeGiftAbout { channel }.pieces(p) }, []))
+        },
+        .MessageActionPrizeStars(x) => {
+            let channel = s.name(data.PeerId.of(x.boost_peer))
+            .Some(fill(if x.is_unclaimed() { lng.PrizeUnclaimedAbout { channel }.pieces(p) } else { lng.PrizeAbout { channel }.pieces(p) }, []))
+        },
+        .MessageActionStarGift(x) => .Some(s.star_gift(x)),
+        .MessageActionStarGiftUnique(x) => .Some(s.unique_gift(x)),
+        .MessageActionStarGiftPurchaseOffer(x) => {
+            let (name, cost) = (unique_name(x.gift), p.coins(lng.Coins.of(x.price)))
+            if name.is_empty() { return .Some(parts.text.plain("")) }
+            .Some(if s.is_me() { fill(lng.ActionGiftOfferYou { cost, name }.pieces(p), [whole(.Name, .Bold)]) } else { fill(lng.ActionGiftOfferIncoming { amount: cost }.pieces(p), []) })
+        },
+        .MessageActionStarGiftPurchaseOfferDeclined(x) => {
+            let (name, cost) = (unique_name(x.gift), p.coins(lng.Coins.of(x.price)))
+            if name.is_empty() { return .Some(parts.text.plain("")) }
+            if !s.is_me() && x.is_expired() { return .Some(fill(lng.ActionGiftOfferExpiredYour { name, cost }.pieces(p), [whole(.Name, .Bold)])) }
+            let id = s.other()
+            let user = s.name(id)
+            .Some(fill(if !s.is_me() { lng.ActionGiftOfferDeclined { user, name, cost }.pieces(p) } else if x.is_expired() { lng.ActionGiftOfferExpired { user, name, cost }.pieces(p) } else { lng.ActionGiftOfferDeclinedYou { user, name, cost }.pieces(p) }, [who(.User, id), whole(.Name, .Bold)]))
+        },
+        .MessageActionStarGiftOnchainOffer(x) => .Some(s.onchain(x)),
+        _ => .None,
+    }
+}
+
+/// `PrepareGiftCostText`
+fn Note.gift_cost(s: Note, n: i64, currency: str) -> parts.text.Rich {
+    let cost = s.amount(n, currency)
+    if is_service_user(s.m.from) { fill(lng.ActionGiftReceivedAnonymous { cost }.pieces(s.pack), []) } else { s.given(cost) }
+}
+fn Note.given(s: Note, cost: str) -> parts.text.Rich {
+    if s.is_me() { fill(lng.ActionGiftSent { cost: cost.clone() }.pieces(s.pack), []) } else { fill(lng.ActionGiftReceived { user: s.short(s.m.from), cost: cost.clone() }.pieces(s.pack), [who(.User, s.m.from)]) }
+}
+
+fn of(p: Option<tl.Peer>) -> Option<data.PeerId> { match p { .Some(x) => .Some(data.PeerId.of(x)), .None => .None } }
+
+fn Note.star_gift(s: Note, x: tl.d.MessageActionStarGift) -> parts.text.Rich {
+    let p = s.pack
+    let peer = s.other()
+    let is_upgrade = x.is_prepaid_upgrade()
+    let more = x.upgrade_stars ?? 0
+    let stars = match x.gift { .StarGift(g) => if is_upgrade { more } else if x.is_upgrade_separate() { g.stars } else { std.i64.saturating_add(g.stars, more) }, _ => 0 }
+    if stars == 0 { return if s.is_me() { s.words(lng.action_gift_unique_sent) } else { fill(lng.ActionGiftUniqueReceived { user: s.short(peer) }.pieces(p), [who(.User, peer)]) } }
+    let cost = lng.ActionGiftForStars { count: lng.Count.of(stars) }.now(p)
+    let is_service = is_service_user(s.m.from)
+    // Who sent it, unless it was us.
+    let giver = of(x.from_id)
+    if giver == .Some(s.d.me) { giver = .None }
+    if is_service { if of(x.peer) is .Some(channel) { if channel.is_channel() {
+        let name = s.name(channel)
+        let .Some(g) = giver else { return fill(if is_upgrade { lng.ActionGiftSentUpgradeSelfChannel { cost, name }.pieces(p) } else { lng.ActionGiftSentSelfChannel { name, cost }.pieces(p) }, [who(.Name, channel)]) }
+        let user = s.short(g)
+        return fill(if is_upgrade { lng.ActionGiftSentUpgradeSelfOther { cost, name, user }.pieces(p) } else { lng.ActionGiftSentChannel { user, name, cost }.pieces(p) }, [who(.Name, channel), who(.User, g)])
+    } } }
+    if is_service || s.peer == s.d.me { return fill(if x.is_auction_acquired() { lng.ActionGiftAuctionWon { cost }.pieces(p) } else if is_service { lng.ActionGiftReceivedAnonymous { cost }.pieces(p) } else { lng.ActionGiftSelfBought { cost }.pieces(p) }, []) }
+    if !is_upgrade { return s.given(cost) }
+    if s.is_me() {
+        let .Some(g) = giver else { return fill(lng.ActionGiftSentUpgradeSelf { cost }.pieces(p), []) }
+        return fill(lng.ActionGiftSentUpgradeSelfOther { cost, name: s.short(peer), user: s.short(g) }.pieces(p), [who(.Name, peer), who(.User, g)])
+    }
+    let from = s.short(peer)
+    if giver is .Some(g) { if g != peer { return fill(lng.ActionGiftSentUpgradeOther { r#from: from, cost, user: s.short(g) }.pieces(p), [who(.From, peer), who(.User, g)]) } }
+    fill(lng.ActionGiftSentUpgrade { r#from: from, cost }.pieces(p), [who(.From, peer)])
+}
+
+fn Note.unique_gift(s: Note, x: tl.d.MessageActionStarGiftUnique) -> parts.text.Rich {
+    let p = s.pack
+    let (peer, is_me) = (s.other(), s.is_me())
+    let resale: Option<str> = match x.resale_amount { .Some(c) => if lng.Coins.of(c).is_zero() { .None } else { .Some(p.coins(lng.Coins.of(c))) }, .None => .None }
+    let from = of(x.from_id) ?? peer
+    let is_unknown = is_service_user(from)
+    if is_service_user(s.m.from) { if of(x.peer) is .Some(id) { if id.is_channel() {
+        let channel = s.name(id)
+        if !is_unknown && from != s.d.me {
+            let user = s.short(from)
+            if resale is .Some(cost) { return fill(lng.ActionGiftSentChannel { user, name: channel, cost }.pieces(p), [who(.User, from), who(.Name, id)]) }
+            return fill(if x.is_upgrade() { lng.ActionGiftUpgradedChannel { user, channel }.pieces(p) } else { lng.ActionGiftTransferredChannel { user, channel }.pieces(p) }, [who(.User, from), who(.Channel, id)])
+        }
+        if resale is .Some(cost) { return fill(lng.ActionGiftSentSelfChannel { name: channel, cost }.pieces(p), [who(.Name, id)]) }
+        return fill(if is_unknown { lng.ActionGiftTransferredUnknownChannel { channel }.pieces(p) } else if x.is_upgrade() { lng.ActionGiftUpgradedSelfChannel { channel }.pieces(p) } else { lng.ActionGiftTransferredSelfChannel { channel }.pieces(p) }, [who(.Channel, id)])
+    } } }
+    if x.is_prepaid_upgrade() {
+        let user = s.short(peer)
+        return fill(if is_me { lng.ActionGiftUpgradedHelpedSelf { user }.pieces(p) } else { lng.ActionGiftUpgradedHelped { user }.pieces(p) }, [who(.User, peer)])
+    }
+    if !is_unknown && s.peer != s.d.me {
+        if x.is_from_offer() {
+            let cost = resale ?? ""
+            return if is_me { fill(lng.ActionGiftSentSold { cost }.pieces(p), []) } else { fill(lng.ActionGiftReceivedSold { user: s.short(peer), cost }.pieces(p), [who(.User, peer)]) }
+        }
+        if resale is .Some(cost) { return s.given(cost) }
+        // `lt_user` is the one who gave it, also for a gift of ours.
+        let user = s.short(from)
+        return fill(if x.is_upgrade() { if is_me { lng.ActionGiftUpgradedMine { user }.pieces(p) } else { lng.ActionGiftUpgraded { user }.pieces(p) } } else if is_me { lng.ActionGiftTransferredMine { user }.pieces(p) } else { lng.ActionGiftTransferred { user }.pieces(p) }, [who(.User, from)])
+    }
+    if resale is .Some(cost) { return if x.is_craft() { s.words(lng.action_gift_crafted) } else { fill(lng.ActionGiftSelfBought { cost }.pieces(p), []) } }
+    if x.is_assigned() { return fill(lng.ActionGiftDisplayedSelf { name: unique_name(x.gift) }.pieces(p), []) }
+    s.words(if x.is_craft() { lng.action_gift_crafted } else if is_unknown { lng.action_gift_transferred_unknown } else if x.is_upgrade() { lng.action_gift_upgraded_self } else { lng.action_gift_transferred_self })
+}
+
+/// `PrepareGiftOnchainOfferText`
+fn Note.onchain(s: Note, x: tl.d.MessageActionStarGiftOnchainOffer) -> parts.text.Rich {
+    let p = s.pack
+    let (name, amount) = (unique_name(x.gift), p.grams(shown_nanos(x.amount)))
+    if name.is_empty() { return parts.text.plain("") }
+    let is_buyer = x.is_buyer()
+    if x.is_accepted() { return fill(if is_buyer { lng.ActionGiftOnchainOfferBought { name, amount }.pieces(p) } else { lng.ActionGiftOnchainOfferSold { name, amount }.pieces(p) }, [whole(.Name, .Bold), whole(.Amount, .Bold)]) }
+    let text = if is_buyer { fill(lng.ActionGiftOfferYou { cost: amount, name }.pieces(p), [whole(.Name, .Bold), whole(.Cost, .Bold)]) } else { fill(lng.ActionGiftOnchainOfferIncoming { amount, name }.pieces(p), [whole(.Name, .Bold), whole(.Amount, .Bold)]) }
+    let end = if x.is_declined() { if is_buyer { lng.action_gift_onchain_offer_declined } else { lng.action_gift_onchain_offer_declined_you } } else if x.is_cancelled() { lng.action_gift_onchain_offer_withdrawn } else if x.is_expired() { lng.action_gift_onchain_offer_expired } else { return text }
+    text.text.push(" ${s.say(end)}")
+    text
+}
+/// `GiftDisplayNanos`: digits that do not matter beside the ones before them.
+fn shown_nanos(n: i64) -> i64 {
+    let place: i64 = 1_000_000_000
+    while place > 10_000 {
+        let tail = n % place
+        if n / place != 0 && (if tail < 0 { 0 - tail } else { tail }) < place / 10_000 { return n - tail }
+        place /= 10
+    }
+    n
+}

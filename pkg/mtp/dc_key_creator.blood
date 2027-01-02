@@ -1,0 +1,338 @@
+/// mtproto/details/mtproto_dc_key_creator.cpp without the connection: an answer in, the next packet out.
+/// A failure that the original writes to its log is only `Failed` here.
+namespace mtp
+
+@derive(Copy)
+pub struct DcKeyRequest { pub temporary_expires_in: i32, pub persistent_needed: bool }
+
+@derive(Copy, Eq)
+pub enum DcKeyError { UnknownPublicKey, Other }
+
+pub struct DcKeyResult {
+    pub persistent_key: Option<AuthKey>
+    pub temporary_key: AuthKey
+    pub temporary_server_salt: u64
+    pub persistent_server_salt: u64
+}
+
+pub enum KeyStep {
+    /// The original counts 8 bytes more in `sentSome`.
+    Send { packet: Vec<u8> }
+    Done { result: DcKeyResult }
+    Failed { error: DcKeyError }
+}
+
+@derive(Copy, Eq)
+priv enum Stage { None, WaitingPq, WaitingDh, WaitingDone, Ready }
+
+priv struct Attempt {
+    stage: Stage
+    nonce: tl.Int128
+    server_nonce: tl.Int128
+    /// 32 bytes of new_nonce, one check byte, 8 bytes of auth_key_aux_hash.
+    new_nonce: [u8; 41]
+    retry_id: i64
+    g: i32
+    aes: AesKey
+    dh_prime: Vec<u8>
+    g_a: Vec<u8>
+    auth_key: [u8; 256]
+    done_salt: u64
+    expires_in: i32
+    retries: u32
+}
+
+priv fn Attempt.new() -> Attempt {
+    Attempt {
+        stage: .None, nonce: tl.INT128_ZERO, server_nonce: tl.INT128_ZERO, new_nonce: [0u8; 41], retry_id: 0, g: 0,
+        aes: AesKey { key: [0u8; 32], iv: [0u8; 32] }, dh_prime: [], g_a: [], auth_key: [0u8; 256], done_salt: 0,
+        expires_in: 0, retries: 0,
+    }
+}
+
+pub struct DcKeyCreator {
+    /// `getRealIdFromTemporaryDcId`, or the id itself.
+    priv dc_id: i32
+    priv protocol_dc_id: i16
+    priv request: DcKeyRequest
+    priv temporary: Attempt
+    priv persistent: Attempt
+}
+
+pub fn DcKeyCreator.new(dc_id: i32, protocol_dc_id: i16, request: DcKeyRequest) -> DcKeyCreator requires request.temporary_expires_in > 0 {
+    DcKeyCreator { dc_id, protocol_dc_id, request, temporary: Attempt.new(), persistent: Attempt.new() }
+}
+
+/// The first packet. `check_answer` is what the connection got for its fake `req_pq_multi`. `keys` are the public
+/// keys for this data centre, see `DcOptions::getDcRSAKey`.
+pub fn DcKeyCreator.start(mut c: DcKeyCreator, move check_answer: Option<tl.ResPQ>, keys: [RsaPublicKey], u: UnixTime) -> KeyStep
+    needs { std.sys.Random, Uptime, native.crypto.Sys } {
+    let which: Which = if c.request.persistent_needed { .Persistent } else { .Temporary }
+    c.send_pq(which, move check_answer, keys, u)
+}
+
+/// `Attempt::~Attempt`. Call it when the creator is not needed any more.
+pub fn DcKeyCreator.wipe(move c: DcKeyCreator) {
+    let k = move c
+    k.temporary.wipe()
+    k.persistent.wipe()
+}
+
+priv fn Attempt.wipe(mut a: Attempt) {
+    std.mem.volatile_zero(mut a.new_nonce)
+    std.mem.volatile_zero(mut a.aes.key)
+    std.mem.volatile_zero(mut a.aes.iv)
+    std.mem.volatile_zero(mut a.auth_key)
+    std.mem.volatile_zero(mut a.dh_prime)
+    std.mem.volatile_zero(mut a.g_a)
+}
+
+@derive(Copy, Eq)
+priv enum Which { Temporary, Persistent }
+
+priv fn failed() -> KeyStep { .Failed { error: .Other } }
+
+priv fn send<R, T: tl.Rpc<R>>(x: T, u: UnixTime) -> KeyStep needs { std.sys.Random, Uptime } {
+    let request = call_bytes(x)
+    let id = u.msg_id()
+    .Send { packet: prepare_not_secure_packet(request, id) }
+}
+
+priv fn DcKeyCreator.put(mut c: DcKeyCreator, which: Which, move a: Attempt) {
+    if which == .Temporary { c.temporary = move a } else { c.persistent = move a }
+}
+
+priv fn DcKeyCreator.take(mut c: DcKeyCreator, which: Which) -> Attempt {
+    if which == .Temporary {
+        std.mem.replace(mut c.temporary, Attempt.new())
+    } else {
+        std.mem.replace(mut c.persistent, Attempt.new())
+    }
+}
+
+/// One packet from the connection.
+pub fn DcKeyCreator.answered(mut c: DcKeyCreator, packet: [u8], keys: [RsaPublicKey], u: UnixTime) -> KeyStep
+    needs { std.sys.Random, std.sys.Clock, Uptime, native.crypto.Sys } {
+    let .Some(answer) = parse_not_secure_response(packet) else { return failed() }
+    if read_all<tl.ResPQ>(answer) is .Some(data) {
+        let .Some(which) = c.by_nonce(data.nonce) else { return failed() }
+        let a = c.take(which)
+        let step = pq_answered(mut a, data, c.protocol_dc_id, keys, u)
+        c.put(which, move a)
+        return step
+    }
+    if read_all<tl.ServerDHParams>(answer) is .Some(data) {
+        let .Some(which) = c.by_nonce(data.nonce()) else { return failed() }
+        let a = c.take(which)
+        let step = dh_params_answered(mut a, data, u)
+        c.put(which, move a)
+        return step
+    }
+    if read_all<tl.SetClientDHParamsAnswer>(answer) is .Some(data) {
+        let .Some(which) = c.by_nonce(data.nonce()) else { return failed() }
+        let a = c.take(which)
+        let step = dh_client_params_answered(mut a, data, u)
+        let ready = a.stage == .Ready
+        c.put(which, move a)
+        return if ready { c.done(keys, u) } else { step }
+    }
+    failed()
+}
+
+priv fn DcKeyCreator.by_nonce(c: DcKeyCreator, nonce: tl.Int128) -> Option<Which> {
+    if c.temporary.nonce == nonce { return .Some(.Temporary) }
+    if c.persistent.nonce == nonce { return .Some(.Persistent) }
+    .None
+}
+
+priv fn DcKeyCreator.send_pq(mut c: DcKeyCreator, which: Which, move check_answer: Option<tl.ResPQ>, keys: [RsaPublicKey], u: UnixTime) -> KeyStep
+    needs { std.sys.Random, Uptime, native.crypto.Sys } {
+    let a = c.take(which)
+    a.stage = .WaitingPq
+    a.expires_in = if which == .Temporary { c.request.temporary_expires_in } else { 0 }
+    if check_answer is .Some(answer) {
+        a.nonce = answer.nonce
+        let step = pq_answered(mut a, answer, c.protocol_dc_id, keys, u)
+        if step is .Send { .. } {
+            c.put(which, move a)
+            return step
+        }
+        // An error here is forgotten, and a new request goes out.
+    }
+    a.nonce = random_int128()
+    let step = send(tl.rpc.ReqPqMulti { nonce: a.nonce }, u)
+    c.put(which, move a)
+    step
+}
+
+priv fn int128_bytes(x: tl.Int128) -> Vec<u8> {
+    let d = Vec.with_capacity<u8>(16)
+    d.push_u64_le(x.lo)
+    d.push_u64_le(x.hi)
+    d
+}
+
+/// The low 128 bits of the SHA-1.
+priv fn nonce_digest(d: [u8]) -> tl.Int128 needs { native.crypto.Sys } {
+    let h = native.crypto.sha1(d)
+    tl.Int128 { lo: std.bytes.load_u64_le(h, 4), hi: std.bytes.load_u64_le(h, 12) }
+}
+
+priv fn pq_answered(mut a: Attempt, data: tl.ResPQ, protocol_dc_id: i16, keys: [RsaPublicKey], u: UnixTime) -> KeyStep
+    needs { std.sys.Random, Uptime, native.crypto.Sys } {
+    if a.stage != .WaitingPq { return failed() }
+    let .Some(key) = find_key(keys, data.server_public_key_fingerprints) else { return .Failed { error: .UnknownPublicKey } }
+    a.server_nonce = data.server_nonce
+    let fresh = random_bytes(32)
+    for i in 0..32 { a.new_nonce[i] = fresh[i] }
+    let .Some(parsed) = factorize_pq(tl.Str.bytes(data.pq)) else { return failed() }
+    let new_nonce = tl.Int256 {
+        lo: tl.Int128 { lo: std.bytes.load_u64_le(fresh, 0), hi: std.bytes.load_u64_le(fresh, 8) },
+        hi: tl.Int128 { lo: std.bytes.load_u64_le(fresh, 16), hi: std.bytes.load_u64_le(fresh, 24) },
+    }
+    let pq = data.pq.clone()
+    let p = tl.Str.of_bytes(parsed.p)
+    let q = tl.Str.of_bytes(parsed.q)
+    let dc = protocol_dc_id.to_i32()
+    let inner: tl.PQInnerData = if a.expires_in == 0 {
+        .PQInnerDataDc(tl.d.PQInnerDataDc { pq, p, q, nonce: a.nonce, server_nonce: a.server_nonce, new_nonce, dc })
+    } else {
+        .PQInnerDataTempDc(tl.d.PQInnerDataTempDc { pq, p, q, nonce: a.nonce, server_nonce: a.server_nonce, new_nonce, dc, expires_in: a.expires_in })
+    }
+    let w = tl.Out.new()
+    inner.write(mut w)
+    let .Some(encrypted) = encrypt_pq_inner(w.b.view_of(), key) else { return failed() }
+    a.stage = .WaitingDh
+    send(tl.rpc.ReqDHParams {
+        nonce: a.nonce, server_nonce: a.server_nonce, p: tl.Str.of_bytes(parsed.p), q: tl.Str.of_bytes(parsed.q),
+        public_key_fingerprint: key.fingerprint.to_i64(), encrypted_data: tl.Str.of_bytes(encrypted),
+    }, u)
+}
+
+/// `getDcRSAKey`: the first of the server's fingerprints that is known.
+priv fn find_key(keys: [RsaPublicKey], fingerprints: [i64]) -> Option<view RsaPublicKey> from { keys } {
+    for f in fingerprints {
+        for k in keys { if k.fingerprint == f.to_u64() { return .Some(k) } }
+    }
+    .None
+}
+
+/// `EncryptPQInnerRSA`. Nothing if the data is longer than 144 bytes.
+priv fn encrypt_pq_inner(inner: [u8], key: RsaPublicKey) -> Option<Vec<u8>> needs { std.sys.Random, native.crypto.Sys } {
+    if inner.len() > 144 { return .None }
+    let padded = concat([inner, random_bytes(192 - inner.len())])
+    loop {
+        let temp_key = random_bytes(32)
+        let sealed = Vec.with_capacity<u8>(224)
+        for i in 0..192 { sealed.push(padded[191 - i]) }
+        sealed.push_bytes(native.crypto.sha256(concat([temp_key, padded])))
+        let ok = try native.crypto.ige_encrypt(temp_key, [0u8; 32], mut sealed.items.slice_mut(0, 224))
+        if ok.is_err() { return .None }
+        let hash = native.crypto.sha256(sealed)
+        let whole = Vec.with_capacity<u8>(256)
+        for i in 0..32 { whole.push(temp_key[i] ^ hash[i]) }
+        whole.push_bytes(sealed)
+        if is_good_encrypted_inner(whole, key.key.n) {
+            return match (try key.key.encrypt(whole)).ok() { .Some(r) => .Some(r.to_vec()), .None => .None }
+        }
+    }
+}
+
+/// The number must be less than the modulus.
+priv fn is_good_encrypted_inner(d: [u8], n: [u8]) -> bool requires d.len == 256 && n.len <= 256 {
+    let shift = 256 - n.len()
+    for i in 0..256 {
+        let b: u8 = if i < shift { 0 } else { n[i - shift] }
+        if d[i] != b { return d[i] < b }
+    }
+    false
+}
+
+priv fn dh_params_answered(mut a: Attempt, data: tl.ServerDHParams, u: UnixTime) -> KeyStep
+    needs { std.sys.Random, std.sys.Clock, Uptime, native.crypto.Sys } {
+    if a.stage != .WaitingDh || data.server_nonce() != a.server_nonce { return failed() }
+    // `server_DH_params_fail` fails whether its hash is right or not.
+    let .ServerDHParamsOk(ok) = data else { return failed() }
+    let encrypted = tl.Str.bytes(ok.encrypted_answer)
+    if encrypted.len() % 16 != 0 || encrypted.len() < 24 { return failed() }
+
+    let new_nonce = a.new_nonce[0..32].to_vec()
+    let server_nonce = int128_bytes(a.server_nonce)
+    let ns = native.crypto.sha1(concat([new_nonce, server_nonce]))
+    let sn = native.crypto.sha1(concat([server_nonce, new_nonce]))
+    let nn = native.crypto.sha1(concat([new_nonce, new_nonce]))
+    a.aes = aes_key([ns, sn[0..12]], [sn[12..20], nn, new_nonce[0..4]])
+    let plain = move encrypted
+    if (try native.crypto.ige_decrypt(a.aes.key, a.aes.iv, mut plain.items.slice_mut(0, plain.len()))).is_err() { return failed() }
+
+    let r = tl.In.new(plain[20..plain.len()].to_vec())
+    let .Some(inner) = (try tl.ServerDHInnerData.read(mut r)).ok() else { return failed() }
+    if inner.nonce != a.nonce || inner.server_nonce != a.server_nonce { return failed() }
+    if !ct_eq(native.crypto.sha1(plain[20..20 + r.pos()]), plain[0..20]) { return failed() }
+    u.update(inner.server_time)
+    if !is_prime_and_good(tl.Str.bytes(inner.dh_prime), inner.g) { return failed() }
+    a.dh_prime = tl.Str.bytes(inner.dh_prime)
+    a.g = inner.g
+    a.g_a = tl.Str.bytes(inner.g_a)
+    a.retry_id = 0
+    a.retries = 0
+    dh_client_params_send(mut a, u)
+}
+
+priv fn dh_client_params_send(mut a: Attempt, u: UnixTime) -> KeyStep needs { std.sys.Random, Uptime, native.crypto.Sys } {
+    a.retries += 1
+    if a.retries > 5 { return failed() }
+    let seed = random_bytes(RANDOM_POWER_SIZE)
+    let .Some(g_b) = (try create_mod_exp(a.g, a.dh_prime, seed)).ok() else { return failed() }
+    let .Some(key) = (try create_auth_key(a.g_a, g_b.random_power, a.dh_prime)).ok() ?? .None else { return failed() }
+    a.auth_key = key
+    let hash = native.crypto.sha1(key)
+    for i in 0..8 { a.new_nonce[33 + i] = hash[i] }
+
+    let w = tl.Out.new()
+    tl.ClientDHInnerData { nonce: a.nonce, server_nonce: a.server_nonce, retry_id: a.retry_id, g_b: tl.Str.of_bytes(g_b.mod_exp) }.write(mut w)
+    let .Some(encrypted) = encrypt_client_dh_inner(w.b.view_of(), a.aes) else { return failed() }
+    a.stage = .WaitingDone
+    send(tl.rpc.SetClientDHParams { nonce: a.nonce, server_nonce: a.server_nonce, encrypted_data: tl.Str.of_bytes(encrypted) }, u)
+}
+
+/// `EncryptClientDHInner`
+priv fn encrypt_client_dh_inner(inner: [u8], aes: AesKey) -> Option<Vec<u8>> needs { std.sys.Random, native.crypto.Sys } {
+    let d = concat([native.crypto.sha1(inner), inner])
+    d.push_bytes(random_bytes((16 - d.len() % 16) % 16))
+    if (try native.crypto.ige_encrypt(aes.key, aes.iv, mut d.items.slice_mut(0, d.len()))).is_err() { return .None }
+    .Some(d)
+}
+
+/// `Ready` in `a` means that this key is done.
+priv fn dh_client_params_answered(mut a: Attempt, data: tl.SetClientDHParamsAnswer, u: UnixTime) -> KeyStep
+    needs { std.sys.Random, Uptime, native.crypto.Sys } {
+    if a.stage != .WaitingDone || data.server_nonce() != a.server_nonce { return failed() }
+    let (mark, hash): (u8, tl.Int128) = match data {
+        .DhGenOk(d) => (1, d.new_nonce_hash1),
+        .DhGenRetry(d) => (2, d.new_nonce_hash2),
+        .DhGenFail(d) => (3, d.new_nonce_hash3),
+    }
+    a.new_nonce[32] = mark
+    if hash != nonce_digest(a.new_nonce) || mark == 3 { return failed() }
+    if mark == 2 {
+        a.retry_id = std.bytes.load_i64_le(a.new_nonce, 33)
+        return dh_client_params_send(mut a, u)
+    }
+    a.done_salt = std.bytes.load_u64_le(a.new_nonce, 0) ^ a.server_nonce.lo
+    a.stage = .Ready
+    failed()
+}
+
+/// The temporary key follows the persistent one.
+priv fn DcKeyCreator.done(mut c: DcKeyCreator, keys: [RsaPublicKey], u: UnixTime) -> KeyStep
+    needs { std.sys.Random, std.sys.Clock, Uptime, native.crypto.Sys } {
+    if c.temporary.stage == .None { return c.send_pq(.Temporary, .None, keys, u) }
+    let ready = c.persistent.stage == .Ready
+    .Done { result: DcKeyResult {
+        temporary_key: AuthKey.new(.Temporary, c.dc_id, c.temporary.auth_key),
+        temporary_server_salt: c.temporary.done_salt,
+        persistent_key: if ready { .Some(AuthKey.new(.Generated, c.dc_id, c.persistent.auth_key)) } else { .None },
+        persistent_server_salt: if ready { c.persistent.done_salt } else { 0 },
+    } }
+}

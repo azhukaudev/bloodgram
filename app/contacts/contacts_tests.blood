@@ -1,0 +1,142 @@
+/// The list of contacts, and when it is asked for.
+namespace contacts
+
+const HERE: app.At = app.At {}
+
+/// Of the store: how many requests for the contacts wait now.
+fn pending(d: app.Drive) -> u64 {
+    let n: u64 = 0
+    for x in d.calls() { if app.call_of<tl.rpc.contacts.GetContacts>(x) is .Some(_) { n += 1 } }
+    n
+}
+fn friend(id: i64, name: str, status: tl.UserStatus = .UserStatusEmpty) -> tl.User {
+    .User(tl.d.User { flags: tl.d.User.CONTACT, id, access_hash: .Some(id * 7), first_name: .Some(tl.Str.of(name)), username: .Some(tl.Str.of("user$id")), status: tl.Opt.of(status) })
+}
+fn left(ago: i32) -> tl.UserStatus { .UserStatusOffline(tl.d.UserStatusOffline { was_online: 1_700_003_000 - ago }) }
+fn friends() -> Vec<tl.User> {
+    [friend(41, "bob", left(7200)), friend(42, "Anna", .UserStatusOnline(tl.d.UserStatusOnline { expires: 1_700_003_100 })), friend(43, "Ägidius", .UserStatusRecently(tl.d.UserStatusRecently {})),
+        friend(44, "Bea", left(60)), friend(45, "7 of 9")]
+}
+/// With these contacts, and the list open.
+fn opened(users: Vec<tl.User>) -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.with_chats(2)
+    d.s.accounts[0].data.add_people(users, [])
+    d.say(.Contacts(HERE, .Open))
+    d
+}
+fn shown(d: app.Drive) -> str { std.text.join([match x { .Chat(peer) => d.s.data(HERE).name(peer).to_owned(), .Kind(key) => key.clone() } for x in d.s.choose.boxes[0].s.rows], "|") }
+
+test "the contacts are asked for once, beside the second page" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.open()
+    assert d.answer { _q: tl.rpc.updates.GetState => app.fake.state() }
+    assert pending(d) == 0
+    assert d.answer { _q: tl.rpc.messages.GetDialogs => app.fake.dialogs_slice(1, 20) }
+    let assert .Some((_, q)) = d.asked<tl.rpc.contacts.GetContacts>()
+    assert q.hash == 0 && pending(d) == 1
+    // The next page comes while they are on their way.
+    assert d.answer { _q: tl.rpc.messages.GetDialogs => app.fake.dialogs(30) }
+    assert pending(d) == 1
+    assert d.answer { _q: tl.rpc.contacts.GetContacts => app.fake.contacts(friends()) }
+    assert d.s.data(HERE).contacts.is_loaded && d.s.data(HERE).about(data.PeerId.user(41)).is_contact
+    d.s.accounts[0].data.load_more(mut d.s.out)
+    assert pending(d) == 0
+} }
+
+test "after an error or an empty answer they are asked for again" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.open()
+    assert d.answer { _q: tl.rpc.updates.GetState => app.fake.state() }
+    assert d.answer { _q: tl.rpc.messages.GetDialogs => app.fake.dialogs_slice(1, 20) }
+    assert d.refuse<tl.rpc.contacts.GetContacts>(500, "INTERNAL") && pending(d) == 0
+    assert d.answer { _q: tl.rpc.messages.GetDialogs => app.fake.dialogs_slice(21, 100) }
+    assert pending(d) == 1
+    assert d.answer { _q: tl.rpc.contacts.GetContacts => tl.contacts.Contacts.ContactsNotModified }
+    assert pending(d) == 0 && !d.s.data(HERE).contacts.is_loaded
+    assert d.answer { _q: tl.rpc.messages.GetDialogs => app.fake.dialogs(0) }
+    assert pending(d) == 1
+} }
+
+test "each account asks for its own" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.open(2)
+    for _ in 0..2 { assert d.answer { _q: tl.rpc.updates.GetState => app.fake.state() } }
+    for _ in 0..2 { assert d.answer { _q: tl.rpc.messages.GetDialogs => app.fake.dialogs(3) } }
+    assert pending(d) == 2
+    assert d.answer { _q: tl.rpc.contacts.GetContacts => app.fake.contacts(friends()) }
+    assert pending(d) == 1 && d.s.accounts[0].data.contacts.is_loaded != d.s.accounts[1].data.contacts.is_loaded
+} }
+
+test "who was here last stands first, and by name each letter once" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = opened(friends())
+    defer d.close()
+    let _ = d.turn()
+    // A chat with somebody who is no contact is not there.
+    assert shown(d) == "Anna|Bea|bob|Ägidius|7 of 9"
+    let notes = [x.more.clone() for x in d.s.choose.boxes[0].s.shown]
+    assert notes == ["online", "last seen 1 minute ago", "last seen 2 hours ago", "last seen recently", "last seen a long time ago"]
+    assert d.press(.Main, choose.panel().child("head").child("order").child("action"))
+    let _ = d.turn()
+    assert shown(d) == "7 of 9|Ägidius|Anna|Bea|bob"
+    let b = d.s.choose.boxes[0].s
+    assert [b.letter(d.s.data(HERE), i) for i in 0..5] == ["#", "A", "", "B", ""]
+    d.save(.Main, "names")
+    d.light()
+    let _ = d.turn()
+    d.save(.Main, "names-light")
+    assert d.clean(.Main) == ""
+} }
+
+test "somebody who comes does not move the rows at once" { provide { parts.text.Shaper.Fixed } {
+    let d = opened(friends())
+    d.wait(1000)
+    let status: tl.UserStatus = .UserStatusOnline(tl.d.UserStatusOnline { expires: 1_700_003_900 })
+    d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: .UpdateUserStatus(tl.d.UpdateUserStatus { user_id: 45, status }), date: 1_700_003_000 }) })
+    assert shown(d) == "Anna|Bea|bob|Ägidius|7 of 9"
+    // The line below the name says it already.
+    assert d.s.choose.boxes[0].s.shown[4].more == "online"
+    d.wait(3000)
+    assert shown(d) == "7 of 9|Anna|Bea|bob|Ägidius"
+} }
+
+test "a press opens the chat, and so does somebody whom the server knows" { provide { parts.text.Shaper.Fixed } {
+    let d = opened(friends())
+    d.say(.Choose(HERE, .Pressed(.Chat(data.PeerId.user(44)))))
+    assert d.s.choose.boxes.is_empty() && d.s.open[0].s.peer == data.PeerId.user(44)
+    d.say(.Contacts(HERE, .Open))
+    d.say(.Choose(HERE, .Typed { text: "be" }))
+    assert shown(d) == "Bea"
+    d.wait(900)
+    let stranger: tl.User = .User(tl.d.User { id: 90, access_hash: .Some(1), first_name: .Some(tl.Str.of("Berta")), username: .Some(tl.Str.of("berta")) })
+    assert d.answer { _q: tl.rpc.contacts.Search => tl.contacts.Found { my_results: [], results: [app.fake.peer(90), app.fake.peer(44)], chats: [], users: [stranger.clone()] } }
+    assert shown(d) == "Bea|Berta" && d.s.choose.boxes[0].s.shown[1].more == "@berta" && d.s.choose.boxes[0].s.shown[0].more == "last seen 1 minute ago"
+    d.say(.Choose(HERE, .Pressed(.Chat(data.PeerId.user(90)))))
+    assert d.s.open[0].s.peer == data.PeerId.user(90)
+} }
+
+test "Cmd+J opens it, and Escape closes it" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(2)
+    defer d.close()
+    let _ = d.turn()
+    d.key(.Main, 0x6a, app.CMD)
+    let _ = d.turn()
+    assert d.s.choose.boxes.len() == 1 && shown(d) == ""
+    d.save(.Main, "none")
+    d.key(.Main, 27)
+    let _ = d.turn()
+    assert d.s.choose.boxes.is_empty()
+} }
+
+test "many contacts with long names, in both looks" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let users = friends()
+    for i in 100..400 { users.push(friend(i.to_i64(), "Somebody with a really very long name number $i", left(i.to_i32() * 1000))) }
+    let d = opened(users)
+    defer d.close()
+    let _ = d.turn()
+    d.save(.Main, "seen")
+    d.light()
+    let _ = d.turn()
+    d.save(.Main, "seen-light")
+    d.say(.Choose(HERE, .Ordered))
+    d.say(.Choose(HERE, .Scrolled { by: 90000.0 }))
+    let _ = d.turn()
+    d.save(.Main, "end")
+    assert d.s.choose.boxes[0].s.rows.len() == 305
+} }

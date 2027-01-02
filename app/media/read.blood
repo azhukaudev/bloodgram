@@ -1,0 +1,154 @@
+/// The thread that reads a file and takes it apart: `Streaming::File`. It decodes nothing.
+namespace media
+
+/// `kMaxFrameArea`
+const MAX_AREA: i64 = 8294400
+/// `kDurationMax`
+const MAX_MS: i64 = 2147483647
+/// `kLoadInAdvanceForRemote` and `kLoadInAdvanceForLocal`: so much is read ahead of what is seen and heard.
+const AHEAD_REMOTE_US: i64 = 32_000_000
+const AHEAD_LOCAL_US: i64 = 5_000_000
+
+/// Pictures or sound of a file, with the decoder for it. The duration is 0 if the file does not say it.
+@derive(Copy)
+struct Track { index: i32, decoder: native.media.Decoder, base: native.media.Ratio, duration_us: i64 }
+
+/// What the reading thread says to the showing one.
+enum Said {
+    Opened { film: Option<Track>, sound: Option<Track>, size: About }
+    /// `till`: the file is read up to here.
+    Packet { is_sound: bool, packet: native.media.Packet, till_us: i64 }
+    /// The file begins again after this, `shift_us` after its first start.
+    Again { shift_us: i64 }
+    End
+    Broken
+    // What the player says to it.
+    Play
+    Pause
+    Speed(f64)
+    Volume(f32)
+    /// The place for the picture, in pixels of the screen.
+    Fit { width: i32, height: i32 }
+}
+fn Said.free(move s: Said) needs { native.media.Sys } {
+    match s {
+        .Packet { packet, .. } => packet.free(),
+        .Opened { film, sound, .. } => {
+            if film is .Some(t) { t.decoder.free() }
+            if sound is .Some(t) { t.decoder.free() }
+        },
+        _ => {},
+    }
+}
+
+/// What is known of a file after its start is read. The size is the one to show, the right way up.
+@derive(Copy, Eq, Show)
+pub struct About { pub width: i32 = 0, pub height: i32 = 0, pub rotation: i32 = 0, pub duration_ms: i64 = 0, pub has_sound: bool = false }
+
+/// 285 years. A file may claim any time, and sums of these must fit into 64 bits.
+const MOST_US: i64 = 1 << 53
+
+fn micros(value: i64, base: native.media.Ratio) -> i64 needs { native.media.Sys } {
+    if value == native.media.NO_PTS || base.den == 0 { return 0 }
+    std.num.clamp(native.media.rescale(value, 1000000 * base.num.to_i64(), base.den.to_i64(), .Zero), -MOST_US, MOST_US)
+}
+
+/// `initStream`. Nothing if the file has no such track, and it fails if it has one that nobody can play.
+fn open_track(input: native.media.Input, kind: i32) -> Option<(Track, native.media.StreamInfo)> needs { native.media.Sys } fails { native.media.MediaError } {
+    let is_film = kind == native.media.VIDEO
+    let .Some(index) = input.best(kind) else { return .None }
+    let .Some(info) = input.stream(index) else { return .None }
+    // The cover of a song.
+    if is_film && info.attached_picture != 0 { return .None }
+    let duration = if info.duration != native.media.NO_PTS { micros(info.duration, info.time_base) } else { std.num.max(input.duration, 0) }
+    // Sound without a duration is not played, as in the original.
+    if (duration == 0 && !is_film) || duration / 1000 >= MAX_MS || (!is_film && info.rate == 0) { fail native.media.MediaError { code: native.media.INVALID_DATA } }
+    let decoder = native.media.Decoder.new(input, index, native.media.DecoderOptions { hw: is_film, threads: .None, max_area: if is_film { MAX_AREA } else { 0 } })?
+    .Some((Track { index, decoder, base: info.time_base, duration_us: duration }, info))
+}
+
+/// `CorrectByAspect` and `TransposeSizeByRotation`
+fn shown_size(i: native.media.StreamInfo) -> (i32, i32) {
+    let (w, h) = (i.width, i.height)
+    if i.aspect.num > 0 && i.aspect.den > 0 { w = std.num.max((w.to_i64() * i.aspect.num.to_i64() / i.aspect.den.to_i64()).to_i32(), 1) }
+    if i.rotation == 90 || i.rotation == 270 { (h, w) } else { (w, h) }
+}
+
+/// Only what has no sound can begin again and again, as in the original.
+struct Order { source: native.media.Source, from_ms: i64, is_loop: bool, has_sound: bool, is_remote: bool }
+
+/// `out` hears of the file, and `seen` tells the time that is played, so that not too much is read. Returns when all is
+/// read, or when `source` or `seen` ends.
+fn read(o: Order, out: std.sync.Sink<Said>, seen: std.sync.Receiver<i64>, header: |()| -> ()) needs { native.media.Sys } {
+    let is_fine = (try read_file(o, out, seen, header)).is_ok()
+    let _ = out.try_send(if is_fine { .End } else { .Broken })
+}
+
+fn read_file(o: Order, out: std.sync.Sink<Said>, seen: std.sync.Receiver<i64>, header: |()| -> ()) needs { native.media.Sys } fails { native.media.MediaError } {
+    let input = native.media.Input.open(o.source, native.media.OpenOptions { plain: false, ignore_edit_list: false, seekable: true })?
+    defer input.free()
+    input.find_info()?
+    let film = open_track(input, native.media.VIDEO)?
+    let sound: Option<(Track, native.media.StreamInfo)> = .None
+    if o.has_sound { sound = open_track(input, native.media.AUDIO) catch { e => {
+        if film is .Some(f) { f.0.decoder.free() }
+        fail e
+    } } }
+    // `headerDone`
+    header(())
+    let about = About { has_sound: sound.is_some() }
+    if film is .Some(f) {
+        let (w, h) = shown_size(f.1)
+        about.width = w
+        about.height = h
+        about.rotation = f.1.rotation
+    }
+    let (film, sound) = (film.map({ move f => f.0 }), sound.map({ move s => s.0 }))
+    let duration = std.num.max(match film { .Some(t) => t.duration_us, .None => 0 }, match sound { .Some(t) => t.duration_us, .None => 0 })
+    about.duration_ms = duration / 1000
+    let .Some(main) = (if film.is_some() { film } else { sound }) else { fail native.media.MediaError { code: native.media.INVALID_DATA } }
+    if move out.try_send(.Opened { film, sound, size: about }) is .Err(e) {
+        match move e { .Full { item } | .Closed { item } => (move item).free() }
+        return
+    }
+    if o.from_ms > 0 {
+        let at = if main.duration_us > 0 { std.num.min(o.from_ms * 1000, main.duration_us - 1) } else { o.from_ms * 1000 }
+        input.seek(main.index, native.media.rescale(at, main.base.den.to_i64(), 1000000 * main.base.num.to_i64(), .Zero), native.media.SEEK_BACKWARD)?
+    }
+    let ahead = if o.is_remote { AHEAD_REMOTE_US } else { AHEAD_LOCAL_US }
+    let at = o.from_ms * 1000
+    let shift: i64 = 0
+    let end: i64 = 0
+    // Up to where the pictures and the sound are read.
+    let till: [i64; 2] = [if film.is_some() { 0i64 } else { std.i64.MAX }, if sound.is_some() { 0i64 } else { std.i64.MAX }]
+    loop {
+        while seen.try_recv() is .Ok(t) { at = t }
+        while std.num.min(till[0], till[1]) >= at + ahead { at = seen.recv() catch { std.sync.ChannelClosed => return } }
+        let p = input.read() catch { native.media.MediaError { code } => {
+            if code != native.media.END { fail native.media.MediaError { code } }
+            let once = if duration > 0 { duration } else { end }
+            if !o.is_loop || once == 0 || out.try_send(.Again { shift_us: shift + once }).is_err() { return }
+            shift += once
+            input.seek(-1, 0, native.media.SEEK_BACKWARD)?
+            continue
+        } }
+        let is_film = film is .Some(t) && t.index == p.info.stream
+        let is_sound = sound is .Some(t) && t.index == p.info.stream
+        if !is_film && !is_sound {
+            p.free()
+            continue
+        }
+        let i: u64 = if is_sound { 1 } else { 0 }
+        let track = if is_sound { sound } else { film }
+        let pts = if p.info.pts != native.media.NO_PTS { p.info.pts } else { p.info.dts }
+        if track is .Some(t) {
+            let place = std.num.max(micros(pts, t.base), 0)
+            end = std.num.max(end, place + std.num.max(micros(p.info.duration, t.base), 1000))
+            till[i] = std.num.max(till[i], shift + if t.duration_us > 0 { std.num.min(place, t.duration_us) } else { place })
+        }
+        if move out.try_send(.Packet { is_sound, packet: p, till_us: till[i] }) is .Err(e) {
+            match move e { .Full { item } | .Closed { item } => (move item).free() }
+            return
+        }
+    }
+}

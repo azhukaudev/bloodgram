@@ -1,0 +1,322 @@
+namespace chatlist
+
+fn at() -> app.At { app.At {} }
+fn person(id: i64) -> data.PeerId { data.PeerId.user(id) }
+fn store(d: app.Drive) -> view data.Store from { d } { d.s.accounts[0].data }
+/// The first rows, from the top, as ids.
+fn top(d: app.Drive, n: u64) -> Vec<u64> {
+    let rows = d.s.chatlist.rows(store(d))
+    [rows[rows.len() - 1 - i].peer.raw for i in 0..n]
+}
+fn write(mut d: app.Drive, chat: i64, id: i32) needs { parts.text.Shaper } { d.take(.Updates { account: 0, updates: app.fake.update(chat, id, id - 999, "new $id") }) }
+/// The server says which list has a chat.
+fn knows_list(mut d: app.Drive, id: i64, top: i32) -> bool needs { parts.text.Shaper } {
+    d.answer { _q: tl.rpc.messages.GetPeerDialogs => tl.messages.PeerDialogs { dialogs: [app.fake.dialog(id, top, 1)], messages: [app.fake.message(id, top, "x")], chats: [], users: [], state: app.fake.state() } }
+}
+fn open(d: app.Drive) -> u64 { if d.s.open.is_empty() { 0 } else { d.s.open[0].s.peer.raw } }
+
+test "rows stay under the pointer until it has rested for two seconds" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(20)
+    d.say(.Chatlist(at(), .Pointed))
+    write(mut d, 5, 1001)
+    assert top(d, 3) == [1, 2, 3]
+    d.wait(1500)
+    d.say(.Chatlist(at(), .Pointed))
+    d.wait(1999)
+    assert top(d, 3) == [1, 2, 3]
+    // A chat that is new comes on top, as soon as the server has said that it is not in the archive.
+    d.take(.Updates { account: 0, updates: .Updates(tl.d.Updates { updates: [.UpdateNewMessage(tl.d.UpdateNewMessage { message: app.fake.message(90, 1002, "x"), pts: 3, pts_count: 1 })], users: [app.fake.user(90, "New")], chats: [], date: 1_700_002_000, seq: 0 }) })
+    assert knows_list(mut d, 90, 1002) && top(d, 3) == [90, 1, 2]
+    d.wait(1000)
+    assert top(d, 3) == [90, 5, 1]
+    write(mut d, 3, 1003)
+    assert top(d, 3) == [3, 90, 5]
+} }
+
+test "held rows change when one chat goes and another one comes at the same time" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(20)
+    d.say(.Chatlist(at(), .Pointed))
+    let i = d.s.accounts[0].data.chats.find(person(1)) ?? 99
+    // Nothing is left in it, and it is not pinned.
+    d.s.accounts[0].data.chats.items[i].pin = 1
+    d.s.accounts[0].data.sort_chat(i)
+    d.s.accounts[0].data.chats.items[i].messages = []
+    d.s.accounts[0].data.chats.items[i].pin = 0
+    d.s.accounts[0].data.sort_chat(i)
+    d.take(.Updates { account: 0, updates: .Updates(tl.d.Updates { updates: [.UpdateNewMessage(tl.d.UpdateNewMessage { message: app.fake.message(90, 1002, "x"), pts: 2, pts_count: 1 })], users: [app.fake.user(90, "New")], chats: [], date: 1_700_002_000, seq: 0 }) })
+    assert knows_list(mut d, 90, 1002) && store(d).order.len() == 20 && !d.s.chatlist.held.is_empty()
+    assert top(d, 3) == [90, 2, 3]
+} }
+
+test "keys move a mark, and Enter opens it" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(20)
+    let go = [(Step.Down, 1u64, 0.0f32), (.Down, 2, 0.0), (.Up, 1, 0.0), (.Up, 1, 0.0), (.PageDown, 11, 56.0), (.PageDown, 20, 560.0), (.Down, 20, 560.0), (.PageUp, 10, 504.0), (.End, 20, 560.0), (.Home, 1, 0.0)]
+    for (step, id, scroll) in go {
+        d.say(.Chatlist(at(), .Stepped { step, height: 560.0 }))
+        assert d.s.chatlist.marked == .Some(person(id.to_i64()))
+        std.test.assert_eq("$step to $id", d.s.chatlist.scroll, scroll)
+    }
+    d.say(.Chatlist(at(), .Entered))
+    assert open(d) == 1
+    d.say(.Chatlist(at(), .Pointed))
+    assert d.s.chatlist.marked is .None
+} }
+
+test "the keyboard and the pointer do it in the window" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = app.Drive.with_chats(20)
+    defer d.close()
+    d.key(.Main, ui.engine.HOST_KEY_DOWN)
+    d.key(.Main, ui.engine.HOST_KEY_DOWN)
+    assert d.s.chatlist.marked == .Some(person(2))
+    d.key(.Main, 13)
+    assert open(d) == 2
+    // Option and Down: the next chat.
+    d.key(.Main, ui.engine.HOST_KEY_DOWN, app.OPT)
+    assert open(d) == 3
+    d.click(.Main, 150, app.TOP + 70)
+    std.test.assert_eq("clicked", open(d), 1)
+    assert !d.s.chatlist.held.is_empty()
+    d.click(.Main, 150, app.TOP + 130, app.CMD)
+    assert open(d) == 1 && d.s.open.len() == 2 && d.s.open[1].s.peer == person(2)
+    // The open chat has the plain keys.
+    d.key(.Main, ui.engine.HOST_KEY_DOWN)
+    assert d.s.chatlist.marked is .None && open(d) == 1
+    // While the field of the search has the keyboard, and no words.
+    d.click(.Main, 150, app.TOP + 20)
+    d.typed(.Main, "-")
+    d.key(.Main, ui.engine.HOST_KEY_DOWN)
+    assert d.s.chatlist.marked == .Some(person(1))
+    d.key(.Main, ui.engine.HOST_KEY_DOWN)
+    d.key(.Main, 13)
+    assert open(d) == 2
+} }
+
+/// Signed in, with 30 chats, of which 1 to 3 are pinned. The person is chat 9.
+fn pinned() -> app.Drive needs { parts.text.Shaper } {
+    let d = app.Drive.open()
+    assert d.answer { _q: tl.rpc.updates.GetState => app.fake.state() }
+    assert d.answer { _q: tl.rpc.messages.GetDialogs => app.fake.dialogs(30) }
+    assert d.answer { _q: tl.rpc.messages.GetPinnedDialogs => tl.messages.PeerDialogs {
+        dialogs: [app.fake.pinned(i) for i in 1i64..4], messages: [app.fake.message(i, 1001 - i.to_i32(), "x") for i in 1i64..4], chats: [], state: app.fake.state(),
+        users: [.User(tl.d.User { flags: tl.d.User.SELF, id: 9, access_hash: .Some(1), first_name: .Some(tl.Str.of("Me")) })],
+    } }
+    d
+}
+
+test "keys open a chat from anywhere" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = pinned()
+    defer d.close()
+    let (down, up, end, home) = (ui.engine.HOST_KEY_PAGE_DOWN, ui.engine.HOST_KEY_PAGE_UP, ui.engine.HOST_KEY_END, ui.engine.HOST_KEY_HOME)
+    let (cmd, both) = (app.CMD, app.CMD | app.OPT)
+    // With no chat open the next one is the first. Before the first and behind the last there is nothing.
+    let go: [(i32, u32, u64); 14] = [(down, cmd, 1), (up, cmd, 1), (down, cmd, 2), (ui.engine.HOST_KEY_DOWN, app.OPT, 3), (ui.engine.HOST_KEY_UP, app.OPT, 2), (up, cmd, 1),
+        (end, both, 30), (down, cmd, 30), (home, both, 1), (0x33, cmd, 3), (0x32, cmd, 2), (0x34, cmd, 2), (0x30, cmd, 9), (0x31, cmd, 1)]
+    for i in 0..go.len() {
+        d.key(.Main, go[i].0, go[i].1)
+        std.test.assert_eq("key $i", open(d), go[i].2)
+    }
+    assert said(d, 3).is_pinned && !said(d, 4).is_pinned
+} }
+
+test "each account has a list of its own" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = app.Drive.with_chats(20, 2)
+    defer d.close()
+    d.wheel(.Main, 200, 300, 300)
+    d.say(.Chatlist(at(), .Pointed))
+    d.say(.Account { index: 1 })
+    assert d.s.chatlist.held.is_empty() && d.s.chatlist.scroll == 0.0
+    d.say(.Chatlist(app.At { account: 1 }, .Pointed))
+    // What the first account hears, and what its timers would have done, does not touch the second.
+    write(mut d, 5, 1001)
+    d.wait(1000)
+    assert !d.s.chatlist.held.is_empty()
+    d.say(.Chatlist(app.At { account: 1 }, .Chosen(person(4))))
+    let _ = d.turn()
+    d.say(.Account { index: 0 })
+    let _ = d.turn()
+    assert top(d, 2) == [5, 1]
+    d.wait(5000)
+} }
+
+test "a list that got shorter scrolls at once" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = app.Drive.with_chats(20)
+    defer d.close()
+    d.wheel(.Main, 150, 300, 5000)
+    // The last row ends where the list ends: under it is the end of the window, or the line about the connection.
+    std.test.assert_eq("end", d.s.chatlist.scroll, 20.0 * ROW - (600.0 - 76.0))
+    d.click(.Main, 150, 590)
+    assert open(d) == 20
+    d.wheel(.Main, 150, 300, -56)
+    let a = d.s.chatlist.scroll
+    d.wheel(.Main, 150, 300, 56)
+    assert (d.s.chatlist.scroll - a - 56.0).abs() < 1.0
+    d.take(.Online { account: 0, is_online: false })
+    // The line comes after a second.
+    d.wait(1000)
+    d.wheel(.Main, 150, 300, 5000)
+    std.test.assert_eq("end without a connection", d.s.chatlist.scroll, 20.0 * ROW - (600.0 - 76.0 - 32.0))
+} }
+
+test "the shape of the list comes after 300 ms, and an empty list says so" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.open()
+    defer d.close()
+    d.wait(299)
+    assert !d.s.chatlist.is_slow
+    d.wait(1)
+    assert d.s.chatlist.is_slow
+    d.save(.Main, "chats-loading")
+    assert d.answer { _q: tl.rpc.updates.GetState => app.fake.state() }
+    assert d.answer { _q: tl.rpc.messages.GetDialogs => app.fake.dialogs(0) }
+    assert !d.s.chatlist.is_slow && d.s.chatlist.shown.is_empty()
+    d.save(.Main, "chats-empty")
+} }
+
+test "a line ends with a sign where it is cut" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = app.Drive.with_chats(1)
+    defer d.close()
+    let _ = d.turn()
+    for text in ["short", "a line that is much too long for the room it has", "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww", "מילים רבות מאוד שלא נכנסות לשורה אחת קצרה", "abc עברית abc עברית abc עברית abc", "👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧"] {
+        let l = parts.text.short(d.s.host, parts.text.plain(text), 13.0, 100.0)
+        assert l.laid.w > 0.0 && l.laid.w <= 100.0 && l.laid.lines.len() == 1
+        assert l.text.text == text || (l.text.text.ends_with("…") && l.laid.w > 60.0)
+    }
+} }
+
+/// The rows that a list can have, for a picture.
+fn all_kinds() -> tl.messages.Dialogs {
+    let users: Vec<tl.User> = []
+    let chats: Vec<tl.Chat> = []
+    let messages: Vec<tl.Message> = []
+    let dialogs: Vec<tl.Dialog> = []
+    let add = 0i32
+    let people: [(str, u64, i32, str); 9] = [
+        ("Saved", tl.d.User.SELF, 0, "The list for the shop"), ("Ann Low", tl.d.User.PREMIUM, 2, "Are you there?"), ("Weather", tl.d.User.BOT, 0, "It will rain"),
+        ("Telegram", tl.d.User.VERIFIED, 1, "Login code: 12345. Do not give it to anyone"), ("Prize", tl.d.User.SCAM, 1234567, "You have won"), ("A", 0, 0, "k"),
+        ("Pneumonoultramicroscopicsilicovolcanoconiosispneumonoultramicro", tl.d.User.VERIFIED, 1234567, "and a message that is as long as the name above it, and longer"),
+        ("محمد عبد الله الطويل الاسم جدا جدا جدا جدا", 0, 3, "السلام عليكم ورحمة الله وبركاته كيف حالك اليوم"), ("🦊🦊", 0, 0, "🎉🎉🎉")]
+    for (name, flags, unread, text) in people {
+        add += 1
+        let id = if name == "Telegram" { 777000i64 } else { 500 + add.to_i64() }
+        let top = 2000 - add
+        users.push(.User(tl.d.User { flags, id, bot_info_version: if flags & tl.d.User.BOT != 0 { .Some(1) } else { .None }, first_name: .Some(tl.Str.of(name)), status: if add == 2 { tl.Opt.of(tl.UserStatus.UserStatusOnline(tl.d.UserStatusOnline { expires: 1_700_009_000 })) } else { .None } }))
+        let is_mine = name == "A" || name == "🦊🦊"
+        messages.push(.Message(tl.d.Message { flags: if is_mine { tl.d.Message.OUT } else { 0 }, id: top, from_id: .Some(app.fake.peer(if is_mine { 501 } else { id })), peer_id: app.fake.peer(id), date: 1_700_002_000 - add * 20_000, message: tl.Str.of(text) }))
+        dialogs.push(.Dialog(tl.d.Dialog { peer: app.fake.peer(id), top_message: top, read_inbox_max_id: 1, read_outbox_max_id: if name == "A" { 1 } else { top }, unread_count: unread, unread_mentions_count: 0, unread_reactions_count: 0, unread_poll_votes_count: 0, notify_settings: tl.PeerNotifySettings {} }))
+    }
+    let groups: [(str, u64); 5] = [("Walkers", tl.d.Channel.MEGAGROUP | tl.d.Channel.CALL_ACTIVE | tl.d.Channel.CALL_NOT_EMPTY), ("Ask the town", tl.d.Channel.MEGAGROUP | tl.d.Channel.MONOFORUM), ("Cheap coins", tl.d.Channel.BROADCAST | tl.d.Channel.FAKE), ("Town news", tl.d.Channel.BROADCAST | tl.d.Channel.VERIFIED), ("Many topics", tl.d.Channel.MEGAGROUP | tl.d.Channel.FORUM)]
+    for (title, flags) in groups {
+        add += 1
+        let id = 600 + add.to_i64()
+        let peer = tl.Peer.PeerChannel(tl.d.PeerChannel { channel_id: id })
+        chats.push(app.fake.group(id, title, flags))
+        let media = if title == "Many topics" { app.fake.document("application/pdf", [.DocumentAttributeFilename(tl.d.DocumentAttributeFilename { file_name: tl.Str.of("map.pdf") })]) } else { app.fake.photo() }
+        messages.push(.Message(tl.d.Message { id: 50, from_id: .Some(app.fake.peer(502)), peer_id: peer, date: 1_700_002_000 - add * 20_000, message: tl.Str.of("by the sea"), media: tl.Opt.of(media) }))
+        dialogs.push(.Dialog(tl.d.Dialog { peer, top_message: 50, read_inbox_max_id: 50, read_outbox_max_id: 50, unread_count: 0, unread_mentions_count: 0, unread_reactions_count: 0, unread_poll_votes_count: 0, notify_settings: tl.PeerNotifySettings {}, pts: .Some(1) }))
+    }
+    .Dialogs(tl.d.messages.Dialogs { dialogs, messages, chats, users })
+}
+
+fn said(d: app.Drive, peer: u64) -> Row { row(store(d), d.s.pack, data.PeerId { raw: peer }, d.s.out.date) }
+
+fn does(mut d: app.Drive, u: tl.Update) needs { parts.text.Shaper } { d.take(.Updates { account: 0, updates: .UpdateShort(tl.d.UpdateShort { update: u.clone(), date: 1_700_002_000 }) }) }
+
+fn writes(mut d: app.Drive, peer: u64, text: str) needs { parts.text.Shaper } {
+    d.s.out.at = app.At {}
+    assert d.s.accounts[0].data.send_text(data.Room.whole(person(peer.to_i64())), parts.text.plain(text), data.Link {}, mut d.s.out)
+    d.say(.Woke)
+}
+test "a message on its way has a clock, a refused one a red sign" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.with_chats(5)
+    defer d.close()
+    writes(mut d, 2, "On its way")
+    assert said(d, 2).sent == .Sending && said(d, 2).last.text.text.ends_with("On its way")
+    assert d.answer { _q: tl.rpc.messages.SendMessage => tl.Updates.UpdateShortSentMessage(tl.d.UpdateShortSentMessage { id: 1500, pts: 2, pts_count: 1, date: 5 }) }
+    assert said(d, 2).sent == .Sent
+    writes(mut d, 3, "Refused")
+    d.s.accounts[0].data.set_draft(data.Room.whole(person(3)).field(), data.Draft { text: parts.text.plain("Another") }, mut d.s.out)
+    assert d.refuse<tl.rpc.messages.SendMessage>(400, "SOMETHING_ELSE")
+    assert said(d, 3).sent == .Failed && !said(d, 3).is_draft
+    // The draft goes to the server, and the sign stays beside it.
+    d.s.accounts[0].data.save_draft(data.Room.whole(person(3)), mut d.s.out)
+    d.wait(1000)
+    assert said(d, 3).is_draft && said(d, 3).sent == .Failed
+    d.s.accounts[0].data.set_draft(data.Room.whole(person(4)).field(), data.Draft { text: parts.text.plain("Begun") }, mut d.s.out)
+    d.s.accounts[0].data.save_draft(data.Room.whole(person(4)), mut d.s.out)
+    writes(mut d, 5, "A long one that is still on its way to the server and does not fit")
+    d.save(.Main, "sending-dark")
+    d.light()
+    d.save(.Main, "sending-light")
+} }
+
+fn begins(mut d: app.Drive, id: i64, text: str) needs { parts.text.Shaper } {
+    does(mut d, .UpdateDraftMessage(tl.d.UpdateDraftMessage { peer: app.fake.peer(id), draft: .DraftMessage(tl.d.DraftMessage { message: tl.Str.of(text), date: 1_700_002_900 }) }))
+}
+test "a draft stands in place of the last message, unless something is unread" { provide { parts.text.Shaper.Fixed } {
+    let d = app.Drive.with_chats(5)
+    // Of these five the first and the fourth have unread messages.
+    begins(mut d, 1, "one")
+    begins(mut d, 2, "two\nlines")
+    std.test.assert_eq("unread", said(d, 1).last.text.text, "Hello from 1")
+    std.test.assert_eq("read", said(d, 2).last.text.text, "Draft: two lines")
+    assert !said(d, 1).is_draft && said(d, 2).is_draft && said(d, 2).time != said(d, 3).time
+    does(mut d, .UpdateUserStatus(tl.d.UpdateUserStatus { user_id: 2, status: .UserStatusOnline(tl.d.UserStatusOnline { expires: d.s.out.date + 50 }) }))
+    does(mut d, .UpdateUserTyping(tl.d.UpdateUserTyping { user_id: 2, action: .SendMessageTypingAction }))
+    std.test.assert_eq("typing", said(d, 2).last.text.text, "typing")
+    d.wait(6000)
+    std.test.assert_eq("again", said(d, 2).last.text.text, "Draft: two lines")
+} }
+
+test "a dot goes when its time is over" { provide { ui.WindowHost, parts.text.Shaper.Live } {
+    let d = app.Drive.with_chats(20)
+    defer d.close()
+    does(mut d, .UpdateUserStatus(tl.d.UpdateUserStatus { user_id: 2, status: .UserStatusOnline(tl.d.UserStatusOnline { expires: d.s.out.date + 50 }) }))
+    let _ = d.turn()
+    assert said(d, 2).is_online && age(d) == 50
+    d.s.out.date += 50
+    d.wait(50_000)
+    let _ = d.turn()
+    // Dates are looked at again every ten minutes.
+    assert !said(d, 2).is_online && age(d) == 600
+} }
+fn age(d: app.Drive) -> u64 { match d.s.out.timers.find_index({ t => t.name == "ages" }) { .Some(i) => (d.s.out.timers[i].due - d.s.out.now) / 1_000_000_000, .None => 0 } }
+
+test "every kind of row" { provide { ui.WindowHost, parts.text.Shaper.Live, std.sys.SystemEnv } {
+    let d = app.Drive.open()
+    defer d.close()
+    assert d.answer { _q: tl.rpc.updates.GetState => app.fake.state() }
+    assert d.answer { _q: tl.rpc.messages.GetDialogs => all_kinds() }
+    for _ in 0..3 { assert d.answer { _q: tl.rpc.account.GetNotifySettings => tl.PeerNotifySettings { mute_until: .Some(0) } } }
+    // Every sign at once, in a chat that is muted and in one that is not.
+    let far = tl.PeerNotifySettings { mute_until: .Some(std.i32.MAX) }
+    let all = tl.d.Dialog { peer: app.fake.peer(505), top_message: 1995, read_inbox_max_id: 1, read_outbox_max_id: 1995, unread_count: 1234567, unread_mentions_count: 1, unread_reactions_count: 1, unread_poll_votes_count: 1, notify_settings: far }
+    d.s.accounts[0].data.refresh(person(505))
+    d.s.accounts[0].data.refresh(person(503))
+    d.say(.Woke)
+    assert d.answer { q: tl.rpc.messages.GetPeerDialogs =>
+        assert q.peers.len() == 2
+        tl.messages.PeerDialogs { dialogs: [.Dialog(all.clone()), .Dialog(tl.d.Dialog { flags: tl.d.Dialog.UNREAD_MARK | tl.d.Dialog.SPAM, peer: app.fake.peer(503), top_message: 1997, unread_count: 0, unread_mentions_count: 1, notify_settings: tl.PeerNotifySettings {}, ..all.clone() })], messages: [], chats: [], users: [], state: app.fake.state() }
+    }
+    assert said(d, 501).name == "Saved Messages" && said(d, 502).is_online && said(d, 502).badge == .Premium && said(d, 503).kind == "cpu.fill"
+    assert said(d, 506).sent == .Sent && said(d, 509).sent == .Read && said(d, 505).badge == .Scam && said(d, 505).waits.is_muted && said(d, 503).badge == .Spam && said(d, 777000).badge == .Verified
+    assert said(d, data.PeerId.channel(611).raw).badge == .Direct && said(d, data.PeerId.channel(612).raw).badge == .Fake
+    begins(mut d, 509, "I wanted to tell you that")
+    // Somebody types, records and uploads, and people speak in a call.
+    does(mut d, .UpdateUserTyping(tl.d.UpdateUserTyping { user_id: 502, action: .SendMessageTypingAction }))
+    does(mut d, .UpdateUserTyping(tl.d.UpdateUserTyping { user_id: 506, action: .SendMessageRecordAudioAction }))
+    does(mut d, .UpdateChannelUserTyping(tl.d.UpdateChannelUserTyping { channel_id: 610, from_id: app.fake.peer(502), action: .SendMessageUploadPhotoAction(tl.d.SendMessageUploadPhotoAction { progress: 5 }) }))
+    does(mut d, .UpdateChannelUserTyping(tl.d.UpdateChannelUserTyping { channel_id: 610, from_id: app.fake.peer(502), action: .SpeakingInGroupCallAction }))
+    // The list does not say it of one who hides when they were here.
+    assert said(d, 502).doing == .Some(.Typing) && said(d, 506).is_online && said(d, 506).doing is .None
+    does(mut d, .UpdateUserStatus(tl.d.UpdateUserStatus { user_id: 506, status: .UserStatusOnline(tl.d.UserStatusOnline { expires: 1_700_009_000 }) }))
+    assert said(d, 506).doing == .Some(.RecordVoice)
+    assert said(d, data.PeerId.channel(610).raw).is_speaking && said(d, data.PeerId.channel(610).raw).doing == .Some(.UploadPhoto)
+    d.say(.Chatlist(at(), .Stepped { step: .Down, height: 700.0 }))
+    d.say(.Chatlist(at(), .Chosen(person(503))))
+    d.save(.Main, "chats-dark")
+    assert d.clean(.Main) == ""
+    d.wheel(.Main, 150, 300, 5000)
+    d.save(.Main, "chats-end")
+    d.s.out.keep(app.LOOK, app.Look { is_light: true })
+    d.say(.Chatlist(at(), .Scrolled { by: -5000.0 }))
+    d.save(.Main, "chats-light")
+} }

@@ -1,0 +1,141 @@
+/// Switches to another proxy when the one in use fails: core/proxy_rotation_manager.cpp. This is the program's, whether the
+/// page is open or not.
+namespace proxies
+
+/// `kProxyRotationCheckInterval`, `kProxyRotationCheckLifetime`, in milliseconds. So there are never more than ten checks at once,
+/// which is `kProxyRotationMaxActiveChecks`.
+const PROBE_EVERY: u64 = 2000
+const PROBE_LIFE: u64 = 20_000
+/// `kProxyRotationTimeouts`, in seconds
+const WAITS: [u64; 5] = [5, 10, 15, 30, 60]
+/// No account and no window, so nothing takes its timers away.
+const ROTATION: app.At = app.At { account: std.u64.MAX, window: std.u64.MAX - 1 }
+
+/// It exists only while nobody has a connection.
+struct Rotation {
+    /// What it began with. With anything else it begins anew.
+    accounts: Vec<u64>
+    settings: Settings
+    probe_at: u64
+    switch_at: u64
+    probes: Vec<Probe> = []
+    /// The place in `Settings.order` of the next one to check.
+    next: u64 = 0
+    /// Those that have worked since it began.
+    good: Vec<Proxy> = []
+}
+struct Probe { ticket: u64, proxy: Proxy, since: u64, result: Option<mtp.CheckResult> = .None }
+
+/// `ClosestProxyRotationTimeoutSection`: the place of the choice in `WAITS`.
+fn Settings.wait(x: Settings) -> u64 {
+    let best: u64 = 0
+    for i in 0..WAITS.len() { if far(x.rotate_after, WAITS[i]) < far(x.rotate_after, WAITS[best]) { best = i } }
+    best
+}
+fn far(a: u64, b: u64) -> u64 { std.num.max(a, b) - std.num.min(a, b) }
+/// `shouldObserve`
+fn Settings.may_rotate(x: Settings) -> bool { x.rotates && x.is_on() && x.list.len() > 1 }
+fn Settings.is_like(x: Settings, y: Settings) -> bool { x.chosen == y.chosen && x.list == y.list && x.rotate_after == y.rotate_after && x.try_ipv6 == y.try_ipv6 }
+/// `updateProbeOrder`: the others, those that worked last in front. A check does not work for "Web".
+fn Settings.order(x: Settings) -> Vec<Proxy> {
+    let r = Vec.new<Proxy>()
+    for all in [x.preferred.view_of(), x.list.view_of()] { for p in all {
+        if p.kind != .Web && x.chosen != .Some(p.clone()) && x.list.contains(p) && !r.contains(p) { r.push(p.clone()) }
+    } }
+    r
+}
+
+/// `reevaluate`, `runChecks` and `switchTimerDone`. It runs behind every message, so it sees whatever changed.
+pub fn State.rotate(mut s: State, accounts: [app.Account], active: u64, mut out: app.Out) {
+    let signed = [i for i in 0..accounts.len() if accounts[i].stage == .In]
+    let is_lost = !signed.is_empty() && !signed.view_of().any({ i => accounts[i].is_online })
+    if !is_lost && s.rotation.is_none() { return }
+    let here = out.at
+    out.at = ROTATION
+    let x = out.values.get(PROXIES, 0)
+    let old = move std.mem.replace(mut s.rotation, .None)
+    if !is_lost || !x.may_rotate() { if move old is .Some(r) { r.stop(mut out) } } else {
+        let r = match move old {
+            .Some(r) => if r.accounts == signed && r.settings.is_like(x) { move r } else {
+                r.stop(mut out)
+                Rotation.begin(signed, x, mut out)
+            },
+            .None => Rotation.begin(signed, x, mut out),
+        }
+        if r.take_results(mut x) { x.clone().keep(mut out) }
+        if out.now >= r.switch_at { if r.pick(x) is .Some(p) {
+            r.stop(mut out)
+            s.choose(.Some(move p), .Own, mut out)
+            // This one gets as much time as the one before.
+            x = out.values.get(PROXIES, 0)
+            r = Rotation.begin(signed, x, mut out)
+        } }
+        if out.now >= r.probe_at { r.probe(x, if signed.contains(active) { active } else { signed[0] }, mut out) }
+        s.rotation = .Some(move r)
+    }
+    out.at = here
+}
+
+/// `startChecking`
+fn Rotation.begin(accounts: Vec<u64>, x: Settings, mut out: app.Out) -> Rotation {
+    let wait = WAITS[x.wait()] * 1000
+    out.later("switch", wait, .Proxies(app.At {}, .Woken))
+    Rotation { accounts: accounts.clone(), settings: x.clone(), probe_at: out.now, switch_at: out.now + wait * MS }
+}
+/// `stopChecking`
+fn Rotation.stop(mut r: Rotation, mut out: app.Out) {
+    out.never("probe")
+    out.never("switch")
+    for p in move std.mem.take(mut r.probes) { p.drop(mut out) }
+}
+fn Probe.drop(p: Probe, mut out: app.Out) { if p.result.is_none() { out.effects.push(.Proxies(.Drop { ticket: p.ticket })) } }
+
+/// `checkDone`. True if there is a new order. One that has stopped working is not good any more: the original forgets that.
+fn Rotation.take_results(mut r: Rotation, mut x: Settings) -> bool {
+    let is_new = false
+    for p in r.probes { if p.result is .Some(result) {
+        r.good.retain({ y => y != p.proxy })
+        if result is .Available { .. } {
+            r.good.push(p.proxy.clone())
+            r.next = 0
+            is_new = x.promote(p.proxy) || is_new
+        }
+    } }
+    r.probes.retain({ p => p.result.is_none() })
+    is_new
+}
+/// `promoteProxyRotationPreferredIndex`
+fn Settings.promote(mut x: Settings, p: Proxy) -> bool {
+    if x.preferred.find_index({ y => y == p }) == .Some(0) { return false }
+    x.preferred.retain({ y => y != p })
+    let _ = try x.preferred.insert(0, p.clone())
+    true
+}
+fn Rotation.is_probing(r: Rotation, p: Proxy) -> bool { r.probes.view_of().any({ y => y.proxy == p }) }
+/// `switchToAvailable`: one that is being checked again has to pass first.
+fn Rotation.pick(r: Rotation, x: Settings) -> Option<Proxy> {
+    for p in x.order() { if r.good.contains(p) && !r.is_probing(p) { return .Some(p.clone()) } }
+    .None
+}
+/// `pruneExpiredChecks`, `startNextCheck`
+fn Rotation.probe(mut r: Rotation, x: Settings, account: u64, mut out: app.Out) {
+    r.probe_at = out.now + PROBE_EVERY * MS
+    out.later("probe", PROBE_EVERY, .Proxies(app.At {}, .Woken))
+    for p in r.probes { if out.now >= p.since + PROBE_LIFE * MS {
+        p.drop(mut out)
+        r.good.retain({ y => y != p.proxy })
+    } }
+    r.probes.retain({ p => out.now < p.since + PROBE_LIFE * MS })
+    let all = x.order()
+    for _ in 0..all.len() {
+        if r.next >= all.len() { r.next = 0 }
+        let p = all[r.next].clone()
+        r.next += 1
+        if !r.is_probing(p) {
+            let ticket = out.ticket()
+            out.effects.push(.Proxies(.Check { account, ticket, proxy: p.clone() }))
+            r.probes.push(Probe { ticket, proxy: move p, since: out.now })
+            return
+        }
+    }
+}
